@@ -9,13 +9,14 @@ import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { createEffectBoundary, flush } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
 import { startHttpsSeller } from './helpers/seller-https-rig.mjs';
 import { storedWorld, PATHS, bodyFor, nonce } from './helpers/stored-request-fixture.mjs';
 import { world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 import { world as wireWorld, request, setPurchaseAdmission, JOB } from './helpers/wire-client-fixture.mjs';
 
+// Loaded after the fixtures that install the admission hook, so the modules under test see the double.
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
@@ -306,10 +307,12 @@ test('a wallet message signature whose record is not saved is not released, and 
   }
 });
 
-test('a signed request whose answer is lost is retried with the saved body and a fresh signature', async t => {
+test('a signed request whose answer is lost is sent again by a readback replay with the saved body and a fresh signature', async t => {
   const s = await storedWorld(t);
   let sent = 0;
-  const answer = await s.client({ respond: init => { if (++sent === 1) throw new Error('TEST-lost-answer'); return s.reply(init); } }).propose(bodyFor(PATHS.proposals));
+  const respond = init => { if (++sent === 1) throw new Error('TEST-lost-answer'); return s.reply(init); };
+  await assert.rejects(s.client({ respond }).propose(bodyFor(PATHS.proposals)), error => error.answerClass === 'unknown');
+  const answer = await s.client({ respond, readbackReplay: true }).propose(bodyFor(PATHS.proposals));
   assert.deepEqual(answer, { status: 'complete' });
   assert.equal(s.fetches.length, 2);
   assert.equal(s.fetches[0].body, s.fetches[1].body, 'the saved body is sent again');

@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectFence, FENCE_ACQUIRE_TIMEOUT_MS } from '../src/wallet/effect-fence.mjs';
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
+import { markNotSent } from '../src/wallet/not-sent-refusal.mjs';
 import { currentPassContext, passContext, runInPassContext } from '../src/wallet/pass-context.mjs';
 import { boundaryWorld, createEffectBoundary, setPurchaseAdmission, flush,
   code, digest, signedBytes, states, cutAppend, noEffects } from './helpers/effect-boundary-fixture.mjs';
@@ -279,6 +280,20 @@ test("a failed send still refuses with the send's own error and a lost unknown r
   await assert.rejects(w.boundary.dispatchPass(artifact, () => { throw sendFailure; }), error => error === sendFailure);
   assert.equal(w.held, false);
   assert.deepEqual(await states(w, artifact), ['signed', 'dispatch-started']);
+});
+
+test('a send whose cause chain holds a refusal marked not sent records the stage withheld with that refusal, and any other failure records it unknown', async t => {
+  const w = await boundaryWorld(t), artifact = await w.sign();
+  const refusal = markNotSent(Object.assign(new Error('TEST gate refused'), { code: 'seller_stopped' }));
+  const wrapped = new Error('TEST request failed', { cause: new Error('TEST rpc failed', { cause: refusal }) });
+  await assert.rejects(w.boundary.dispatchPass(artifact, () => { throw wrapped; }), error => error === wrapped);
+  const records = await w.history.read(artifact);
+  assert.deepEqual(records.map(record => record.state), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.equal(records.at(-1).cause.code, 'seller_stopped', 'the withheld record names the refusal, not the wrapper');
+  assert.equal(w.sent.length, 0);
+  const other = await boundaryWorld(t), otherArtifact = await other.sign();
+  await assert.rejects(other.boundary.dispatchPass(otherArtifact, () => { throw new Error('TEST request failed', { cause: new Error('TEST unmarked') }); }));
+  assert.deepEqual(await states(other, otherArtifact), ['signed', 'dispatch-started', 'dispatch-unknown']);
 });
 
 test("a failed persistence write transmits nothing and refuses eb_persist_failed with EIO as its cause", async t => {
@@ -698,4 +713,47 @@ test('failed acquisition cleanup keeps the fence failed', async () => {
     await assert.rejects(fence.withFence('first', () => { throw workFailure; }), throwsDigest ? (error) => error === workFailure : { code: 'tp1_fence_invalid' });
     await assert.rejects(fence.withFence('later', () => assert.fail('failed fence ran work')), (error) => error.code === 'tp1_fence_release_failed' && error.cause === releaseFailure);
   }
+});
+
+test("a seller host's local admission is the last check before each effect: a close after the signed record keeps it signed-held, a close before a send withholds it, a close during the stop answer refuses with the host's own error, and none signs or sends", async t => {
+  // The host's hook: it throws its own refusal once `closed.now` is set.
+  const hostHook = () => {
+    const closed = { now: false, refusal: Object.assign(new Error('TEST host closed'), { code: 'seller_stopped', reason: 'host-closed' }) };
+    closed.hook = () => { if (closed.now) throw closed.refusal; };
+    return closed;
+  };
+  const signedHeld = await boundaryWorld(t), afterSigned = hostHook();
+  signedHeld.resetBoundary({ assertLocalEffectAdmission: afterSigned.hook });
+  cutAppend(signedHeld, 'signed', { mutate: () => { afterSigned.now = true; } });
+  await assert.rejects(signedHeld.run(), error => error === afterSigned.refusal);
+  assert.deepEqual(await states(signedHeld, { ...signedHeld.op, artifactHash: digestBytes(signedBytes) }), ['signed', 'signed-held']);
+  assert.deepEqual([signedHeld.signatures, signedHeld.sent.length], [1, 0]);
+
+  const withheld = await boundaryWorld(t), beforeSend = hostHook();
+  withheld.resetBoundary({ assertLocalEffectAdmission: beforeSend.hook });
+  const artifact = await withheld.sign();
+  cutAppend(withheld, 'dispatch-started', { mutate: () => { beforeSend.now = true; } });
+  await assert.rejects(withheld.send(artifact), error => error === beforeSend.refusal);
+  assert.deepEqual(await states(withheld, artifact), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.equal(withheld.sent.length, 0, 'nothing was sent');
+  // A close before the dispatch began is refused at its first stop check: the signed record stays and nothing is sent.
+  const early = await boundaryWorld(t), beforeDispatch = hostHook();
+  early.resetBoundary({ assertLocalEffectAdmission: beforeDispatch.hook });
+  const earlyArtifact = await early.sign();
+  beforeDispatch.now = true;
+  await assert.rejects(early.send(earlyArtifact), error => error === beforeDispatch.refusal);
+  assert.deepEqual(await states(early, earlyArtifact), ['signed']);
+  assert.equal(early.sent.length, 0, 'nothing was sent');
+
+  const during = await boundaryWorld(t), duringStop = hostHook();
+  let answer, asked = 0;
+  during.resetBoundary({ assertLocalEffectAdmission: duringStop.hook, stopped: () => { asked += 1; return asked === 1 ? new Promise(resolve => { answer = resolve; }) : false; } });
+  const signing = outcomeOf(during.sign());
+  await flush();
+  duringStop.now = true;
+  answer(false);
+  const outcome = await signing;
+  assert.equal(outcome.error, duringStop.refusal, 'the host error, not stop_check_failed');
+  assert.equal(during.signatures, 0, 'nothing was signed');
+  assert.throws(() => createEffectBoundary({ ...during.options(), assertLocalEffectAdmission: 'hook' }), TypeError);
 });

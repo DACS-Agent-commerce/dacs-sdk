@@ -639,7 +639,12 @@ missing or conflicting. The bridge does not rely on the reconciler alone: it
 returns a retained success only when the journal entry it reads through
 `readPreparedTransfers` binds this job, payer, payee and amount, and its own
 rail's read of the node finds that transaction `confirmed` at the reconciled
-block. Without `readPreparedTransfers` it withholds every retained success. A
+block with balance edits that show the payer's debit. The same check applies to
+a repeat of a success the bridge remembers, to a durable success it
+re-authenticates after a restart, and to a call that finds an unfinished payment
+whose lease has expired, including a recovery request without history. Without
+`readPreparedTransfers` it withholds every such success, and the payment stays
+unresolved. A
 history that records a success while reconciliation reports a permanent failure
 leaves the payment unresolved (an error, not a failure result), so it is never
 paid again. Retained recovery also requires `readOutcome(key, binding)`
@@ -1058,10 +1063,13 @@ node that cannot be reached, has no `/version` endpoint or sends an unusable
 reply is `skip` with `node build unknown (no build RPC)`; a routed or
 credential-bearing URL makes no request. This check never changes the exit code.
 
-The supported runtime range is `^22.22.2 || ^24.15.0`, matching the package
-engine contract: the `@kynesyslabs/demosdk` dependency chain (sigstore 5 and its
-dependencies) requires `^22.22.2 || ^24.15.0 || >=26.0.0`, and `better-sqlite3`
-supports Node up to 25.x.
+The doctor's runtime check enforces `^22.22.2 || ^24.15.0`, the range the
+purchase, key and wallet operations need: the `@kynesyslabs/demosdk` dependency
+chain (sigstore 5 and its dependencies) requires `^22.22.2 || ^24.15.0 || >=26.0.0`,
+and `better-sqlite3` supports Node up to 25.x. The package `engines` are wider,
+`^20.19.0 || >=22.12.0`, so npm admits installation on Node 20.19 and 22.12; on
+those versions the demosdk chain makes npm warn (`EBADENGINE`) and fail under
+`engine-strict`. Generated projects keep the narrower `^22.22.2 || ^24.15.0`.
 
 Secrets must not be passed directly as command-line values. Direct `--rpc` only
 accepts origin-only URLs such as `https://node2.demos.sh`. For RPC URLs with
@@ -1105,7 +1113,7 @@ used without pulling in `demosdk`:
 | Import | Needs `demosdk` | Use for |
 | --- | --- | --- |
 | `@kynesyslabs/dacs` | optional (`createAgent` needs `demosdk`) | pure verification, or building live agents |
-| `@kynesyslabs/dacs/substrate` | yes at runtime | live Demos adapter; `raw` uses the SDK-owned `DemosRawClient` boundary |
+| `@kynesyslabs/dacs/substrate` | optional (lazy at runtime; `initialize()`/`connect()` need `demosdk`) | Demos adapter (`DemosAdapter`); importing, constructing, and explicit-owner HTTP scans work without `demosdk`; `raw` is available after `await adapter.initialize()` or `await adapter.connect()` |
 | `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.17 | a check before each signature and send of one connected demosdk wallet |
 | `@kynesyslabs/dacs/cli` | no by default | read-only doctor helpers |
 | `@kynesyslabs/dacs/rails` | no | x402 buyer settlement and seller paywall, evm-erc20, provider-injected AP2 and Solana SPL safety cores, and optional AP2 admission/provider/replay adapters |
@@ -1115,6 +1123,8 @@ used without pulling in `demosdk`:
 | `@kynesyslabs/dacs/crypto` | no | Ed25519 + §7.7 domain-separated signing |
 | `@kynesyslabs/dacs/artifacts` | no | spine artifact types + validators |
 | `@kynesyslabs/dacs/identity` | no | CCI parsing + canonical Demos agent ClaimReference helpers |
+| `@kynesyslabs/dacs/listing/read-only` | no | signed Listing validation and Ed25519 verification, with no signing helpers |
+| `@kynesyslabs/dacs/seller/pay-dem-observer` | no | the read-only pay-dem transfer observer alone |
 
 The commerce coordinator is an explicit production x402 profile, not a generic
 `pay-*` dispatcher. It binds the supported Standard revision plus the verified
@@ -1202,7 +1212,8 @@ identical compatibility metadata, for every package of the five-package policy
 that is ready; a private or absent package is reported "not ready" and skipped.
 With `--strict`, which only the gated publish workflow passes, it refuses unless
 all five are releasable at the planned version and every package's internal
-dependencies come earlier in the policy order. It emits exact
+dependencies come earlier in the policy order, and each archive must hold the
+files the policy requires, byte-equal to their source, and none it forbids. It emits exact
 checksums, one CycloneDX SBOM per package and combined release provenance. These
 are qualified package candidates, not evidence that the packages were published
 to npm.

@@ -21,7 +21,7 @@ async function ledgerPath(t) {
 }
 const startOf = (admission, index) => admission.reserve({ jobId: jobNumber(index), effect: EFFECT, writes: 2, hold: `start-${index}` });
 const heldAfterRestart = async (evidencePath) => heldPolicyBudget(withContextHolds(parsePolicyLedger(await readFile(evidencePath, 'utf8')).rows), T0);
-const paidJob = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true,
+const paidJob = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true,
   paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: null });
 const policyInputs = (resolvePurchase) => ({ address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase, paymentPhaseIndex: () => 2,
   deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor });
@@ -31,7 +31,8 @@ test('the per-write default is 50 DEM and the hourly default 1,200 DEM; a 50 DEM
   const { mode, ...limits } = sellerApprovalSettings({ mode: 'policy' });
   assert.equal(mode, 'policy');
   assert.deepEqual(limits, { ...SELLER_POLICY_DEFAULTS }, 'a policy that names no limit takes the defaults');
-  const refusal = (rpcFeeDem) => policyRefusal(requestFor({ rpcFeeDem }), policyInputs(paidJob), SELLER_POLICY_DEFAULTS);
+  assert.deepEqual(sellerApprovalSettings(undefined), sellerApprovalSettings({ mode: 'policy' }), 'and so does a seller with no approval setting');
+  const refusal = (rpcFeeDem) => policyRefusal(requestFor({ rpcFeeDem }), policyInputs(paidJob), sellerApprovalSettings(undefined));
   assert.equal(await refusal('47'), null, 'a write whose whole debit is 50 DEM passes');
   assert.equal(await refusal('47.000000001'), 'write-fee-cap', 'one OS more is refused');
 });

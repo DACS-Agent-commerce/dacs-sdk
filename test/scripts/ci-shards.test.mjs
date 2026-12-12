@@ -8,8 +8,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  EVENTS, SHARDS, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan, clientDir, clientFiles, plan, sellerDir,
-  sellerFiles, splitTests,
+  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan,
+  checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -149,6 +149,56 @@ test("this checkout: the plan has every seller shard on both legs and the split 
   }
 });
 
+// A file at the default weight counts as half a minute. These run for minutes, so planning them at the default left
+// the shard that held several of them past the job time limit.
+test("the seller files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
+    "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
+    "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.seller[file] >= atLeast, `${file} is planned at ${WEIGHTS.seller[file]} s`);
+  }
+});
+
+test("checkWeights refuses a seller file that has no recorded weight", () => {
+  const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
+  assert.deepEqual(checkWeights("seller", files.slice(0, 1), assignUnits("seller", files.slice(0, 1))), []);
+});
+
+test("checkWeights refuses a shard expected above the time budget, and accepts one at it", () => {
+  const file = "seller-host-native-delivery.test.mjs";
+  const tests = (count) => Array.from({ length: count }, (_, i) => `an unlisted test ${i}`);
+  const perTest = DEFAULT_TEST_WEIGHT;
+  const atBudget = (SHARD_BUDGET_MINUTES * 60) / perTest;
+  assert.deepEqual(checkWeights("seller", [file], [[{ file, tests: tests(atBudget) }]]), []);
+  assert.deepEqual(checkWeights("seller", [file], [[], [{ file, tests: tests(atBudget + 1) }]]),
+    [`seller shard 2/2: expected ${SHARD_BUDGET_MINUTES * 60 + perTest} s, above the ${SHARD_BUDGET_MINUTES} minute budget`]);
+});
+
+test("this checkout: every seller file has a recorded weight, and no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files, split)), []);
+});
+
+test("this checkout: no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  const overBudget = checkWeights("seller", files, assignUnits("seller", files, split)).filter((line) => line.includes("minute budget"));
+  assert.deepEqual(overBudget, []);
+});
+
+test("this checkout: no client or unit shard is expected above the time budget", async () => {
+  const client = await clientFiles();
+  assert.deepEqual(checkWeights("client", client, assignUnits("client", client)), []);
+  const unit = unitFiles();
+  assert.deepEqual(checkWeights("unit", unit, assignUnits("unit", unit)), []);
+});
+
 test("the seller runner refuses a shard count other than the planned one before it runs any test", () => {
   const child = spawnSync(process.execPath, [join(repoRoot, "scripts/run-seller-tests.mjs")], {
     cwd: repoRoot, encoding: "utf8", env: { ...process.env, DACS_SELLER_TEST_SHARD: `1/${SHARDS.seller + 1}` },
@@ -156,4 +206,33 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.notEqual(child.status, 0);
   assert.match(child.stderr, new RegExp(`is not K/${SHARDS.seller} for the seller suite`));
   assert.doesNotMatch(child.stdout, /^TAP version/m);
+});
+
+test("this checkout: the plan has every unit shard on both legs and the kit-client job once on node 22", () => {
+  for (const event of EVENTS) {
+    const unit = plan(event).filter((entry) => entry.suite === "unit");
+    assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
+      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`), ["22 kit-client-1 1/1"], event);
+  }
+});
+
+test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
+  const files = unitFiles();
+  assert.ok(files.length > 0);
+  assert.ok(files.every((file) => /^test\/.+\.test\.ts$/.test(file)), "every file is a root test/**/*.test.ts file");
+  assert.deepEqual(SPLIT_FILES.unit, []);
+  assert.deepEqual(checkPartition("unit", files, splitTests("unit", files, unitDir)).failures, []);
+  assert.deepEqual(assign("unit", files).flat().sort(), files);
+  for (const file of Object.keys(WEIGHTS.unit)) assert.ok(files.includes(file), `${file} has a weight but is not a unit test file`);
+});
+
+test("the unit runner refuses a shard count other than the planned one before it runs any test", () => {
+  const child = spawnSync(process.execPath, [join(repoRoot, "scripts/run-unit-tests.mjs")], {
+    cwd: repoRoot, encoding: "utf8", env: { ...process.env, DACS_UNIT_TEST_SHARD: `1/${SHARDS.unit + 1}` },
+  });
+  assert.notEqual(child.status, 0);
+  assert.match(child.stderr, new RegExp(`is not K/${SHARDS.unit} for the unit suite`));
+  assert.doesNotMatch(child.stdout, /RUN|Test Files/);
 });

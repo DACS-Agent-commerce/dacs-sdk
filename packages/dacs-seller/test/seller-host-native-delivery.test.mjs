@@ -143,7 +143,10 @@ function demosNode(now = () => NOW) {
   // 61b8e75 (validateTransaction, mempool), a transaction whose nonce a later
   // write of the same account has reached can never be included.
   const pending = new Map();
+  // How many times each hash was submitted, including a submission of one the node already applied.
+  const submissions = new Map();
   const rebroadcast = (hash) => {
+    submissions.set(hash, (submissions.get(hash) ?? 0) + 1);
     const signed = pending.get(hash);
     if (!signed || signed.nonce <= (accountNonces.get(signed.owner) ?? 0)) return;
     pending.delete(hash);
@@ -183,7 +186,8 @@ function demosNode(now = () => NOW) {
   // applied (this node keeps no mempool, so anything else is absent).
   const accountNonce = (owner) => accountNonces.get(owner) ?? 0;
   const transactionState = (hash) => (txs.has(String(hash).toLowerCase()) ? 'applied' : 'absent');
-  return { fetchImpl, pay, create, rebroadcast, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
+  const submissionsOf = (hash) => submissions.get(hash) ?? 0;
+  return { fetchImpl, pay, create, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
 }
 
 // The application's Deliverable producer: a report bound to the job, its
@@ -227,7 +231,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const cutAgent = (agent, wire) => { hostAgent = agent; hostWire = wire; return Object.assign(agent, { submitPayment: beforeWork(agent.submitPayment), reconcileTransport: beforeWork(agent.reconcileTransport) }); };
   const agentUrl = agentTransform ? await privateModuleUrl(new URL('../src/dacs/seller-agent.mjs', import.meta.url), [], agentTransform) : null;
   const hostModule = await privateModule(new URL('../src/host.mjs', import.meta.url), ['setCutAgent'], source => {
-    const cut = source.replace('const REQUIRED =', 'let cutAgent = (agent) => agent; function setCutAgent(value) { cutAgent = value; }\nconst REQUIRED =')
+    const cut = source.replace('const KIT_JOURNAL_LEASE_MS =', 'let cutAgent = (agent) => agent; function setCutAgent(value) { cutAgent = value; }\nconst KIT_JOURNAL_LEASE_MS =')
       .replace('createSellerHttpHandler(agent, { wire, context, ', 'createSellerHttpHandler(cutAgent(agent, wire), { wire, context, ');
     return agentUrl === null ? cut : cut.replace("from './dacs/seller-agent.mjs'", `from '${agentUrl}'`);
   });
@@ -626,7 +630,8 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, contextSessionState, ...(reconcile ? { reconcilePaymentEvidence: journal.reconcilePaymentEvidence } : {}),
     ...(journalInUse ? { resumeDeliverableCreate: deliveryJournalWallet.resume } : {}) });
   const start = async () => {
-    const host = await startHost({ ...capabilities(), dataDirectory, artifactAnchor, ...hostOptions });
+    // The factory builds the capabilities, the wallet-session port among them, once the host holds the state lock.
+    const host = await startHost({ dataDirectory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...hostOptions }) });
     hosts.push(host);
     return host;
   };
@@ -716,8 +721,8 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   // Ends the 'work-before-completion' cut: the next response is signed.
   const endFinishCut = () => { lostBeforeCompletion = false; };
   // startSellerHost over these capabilities with `changes` (for refusals).
-  const startShipped = async (changes) => {
-    const running = await startHost({ ...capabilities(), dataDirectory, artifactAnchor, ...changes });
+  const startShipped = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
+    const running = await startHost({ dataDirectory: directory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...changes }) });
     hosts.push(running);
     return running;
   };
@@ -909,6 +914,13 @@ test('the host does not start without the wallet\'s journal question: a paid ord
 // only from one package wallet journal, which keeps every signed CREATE and
 // reads its fate from the chain. A wallet that would answer falsely never
 // reaches the host (nor an agent composed directly: seller-settlement-profile).
+// The host refuses a malformed capability after it holds the state lock, so a refused start needs a directory no running host holds.
+const unheldDirectory = (t) => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'seller-host-refused-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+};
+
 test('the host takes the evidence anchor and its reconciliation only from one wallet journal: a scripted \'refused\' or \'unsigned\' answer cannot authorize a second signature', async (t) => {
   const w = await world(t);
   const journal = w.walletJournal(), other = w.openJournal('other-journal.sqlite');
@@ -918,7 +930,7 @@ test('the host takes the evidence anchor and its reconciliation only from one wa
   for (const [label, nativeAnchor, reconcilePaymentEvidence] of [['a scripted anchor and reconciliation', refused, unsigned],
     ['the journal\'s anchor with a scripted reconciliation', journal.anchorEvidence, unsigned], ['a scripted anchor with the journal\'s reconciliation', refused, journal.reconcilePaymentEvidence],
     ['the anchor and the reconciliation of two journals', journal.anchorEvidence, other.reconcilePaymentEvidence], ['the reconciliation as the anchor', journal.reconcilePaymentEvidence, journal.reconcilePaymentEvidence]]) {
-    await assert.rejects(w.startShipped({ nativePaymentEvidence: w.evidenceConsumer(nativeAnchor), reconcilePaymentEvidence }),
+    await assert.rejects(w.startShipped({ dataDirectory: unheldDirectory(t), nativePaymentEvidence: w.evidenceConsumer(nativeAnchor), reconcilePaymentEvidence }),
       { name: 'TypeError', message: /only from one createPaymentEvidenceWalletJournal/ }, label);
   }
   // The running host's own journal still takes the order to delivery, signed once.
@@ -2080,7 +2092,7 @@ test('the host takes the Deliverable resume only from the journal whose guarded 
     ['a capability whose submitAuthorized is a wrapper', { nativeDemDelivery: capability({ submit: journal.submitAuthorized, submitAuthorized: (input, authorize) => journal.submitAuthorized(input, authorize) }) }],
     ['a capability with no guarded submit', { nativeDemDelivery: capability({ submit: journal.submitAuthorized }) }],
     ['a capability whose submit is not the guarded one', { nativeDemDelivery: capability({ submitAuthorized: journal.submitAuthorized, submit: async () => ({ status: 'accepted', reconciliationId: 'TEST' }) }) }]]) {
-    await assert.rejects(w.startShipped(changes), { name: 'TypeError', message: /resumeDeliverableCreate/ }, label);
+    await assert.rejects(w.startShipped({ dataDirectory: unheldDirectory(t), ...changes }), { name: 'TypeError', message: /resumeDeliverableCreate/ }, label);
   }
 });
 
@@ -2270,11 +2282,10 @@ test('read-only reconciliation of a held payment claim neither signs nor sends: 
   } finally { agent.close(); }
 });
 
-// README (Scope): this package is a fixture-only kit. Nothing in it can read or
-// write a real Demos node, so the capabilities it builds refuse a real node's
-// endpoint, an unregistered source and a non-TEST authority; the claim is pinned
-// here so it cannot drift into one of a seller that runs on a real node.
-test('the package builds capabilities only for the loopback fixture node and TEST authorities: a real node endpoint and an unregistered source are refused', () => {
+// The payment-evidence consumer refuses a bare non-loopback origin; only an exact
+// opaque source capability can authorize its pinned origin. A delivery capability
+// refuses an authority that is not a TEST- label or a bound TP-1 token.
+test('a bare non-loopback node endpoint, an unregistered source and a non-TEST authority are refused', () => {
   for (const rpcUrl of ['https://node2.demos.sh/', 'http://node2.demos.sh/', 'http://localhost:53550/', 'http://127.0.0.1:9/node']) {
     assert.throws(() => createNativePaymentEvidenceConsumer({ rpcUrl }), { name: 'TypeError', message: /owned literal loopback or the exact opaque source/ }, rpcUrl);
   }
@@ -2966,6 +2977,70 @@ test('a delivery evidence CREATE whose answer was lost is only read back: held w
   assert.equal(w.effects.deliverySubmit.length, 1);
   assert.equal(w.effects.publishCalls.filter((call) => call.logicalAddress === address && call.artifactKind === 'SettlementEvidence').length, 1,
     'a lost answer never asked the artifact capability for the evidence twice');
+});
+
+// The evidence CREATE's answer is lost after the node applied it. Every later step only reads that CREATE back.
+const evidenceAnswerLost = async (w, p, tx) => {
+  w.faults.artifactPublish.push('SettlementEvidence:land-throw');
+  const lost = await p.claim(tx);
+  assert.equal(lost.delivery?.evidencePublication, 'held-readback-only', shown(lost));
+  assert.equal(w.createsAt(evidenceAddress(p)), 1, 'the CREATE landed before its answer was lost');
+};
+const evidenceSends = (w, p) => ({ publishes: evidencePublishes(w, p), creates: w.createsAt(evidenceAddress(p)), resends: w.effects.retainedResends.length });
+
+test('lost delivery evidence CREATE response uses fresh authenticated readback without resend', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true });
+  const p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
+  await evidenceAnswerLost(w, p, tx);
+  const signed = w.signedCreate(address), evidence = w.writtenAt(address);
+  await w.restart();
+  // The restarted host's receipt checks, recorded and then answered by the node's own verification.
+  const verified = [];
+  w.faults.verifyReceipt = async (input) => { if (input.artifactKind === 'SettlementEvidence') verified.push(clone(input)); };
+  const readsBefore = w.effects.retainedReads.length;
+  const done = await p.claim(tx);
+  assert.equal(done.delivery?.status, 'delivered', shown(done));
+  const reads = w.effects.retainedReads.slice(readsBefore).filter((read) => read.logicalAddress === address);
+  assert.ok(reads.length > 0 && reads.every((read) => read.artifactKind === 'SettlementEvidence'), 'the restarted seller reads the retained evidence CREATE back');
+  const checked = new Set(verified.map(({ artifact, signedProjection, receipt }) => JSON.stringify([core.canonicalize(artifact), signedProjection.hash, receipt.transactionRef.value])));
+  assert.deepEqual([...checked], [JSON.stringify([core.canonicalize(evidence), signed.hash, signed.hash])], 'every check authenticates that exact artifact and the receipt of its one CREATE');
+  assert.deepEqual(done.delivery.evidenceReceipt, verified.at(-1).receipt, 'the answer carries the receipt it authenticated');
+  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'one CREATE, asked once');
+  assert.equal(w.node.submissionsOf(signed.hash), 1, 'the node was sent that CREATE once');
+});
+
+test('a seller cut after a valid delivery evidence readback and before its save answers one receipt after restart and sends no second CREATE', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true });
+  const p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
+  await evidenceAnswerLost(w, p, tx);
+  const { hash } = w.signedCreate(address);
+  // The node's own verdict on each readback is recorded and passed on unchanged.
+  const verdicts = [];
+  w.faults.verifyReceipt = async ({ logicalAddress, artifact, artifactKind, receipt, signedProjection }) => {
+    if (artifactKind !== 'SettlementEvidence') return undefined;
+    const verdict = await w.node.reader.verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter: w.sellerKey.claim, artifactKind, signedProjection });
+    verdicts.push(verdict);
+    return verdict;
+  };
+  // The seller is lost as it saves the delivered answer: only that write of the job row fails.
+  const state = new DatabaseSync(join(w.dataDirectory, 'seller', 'seller-state.sqlite'));
+  try {
+    state.exec(`CREATE TRIGGER cut_delivered_save BEFORE UPDATE ON seller_jobs WHEN NEW.job='${p.jobId}' AND instr(NEW.value,'"stage":"delivered"')>0 BEGIN SELECT RAISE(ABORT,'TEST seller lost before it saved the delivered answer'); END`);
+    const cutAnswer = await p.claim(tx);
+    assert.deepEqual({ error: cutAnswer.error, causeCode: cutAnswer.causeCode }, { error: 'seller_unavailable', causeCode: 'status-5xx' }, shown(cutAnswer));
+    assert.ok(verdicts.length > 0 && verdicts.every((verdict) => verdict === 'valid'), `the readback was valid before the cut: ${shown(verdicts)}`);
+    state.exec('DROP TRIGGER cut_delivered_save');
+  } finally { state.close(); }
+  await w.restart();
+  const answers = [await p.claim(tx), await p.claim(tx)];
+  assert.deepEqual(answers.map((answer) => answer.delivery?.status), ['delivered', 'delivered'], shown(answers));
+  const [{ evidenceReceipt }] = answers.map((answer) => answer.delivery);
+  assert.deepEqual(answers[1].delivery.evidenceReceipt, evidenceReceipt, 'the repeated readback answers the same receipt');
+  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'no second CREATE');
+  assert.equal(w.node.submissionsOf(hash), 1, 'the node was sent that CREATE once');
+  assert.equal(w.effects.deliverySubmit.length, 1, 'the Deliverable is sent once');
+  const saved = await w.retainedSession(p.jobId);
+  assert.deepEqual([saved.stage, saved.deliveryEvidenceWork.receipt], ['delivered', evidenceReceipt], 'the job settles delivered once, with that one receipt');
 });
 
 test('a delivery evidence publication that never reached the wallet is published again, once', async (t) => {

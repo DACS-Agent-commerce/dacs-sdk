@@ -19,6 +19,7 @@ const { NOW, buyer, seller, testWallet } = await import('../../../dacs-seller/te
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { FIXTURE_ENDPOINT } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { kitEndpointProof } = await import('./kit-endpoint-proof.mjs');
+const { answerDiscovery } = await import('./discovery-connector-loader.mjs');
 const { fetchAsHost } = await import('../../../dacs-seller/test/helpers/listener-host.mjs');
 const { purchaseSupport } = await import('../../../dacs-seller/src/dacs/listing.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
@@ -36,7 +37,8 @@ const SESSION_KEY_TAG = 99;
 
 /**
  * Starts the kit host and returns the world: `purchase(jobId)` seeds a prepared purchase, `sent(path)` the requests the client sent on
- * that path, `answers` the challenge answers it received (`{ text, header }`), `signs` the session key's signatures, and `clock.time` the client clock.
+ * that path, `answers` the challenge answers it received (`{ text, header }`), `signs` the session key's signatures, `discovery.reads` the
+ * discovery reads, which the kit seller answers with documents announcing `ready`, and `clock.time` the client clock.
  * `intercept(path, init, forward)`, when set, answers a request instead of the host (`forward()` sends it on).
  * `demDeliveryContext`, when given, is the DEM delivery context capability every service is built with, and `stopped` the host stop check.
  */
@@ -64,6 +66,10 @@ export async function bootstrapWorld(t, { ready = true, delegationLifetimeMs = D
     return world.intercept ? world.intercept(path, init, () => forwardToHost(url, init)) : forwardToHost(url, init);
   };
   const support = purchaseSupport(f.config.listing);
+  // The kit seller signs the discovery reads at its Listing's endpoint, announcing `ready`; the host verifier answers with that Listing.
+  world.discovery = answerDiscovery(t, { binding, local: TEST_CONNECTION, signer: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin,
+    publicEndpoint: f.config.listing.seller.publicEndpoint, now: () => world.clock.time, ready: () => ready });
+  const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing: f.config.listing }) };
   const dir = mkdtempSync(join(tmpdir(), 'TEST-wire-bootstrap-')), file = join(dir, 'state.sqlite');
   const connections = [];
   /** One service over its own connection to the shared store, as a separate process would hold it. */
@@ -72,8 +78,8 @@ export async function bootstrapWorld(t, { ready = true, delegationLifetimeMs = D
     connections.push(db);
     const ops = createOperationStore({ db, handoffSecret: 'TEST-wire-bootstrap-'.repeat(3), now: () => world.clock.time });
     const service = withSeller(fetchImpl, () => createProtocolPurchases({ db, ops, admission, now: () => world.clock.time, store: createSqlitePurchaseStore(),
-      coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, dacsProtocol: { sellerTransport: transport, sellerEndpoint: () => FIXTURE_ENDPOINT, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, demDeliveryContext },
-      feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...(stopped ? { stopped } : {}) }));
+      coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, dacsProtocol: { sellerTransport: transport, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, demDeliveryContext },
+      listingVerifier, service: { kind: 'fixed-text' }, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...(stopped ? { stopped } : {}) }));
     return { db, ops, service };
   };
   let current = open();

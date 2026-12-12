@@ -77,6 +77,13 @@ route (`findDacsSellerHttpRoute`).
 | `POST /dacs/v1/agreements/context` | effect | seller option context route |
 | `POST /dacs/v1/agreements/context/challenge` | read: no journal operation, never answered as readback | seller option context route |
 | `GET /.well-known/dacs-seller.json` | read | always; signed document, no envelope |
+| `POST /dacs/v1/sessions/begin` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/bootstrap` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/identity` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/commands` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
+
+The four session routes (`DACS_SELLER_SESSION_PATHS`) take a JSON body of at
+most 64 KiB. The seller's session handlers authenticate them, not the wire.
 
 ### Context challenge
 
@@ -201,6 +208,7 @@ context requires the SDK journal before readiness.
 | Clock difference tolerated (`maxClockSkewMs`) | **new:** 30 s. A signer's 30 s lifetime inside a receiver's 60 s window passes with the signer's clock up to 30 s ahead of or behind the receiver's (less transit time); a buyer backdates a delegation's `notBefore` by 30 s; the request journal never drops a reservation, so no journal clock can release one a worker still accepts. The plugin signed 60 s answers into a 60 s window, so any seller clock lead refused every answer after the seller had acted |
 | Envelope header | at most 4,096 base64url characters |
 | Explicit-resume header (`x-dacs-seller-resume`) | at most 4,096 base64url characters, checked before decoding; its `expiresAt` is after the verifier's clock and at most 60 s ahead of it, and at most 30 s ahead of the signer's clock |
+| Explicit-resume scope pointer (`x-dacs-explicit-resume-scope`, command path only) | at most 4,096 base64url characters, one copy; see "Resuming a delegated payment" |
 | Seller session delegation | at most 24 h (`expiresAt - notBefore`) |
 | Discovery document | at most 16 KiB, valid at most 10 minutes (new) |
 
@@ -541,11 +549,15 @@ followed by the canonical payload. The verifier also refuses a header that is
 not exactly its canonical encoding (padding, member order, hex signature).
 
 The payload has exactly these members:
-`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile}`.
-`path` is the lane: one of the signed effect routes. `requestHash` is
-`wireRequestHash` of the request that carries the header. The signer is the
-request's buyer, or the session key of the request's delegation when it has
-one; the other never verifies.
+`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile, operationId, lane, hash}`.
+`path` is the effect route: one of the signed effect routes. `requestHash` is
+`wireRequestHash` of the request that carries the header. `operationId`,
+`lane` and `hash` name the retained CREATE the buyer asks the seller to
+resume, as the seller reported it: a non-empty operation id, the non-empty
+seller wallet lane and the 64-character lower-case hex transaction hash. The
+verifier checks their form only; the seller compares them with the CREATE it
+retained. The signer is the request's buyer, or the session key of the
+request's delegation when it has one; the other never verifies.
 
 `verifyExplicitCreateResume(header, {binding, local, request, delegation, time, ledger})`
 takes the request and delegation payload `openWireEnvelope` returned (`null`
@@ -553,7 +565,7 @@ for a request without a delegation, never omitted), the verifier's clock and
 an `ExplicitResumeLedger`. It checks, in this order, the binding, the header
 size and encoding, CF-5 admission, the profile, the exact members, the
 signature, the buyer's and seller's authority for the job, that buyer, seller,
-Listing pin, job, lane, Agreement hash, profile and request hash are the
+Listing pin, job, effect route, Agreement hash, profile and request hash are the
 request's (and the delegation's, when there is one), that
 `time < expiresAt <= time + 60,000`, and then claims the proof in the ledger.
 A refused proof is never claimed, so a mismatched request does not use it up;
@@ -563,8 +575,9 @@ cannot record the claim for another reason refuses it (`explicit_resume_ledger_f
 `signExplicitCreateResume` signs one owned copy of a payload for the buyer's own
 signer, under the signer's TP-1 binding and authority (checked before and after
 the signature, as `signWireEnvelope` does), with `expiresAt` after its clock and
-at most 30,000 ms ahead of it. The longest payload the members allow is well
-under the 4,096-character header limit.
+at most 30,000 ms ahead of it. `operationId` and `lane` have no length bound
+of their own, so the signer refuses a header longer than 4,096 characters
+(`explicit_resume_invalid`) instead of returning it.
 
 `ExplicitResumeLedger.claim(key, expiresAt, time)` returns, or resolves to,
 whether the proof was unused; the verifier awaits it. `createExplicitResumeLedger()`
@@ -577,6 +590,61 @@ live ones. It does not survive a restart, so a proof can verify again after one 
 its `expiresAt` (at most 60 s). A host that must keep one-use across a restart
 supplies a durable ledger. The proof never starts an effect by itself: the
 request that carries it still passes `checkWireRequest` and the journal.
+
+### Resuming a delegated payment
+
+A buyer of a delegated seller host holds no session key, so it cannot sign
+this proof. Two carriers serve the two paths:
+
+- The ordinary signed effect routes take only the signed
+  `x-dacs-seller-resume` proof above.
+- `POST /dacs/v1/sessions/commands` takes only the unsigned
+  `x-dacs-explicit-resume-scope` pointer. A signed proof there is refused
+  before the command runs: `explicit_resume_mismatch` (409), or
+  `explicit_resume_invalid` (401) when it is malformed. The ordinary routes
+  ignore the pointer.
+
+When the seller's wallet withholds a delegated payment's Deliverable CREATE
+before any broadcast, the payment command answers the signed 503
+`seller_stopped` with cause `explicit_resume_required`, and its attempt ends
+with no outcome. The signed Agreement state answer then carries
+`resumeHint: {path: "/dacs/v1/payments", operationId, lane, hash}`. A job
+holding more than one withheld CREATE (on either path) gets no hint.
+
+The pointer is the base64url (no padding) of the canonical JSON
+`{operationId, lane, hash}` the hint named, at most 4,096 characters. Any
+other value is refused 400 `bad_request`, and a repeated header 400
+`duplicate_header`, before the command runs. The pointer grants nothing by
+itself: every check of the command runs again, and the seller compares it
+with the CREATE it kept before the one broadcast of those kept bytes.
+
+The resume is a new payment command with its own request ID, nonce and
+expiry, and the suspended command's payment body:
+
+- Sent before the suspension is saved, or naming another CREATE, route or
+  body, or while another resume runs, it is refused `session_scope_refused`
+  (403) with nothing dispatched. An unscoped payment command sent while the
+  first one still runs is refused `seller_effect_pending` (503) as any
+  request is while an earlier attempt is open; it is a plain answer, never a
+  suspension, and no later resume can name it.
+- It can be sent while the delegated capability is live (at most 10 minutes
+  after bootstrap). After that the capability gate refuses it
+  (`seller_session_capability_expired`) and the CREATE stays withheld.
+- A resume refused again before its broadcast (send approval, its own
+  expiry, credit or job hold) answers the same signed 503 and sends nothing.
+  A new request ID may resume again.
+- A call under a stored request ID whose pointer is absent, different or
+  newly added is refused `explicit_resume_mismatch` (409). The suspended
+  command's own ID replays its signed 503 with or without a pointer.
+- A resume whose host stopped before it answered is sent again under the same
+  request ID as the same signed request: the wire refuses it as a replay
+  (`peer_request_replayed`, 409) once the CREATE may have been sent, and as
+  expired (`peer_expired`, 408) after its request expired. When the journal
+  proves the CREATE was never sent, that replay answer is kept as the route
+  wrote it too. Once that attempt's 5-minute lease has ended, a new payment
+  command answers the signed 503 `explicit_resume_required` again and holds
+  the CREATE for a further explicit resume. Nothing is signed or sent a
+  second time.
 
 ## Discovery document and endpoint proof (new)
 
@@ -869,7 +937,10 @@ The endpoint must pass `canonicalNodeEndpoint(endpoint, { chainIdentity })`
 with the record's chain identity: a canonical root URL (path exactly `/`, no
 credentials, query or fragment) over `https:`, or over plain `http:` only when
 that chain identity is the approved record's, because public Demos testnet
-nodes serve their RPC over plain http. Any other endpoint refuses with
+nodes serve their RPC over plain http. A plain-http reply carries no
+authentication, so the sessions of the client and the seller kit that sign or
+send accept `https:` only and refuse `transport_mismatch`; a plain-http binding
+serves reads. Any other endpoint refuses with
 `tp1_local_binding_invalid`; no hostname, port or label changes the rule.
 The binding retains their digest and the reader in process-local state. A
 missing reader, wrong chain, changed connection or changed attestation refuses
@@ -1047,7 +1118,7 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `tp1_authority_required`, `tp1_connection_unverified`, `tp1_participant_profile_mismatch` | missing trusted reader, unauthenticated/changed active connection, or mismatched authenticated participant/session profile and module evidence |
 | `peer_request_unverified` | `checkWireRequest` given anything but an envelope `openWireEnvelope` verified under the same binding |
 | `wire_route_requires_preagreement` (500) | the challenge or the context route given to `checkWireRequest` |
-| `wire_input_invalid` | an options object, or a record or bytes inside one, that is not plain data (a Proxy, an accessor, an exotic prototype); a response opened without its `principal`; an `expiresAt` or `time` given to the explicit-resume ledger that is not an unsigned integer; a scope given to `verifyExplicitCreateResume` that is not plain data, omits `binding`, `request`, `delegation` (`null` is allowed) or `ledger`, has a `time` that is not an unsigned integer, has a `request` or `delegation` that is not plain data, or has a non-null `ledger` without a `claim()` function. A `null` `ledger` throws a plain `TypeError`, and a `null` `binding` is refused `tp1_binding_required`; both happen before the header is read. Every `wire_input_invalid` is 500 |
+| `wire_input_invalid` | an options object, or a record or bytes inside one, that is not plain data (a Proxy, an accessor, an exotic prototype); a response opened without its `principal`; an `expiresAt` or `time` given to the explicit-resume ledger that is not an unsigned integer; a scope given to `verifyExplicitCreateResume` that is not plain data, omits `binding`, `request`, `delegation` (`null` is allowed) or `ledger`, has a `time` that is not an unsigned integer, has a `request` or `delegation` that is not plain data, or has a non-null `ledger` without a `claim()` function. A `null` `ledger` throws a plain `TypeError`, and a `null` `binding` is refused `tp1_binding_required`; both happen before the header is read. The wire modules also refuse it for: in the request journal, a malformed seller, job id, key, binding or request hash or a non-effect path (`reserve()`, `inspectWireOperation`), an effect the journal did not issue (detail `EFFECT-NOT-ISSUED`) or an invalid outcome (detail `OUTCOME-INVALID`) given to `completeWireEffect`, and a `maxKeys` that is not an unsigned integer (`listWireNonceKeys`); in delegation, a scope given to `verifySellerSessionDelegation` without `seller`, `jobId` or `listingPin`, with a non-string `seller` or `jobId`, without `time` unless `allowExpired` is `true`, with an `allowExpired` that is not a boolean, with a member set to `undefined`, or with a `listingPin` that is not plain data; in discovery, a `retainedPurchaseContinuation` call whose `binding` is not an object, or whose scope is not plain data or has a missing, extra or malformed member, path or kind, and a `verifyEndpointProof` call whose `request` is not plain data or whose verified Listing is not JSON data or lacks a valid `seller`, `publicEndpoint` or `listingPin`; in the profile, `refusedChainIdentities` given to `bindTp1Profile` that is not a list of hashes. Every `wire_input_invalid` is 500 |
 | `discovery_*` | discovery document and endpoint proof |
 | `endpoint_proof_required`, `endpoint_proof_mismatch` | a request signed without an endpoint proof `verifyEndpointProof` made under the signer's binding, or with one for another seller, endpoint or Listing pin |
 | `seller_not_ready` (503) | the endpoint proof's document says `ready: false`, and no request is signed for a new purchase (any request but a continuing one with the job's finalized `commitment`); or `admitPreAgreementRequest` given `ready: false` for the challenge route, or for the context route without `retained.accepted: true`, or `checkWireRequest` given `ready: false` for a proposal, commitment or commitment-signature request that is neither `retained.allocated` nor bound to an existing operation; a supplied continuation capability lifts the proof's refusal |
@@ -1075,9 +1146,9 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `peer_delegation_agreement_required`, `peer_delegation_agreement_mismatch` (409) | a delegated request without host-owned Agreement context, or with context naming another job, Listing or party |
 | `peer_agreement_party_mismatch` (409) | a request whose signed buyer or seller is not the party the host retained, or a direct request whose host-owned Agreement context names another job, Listing or party |
 | `peer_envelope_too_large`, `peer_response_too_large`, `body_too_large` (500) | a signer given a header, response body or request body over the limits: its own input, never the peer's fault; nothing is signed |
-| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer |
+| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer or a header over the limit |
 | `explicit_resume_signature_invalid` (401; 500 when signing) | the resume proof's signature is malformed, under another domain, or not the request's buyer's or delegation's key; when signing, the signer returned a malformed signature |
-| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, lane, Agreement hash, profile or request hash differs from the request carrying it |
+| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it; a resume proof on `/dacs/v1/sessions/commands`, which takes the unsigned scope pointer instead; or a command under a stored request ID whose pointer is absent, different or newly added (the suspended command's own ID replays its signed 503) |
 | `explicit_resume_expired` (408) | a resume proof whose `expiresAt` is not after the verifier's clock, or not after the latest clock any caller has given the in-memory ledger |
 | `explicit_resume_used` (409) | the ledger already holds this proof |
 | `explicit_resume_ledger_full` (503) | the in-memory ledger holds 4,096 live claims; the verifier throws it unchanged |

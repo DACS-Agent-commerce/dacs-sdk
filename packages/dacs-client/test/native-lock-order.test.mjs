@@ -10,10 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { setPurchaseAdmission } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { createWorld, JOB_IDS, operation } from './helpers/native-create-world.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { createWorld, JOB_IDS, operation } = await import('./helpers/native-create-world.mjs');
 
 const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
 const SETTLED = () => {};

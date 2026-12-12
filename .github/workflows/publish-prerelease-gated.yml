@@ -13,6 +13,14 @@ on:
         description: Exact prerelease version from package.json
         required: true
         type: string
+      qualification_manifest:
+        description: Reviewed qualification manifest, as its canonical JSON text
+        required: true
+        type: string
+      qualification_manifest_sha256:
+        description: SHA-256 of the qualification manifest text, in lower-case hex
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -46,7 +54,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -83,12 +91,12 @@ jobs:
     steps:
       # The job needs no git access after checkout, so the workflow token is
       # not left in the repository config while `npm ci` runs install scripts.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -160,11 +168,11 @@ jobs:
       - name: Record the publish job start
         run: echo "DACS_PUBLISH_JOB_STARTED_AT=$(date +%s%3N)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
           registry-url: https://registry.npmjs.org
@@ -204,8 +212,24 @@ jobs:
           mkdir -p package-artifacts
           npm run release:set:verify -- --output-dir package-artifacts/release-set --strict
 
+      # Admits the release set just built against the reviewed qualification
+      # manifest: its text and digest from the dispatch, and the digest the
+      # owner recorded in the protected environment, which must all agree. It
+      # then checks the source, toolchain, archives, SBOMs, results and a fresh
+      # read of the serving node, runs strict consume on exactly these archives
+      # and admits their consumed dependency graphs. A refusal stops the job
+      # before anything is uploaded or published. The values reach the script
+      # only through env, so nothing in the manifest text runs in the shell;
+      # the node endpoint and observer identity are in source, never inputs.
+      - name: Admit qualified release
+        env:
+          DACS_QUALIFICATION_MANIFEST: ${{ inputs.qualification_manifest }}
+          DACS_QUALIFICATION_MANIFEST_INPUT_SHA256: ${{ inputs.qualification_manifest_sha256 }}
+          DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: ${{ vars.DACS_QUALIFICATION_MANIFEST_SHA256 }}
+        run: node scripts/admit-qualified-release.mjs --artifact-dir package-artifacts/release-set
+
       - name: Upload exact reviewed release set
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: dacs-npm-prerelease-${{ github.sha }}-${{ github.run_attempt }}
           path: package-artifacts/release-set/
@@ -217,6 +241,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DACS_NPM_PUBLISH_CONFIRM: publish:${{ inputs.confirm_version }}:next
+          DACS_QUALIFICATION_MANIFEST: ${{ inputs.qualification_manifest }}
+          DACS_QUALIFICATION_MANIFEST_INPUT_SHA256: ${{ inputs.qualification_manifest_sha256 }}
+          DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: ${{ vars.DACS_QUALIFICATION_MANIFEST_SHA256 }}
         run: |
           bash scripts/require-publish-environment.sh
           node scripts/publish-release-set.mjs --artifact-dir package-artifacts/release-set --tag next --job-started-at "$DACS_PUBLISH_JOB_STARTED_AT"

@@ -1,4 +1,4 @@
-import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs';
+import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs/canonical';
 // Bounded outbound JSON requests: fixed origin, no redirects, hard timeout,
 // post-decompression byte cap, no ambient credentials. Failures are typed so
 // callers can distinguish "timeout" and "unavailable" from "invalid". A
@@ -148,14 +148,15 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
 
 /** Run read({ signal }) under one deadline and an optional caller signal.
  * The signal aborts on the caller's abort, on the deadline (reason
- * OutboundError 'timeout') and when the call settles. Resolves the read's
+ * OutboundError 'timeout' with `timeoutMessage`, by default 'host chain read
+ * timed out') and when the call settles. Resolves the read's
  * result; once aborted rejects with the abort reason, else with the read's own
  * error. Nothing is raced: the read must honour its signal and settle, so the
  * deadline aborts requests and stops new steps but abandons no running work.
  */
-export async function observeWithDeadline(read, { timeoutMs, signal } = {}) {
+export async function observeWithDeadline(read, { timeoutMs, signal, timeoutMessage = 'host chain read timed out' } = {}) {
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', 'host chain read timed out')), timeoutMs);
+  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', timeoutMessage)), timeoutMs);
   const cancellation = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;
   try {
     cancellation.throwIfAborted();

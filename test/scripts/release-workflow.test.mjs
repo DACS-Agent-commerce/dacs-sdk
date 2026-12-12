@@ -16,7 +16,7 @@ const step = run => {
 };
 
 test("required build CI runs the workflow contract regression", () => {
-  // build-test-main holds every build-test step except the sharded seller and client suites (build-test).
+  // build-test-main holds every build-test step except the sharded suites (build-test).
   const contract = ci.jobs["build-test-main"].steps.find(step => step.run === "node --test test/scripts/release-workflow.test.mjs");
   assert.ok(contract);
   assert.equal(contract.if, undefined);
@@ -44,14 +44,14 @@ test("required build CI builds the Node host kit before it prepares the seller c
   assert.ok(hostBuild < runs.indexOf("npm run seller:test"));
 });
 
-test("main, pull requests and merge queues prepare on both pinned Node versions", () => {
+test("main, pull requests and merge queues prepare on the three pinned Node versions", () => {
   for (const event of ["push", "pull_request", "merge_group", "workflow_dispatch"]) assert.ok(Object.hasOwn(workflow.on, event));
   assert.ok(workflow.on.push.branches.includes("main"));
   assert.ok(release);
   assert.equal(release.if, undefined);
   assert.ok(!release["continue-on-error"]);
   assert.equal(release.strategy["fail-fast"], false);
-  assert.deepEqual(release.strategy.matrix["node-version"], ["22.22.2", "24.15.0"]);
+  assert.deepEqual(release.strategy.matrix["node-version"], ["20.19.0", "22.22.2", "24.15.0"]);
   const setup = release.steps.find(step => step.uses?.startsWith("actions/setup-node@"));
   assert.equal(setup.with["node-version"], "${{ matrix.node-version }}");
   assert.equal(release.steps.find(step => step.name === "Pin release npm client").if, undefined);
@@ -111,7 +111,7 @@ test("every workflow job that pins npm checks the pinned version in the next ste
       checked += 1;
     });
   }
-  assert.equal(checked, 4);
+  assert.equal(checked, 5);
 });
 
 test("the engine-floor job runs the SQLite lease, transaction nesting and iterator tests", () => {
@@ -159,4 +159,13 @@ test("every job of the CI, package-artifact and secret-scan workflows sets a tim
       assert.ok(Number.isInteger(minutes) && minutes > 0 && minutes <= MAX_JOB_TIMEOUT_MINUTES, `${name} ${id}: timeout-minutes is ${minutes}`);
     }
   }
+});
+
+test("the seller-templates job checks out and sets up Node with the same pinned actions as the build-test job", () => {
+  const pinned = (job, action) => {
+    const uses = ci.jobs[job].steps.filter(step => step.uses?.startsWith(`${action}@`)).map(step => step.uses);
+    assert.equal(uses.length, 1, `expected one ${action} step in ${job}`);
+    return uses[0];
+  };
+  for (const action of ["actions/checkout", "actions/setup-node"]) assert.equal(pinned("seller-templates", action), pinned("build-test", action));
 });

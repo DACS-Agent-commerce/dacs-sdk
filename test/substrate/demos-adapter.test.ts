@@ -7,10 +7,13 @@ import type { Demos } from "@kynesyslabs/demosdk/websdk";
 // barrel stays demosdk-free for plain-Node-ESM consumers — #1/F1).
 import {
   DemosAdapter,
+  DemosSdkUnavailableError,
   createInMemoryDemosWriteJournal,
+  isMissingDemosdkError,
   type DemosAdapterConfig,
   type DemosRawClient,
 } from "../../src/substrate/index.js";
+import { normalizeDemosdkLoadError } from "../../src/substrate/demosSdkLoaders.js";
 import {
   STORAGE_SEARCH_MAX_RESPONSE_BYTES,
   STORAGE_SEARCH_PAGE_SIZE,
@@ -72,9 +75,39 @@ describe("DemosAdapter", () => {
     expect(() => new DemosAdapter(accessor)).toThrow(/secret.*stable data/);
   });
 
-  it("constructs and exposes the raw demosdk instance", () => {
+  it("constructs without initializing demosdk and exposes raw after initialize()", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
     const adapter = makeAdapter();
-    expect(adapter.raw).toBeDefined();
+    expect(() => adapter.raw).toThrow(/not initialized/);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await adapter.initialize();
+    const raw = adapter.raw;
+    expect(raw).toBeDefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await adapter.initialize();
+    expect(adapter.raw).toBe(raw);
+
+    vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
+    await adapter.connect();
+    expect(adapter.raw).toBe(raw);
+  });
+
+  it("coalesces concurrent initialize() and connect() calls without double initialization", async () => {
+    const adapter = new DemosAdapter({
+      rpc: RPC,
+      secret: "wallet-secret-sentinel-never-expose",
+      chainIdentity: "test-chain",
+    });
+    await Promise.all([adapter.initialize(), adapter.initialize()]);
+    const raw = adapter.raw;
+    const connectSpy = vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
+    const walletSpy = vi.spyOn(raw, "connectWallet").mockResolvedValue(undefined as never);
+    await Promise.all([adapter.connect(), adapter.connect()]);
+    expect(connectSpy).toHaveBeenCalledOnce();
+    expect(walletSpy).toHaveBeenCalledOnce();
+    expect(adapter.raw).toBe(raw);
   });
 
   it("does not retain its config carrier or wallet secret in reflectable fields", async () => {
@@ -86,6 +119,7 @@ describe("DemosAdapter", () => {
       writeJournal: createInMemoryDemosWriteJournal(),
     };
     const adapter = new DemosAdapter(config);
+    await adapter.initialize();
     const raw = adapter.raw;
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     const connectWallet = vi.spyOn(raw, "connectWallet")
@@ -110,6 +144,7 @@ describe("DemosAdapter", () => {
       rpc: RPC,
       secret: "wallet-secret-sentinel-never-expose",
     });
+    await adapter.initialize();
     const raw = adapter.raw;
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     const connectWallet = vi.spyOn(raw, "connectWallet")
@@ -124,7 +159,7 @@ describe("DemosAdapter", () => {
     const genesisHash = "a".repeat(64);
     const nodeIdentity = { chainId: "demos-test", genesisHash, genesisDataHash: "b".repeat(64) };
 
-    function identityAdapter(
+    async function identityAdapter(
       response: unknown = nodeIdentity,
       expectedIdentity?: DemosAdapterConfig["expectedIdentity"],
       servedHash = genesisHash,
@@ -133,6 +168,7 @@ describe("DemosAdapter", () => {
     ) {
       const writeJournal = createInMemoryDemosWriteJournal();
       const adapter = new DemosAdapter({ rpc: RPC, writeJournal, expectedIdentity, chainIdentity });
+      await adapter.initialize();
       Object.assign(adapter, { connected: true });
       vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
       vi.spyOn(adapter.raw, "getBlockByNumber").mockResolvedValue({ number: 0, hash: servedHash } as never);
@@ -147,7 +183,7 @@ describe("DemosAdapter", () => {
     }
 
     it("resolves node identity without changing the journal key", async () => {
-      const { adapter, fetch, writeJournal } = identityAdapter({ result: 200, response: nodeIdentity }, nodeIdentity);
+      const { adapter, fetch, writeJournal } = await identityAdapter({ result: 200, response: nodeIdentity }, nodeIdentity);
       await expect(adapter.getChainIdentityDetails()).resolves.toEqual({ ...nodeIdentity, source: "node-call" });
       await expect(adapter.getChainIdentity()).resolves.toBe(genesisHash);
       expect(JSON.parse(String(fetch.mock.calls[0]?.[1].body))).toEqual({
@@ -164,7 +200,7 @@ describe("DemosAdapter", () => {
       { genesisHash, chainId: "another-chain" },
       { genesisHash, chainId: null },
     ])("refuses mismatched configured identity before effects: %j", async (expected) => {
-      const { adapter, writeJournal } = identityAdapter({ result: 200, response: nodeIdentity }, expected);
+      const { adapter, writeJournal } = await identityAdapter({ result: 200, response: nodeIdentity }, expected);
       const acquire = vi.spyOn(writeJournal, "acquire");
       const sign = vi.spyOn(adapter.raw.storagePrograms, "sign");
       const crypto = vi.spyOn((adapter.raw as unknown as Demos).crypto, "getIdentity");
@@ -179,17 +215,17 @@ describe("DemosAdapter", () => {
     });
 
     it("checks the existing chainIdentity setting against the node", async () => {
-      const { adapter } = identityAdapter({ result: 200, response: nodeIdentity }, undefined, genesisHash, 200, "wrong-genesis");
+      const { adapter } = await identityAdapter({ result: 200, response: nodeIdentity }, undefined, genesisHash, 200, "wrong-genesis");
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
     });
 
     it("refuses a node identity inconsistent with its genesis", async () => {
-      const { adapter } = identityAdapter({ result: 200, response: nodeIdentity }, undefined, "c".repeat(64));
+      const { adapter } = await identityAdapter({ result: 200, response: nodeIdentity }, undefined, "c".repeat(64));
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
     });
 
     it("accepts a node whose genesis declares no chain id", async () => {
-      const { adapter } = identityAdapter({ result: 200, response: { ...nodeIdentity, chainId: null } }, { genesisHash, chainId: null });
+      const { adapter } = await identityAdapter({ result: 200, response: { ...nodeIdentity, chainId: null } }, { genesisHash, chainId: null });
       await expect(adapter.getChainIdentityDetails()).resolves.toMatchObject({ chainId: null, source: "node-call" });
     });
 
@@ -198,7 +234,7 @@ describe("DemosAdapter", () => {
       [200, { result: 404, response: "not found" }],
       [404, "not found"],
     ])("falls back only for an unsupported identity call: %s %j", async (status, response) => {
-      const { adapter } = identityAdapter(response, { genesisHash }, genesisHash, status);
+      const { adapter } = await identityAdapter(response, { genesisHash }, genesisHash, status);
       await expect(adapter.getChainIdentityDetails()).resolves.toEqual({
         chainId: null, genesisHash, genesisDataHash: null, source: "genesis-read",
       });
@@ -206,19 +242,19 @@ describe("DemosAdapter", () => {
     });
 
     it("accepts an identity reply with an extra key", async () => {
-      const { adapter } = identityAdapter({ result: 200, response: { ...nodeIdentity, unexpected: true } }, nodeIdentity);
+      const { adapter } = await identityAdapter({ result: 200, response: { ...nodeIdentity, unexpected: true } }, nodeIdentity);
       await expect(adapter.getChainIdentityDetails()).resolves.toEqual({ ...nodeIdentity, source: "node-call" });
     });
 
     it.each([{ genesisHash, chainId: "demos-test" }, { genesisHash, chainId: null }])(
       "refuses a pinned chain id when the node cannot report one: %j", async (expected) => {
-        const { adapter } = identityAdapter("not found", expected, genesisHash, 404);
+        const { adapter } = await identityAdapter("not found", expected, genesisHash, 404);
         await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_unavailable" });
         await expect(adapter.sign(new Uint8Array([1]))).rejects.toMatchObject({ code: "chain_identity_unavailable" });
       });
 
     it("refuses a wrong genesis during fallback", async () => {
-      const { adapter } = identityAdapter({ result: 404, response: "not found" }, { genesisHash: "c".repeat(64) });
+      const { adapter } = await identityAdapter({ result: 404, response: "not found" }, { genesisHash: "c".repeat(64) });
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
     });
 
@@ -228,13 +264,13 @@ describe("DemosAdapter", () => {
       [200, { result: 500, response: "lookup_failed" }],
       [500, { result: 400, response: "Unknown message" }],
     ])("preserves unavailable identity reads without fallback: %s %j", async (status, response) => {
-      const { adapter, fetch } = identityAdapter(response, undefined, genesisHash, status);
+      const { adapter, fetch } = await identityAdapter(response, undefined, genesisHash, status);
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ category: "transient" });
       expect(fetch).toHaveBeenCalledTimes(1);
     });
 
     it("retries readiness failures without caching a fallback", async () => {
-      const { adapter, fetch } = identityAdapter({ result: 200, response: nodeIdentity });
+      const { adapter, fetch } = await identityAdapter({ result: 200, response: nodeIdentity });
       fetch.mockResolvedValueOnce(searchReply(undefined));
       fetch.mockResolvedValueOnce(new Response(JSON.stringify({ result: 503, extra: { reason: "state_not_ready" } })));
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_invalid" });
@@ -248,20 +284,20 @@ describe("DemosAdapter", () => {
       { ...nodeIdentity, chainId: 5 }, { ...nodeIdentity, chainId: undefined },
       { ...nodeIdentity, genesisDataHash: [] }, { ...nodeIdentity, genesisDataHash: undefined },
     ])("refuses malformed identity replies: %j", async (response) => {
-      const { adapter, fetch } = identityAdapter({ result: 200, response });
+      const { adapter, fetch } = await identityAdapter({ result: 200, response });
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ code: "chain_identity_invalid" });
       expect(fetch).toHaveBeenCalledTimes(1);
     });
 
     it("does not fall back after a transport failure", async () => {
-      const { adapter, fetch } = identityAdapter();
+      const { adapter, fetch } = await identityAdapter();
       fetch.mockRejectedValueOnce(new Error("connection reset"));
       await expect(adapter.getChainIdentity()).rejects.toMatchObject({ category: "transient", cause: { message: "connection reset" } });
       expect(fetch).toHaveBeenCalledTimes(1);
     });
 
     it("bounds identity response bytes", async () => {
-      const { adapter, fetch } = identityAdapter();
+      const { adapter, fetch } = await identityAdapter();
       fetch.mockResolvedValueOnce(new Response("x".repeat(64 * 1024 + 1)));
       await expect(adapter.getChainIdentity()).rejects.toThrow(/maxResponseBytes/);
       expect(fetch).toHaveBeenCalledTimes(1);
@@ -270,7 +306,7 @@ describe("DemosAdapter", () => {
     it("times out an identity read", async () => {
       vi.useFakeTimers();
       try {
-        const { adapter, fetch } = identityAdapter();
+        const { adapter, fetch } = await identityAdapter();
         fetch.mockImplementationOnce(() => new Promise(() => {}));
         const rejected = expect(adapter.getChainIdentity()).rejects.toMatchObject({ category: "transient" });
         await vi.advanceTimersByTimeAsync(15_000);
@@ -327,6 +363,7 @@ describe("DemosAdapter", () => {
 
   it("refuses a write before preparation when no durable journal is configured", async () => {
     const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: "test-chain" });
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     const lookup = vi.spyOn(adapter, "resolveAnchorByName");
@@ -348,6 +385,7 @@ describe("DemosAdapter", () => {
 
   it("signs arbitrary binary bytes without demosdk UTF-8 coercion", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     const seed = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
     const publicKey = rawPublicKey(publicKeyFromSeed(seed));
@@ -371,6 +409,7 @@ describe("DemosAdapter", () => {
 
   it("fails closed when the Demos private and public signing keys disagree", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     const seed = new Uint8Array(32).fill(7);
     const publicKey = rawPublicKey(publicKeyFromSeed(new Uint8Array(32).fill(8)));
@@ -418,6 +457,7 @@ describe("DemosAdapter", () => {
   it("keeps Bearer credentials out of DAHR anchored request headers", async () => {
     const statusCredential = ["rk", "test", "StatusCredential456"].join("_");
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     const status = vi.spyOn(adapter.raw, "nodeCall").mockResolvedValue({
@@ -467,6 +507,7 @@ describe("DemosAdapter", () => {
 
   it("rejects a DAHR response whose anchor transaction failed", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.spyOn(adapter.raw, "nodeCall").mockResolvedValue({
@@ -517,6 +558,7 @@ describe("DemosAdapter", () => {
 
   it("retains GCR resolution for identities that are not self-certifying", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     const raw = { result: 200, response: { web2: {} } };
     const registryLookup = vi.spyOn(Identities.prototype, "getIdentities")
@@ -536,6 +578,7 @@ describe("DemosAdapter", () => {
 
   it("bounds decoded GCR responses at the Demos adapter boundary", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(Identities.prototype, "getIdentities").mockResolvedValue({
       response: {
@@ -554,6 +597,7 @@ describe("DemosAdapter", () => {
 
   it("reverse-resolves canonical CCI web2 and chain/subchain wallet refs", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     const web2 = vi.spyOn(Identities.prototype, "getDemosIdsByWeb2Identity")
       .mockResolvedValue([{ pubkey: "subject-a" }, {}, { pubkey: "subject-b" }] as never);
@@ -640,6 +684,7 @@ describe("DemosAdapter", () => {
 
   it("anchorWriteOnce returns only an exact existing envelope", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({
@@ -677,6 +722,7 @@ describe("DemosAdapter", () => {
 
   it("anchorWriteOnce fails closed on indeterminate owner-bound lookup", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({
@@ -693,6 +739,7 @@ describe("DemosAdapter", () => {
 
   it("anchorWriteOnce compares requested descriptive metadata on retry", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({
@@ -770,6 +817,7 @@ describe("DemosAdapter", () => {
 
   it("serializes concurrent immutable publication through the full adapter seam", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     const resolve = vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({
@@ -808,6 +856,7 @@ describe("DemosAdapter", () => {
 
   it("creates only, then waits for authenticated canonical native readback", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     const owner = "0xWriter";
     const name = "listing-v1";
@@ -937,6 +986,7 @@ describe("DemosAdapter", () => {
     };
 
     for (const adapter of adapters) {
+      await adapter.initialize();
       Object.assign(adapter, { connected: true });
       vi.spyOn(adapter.raw, "getAddress").mockReturnValue(owner);
       vi.spyOn(
@@ -1035,6 +1085,7 @@ describe("DemosAdapter", () => {
 
   it("preserves lookup failure as indeterminate instead of false absence", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.stubGlobal(
@@ -1058,10 +1109,11 @@ describe("DemosAdapter", () => {
 
   describe("name-index lookup read-back name", () => {
     const INDEXED = "dacs3%3Acommit%3A01M5Y3MEF9CHTJS67KDBTMB140";
-    const lookupAdapter = (
+    const lookupAdapter = async (
       rows: Array<{ address: string; owner: string; readName?: string }>,
     ) => {
       const adapter = makeAdapter();
+      await adapter.initialize();
       Object.assign(adapter, { connected: true });
       vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
       vi.stubGlobal(
@@ -1089,7 +1141,7 @@ describe("DemosAdapter", () => {
     const NAME = "dacs3:commit:01M5Y3MEF9CHTJS67KDBTMB140";
 
     it("resolves an owned row whose read-back name matches", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         { address: "stor-mine", owner: "0xWriter", readName: INDEXED },
       ]);
       await expect(adapter.resolveAnchorByName(NAME, "0xWriter")).resolves
@@ -1097,7 +1149,7 @@ describe("DemosAdapter", () => {
     });
 
     it("is indeterminate when an owned row reads back under another name", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         {
           address: "stor-other",
           owner: "0xWriter",
@@ -1112,7 +1164,7 @@ describe("DemosAdapter", () => {
     });
 
     it("is indeterminate when an owned row reads back without a program name", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         { address: "stor-mine", owner: "0xWriter" },
       ]);
       await expect(adapter.resolveAnchorByName(NAME, "0xWriter")).resolves
@@ -1123,7 +1175,7 @@ describe("DemosAdapter", () => {
     });
 
     it("is indeterminate when a foreign row reads back under another name", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         { address: "stor-mine", owner: "0xWriter", readName: INDEXED },
         {
           address: "stor-foreign",
@@ -1139,7 +1191,7 @@ describe("DemosAdapter", () => {
     });
 
     it("is absent when only foreign rows read back under the indexed name", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         { address: "stor-a", owner: "0xOther", readName: INDEXED },
         { address: "stor-b", owner: "0xThird", readName: INDEXED },
       ]);
@@ -1148,7 +1200,7 @@ describe("DemosAdapter", () => {
     });
 
     it("does not sign or broadcast a mutable write to a program read back under another name", async () => {
-      const adapter = lookupAdapter([
+      const adapter = await lookupAdapter([
         {
           address: "stor-other",
           owner: "0xWriter",
@@ -1170,6 +1222,7 @@ describe("DemosAdapter", () => {
 
   it("scans the exact prefix and returns only readable anchors owned by this writer", async () => {
     const adapter = makeAdapter();
+    await adapter.initialize();
     Object.assign(adapter, { connected: true });
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
     vi.stubGlobal(
@@ -1217,15 +1270,16 @@ describe("DemosAdapter", () => {
   });
 
   describe("storage-program search reply bounds", () => {
-    const connectedAdapter = () => {
+    const connectedAdapter = async () => {
       const adapter = makeAdapter();
+      await adapter.initialize();
       Object.assign(adapter, { connected: true });
       vi.spyOn(adapter.raw, "getAddress").mockReturnValue("0xWriter");
       return adapter;
     };
 
     it("stops reading a search reply that streams past the byte limit", async () => {
-      const adapter = connectedAdapter();
+      const adapter = await connectedAdapter();
       vi.stubGlobal("fetch", vi.fn().mockImplementation(async () =>
         new Response(JSON.stringify({
           result: 200,
@@ -1241,7 +1295,7 @@ describe("DemosAdapter", () => {
     });
 
     it("rejects a search reply whose declared length exceeds the byte limit", async () => {
-      const adapter = connectedAdapter();
+      const adapter = await connectedAdapter();
       const cancel = vi.fn();
       vi.stubGlobal("fetch", vi.fn().mockImplementation(async () =>
         new Response(new ReadableStream({ cancel }), {
@@ -1259,7 +1313,7 @@ describe("DemosAdapter", () => {
     });
 
     it("fails a search that exceeds its deadline with a timeout error", async () => {
-      const adapter = connectedAdapter();
+      const adapter = await connectedAdapter();
       vi.useFakeTimers();
       try {
         vi.stubGlobal("fetch", vi.fn().mockImplementation(
@@ -1278,7 +1332,7 @@ describe("DemosAdapter", () => {
     });
 
     it("refuses a search page larger than the requested page size", async () => {
-      const adapter = connectedAdapter();
+      const adapter = await connectedAdapter();
       const oversizedPage = Array.from(
         { length: STORAGE_SEARCH_PAGE_SIZE + 1 },
         (_, index) => ({
@@ -1294,6 +1348,170 @@ describe("DemosAdapter", () => {
           status: "indeterminate",
           reason: expect.stringMatching(/more items than requested/),
         });
+    });
+  });
+
+  describe("keyless scan for an explicit owner", () => {
+    const OWNER = "ab".repeat(32);
+    const OPTIONS = { expectedOwner: `0x${OWNER}`, maxCandidates: 3 };
+    const candidate = (index: number) => ({
+      storageAddress: `stor-${index}`,
+      programName: `listing-prefix-v${index}`,
+    });
+    const program = (address: string, owner = OWNER.toUpperCase()) =>
+      new Response(JSON.stringify({
+        success: true,
+        owner,
+        programName: `listing-prefix-v${address.slice("stor-".length)}`,
+        data: { listingVersion: 1 },
+      }));
+    // A node answering the search with `page` and each GET through `read`; it records every request.
+    const node = (
+      page: unknown[],
+      read: (address: string) => Promise<Response> = async (address) => program(address),
+    ) => {
+      const requests: { url: string; init: RequestInit }[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+        requests.push({ url, init });
+        return init.method === "POST"
+          ? searchReply(page)
+          : read(decodeURIComponent(url.slice(`${RPC}/storage-program/`.length)));
+      }));
+      return requests;
+    };
+
+    it("scans without a connection or wallet and keeps only candidates of the given owner, whatever their 0x and hex case", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      expect(() => adapter.raw).toThrow(/not initialized/);
+      const requests = node([candidate(1), candidate(2)], async (address) =>
+        program(address, address === "stor-1" ? OWNER.toUpperCase() : "cd".repeat(32)));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({
+          status: "ok",
+          anchors: [{ address: "stor-1", programName: "listing-prefix-v1", value: { listingVersion: 1 } }],
+        });
+      expect(() => adapter.raw).toThrow(/not initialized/);
+      const search = JSON.parse(String(requests[0]!.init.body)).params[0].data;
+      expect(search).toEqual({ query: "listing-prefix-v", options: { exactMatch: false, limit: 4, offset: 0 } });
+      expect(requests.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
+        `POST ${RPC}`, `GET ${RPC}/storage-program/stor-1`, `GET ${RPC}/storage-program/stor-2`,
+      ]);
+    });
+
+    it("is indeterminate when the search page holds one candidate more than the bound, before any candidate is read", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      const requests = node([1, 2, 3, 4].map(candidate));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/more than 3 candidates/) });
+      expect(requests).toHaveLength(1);
+    });
+
+    it("is indeterminate when a candidate read answers after its deadline", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      vi.useFakeTimers();
+      try {
+        node([candidate(1)], () => new Promise<Response>(() => undefined));
+        const scan = adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS);
+        await vi.advanceTimersByTimeAsync(STORAGE_SEARCH_TIMEOUT_MS);
+
+        await expect(scan).resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/storage-program read timed out/) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("is indeterminate when a candidate read is larger than the byte limit", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      node([candidate(1)], async () => new Response(JSON.stringify({
+        success: true, owner: OWNER, programName: "listing-prefix-v1", data: { padding: "a".repeat(STORAGE_SEARCH_MAX_RESPONSE_BYTES) },
+      })));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/exceeds maxResponseBytes/) });
+    });
+
+    it("refuses redirects on the search and every candidate read, so a redirected read is indeterminate", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      // A node whose candidate read redirects: fetch follows it unless the request refuses redirects.
+      const requests = node([candidate(1)], async () => {
+        if (requests.at(-1)!.init.redirect === "error") throw new TypeError("fetch failed: redirect");
+        return program("stor-1");
+      });
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/redirect/) });
+      expect(requests.map(({ init }) => init.redirect)).toEqual(["error", "error"]);
+    });
+
+    it("is indeterminate for an unreadable candidate or an owned candidate without object data", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      node([candidate(1)], async () => new Response("{}", { status: 404 }));
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/HTTP 404/) });
+
+      node([candidate(1)], async () => new Response(JSON.stringify({ success: true, owner: OWNER, programName: "listing-prefix-v1", data: [] })));
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/malformed metadata\/data/) });
+    });
+  });
+
+  describe("isMissingDemosdkError", () => {
+    it("matches missing @kynesyslabs/demosdk targets and propagates nested/transitive errors untouched", () => {
+      const missingPkg = Object.assign(
+        new Error("Cannot find package '@kynesyslabs/demosdk' imported from /app/dist/substrate/DemosAdapter.js"),
+        { code: "ERR_MODULE_NOT_FOUND" },
+      );
+      const missingSubpath = Object.assign(
+        new Error("Cannot find module '@kynesyslabs/demosdk/websdk'\nRequire stack:\n- /app/dist/substrate/DemosAdapter.js"),
+        { code: "MODULE_NOT_FOUND" },
+      );
+      const unexported = Object.assign(
+        new Error("Package subpath './websdk' is not defined by \"exports\" in /app/node_modules/@kynesyslabs/demosdk/package.json imported from /app/a.js"),
+        { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" },
+      );
+      const transitiveMissing = Object.assign(
+        new Error("Cannot find package 'some-other-pkg' imported from /app/node_modules/@kynesyslabs/demosdk/build/websdk/index.js"),
+        { code: "ERR_MODULE_NOT_FOUND" },
+      );
+      const transitiveCjs = Object.assign(
+        new Error("Cannot find module 'some-other-pkg'\nRequire stack:\n- /app/node_modules/@kynesyslabs/demosdk/build/websdk/index.js"),
+        { code: "MODULE_NOT_FOUND" },
+      );
+      const transitiveUnexported = Object.assign(
+        new Error("Package subpath './x' is not defined by \"exports\" in /app/node_modules/other-pkg/package.json imported from /app/node_modules/@kynesyslabs/demosdk/index.js"),
+        { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" },
+      );
+      const nestedUnexported = Object.assign(
+        new Error("Package subpath './x' is not defined by \"exports\" in /app/node_modules/@kynesyslabs/demosdk/node_modules/other-pkg/package.json imported from /app/node_modules/@kynesyslabs/demosdk/index.js"),
+        { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" },
+      );
+      const nestedMissing = Object.assign(
+        new Error("Cannot find module '/app/node_modules/@kynesyslabs/demosdk/node_modules/other-pkg/index.js' imported from /app/node_modules/@kynesyslabs/demosdk/index.js"),
+        { code: "ERR_MODULE_NOT_FOUND" },
+      );
+      const siblingPkg = Object.assign(
+        new Error("Cannot find package '@kynesyslabs/demosdk-extra' imported from /app/dist/a.js"),
+        { code: "ERR_MODULE_NOT_FOUND" },
+      );
+
+      expect(isMissingDemosdkError(missingPkg)).toBe(true);
+      expect(isMissingDemosdkError(missingSubpath)).toBe(true);
+      expect(isMissingDemosdkError(unexported)).toBe(true);
+      expect(isMissingDemosdkError(transitiveMissing)).toBe(false);
+      expect(isMissingDemosdkError(transitiveCjs)).toBe(false);
+      expect(isMissingDemosdkError(transitiveUnexported)).toBe(false);
+      expect(isMissingDemosdkError(nestedUnexported)).toBe(false);
+      expect(isMissingDemosdkError(nestedMissing)).toBe(false);
+      expect(isMissingDemosdkError(siblingPkg)).toBe(false);
+
+      const wrapped = normalizeDemosdkLoadError("@kynesyslabs/demosdk/websdk", missingPkg);
+      expect(wrapped).toBeInstanceOf(DemosSdkUnavailableError);
+      expect((wrapped as Error).cause).toBe(missingPkg);
+
+      expect(normalizeDemosdkLoadError("@kynesyslabs/demosdk/websdk", nestedUnexported)).toBe(nestedUnexported);
+      expect(normalizeDemosdkLoadError("@kynesyslabs/demosdk/websdk", transitiveMissing)).toBe(transitiveMissing);
     });
   });
 });

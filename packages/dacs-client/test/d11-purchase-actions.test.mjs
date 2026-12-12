@@ -2,20 +2,26 @@
 // Public actions must refuse before approvals or native payloads can be produced.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPurchaseService } from '../src/purchases.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
-import { OFFLINE_AGREEMENT_MODE, createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
-import { deliveryDeadlineView } from '../src/dacs/delivery-deadline-watch.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPurchaseService } = await import('../src/purchases.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
+const { OFFLINE_AGREEMENT_MODE, createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { deliveryDeadlineView } = await import('../src/dacs/delivery-deadline-watch.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 
 // Every public service action is classified. Held actions refuse first; open
 // actions only read, record observations or reach protocol steps through the
 // held protocol recheck.
 const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane',
-  'agreementIdentity', 'agreementDelegation', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign'];
+  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan',
+  'agreementSubmit', 'completionRequest', 'completionCountersign'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
-const PROTOCOL_HELD = ['prepareTerms', 'identityRequest', 'sessionRenewal', 'sessionRenewalAccept', 'planRequest', 'signRequest', 'submitAgreement',
+const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'sessionRenewal', 'sessionRenewalAccept', 'planRequest', 'signRequest', 'submitAgreement',
   'recheckCommitment', 'recheck', 'withNativePaymentLane', 'readNativePaymentLane'];
 const PROTOCOL_COMPLETION_HELD = ['checkDelivery', 'countersignRequest', 'countersign'];
 const TABLES = ['operations', 'operation_events', 'challenges', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions'];
@@ -98,7 +104,7 @@ for (const mode of [undefined, OFFLINE_AGREEMENT_MODE]) {
     assert.equal(w.db.prepare('SELECT count(*) n FROM operations').get().n, 0);
   });
 }
-for (const method of ['nativePaymentLane', 'agreementIdentity', 'agreementDelegation', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign']) {
+for (const method of ['nativePaymentLane', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign']) {
   test(`${method} refuses before state, network and protocol calls`, async t => {
     const w = world(t);
     await assert.rejects(async () => w.service[method]({}), { code: 'profile_not_admitted' });

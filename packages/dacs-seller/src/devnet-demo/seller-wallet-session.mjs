@@ -4,10 +4,10 @@
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
 import { join } from 'node:path';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, WireError, assertTp1Binding } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { admitTp1Authority, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
-import { boundedCall, isBoundedCallTimeout } from '../dacs/bounded-call.mjs';
 import { effectBoundaryBinding } from '../dacs/effect-boundary.mjs';
+import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
@@ -23,16 +23,16 @@ import { createSellerNodeWallet } from './seller-node-wallet.mjs';
 
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
-const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality']);
-const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt']);
+const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
+const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
-// The connection read the anchor's readback asks ends within this many milliseconds, as each of the host stages' authority reads does.
-const AUTHORITY_READ_TIMEOUT_MS = 10000;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
+// Each session finalize returned, to its wallet's one-use reopen of a withheld broadcast; never a member of the session or the port.
+const withheldReopens = new WeakMap();
 
 const sessionClosed = (cause) => Object.assign(new OperationError('wallet_session_closed', 'the wallet session is closed'), cause === undefined ? {} : { cause });
 const notFinalized = () => new OperationError('wallet_session_not_finalized', 'the wallet session is not finalized yet');
@@ -47,8 +47,9 @@ function checkOptions(options) {
   if (options === null || typeof options !== 'object') throw new TypeError('createSellerWalletSession options must be an object');
   const unknown = Object.keys(options).filter((name) => !OPTIONS.includes(name));
   if (unknown.length) throw new TypeError(`unknown createSellerWalletSession option: ${unknown.join(', ')}`);
-  const { signer, loadKeyRecord, publications, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
+  const { signer, loadKeyRecord, publications, diagnostics, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
   if (typeof signer?.claim !== 'string' || typeof signer.sign !== 'function') throw new TypeError('signer must be { claim: string, sign: function }');
+  if (diagnostics !== undefined && typeof diagnostics !== 'function') throw new TypeError('diagnostics must be a function');
   if (typeof loadKeyRecord !== 'function') throw new TypeError('loadKeyRecord must be a function');
   if (typeof readDeploymentEvidence !== 'function') throw new TypeError('readDeploymentEvidence must be a function');
   if (typeof publications?.demoArtifactPublication?.authority !== 'string') throw new TypeError('publications.demoArtifactPublication.authority must be a string');
@@ -63,24 +64,30 @@ function checkOptions(options) {
  * Returns frozen `{ authority, connectionAuthority, sessionAdmission, readCommitmentReceipt, observePayment }` over a node
  * transport owner. The first two are the read-only pair createConnectionAuthorityReader builds (`claim` is the capability's claim
  * reader); they answer the connection scope only. The other three are createNodeChainReaders' over `claim`, the late-bound
- * `chain()` thunk, `participantImplementations`, `sessionOf` and `trustedFinality`, each optional: a reader whose input is missing
- * rejects reader_input_missing. Building reads, signs and opens nothing.
- * Throws TypeError for an input other than these six, and the client's TypeError for a refused owner or claim.
+ * `chain()` thunk, `participantImplementations`, `sessionOf`, `trustedFinality` and `diagnostics` (the sink of the revocation
+ * proof verdicts), each optional: a reader whose input is missing rejects reader_input_missing. Building reads, signs and opens nothing.
+ * Throws TypeError for an input other than these seven or a `diagnostics` that is not a function, and the client's TypeError for
+ * a refused owner or claim.
  */
 export function createNodeAuthorityReader(inputs) {
   const extra = Object.keys(inputs ?? {}).filter((name) => !NODE_AUTHORITY_READER_INPUTS.includes(name));
   if (extra.length) throw new TypeError(`unknown createNodeAuthorityReader input: ${extra.join(', ')}`);
-  const { owner, claim, chain, participantImplementations, sessionOf, trustedFinality } = inputs;
+  const { owner, claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics } = inputs;
   return Object.freeze({ ...createConnectionAuthorityReader({ owner, claim }),
-    ...createNodeChainReaders({ claim, chain, participantImplementations, sessionOf, trustedFinality }) });
+    ...createNodeChainReaders({ claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics }) });
 }
 
 // The one place the kit builds the artifact anchor over a finalized session, with the host's binding and connection reader.
 // Its wallet CREATEs and resends run through runCreate, the port's one pass over the host's effect boundary and this session;
-// `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step.
-function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify }) {
+// `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step;
+// `withheldReopen` is the wallet's reopen of a withheld CREATE, which only the anchor's explicit resume reaches. A job's explicit
+// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding.
+function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve }) {
+  const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
+    ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
-    network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify });
+    network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
+    approvedCreateRequests, reconcileApprovals: approve?.reconcile });
 }
 
 // The session's payment-evidence journal, which signs and sends only in runCreate passes and asks its approvals before them,
@@ -112,7 +119,8 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * Builds the seller's production wallet-session port. The guard is checked first; then the options, a closed set: `endpoint`,
  * `transportAuthority`, `fetchImpl` (the node connection), `signer` `{ claim, sign }` (the seller signer the host takes),
  * `loadKeyRecord()` (resolves fresh `dacs-seller-key/v1` bytes), `approve`, `approvalMode`, `journalMode`, `publications` and
- * `diagnostics` (passed to the seller Node wallet; see finalize for a `TP1-` label), `clock` (wall-clock milliseconds, `Date.now` by default),
+ * `diagnostics` (a function, passed to the seller Node wallet and to the chain readers, which report the revocation proof verdicts
+ * to it; see finalize for a `TP1-` label), `clock` (wall-clock milliseconds, `Date.now` by default),
  * `buyerAccess` (the anchor's, `null` by default), and the chain readers' optional host inputs `participantImplementations`
  * `{ entriesFor(claim, { sessionId, signal }) }` (the host's enrollment source), `sessionOf(jobId)` (the seller's durable session view)
  * and `trustedFinality` (a plain object: the operator's pinned finality checkpoint from the seller's configuration; without it the
@@ -133,8 +141,9 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * - `runCreate(op, work)` is the one pass finalize builds over the host's effect boundary and the finalized session, the one
  *   the anchor uses too (createSellerCreatePass); it rejects wallet_session_not_finalized before finalize and wallet_session_closed
  *   after a close, each before any read. The Vet provider and the Listing publisher take it as their `runCreate`.
- * - `finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
- *   under the state lock, checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
+ * - `finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
+ *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires, and the required
+ *   `assertLocalEffectAdmission` goes to the wallet), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
@@ -146,8 +155,8 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  *     approval is held still runs;
  *   - `close()` closes the journal and the wallet, once; the port keeps its owner.
  * - `close()` closes a live session, then the owner, once.
- * `endpoint` is a canonical root URL over https, or over plain http only for the approved TP-1 testnet chain identity; any other
- * root refuses transport_mismatch. Binding then refuses a node whose live chain is another before any key load or signature.
+ * `endpoint` is a canonical root URL over https: the session signs and sends, and plain http carries no authentication, so a
+ * plain-http root refuses transport_mismatch. Binding then refuses a node whose live chain is another before any key load or signature.
  * Throws KitOperationGuardError, TypeError naming a malformed option (a `participantImplementations` without `entriesFor`, a
  * `sessionOf` or `readDeploymentEvidence` that is not a function, a `trustedFinality` that is not a plain object, among others) before the connection opens, or the client's transport_mismatch. `finalize` rejects with
  * KitOperationGuardError, wallet_session_finalize_once, wallet_session_closed (the wallet build's refusal as `cause` when it failed),
@@ -160,7 +169,7 @@ export function createSellerWalletSession(options) {
   checkOptions(options);
   const { endpoint, transportAuthority, fetchImpl, signer, loadKeyRecord, approve, approvalMode, journalMode, publications, diagnostics,
     clock = { now: () => Date.now() }, buyerAccess = null, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl });
   let finalizeCalled = false, closed = false, closing = null, session = null, anchor = null, finalizedRunCreate = null, finalizedChain = null;
   // The finalized session the chain readers read through: wallet_session_closed after a close, wallet_session_not_finalized before finalize.
   const chain = () => {
@@ -172,17 +181,10 @@ export function createSellerWalletSession(options) {
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
     return signer.claim;
-  }, chain, participantImplementations, sessionOf, trustedFinality });
-  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of the connection decision, which the readback
-  // compares with the binding, or undefined for a connection the reader cannot authenticate. An aborted signal refuses before the read;
-  // the wait ends at the readback's remaining time, at most AUTHORITY_READ_TIMEOUT_MS. Any other read error is the reader's own.
-  const observeConnectionIdentity = async ({ signal, timeoutMs } = {}) => {
-    signal?.throwIfAborted();
-    const bound = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, AUTHORITY_READ_TIMEOUT_MS) : AUTHORITY_READ_TIMEOUT_MS;
-    const decision = await boundedCall(() => connectionAuthority({ local: owner.currentLocal(), sessionId: null, participants: [] }), { timeoutMs: bound })
-      .catch((error) => { throw isBoundedCallTimeout(error) ? new WireError('tp1_authority_timeout', 500, undefined, error) : error; });
-    return decision?.chainIdentity;
-  };
+  }, chain, participantImplementations, sessionOf, trustedFinality, diagnostics });
+  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of this port's connection decision, which the
+  // readback compares with the binding; the host gives its afterFinalize hook the same observer.
+  const observeConnectionIdentity = connectionIdentityObserver({ connectionAuthority, local: owner.currentLocal });
   const boundAnchor = () => {
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
@@ -207,8 +209,8 @@ export function createSellerWalletSession(options) {
   }
 
   // Builds the seller Node wallet; a close while it is built closes what it built and refuses wallet_session_closed.
-  async function buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
-    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, feeCeilingOs, keyRecord,
+  async function buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
+    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, assertLocalEffectAdmission, feeCeilingOs, keyRecord,
       signer, approve, approvalMode, journalMode, publications, clock, diagnostics, readDeploymentEvidence }).catch((error) => { throw closed ? sessionClosed(error) : error; });
     if (closed) {
       await wallet.close().catch(() => { /* the close is the refusal reported */ });
@@ -234,10 +236,11 @@ export function createSellerWalletSession(options) {
     });
   }
 
-  async function finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory }) {
+  async function finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory }) {
     assertKitOperationAdmitted('sellerWalletSession.finalize');
     if (finalizeCalled) throw new OperationError('wallet_session_finalize_once', 'the wallet session finalizes once');
     if (closed) throw sessionClosed();
+    if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
     finalizeCalled = true;
     if (effectBoundaryBinding(effectBoundary) !== binding) throw new OperationError('wallet_session_boundary_mismatch', 'the effect boundary was not built over this binding');
     await assertTp1Binding(binding, owner.currentLocal());
@@ -246,17 +249,20 @@ export function createSellerWalletSession(options) {
     try {
       if (closed) throw sessionClosed();
       if (!(keyRecord instanceof Uint8Array)) throw new SellerKeyError('seller_key_format_invalid');
-      const wallet = await buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
+      const wallet = await buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
       let evidence = null;
       try {
         const finalized = sessionOver(wallet);
         const { runCreate } = createSellerCreatePass({ effectBoundary, session: finalized, stopped, feeCeilingOs, clock });
         evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity });
-        const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify });
+        const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
+          withheldReopen: wallet.withheldReopen, approve });
+        await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;
         finalizedRunCreate = runCreate;
         finalizedChain = Object.freeze({ anchor: composedAnchor, transport: finalized.transport, binding, observeIdentity: observeConnectionIdentity, clock });
+        withheldReopens.set(composed, wallet.withheldReopen);
         session = composed;
         return composed;
       } catch (error) {
@@ -282,3 +288,9 @@ export function createSellerWalletSession(options) {
 
 /** True when `value` is a port `createSellerWalletSession` returned. Never throws. */
 export const isSellerWalletSession = (value) => ports.has(value);
+
+/**
+ * Returns `{ register(scope), reopen({ capability, signRpc }) }`, the client composition's one-use reopen of a withheld broadcast,
+ * for the exact session a port's finalize resolved, and null for any other value. Never throws.
+ */
+export const sellerWithheldReopen = (session) => withheldReopens.get(session) ?? null;

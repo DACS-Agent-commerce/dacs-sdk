@@ -14,8 +14,10 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, nothingSent } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent } from './native-dispatch-history.mjs';
+import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
+import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
 import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
@@ -142,6 +144,10 @@ const FEE_MEMBERS = ['network_fee', 'rpc_fee', 'additional_fee'];
 const SDK_GAS_OS = 1_000_000_000n;
 // The only own keys of a wallet nonce lane's scope.
 const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
+// How many of its own records (isSignedHeldSendHistory) the first send of a signed-held Listing CREATE has written when each
+// guard reads its history: none at the start and the takeover, `p2 confirm-started` before the node confirmation,
+// `p2 confirm-acknowledged` before the broadcast, and `p3 dispatch-started` at the transmission.
+const HELD_SEND_RECORDS = Object.freeze({ start: 0, confirm: 2, broadcast: 3, transmit: 5 });
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const ONLY_ORIGINAL_SENDS = 'only the original signed native DEM send or explicitly admitted immutable CREATE is relayed';
 const envelope = (response, result = 200) => ({ result, response, require_reply: false, extra: null });
@@ -191,6 +197,9 @@ export function agreementProfileFor(expected, publicOrigin) {
 /** nativeWalletLaneKey(pins, address) returns the journal key of the native write lane every native write of `address` takes (effect-history.mjs). */
 export { nativeWalletLaneKey };
 
+/** decodeSignedTransaction(bytes) returns the transaction a dispatch history `signed` record holds: its base64 bytes as UTF-8 JSON. Throws for bytes that are not. Package-internal. */
+export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
+
 // transportOwner owns the ACTUAL endpoint/connection. acquireConnectionFence()
 // returns { context, release() }, holding that connection until release; its
 // { address } argument names the wallet the fence is for, if any. The
@@ -204,7 +213,8 @@ export { nativeWalletLaneKey };
 // lease to the broadcast, and each confirmation is retained as its own stage in the
 // dispatch history (the exact signed bytes, `confirm-started`, then
 // `confirm-acknowledged` or `confirm-unknown`) before and after the node sees it. An
-// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again.
+// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again, except by the reopen of a
+// job's first CREATE.
 // While nothing may have sent the bytes, a new lease for them continues their operation and is
 // answered from that retained confirmation; after a possible send they are read back only.
 // The seller policy, if any, is asked after the acknowledgement is retained; its refusal
@@ -225,8 +235,10 @@ export { nativeWalletLaneKey };
 // The optional `reopenGrants` option is `{ consume(capability) }` over the trusted composition's registry of one-use
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
-// not an acknowledged, unknown or unpaired one): the lease, the retained confirmation (or a new one) and the broadcast of the
-// retained bytes, under the retained operation's id. Every other issued native hash stays readback-only.
+// not an acknowledged, unknown or unpaired one): the lease, the retained confirmation (or a new one; always a new one for a
+// capability of class `job-create`) and the broadcast of the retained bytes, under the retained operation's id. Every other
+// issued native hash stays readback-only. It also has
+// `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
 //
 // A demo transport also has `withWalletNonceLock({owner, network, chainIdentity}, work)`, the wallet nonce lane: it runs `work`
 // holding the lock row of `nativeWalletLaneKey(pins, owner)` in this journal, the row every native write of that wallet takes,
@@ -236,6 +248,12 @@ export { nativeWalletLaneKey };
 // then needs the lane waits at most the journal's lock timeout. Every Agreement transport also has
 // `inspectWalletNonceLane({owner, network, chainIdentity})`, which reads that lane's retained stage under the same lock and the
 // same refusals, and takes no work; the held facade does not carry it.
+//
+// Two options belong to the Agreement constructor alone (every other constructor refuses them), for a relay of a wallet's own
+// signed bytes. `networkFeeCeilingOnly` compares the fee ceiling with the sum of the three signed fees at signing, confirmation
+// and broadcast, and with zero at the lease holds, never with the amount. `noRepeatUnknownConfirm` refuses `eb_readback_required`
+// for bytes whose confirmation may have reached the node unanswered, also after a restart, and serializes confirmations on the
+// wallet's lane. Both default to false.
 export function createDevnetNativeTransport(options) { return constructTransport(options,false); }
 export function createDevnetAgreementTransport(options) { return constructTransport(options,true); }
 // Separate opt-in composition. The Agreement-only constructor above remains
@@ -332,7 +350,10 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
+  settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null,
+  networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
+  const relayOptions = [networkFeeCeilingOnly, noRepeatUnknownConfirm];
+  if (relayOptions.some((option) => typeof option !== 'boolean') || (relayOptions.includes(true) && (!agreement || settlement))) throw new TypeError('networkFeeCeilingOnly and noRepeatUnknownConfirm are boolean options of the Agreement transport only');
   if (!BOUNDARY_METHODS.every((name) => typeof boundary?.[name] === 'function')) throw new TypeError(`the effect boundary needs ${BOUNDARY_METHODS.join(', ')}`);
   if (reopenGrants !== null && typeof reopenGrants?.consume !== 'function') throw new TypeError('reopenGrants is null or an object with a consume function');
   if (!transportOwner || typeof transportOwner.getContext !== 'function' || typeof transportOwner.acquireConnectionFence !== 'function') throw new TypeError('actual transport-owner context and connection fencing are required');
@@ -499,16 +520,53 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // Every guard that refuses to resend an issued native hash admits it only inside the explicit reopen of that exact hash, and
   // then only when the whole dispatch history shows no possible transmission. Any other refusal keeps the cause it was given.
-  async function refuseIssued(hash, message, scope) {
+  // `records` is the count of HELD_SEND_RECORDS the guard expects inside the send of a signed-held Listing CREATE.
+  async function refuseIssued(hash, message, scope, records = HELD_SEND_RECORDS.start) {
     if(scope?.hash !== hash) fail('outcome_unknown',message);
-    await requireNeverTransmitted(scope,message);
+    await requireNeverTransmitted(scope,message,records);
   }
-  // The retained signed transaction of `scope`, or `outcome_unknown` with the classification's cause.
-  async function requireNeverTransmitted(scope, message) {
+  // The retained signed transaction of `scope`, or `outcome_unknown` with the classification's cause. The send of a signed-held
+  // Listing CREATE is checked against its own bound history instead (requireHeldListingUnsent).
+  async function requireNeverTransmitted(scope, message, records = HELD_SEND_RECORDS.start) {
+    if(scope?.heldPass) return (await requireHeldListingUnsent(scope,records,message)).tx;
     const { status, message:why, cause, tx }=await nativeEligibility(scope);
     if(status !== 'never-transmitted') throw Object.assign(new Error(`${why}; ${message}`,cause === undefined ? undefined : { cause }),{ code:'outcome_unknown',eligibility:status });
     return tx;
   }
+  // The proof that a Listing CREATE the client held right after its signature was never sent, read again by every guard of its
+  // one send: resolves `{ tx, heldPass }`. The operation's whole history must be the held pass (the one bound in `scope.heldPass`
+  // once the send started) followed by exactly `records` of the send's own records (isSignedHeldSendHistory); its signed bytes must
+  // be this lane's own storage Listing CREATE of `scope.hash`; and no lane or intent row may name that hash or hold an unfinished
+  // transfer, as a dispatch writes them first. Anything else refuses outcome_unknown (`eligibility: 'unavailable'` with the read
+  // error as cause for an unreadable history), a retired pin pin_version_retired, and another transaction reopen_scope_invalid.
+  async function requireHeldListingUnsent(scope, records, message) {
+    const refuse = (why, cause, eligibility) => {
+      throw Object.assign(new Error(`${why}; ${message}`,cause === undefined ? undefined : { cause }),{ code:'outcome_unknown',...(eligibility ? { eligibility } : {}) });
+    };
+    let history;
+    try { history=await createEffectHistory({ journal }).readOperation({ lane:scope.lane,operationId:scope.operationId }); }
+    catch(cause) { refuse('the dispatch history cannot be read',cause,'unavailable'); }
+    const heldPass=history.slice(0,2);
+    if(!isSignedHeldSendHistory(history,records) || (scope.heldPass && JSON.stringify(heldPass) !== JSON.stringify(scope.heldPass))) refuse('the history is not the held pass followed by this send\'s own records');
+    if(heldPass[0].pinVersion !== pinned.pinVersion) fail('pin_version_retired','the history was written under another pin version; it is read back only, never resent');
+    let tx;
+    try { tx=decodeSignedTransaction(heldPass[0].bytes); } catch(cause) { refuse('the signed record is not a transaction',cause); }
+    const write=tx?.content?.data?.[1];
+    if(tx?.hash !== scope.hash || sha(JSON.stringify(tx)) !== heldPass[0].artifactHash || tx.content.type !== 'storageProgram' || write?.operation !== 'CREATE_STORAGE_PROGRAM'
+      || write.metadata?.artifactKind !== 'Listing' || !ADDRESS.test(tx.content.from ?? '') || lane(tx.content.from) !== scope.lane) fail('reopen_scope_invalid','the capability names no retained Listing CREATE of this operation and lane');
+    const row=await journal.get(scope.lane);
+    if(await journal.get(intent(scope.hash)) || (row && (row.hash === scope.hash || !['observed','failed'].includes(row.stage)))) refuse('a lane or intent row may mean a dispatch was attempted');
+    return { tx,heldPass };
+  }
+  // Inside the send of a signed-held Listing CREATE `tx`, reads its history again before the next node effect (requireHeldListingUnsent).
+  // Inside a stage, a refusal goes through the stage's `final` check, so the boundary records the pass withheld: nothing was sent.
+  const guardHeldSend = async (reopen, tx, records, final) => {
+    if(!reopen?.heldPass || reopen.hash !== tx.hash) return;
+    try { await requireHeldListingUnsent(reopen,records,'the held Listing CREATE is not sent'); } catch(refusal) {
+      if(final) await final(() => { throw refusal; },() => {});
+      throw refusal;
+    }
+  };
   const unavailable = (message, cause) => ({ status:'unavailable',message,cause });
   // Lane and intent rows that hold no broadcast answer: still at broadcast-started, or finished at the last check as withheld.
   const unanswered = (stored) => stored.stage === 'broadcast-started' || withheldBroadcast(stored);
@@ -523,7 +581,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const signed=records.find((record) => record.state === 'signed');
     if(!signed) return unavailable('the history holds no signed record of this operation on this lane');
     let tx;
-    try { tx=JSON.parse(Buffer.from(signed.bytes,'base64').toString('utf8')); } catch(cause) { return unavailable('the signed record is not a transaction',cause); }
+    try { tx=decodeSignedTransaction(signed.bytes); } catch(cause) { return unavailable('the signed record is not a transaction',cause); }
     if(tx?.hash !== hash || !ADDRESS.test(tx.content?.from ?? '') || lane(tx.content.from) !== laneKey) fail('reopen_scope_invalid','the capability names no retained native transaction of this operation and lane');
     const artifactHash=sha(JSON.stringify(tx));
     if(records.some((record) => record.artifactHash !== artifactHash)) return unavailable('the operation holds more than one artifact on this lane');
@@ -907,8 +965,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (approveConfirmedWrite && (await approveConfirmedWrite(answer)) !== true) fail('approval_required','the seller policy refused the confirmed write');
   };
   // The exact signed bytes as the boundary's signed record. A repeated request for the same bytes reuses it.
-  const retainSigned = async (operation, bytes) => {
-    try { return await boundary.signPass(operation, async () => bytes); } catch (error) {
+  const retainSigned = async (operation, bytes, feeView) => {
+    try { return await boundary.signPass(operation, async () => bytes, feeView); } catch (error) {
       if (error?.code === 'eb_operation_signed' && error.details?.artifactHash === sha(bytes)) return { ...operation, artifactHash:error.details.artifactHash };
       throw error;
     }
@@ -919,9 +977,22 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // Runs `confirmOnce(bytes, final)` as the boundary's confirm stage inside the lease's hold: the signed
   // bytes, `confirm-started` before the node sees them, then `confirm-acknowledged` with the
   // node's answer and gas when `accepted()`, or `confirm-unknown` with the cause.
-  const confirmAsStage = async (lease, tx, confirmOnce, accepted) => {
-    return lease.fence.hold.run(async () => boundary.dispatchPass(await retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx))), confirmOnce,
-      { explicit:true, stage:'confirm', material:(answer) => accepted() ? { confirmation:answer, gasOperation:answer.response.data.gas_operation ?? null } : undefined }));
+  // With `networkFeeCeilingOnly` signing and the confirmation check the fee view of the signed bytes against the ceiling. With
+  // `noRepeatUnknownConfirm` the history is read again under the wallet's lane, held until the stage's record is written, so two
+  // transports over one journal confirm the same bytes at most once: an acknowledgement `ownRetained()` finds there for the
+  // lease's own operation is the answer (`{retained}`), and any other refuses. Resolves `{answer}` with the node's answer otherwise.
+  const confirmAsStage = async (lease, tx, confirmOnce, accepted, ownRetained) => {
+    const feeView = networkFeeCeilingOnly ? { confirmedDebitOs:feeCeilingDebitOs(tx) } : undefined;
+    const confirm = async () => ({ answer:await lease.fence.hold.run(async () => boundary.dispatchPass(await retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx)), feeView), confirmOnce,
+      { explicit:true, stage:'confirm', ...feeView, material:(answer) => accepted() ? { confirmation:answer, gasOperation:answer.response.data.gas_operation ?? null } : undefined })) });
+    if (!noRepeatUnknownConfirm) return confirm();
+    return laneLock(tx.content.from, async () => {
+      await refuseUnsureConfirm(tx);
+      const retained = await ownRetained();
+      if (retained) return { retained };
+      await refuseUnsureConfirm(tx, { acknowledged:true });
+      return confirm();
+    });
   };
   // Every record of one signed artifact names the same operation. When an earlier lease signed these exact bytes and
   // nothing in their history may have sent them (then the same request again), the lease takes over that operation: its
@@ -959,11 +1030,29 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
   // read, which refuses the broadcast or the recovery resend.
-  const signedFeesOs = (transactionFee) => {
+  const signedFeesOs = (transactionFee, gasOs = SDK_GAS_OS) => {
     const fees = FEE_MEMBERS.map((member) => signedFeeOs(transactionFee?.[member]));
-    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), SDK_GAS_OS)) : null;
+    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), gasOs)) : null;
   };
   const signedFeeOs = (fee) => (canonicalDecimal(fee) ? fee : Number.isSafeInteger(fee) && fee >= 0 ? String(BigInt(fee) * 1_000_000_000n) : null);
+  // The fee view `networkFeeCeilingOnly` compares with the ceiling: the sum of the three signed fees alone, or `null`
+  // (refused). Neither the amount sent nor the SDK's gas charge is part of it.
+  const feeCeilingDebitOs = (tx) => signedFeesOs(tx.content.transaction_fee, 0n);
+  // Whether the history may hold a confirmation the node received without its answer being kept: a confirm-unknown after the
+  // last acknowledgement, or a confirm-started after it whose pass was not withheld (refused before its request).
+  const confirmUnsure = (records) => {
+    const later = records.slice(records.findLastIndex((record) => record.state === 'confirm-acknowledged') + 1);
+    return later.some((record) => record.state === 'confirm-unknown'
+      || (record.state === 'confirm-started' && !later.some((other) => other.passId === record.passId && other.state === 'confirm-withheld')));
+  };
+  // With `noRepeatUnknownConfirm`, bytes whose confirmation may have reached the node are read back only, never confirmed again;
+  // with `acknowledged`, so are bytes with any acknowledged confirmation.
+  const refuseUnsureConfirm = async (tx, { acknowledged = false } = {}) => {
+    if (!noRepeatUnknownConfirm) return;
+    const records = await historyOf({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) });
+    if (confirmUnsure(records)) fail('eb_readback_required','confirmation outcome unknown; do not reuse these bytes');
+    if (acknowledged && records.some((record) => record.state === 'confirm-acknowledged')) fail('eb_readback_required','another operation confirmed these bytes; read them back, do not reuse them');
+  };
   // Whether a confirmation's fee view is absent (`null`), or names each signed fee exactly as a canonical decimal OS string.
   const feeViewIsSigned = (gasOperation, transactionFee) => gasOperation === null || FEE_MEMBERS.every((member) => {
     const fee = gasOperation?.fees?.[member];
@@ -1141,12 +1230,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The one explicit send of a native broadcast whose history shows no possible transmission. The capability alone names it: the
   // bytes are the retained ones, and `signRpc` only signs the RPC authentication. The lease, confirmation and broadcast run as for
   // any send, under the retained operation's id and the private pass context the capability was registered with, and each guard
-  // admits these bytes only inside this scope. The capability is consumed before anything else can fail.
+  // admits these bytes only inside this scope. The capability is consumed before anything else can fail. A LISTING_SIGNED_HELD
+  // capability instead proves once, here, that its Listing CREATE was held right after its signature and never dispatched, and
+  // binds that held pass to the scope, so each later guard admits only it followed by this send's own records.
   async function reopenWithheldBroadcast({ capability, signRpc } = {}) {
-    const { operationId, lane:laneKey, hash, privateContext }=reopenGrants.consume(capability);
+    const { operationId, lane:laneKey, hash, privateContext, kind }=reopenGrants.consume(capability);
     if(typeof signRpc !== 'function') fail('invalid_params','a reopen signs its RPC authentication with signRpc');
-    const scope=Object.freeze({ operationId,lane:laneKey,hash });
-    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;
+    const named=Object.freeze({ operationId,lane:laneKey,hash }), message='the retained native broadcast cannot be reopened';
+    const held=kind === LISTING_SIGNED_HELD ? await requireHeldListingUnsent(named,HELD_SEND_RECORDS.start,message) : null;
+    const scope=held ? Object.freeze({ ...named,heldPass:held.heldPass }) : named;
+    const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;
     const authenticate=async () => {
       const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
       return { identity,timestamp,signature:await signRpc(sha(`${identity}:${timestamp}`)) };
@@ -1161,6 +1254,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return await implementation.rpc({ method:'execute',params:[{ extra:'broadcastTx',data:confirmation }] },await authenticate());
       } finally { await implementation.binding({ phase:'release',address,leaseId }); }
     }));
+  }
+  // The classification the reopen of `{ operationId, lane, hash }` reads first, without the transaction: a frozen
+  // `{ status, message, cause? }`, status 'never-transmitted', 'earlier-possible' or 'unavailable' (`cause` keeps a history read
+  // or signed-record parse error). It writes nothing and takes no lock, and rejects as the reopen does (reopen_scope_invalid, pin_version_retired).
+  async function reopenEligibility(scope) {
+    const { status, message, cause }=await nativeEligibility(scope ?? {});
+    return Object.freeze({ status,message,...(cause === undefined ? {} : { cause }) });
   }
   // Server-only recovery: never exposed through binding() or the wallet RPC.
   // The original operator authority supplies fresh RPC auth, not a new CREATE.
@@ -1340,6 +1440,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const create=tx.content.type === 'storageProgram';
       if(call.extra === 'confirmTx') {
         l.confirmed=null;l.readyHash=null;
+        // Read before the issued intent, so uncertain bytes refuse with this code even when an intent exists too.
+        await refuseUnsureConfirm(tx);
         const issuedBefore=await journal.get(intent(tx.hash));
         if(issuedBefore && !withheldBroadcast(issuedBefore)){refuseRetiredPin(issuedBefore);await refuseIssued(tx.hash,'an issued native hash is readback-only, never reconfirmed or resent',reopen);}
         const transfer=await identityOf(tx.content);
@@ -1357,6 +1459,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           await claimTransfer(l,transfer,true);
         });
         step(tx,'sign','complete',l.signStarted);
+        await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.start);
         await continueSignedOperation(l,tx);
         // A CREATE's chain read happens here, under the operation's fence and before its confirmation. After the
         // confirmation the node receives only its broadcast, plus at most one getNetworkInfo read for the broadcast's
@@ -1364,21 +1467,31 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(create)l.binding=await binder.beforeBroadcast(l.binding);
         // An acknowledged confirmation is final for its bytes: in the operation that holds it, a repeated
         // confirmation is answered from the retained record and the node is not asked again.
-        const retained=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
-        if(retained?.operationId === l.operationId) {
-          await approveConfirmation(retained.confirmation);
+        const ownRetained=async() => {
+          const found=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
+          return found?.operationId === l.operationId ? found : undefined;
+        };
+        const answerRetained=async(found) => {
+          await approveConfirmation(found.confirmation);
           l.confirmed=clone(tx);
-          return retained.confirmation;
-        }
+          return found.confirmation;
+        };
+        // The reopen of a job's first CREATE (class `job-create`) is the exception: an earlier answer cannot authorize its
+        // broadcast, so it asks the node once more. Any other reopen restores the retained answer.
+        const retained=reopen?.hash === tx.hash && pass.operationClass === 'job-create' ? undefined : await ownRetained();
+        if(retained) return answerRetained(retained);
         const started=monotonicNow();
         let accepted=false;
         const confirmOnce=async(bytes,final)=>{
+          await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.confirm,final);
           const answer=await transmitWithoutWriteProof(body,headers,{ final,pass });
           step(tx,'validate','complete',started);
           accepted=acceptsConfirmation(answer,tx);
           return answer;
         };
-        const answer=await confirmAsStage(l,tx,confirmOnce,() => accepted);
+        const staged=await confirmAsStage(l,tx,confirmOnce,() => accepted,ownRetained);
+        if(staged.retained) return answerRetained(staged.retained);
+        const { answer }=staged;
         // The node's acknowledgement is retained first, so a refusal here never sends the bytes to the node again.
         if(accepted) { await approveConfirmation(answer); l.confirmed=clone(tx); }
         return answer;
@@ -1403,7 +1516,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const rowsIssued=(previous && (!['observed','failed'].includes(previous.stage) || (previous.hash === tx.hash && !withheldBroadcast(previous)))) || (issuedBefore && !withheldBroadcast(issuedBefore));
             if(rowsIssued) { refuseRetiredPin(previous); refuseRetiredPin(issuedBefore); }
             // Inside a reopen the history is read again under the lane lock, with or without rows; outside one, issued rows refuse.
-            if(rowsIssued || reopen?.hash === tx.hash) await refuseIssued(tx.hash,'issued native transfers cannot be resent',reopen);
+            if(rowsIssued || reopen?.hash === tx.hash) await refuseIssued(tx.hash,'issued native transfers cannot be resent',reopen,HELD_SEND_RECORDS.broadcast);
             // The reopened hash's rows, both still at broadcast-started, already name these bytes: retaining them again would overwrite
             // them, so only the answer updates them.
             const rowsKept=rowsIssued && previous?.hash === tx.hash;
@@ -1417,15 +1530,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             if(!rowsKept && create) { issued.storageWriteGas=clone(call.data?.response?.data?.gas_operation ?? null); issued.storageWriteReferenceBlock=referenceBlockOf(call.data); }
             // The one transmission, with the lane's intent retained just before it.
             const dispatch=async(bytes,final)=>{
+              // Before the rows: in the send of a signed-held Listing CREATE they would be the first sign of a dispatch.
+              await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.transmit,final);
               if(!rowsKept) {
                 await retain(lane(tx.content.from),issued);
                 await retain(intent(tx.hash),issued);
               }
               const started=monotonicNow();
               let answer,sending=false,withheld=false;
-              // Notes a refusal by the last check, which comes before the request: then nothing was sent.
+              // Notes a refusal by the last check, which comes before the request, or by the host's local admission in the wallet's gate before its transport ran:
+              // then nothing was sent.
               const last=async(check,effect)=>{
-                try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending; throw error; }
+                try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending || wasNotSent(error); throw error; }
               };
               try { answer=await transmitWithoutWriteProof(body,headers,{ final:last,pass }); } // one call, never retry on unknown; the inclusion poll below is the only source of a writeProof
               catch(error){
@@ -1448,7 +1564,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             };
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs:signedFeesOs(tx.content.transaction_fee),authorize:() => assertCurrentAuthorization(pass) }));
+            const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedFeesOs(tx.content.transaction_fee);
+            // A Listing CREATE the node accepted is followed by one more stop check, so a stop during its answer ends the run
+            // before readback; the acknowledgement stays recorded and the bytes are never sent again.
+            const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
+            const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
+            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
           });
         });
         if (accepted?.result === 200) {
@@ -1560,7 +1681,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return {...result,sourceDisposition:'included'};
   }
   const capability = Object.freeze({
-    ...(reopenGrants?{reopenWithheldBroadcast:(request)=>tracked(()=>reopenWithheldBroadcast(request))}:{}),
+    ...(reopenGrants?{reopenWithheldBroadcast:(request)=>tracked(()=>reopenWithheldBroadcast(request)),
+      reopenEligibility:(scope)=>tracked(()=>reopenEligibility(scope))}:{}),
     ...(demo?{withWalletNonceLock:(scope,work)=>tracked(()=>withWalletNonceLock(scope,work))}:{}),
     ...(settlement?{recoverStorageWrite:(request)=>tracked(()=>recoverStorageWrite(request)),
       onStorageWriteResend(listener) { if(typeof listener!=='function')throw new TypeError('resend listener required');resendListeners.add(listener);return()=>resendListeners.delete(listener); }}:{}),

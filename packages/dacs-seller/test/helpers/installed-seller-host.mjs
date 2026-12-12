@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes, sign, verify } from 'node:crypto';
-import { mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -15,25 +15,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as core from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import * as seller from '@kynesyslabs/dacs-seller';
-import { createSellerAgent } from '@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs';
-import { createEffectBoundary } from '@kynesyslabs/dacs-seller/src/dacs/effect-boundary.mjs';
-import { createEffectHistory } from '@kynesyslabs/dacs-seller/src/dacs/effect-history.mjs';
-import { createSellerTransportStore } from '@kynesyslabs/dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { AGREEMENT_CONTEXT_SOURCE } from '@kynesyslabs/dacs-seller/src/dacs/agreement-context-consumer.mjs';
-import { purchaseSupport } from '@kynesyslabs/dacs-seller/src/dacs/listing.mjs';
-import { createDemDeliveryContext } from '@kynesyslabs/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
-import { KIT_TP1_VET_MODE } from '@kynesyslabs/dacs-seller/src/host.mjs';
-import { createNativeDemDeliveryCapability } from '@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs';
-import { createNativePaymentEvidenceConsumer } from '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs';
-// Copied next to this file by the test; it imports only through package names.
-import { signedBuyerClient } from './signed-buyer-driver.mjs';
+// Copied next to this file by the test; it imports through package names and the installed seller's files.
+import { sellerSource, signedBuyerClient } from './signed-buyer-driver.mjs';
+
+// The kit's own modules, which the package does not export, are read from the installed package's files for this test's
+// composition only: an installed copy of the package has no supported import of them.
+const { createSellerAgent } = await sellerSource('src/dacs/seller-agent.mjs');
+const { createEffectBoundary } = await sellerSource('src/dacs/effect-boundary.mjs');
+const { createEffectHistory } = await sellerSource('src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await sellerSource('src/dacs/operation-suspension.mjs');
+const { createSellerTransportStore } = await sellerSource('src/dacs/seller-transport-auth.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await sellerSource('src/dacs/agreement-context-consumer.mjs');
+const { purchaseSupport } = await sellerSource('src/dacs/listing.mjs');
+const { createDemDeliveryContext } = await sellerSource('src/dacs/dem-delivery-context-consumer.mjs');
+const { KIT_TP1_VET_MODE } = await sellerSource('src/host.mjs');
+const { createNativeDemDeliveryCapability } = await sellerSource('src/dacs/native-dem-delivery-consumer.mjs');
+const { createNativePaymentEvidenceConsumer } = await sellerSource('src/dacs/native-payment-evidence-consumer.mjs');
 
 const require = createRequire(import.meta.url);
 const packageRoot = dirname(require.resolve('@kynesyslabs/dacs-seller/package.json'));
 const out = { environment: { execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? null }, packageRoot: relative(process.cwd(), packageRoot) };
 // While the installed kit's guard is off (no fixture loader), the run only
 // proves that the host refuses to start, and ends there.
-const guard = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+const guard = await sellerSource('src/kit-operation-guard.mjs');
 if (!guard.kitOperationAdmitted()) {
   let refusal = null;
   try { await seller.startSellerHost({}); } catch (error) { refusal = { name: error.name, code: error.code, entry: error.entry }; }
@@ -43,6 +47,10 @@ if (!guard.kitOperationAdmitted()) {
 }
 // `--second <dataDirectory>`: another process tries to host on a live host's state.
 const second = process.argv[2] === '--second' ? process.argv[3] : null;
+// `--readme`: run the packed README's host example against doubles instead of the negotiation run.
+const readmeMode = process.argv[2] === '--readme';
+// `--early-route-probe`: ask a started host for the early commitment route and the ordinary commitment route instead of the negotiation run.
+const earlyRouteProbe = process.argv[2] === '--early-route-probe';
 
 // Every installed module, each imported by itself.
 if (second === null) {
@@ -55,8 +63,8 @@ if (second === null) {
     catch (error) { out.imports.push({ file: relative(packageRoot, path), loaded: false, code: error.code ?? null, message: String(error.message).slice(0, 300) }); }
   }
   out.exports = Object.keys(seller).sort();
-  out.subpath = {
-    artifactAnchor: typeof (await import('@kynesyslabs/dacs-seller/src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
+  out.kitModules = {
+    artifactAnchor: typeof (await sellerSource('src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
     contextRoute: typeof seller.createSellerContextRoute,
   };
 }
@@ -156,11 +164,21 @@ const invocationsFor = (input) => [['buyer', buyerKey.claim], ['seller', sellerK
   vetRecordRef: input[role].vetRecordRef, evaluatedParty, requirement: structuredClone(listing.buyerRequirement), verifier: sellerKey.claim, freshness: [], dealSpecific: [] }));
 const vetContextCalls = [];
 // The package's wallet journal over the operator's wallet primitives: it
-// answers both the evidence anchor and the host's journal question.
+// answers both the evidence anchor and the host's journal question. It is writable state, so a host's factory opens it only under
+// the lease, and the host closes it.
 const journalDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-wallet-')));
-const journal = seller.createPaymentEvidenceWalletJournal({ path: join(journalDirectory, 'wallet-journal.sqlite'), signCreate: refuse('wallet.signCreate'), broadcast: refuse('wallet.broadcast'),
-  readAccountNonce: refuse('wallet.readAccountNonce'), readTransactionState: refuse('wallet.readTransactionState'),
-  readNetworkInfo: refuse('wallet.readNetworkInfo') });
+const walletOperations = { signCreate: refuse('wallet.signCreate'), broadcast: refuse('wallet.broadcast'), readAccountNonce: refuse('wallet.readAccountNonce'),
+  readTransactionState: refuse('wallet.readTransactionState'), readNetworkInfo: refuse('wallet.readNetworkInfo') };
+const openJournal = (path) => seller.createPaymentEvidenceWalletJournal({ path, ...walletOperations });
+const paymentEvidenceIn = (lease) => {
+  const journal = openJournal(join(lease.dataDirectory, 'wallet-journal.sqlite'));
+  lease.register(() => journal.close());
+  return paymentEvidenceOver(journal);
+};
+const paymentEvidenceOver = (journal) => ({
+  nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9/', anchorEvidence: journal.anchorEvidence, fetchImpl: refuse('nativePaymentEvidence.fetch') }),
+  reconcilePaymentEvidence: journal.reconcilePaymentEvidence,
+});
 // The buyer's own test-only authority, inlined: this file runs alone in the consumer application, where the
 // repository's fixture helper is not available. It confirms the approved chain for the connection and
 // participants it is asked about.
@@ -186,14 +204,13 @@ const participantImplementations = { entriesFor: (claim) => {
   enrollmentReads.push(claim);
   return buyerEnrolled && claim === buyerKey.claim ? [{ claim, profile: approvedProfile, modules: { ...wire.TESTNET_PROFILE_TP1.tuple }, evidence: 'TEST-installed-enrollment', revoked: false }] : [];
 } };
-const capabilities = () => ({
+const capabilities = (paymentEvidence) => ({
   listener,
   walletSession: walletSession(),
   participantImplementations,
   readCommitmentReceipt: Object.assign(refuse('readCommitmentReceipt'), { chainIdentity: approvedRecord.chainIdentity }),
   now:()=>now,
-  nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9/', anchorEvidence: journal.anchorEvidence, fetchImpl: refuse('nativePaymentEvidence.fetch') }),
-  reconcilePaymentEvidence: journal.reconcilePaymentEvidence,
+  ...paymentEvidence,
   demDeliveryContext: createDemDeliveryContext({ authority: 'TEST-installed-package', vetMode: KIT_TP1_VET_MODE,
     resolveBuyer: async ({ scope }) => { const input = fabricatedJobs.has(scope.jobId) ? fabricatedInput(scope.jobId) : await vettedInput(scope.jobId);
       return { disposition: 'present', value: { scope: structuredClone(scope), input: { jobId: scope.jobId, buyer: { vetRecordRef: input.buyer.vetRecordRef }, seller: { vetRecordRef: input.seller.vetRecordRef } } } }; },
@@ -216,55 +233,126 @@ const dataDirectory = second ?? realpathSync(mkdtempSync(join(tmpdir(), 'dacs-se
 const rolesOf = (key) => ({ claim: key.claim, sign: key.sign, integritySigner: { claim: key.claim, sign: key.sign },
   readOnlyAnswerSigner: async () => { let used = false; return { claim: key.claim, sign: async (bytes) => { assert.equal(used, false, 'one read-only signature'); used = true; return key.sign(bytes); } }; } });
 const signer = rolesOf(sellerKey);
-let activeHost=null;const start=async(extra={})=>activeHost=await seller.startSellerHost({signer,listing,dataDirectory,...capabilities(),...extra});
+// Every start is in the factory form: the host calls buildCapabilities once it holds the data directory's state lock.
+const members = (lease, changes = {}) => ({ signer, listing, ...capabilities(paymentEvidenceIn(lease)), ...changes });
+let activeHost=null;const start=async(extra={})=>activeHost=await seller.startSellerHost({dataDirectory,buildCapabilities:async(lease)=>members(lease,extra)});
 
-// Refused configurations: each names its cause and starts nothing.
-const refusal = async (options) => { try { const host = await seller.startSellerHost(options); await host.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; } };
+// Refused configurations: each names its cause and starts nothing. `build(lease)` is the factory, so everything it opens is opened under
+// the lock and closed by the host; a start refused before the lock (a bad directory) or by the lock never calls it.
+const refusal = async (build, directory = dataDirectory) => {
+  try { const host = await seller.startSellerHost({ dataDirectory: directory, buildCapabilities: async (lease) => build(lease) }); await host.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; }
+};
+const without = (name) => (lease) => { const { [name]: _omitted, ...rest } = members(lease); return rest; };
 // Check the internal constructor without exposing it in the root package API.
 // The agent composes sessionAdmission only with the one challenge ledger, so the fixture opens the packed store the host would.
 const agentRefusal = async (options) => {
   const store = createSellerTransportStore({ path: join(journalDirectory, 'agent-transport.sqlite'), now: Date.now, generation: 'TEST-installed-agent' });
   // The agent signs only inside an effect boundary, built here over the approved record as the host's stages build it.
   const binding = await wire.bindTp1Profile({ record: approvedRecord, local: buyerNetwork.connection(), readAuthority: buyerNetwork.readAuthority });
-  const effectBoundary = createEffectBoundary({ stopped: () => false, binding, currentLocal: () => buyerNetwork.connection(), history: createEffectHistory({ dataDirectory: journalDirectory }),
-    clock: { now: () => performance.now(), after: (ms, callback) => { const timer = setTimeout(callback, ms); return () => clearTimeout(timer); } } });
+  const effectBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: () => buyerNetwork.connection(), history: createEffectHistory({ dataDirectory: journalDirectory }),
+    clock: { now: () => performance.now(), after: (ms, callback) => { const timer = setTimeout(callback, ms); return () => clearTimeout(timer); } },
+    suspensions: createOperationSuspensions({ dataDirectory: journalDirectory, now: Date.now }) });
   try { const agent = await createSellerAgent({ challengeLedger: store.challenges, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, ...options }); agent.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; } finally { store.close(); }
 };
 if (second !== null) {
-  process.stdout.write(`${JSON.stringify({ secondProcess: await refusal({ signer, listing, dataDirectory, ...capabilities() }) })}\n`);
+  process.stdout.write(`${JSON.stringify({ secondProcess: await refusal((lease) => members(lease)) })}\n`);
   process.exit(0);
 }
-const { agreementAnchor: _omitted, ...withoutReadback } = capabilities();
-const { nativeDemDelivery: _undelivered, ...withoutDelivery } = capabilities();
-const { railAuthority: _unrailed, ...withoutRail } = capabilities();
-const { sessionAdmission: _unadmitted, ...withoutAdmission } = capabilities();
-const { reconcilePaymentEvidence: _unreconciled, ...withoutJournal } = capabilities();
-// The packed Deliverable journal: its resume goes only with a capability made from its guarded submit.
-const deliveryJournal = seller.createDeliverableWalletJournal({ path: join(journalDirectory, 'delivery-wallet-journal.sqlite'), signCreate: refuse('deliveryWallet.signCreate'),
-  broadcast: refuse('deliveryWallet.broadcast'), readAccountNonce: refuse('deliveryWallet.readAccountNonce'), readTransactionState: refuse('deliveryWallet.readTransactionState'),
-  readNetworkInfo: refuse('deliveryWallet.readNetworkInfo') });
+if (readmeMode) {
+  const readme = readFileSync(join(packageRoot, 'README.md'), 'utf8');
+  const call = readme.indexOf('await startSellerHost({'), fence = readme.lastIndexOf('```js', call);
+  const example = readme.slice(readme.indexOf('\n', fence) + 1, readme.indexOf('```', call));
+  const doubles = capabilities();
+  // The unshipped host loader keeps the lease the host gave the example's factory and what the factory returned
+  // (globalThis.hostFactoryLeases, globalThis.hostFactoryResults), so the run can ask the host's own readers, which the example
+  // takes from its lease, and the buyerAccess it built, about a job the host admitted none for.
+  const unknownJobId = 'readme-unknown-job';
+  // The names the example leaves to the operator, answered by the same doubles as the negotiation run. Optional ones are left undefined.
+  Object.assign(globalThis, {
+    walletOperations, signer, listing, contextSessionState: undefined,
+    agreementAnchor: doubles.agreementAnchor, publishSignedCreates: false, deliverableProducer: doubles.deliverableProducer, deliverySchemaVerifier: doubles.deliverySchemaVerifier,
+    deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined,
+    paymentEvidenceReads: { rpcUrl: 'http://127.0.0.1:9/', fetchImpl: refuse('nativePaymentEvidence.fetch') },
+    deliveryReads: { authority: 'TEST-installed-package', reconcile: refuse('nativeDemDelivery.reconcile'), read: refuse('nativeDemDelivery.read'), verifyReceipt: refuse('nativeDemDelivery.verifyReceipt') },
+    demDeliveryContext: doubles.demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt: doubles.readCommitmentReceipt, ...doubles.receiptFeeCeilings,
+    participantImplementations, artifactWrites: {}, walletPorts: {},
+    createArtifactAnchor: () => ({ ...doubles.artifactAnchor, close() {} }), createExampleWalletSession: () => walletSession(),
+    // The two kit constructors the README leaves to a repository checkout, here the installed package's own.
+    createNativePaymentEvidenceConsumer, createNativeDemDeliveryCapability,
+  });
+  // Runs `source` as a module beside the installed packages, on a fresh data directory, and returns its exports.
+  let runs = 0;
+  const runExample = async (source, directory) => {
+    globalThis.dataDirectory = directory;
+    const file = join(process.cwd(), `readme-example-${++runs}.mjs`);
+    writeFileSync(file, source);
+    try { return await import(pathToFileURL(file).href); } finally { rmSync(file, { force: true }); }
+  };
+  const freshDirectory = () => realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-readme-')));
+  // The example exactly as the README prints it, with only an export appended to reach its host.
+  const started = freshDirectory();
+  const { host } = await runExample(`${example}\nexport { host };\n`, started);
+  const running = { factoryResults: globalThis.hostFactoryResults?.length ?? 0, url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
+  // The lease's two admission readers, which the example's buyerAccess reads: ready while the host runs, answering no buyer for a job it
+  // admitted none for, so that job is refused; the buyer of an admitted job is covered by the host's own tests.
+  const ready = globalThis.hostFactoryResults[0], lease = globalThis.hostFactoryLeases[0];
+  let unknownRefusal = null;
+  try { ready.buyerAccess.assertSellerJob(unknownJobId); } catch (error) { unknownRefusal = error.code ?? String(error); }
+  const readers = { fromLease: typeof lease.admissionBuyerForJob === 'function' && typeof lease.admissionBuyerLookupReady === 'function', readyWhileRunning: lease.admissionBuyerLookupReady(), buyerOfUnknownJob: lease.admissionBuyerForJob(unknownJobId) };
+  await host.close();
+  readers.readyAfterClose = lease.admissionBuyerLookupReady();
+  const buyerAccess = { ...readers, unknownRefusal };
+  // The old form: the same block with its whole `buildCapabilities` property replaced by the capabilities the factory above returned,
+  // handed to startSellerHost beside dataDirectory. The host's refusal is read from the same run; its factory is never called.
+  const propertyStart = example.indexOf('buildCapabilities: async (lease) => {'), propertyEnd = example.indexOf('\n  },\n});', propertyStart);
+  assert.ok(propertyStart > 0 && propertyEnd > propertyStart, 'the example has the factory property the old form replaces');
+  const old = freshDirectory(), startsBefore = globalThis.hostStartCalls.length, factoriesBefore = globalThis.hostFactoryResults.length;
+  globalThis.readyCapabilities = ready;
+  const oldForm = `${example.slice(0, propertyStart)}...readyCapabilities,${example.slice(propertyEnd + '\n  },'.length)}`;
+  let refusedCode = null;
+  try { await runExample(oldForm, old); } catch (error) { refusedCode = error.code ?? `${error.name}: ${error.message}`; }
+  const oldFormRun = { startReached: globalThis.hostStartCalls.length === startsBefore + 1, refusal: refusedCode, factoryRuns: globalThis.hostFactoryResults.length - factoriesBefore, touchedLock: existsSync(join(old, 'seller-state.lock')) };
+  out.readme = { ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldForm: oldFormRun };
+  rmSync(started, { recursive: true, force: true });
+  rmSync(old, { recursive: true, force: true });
+  process.stdout.write(`${JSON.stringify(out.readme)}\n`);
+  process.exit(0);
+}
+// The packed Deliverable journal: its resume goes only with a capability made from its guarded submit. A factory opens it under the lease.
+const deliveryJournalIn = (lease) => {
+  const journal = seller.createDeliverableWalletJournal({ path: join(lease.dataDirectory, 'delivery-wallet-journal.sqlite'), signCreate: refuse('deliveryWallet.signCreate'),
+    broadcast: refuse('deliveryWallet.broadcast'), readAccountNonce: refuse('deliveryWallet.readAccountNonce'), readTransactionState: refuse('deliveryWallet.readTransactionState'),
+    readNetworkInfo: refuse('deliveryWallet.readNetworkInfo') });
+  lease.register(() => journal.close());
+  return journal;
+};
 const journalDelivery = (operations) => createNativeDemDeliveryCapability({ authority: 'TEST-installed-package', reconcile: refuse('nativeDemDelivery.reconcile'),
   read: refuse('nativeDemDelivery.read'), verifyReceipt: refuse('nativeDemDelivery.verifyReceipt'), ...operations });
 out.deliverableJournal = {
-  guarded: await refusal({ signer, listing, dataDirectory, ...capabilities(), nativeDemDelivery: journalDelivery({ submitAuthorized: deliveryJournal.submitAuthorized }), resumeDeliverableCreate: deliveryJournal.resume }),
-  unguarded: await refusal({ signer, listing, dataDirectory, ...capabilities(), nativeDemDelivery: journalDelivery({ submit: deliveryJournal.submitAuthorized }), resumeDeliverableCreate: deliveryJournal.resume }),
+  guarded: await refusal((lease) => { const delivery = deliveryJournalIn(lease); return members(lease, { nativeDemDelivery: journalDelivery({ submitAuthorized: delivery.submitAuthorized }), resumeDeliverableCreate: delivery.resume }); }),
+  unguarded: await refusal((lease) => { const delivery = deliveryJournalIn(lease); return members(lease, { nativeDemDelivery: journalDelivery({ submit: delivery.submitAuthorized }), resumeDeliverableCreate: delivery.resume }); }),
 };
-deliveryJournal.close();
 out.refusedConfigurations = {
-  missingReadCommitmentReceipt: await refusal({ signer, listing, dataDirectory, ...capabilities(), readCommitmentReceipt: undefined }),
-  invalidReadCommitmentReceipt: await refusal({ signer, listing, dataDirectory, ...capabilities(), readCommitmentReceipt: {} }),
-  missingJournal: await refusal({ signer, listing, dataDirectory, ...withoutJournal }),
-  missingSessionAdmission: await refusal({ signer, listing, dataDirectory, ...withoutAdmission }),
-  missingAgreementAnchor: await refusal({ signer, listing, dataDirectory, ...withoutReadback }),
-  missingDelivery: await refusal({ signer, listing, dataDirectory, ...withoutDelivery }),
-  missingRailAuthority: await refusal({ signer, listing, dataDirectory, ...withoutRail }),
-  publicInterface: await refusal({ signer, listing, dataDirectory, ...capabilities(), listener: { ...listener, host: '0.0.0.0' } }),
-  unknownOption: await refusal({ signer, listing, dataDirectory, ...capabilities(), anchors: { read: async () => null, write: async () => null } }),
-  relativeDirectory: await refusal({ signer, listing, dataDirectory: 'seller-data', ...capabilities() }),
-  otherSigner: await refusal({ signer: rolesOf(buyerKey), listing, dataDirectory, ...capabilities() }),
-  scriptedJournal: await refusal({ signer, listing, dataDirectory, ...capabilities(), reconcilePaymentEvidence: async () => ({ status: 'unsigned' }) }),
-  scriptedAgent: await agentRefusal({ listing, vetMode: KIT_TP1_VET_MODE, ...withoutAdmission, nativeArtifactAnchor: capabilities().artifactAnchor, durableDirectory: join(journalDirectory, 'agent'),
-    reconcilePaymentEvidence: async () => ({ status: 'unsigned' }) }),
+  missingReadCommitmentReceipt: await refusal((lease) => members(lease, { readCommitmentReceipt: undefined })),
+  invalidReadCommitmentReceipt: await refusal((lease) => members(lease, { readCommitmentReceipt: {} })),
+  missingJournal: await refusal(without('reconcilePaymentEvidence')),
+  missingSessionAdmission: await refusal(without('sessionAdmission')),
+  missingAgreementAnchor: await refusal(without('agreementAnchor')),
+  missingDelivery: await refusal(without('nativeDemDelivery')),
+  missingRailAuthority: await refusal(without('railAuthority')),
+  publicInterface: await refusal((lease) => members(lease, { listener: { ...listener, host: '0.0.0.0' } })),
+  unknownOption: await refusal((lease) => members(lease, { anchors: { read: async () => null, write: async () => null } })),
+  relativeDirectory: await refusal((lease) => members(lease), 'seller-data'),
+  otherSigner: await refusal((lease) => members(lease, { signer: rolesOf(buyerKey) })),
+  scriptedJournal: await refusal((lease) => members(lease, { reconcilePaymentEvidence: async () => ({ status: 'unsigned' }) })),
+  scriptedAgent: await (async () => {
+    const agentJournal = openJournal(join(journalDirectory, 'agent-wallet-journal.sqlite'));
+    try {
+      const { sessionAdmission: _unadmitted, ...withoutAdmission } = capabilities(paymentEvidenceOver(agentJournal));
+      return await agentRefusal({ listing, vetMode: KIT_TP1_VET_MODE, ...withoutAdmission, nativeArtifactAnchor: withoutAdmission.artifactAnchor, durableDirectory: join(journalDirectory, 'agent'),
+        reconcilePaymentEvidence: async () => ({ status: 'unsigned' }) });
+    } finally { agentJournal.close(); }
+  })(),
 };
 
 // The buyer derives the Agreement from the vetted input and signs its contribution.
@@ -325,16 +413,20 @@ const clientFor = (url, listingPin = pin, agreementHash = plan.agreementHash) =>
     return wire.verifyWireResponse(request, { header, status, body: responseBytes, now, binding, local: buyerNetwork.connection() });
   },
 } });
-// The buyer's own signed request to a context route, with no delegation: `answer` is the status and parsed body the host sent.
+// The buyer's own signed POST of `body` to `path` for `jobId`, naming `agreementHash`, with no delegation: `{ payload, response }`.
+const signedPost = async (url, path, jobId, body, agreementHash) => {
+  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
+  const text = JSON.stringify(body);
+  const { payload, header } = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
+    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash, profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
+  return { payload, response: await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header }, body: text }) };
+};
+// The buyer's own signed request to a context route: `answer` is the status and parsed body the host sent.
 const support = purchaseSupport(listing);
 const contextScopeFor = (jobId) => ({ source: AGREEMENT_CONTEXT_SOURCE, wallet: buyerKey.address, jobId, buyer: buyerKey.claim, seller: sellerKey.claim, listingPin: pin,
   rail: { railId: 'demos-native:DEM', railVersion: 1 }, payee: support.payee, price: support.price, generatedAt: now });
 const postContextRoute = async (url, path, jobId, body) => {
-  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
-  const text = JSON.stringify(body);
-  const signed = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
-    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash: core.sha256Hex(core.canonicalize(body.scope)), profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
-  const response = await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: signed.header }, body: text });
+  const { response } = await signedPost(url, path, jobId, body, core.sha256Hex(core.canonicalize(body.scope)));
   return { status: response.status, body: await response.json() };
 };
 const requestChallenge = (url, jobId) => postContextRoute(url, wire.DACS_SELLER_HTTP_PATHS.contextChallenge, jobId, { scope: contextScopeFor(jobId) });
@@ -347,6 +439,27 @@ const independentVerifier = ({ party, algorithm, value, signedBytes }) => {
   return verify(null, Buffer.from(signedBytes), publicKey, Buffer.from(value, 'base64url')) ? 'valid' : 'invalid';
 };
 const refusedCode = async (work) => { try { await work(); return null; } catch (error) { return { name: error.name, code: error.code, status: error.status ?? null }; } };
+
+// The probe sends one signed request to each commitment route for a job the host was never offered. The buyer verifies the ordinary
+// route's signed answer over its exact bytes here, before anything is reported; the early route's answer carries no signature.
+if (earlyRouteProbe) {
+  const host = await start(), probeJobId = freshJob(), agreementHash = core.sha256Hex('installed early-route probe');
+  const answerOf = async (path, body) => {
+    const { payload, response } = await signedPost(host.url, path, probeJobId, body, agreementHash);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return { payload, status: response.status, header: response.headers.get(wire.DACS_SELLER_HTTP_HEADER), bytes, body: JSON.parse(bytes.toString('utf8')) };
+  };
+  const signature = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitmentSignature, { jobId: probeJobId, agreement: {}, signedProjection: {} });
+  const commitment = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitments, { jobId: probeJobId });
+  const commitmentVerified = await wire.verifyWireResponse(commitment.payload, { header: commitment.header, status: commitment.status, body: commitment.bytes, now,
+    binding: (await wireBuyerReady).binding, local: buyerNetwork.connection() }).then(() => true, (error) => error.code ?? String(error.message));
+  await host.close();
+  rmSync(dataDirectory, { recursive: true, force: true });
+  rmSync(journalDirectory, { recursive: true, force: true });
+  process.stdout.write(`${JSON.stringify({ started: true, signatureStatus: signature.status, signatureBody: signature.body, signatureSigned: signature.header !== null,
+    commitmentStatus: commitment.status, commitmentBody: commitment.body, commitmentVerified })}\n`);
+  process.exit(0);
+}
 
 // Whatever stops the run is reported with everything observed before it.
 try {
@@ -391,7 +504,7 @@ out.refusals = {
   bareNoNonce: !Object.hasOwn(bundleFor(bareJobId), 'sessionNonce'),
   missingNonce: await requestContext(host.url, bareJobId),
   contextChallenge: await (async () => { const response = await hostFetch(`${host.url}/dacs/v1/agreements/context/challenge`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); return { status: response.status, body: await response.json() }; })(),
-  secondHostSameDirectory: await refusal({ signer, listing, dataDirectory, ...capabilities() }),
+  secondHostSameDirectory: await refusal((lease) => members(lease)),
   secondProcessSameDirectory: JSON.parse(spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--second', dataDirectory], { cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 60000 }).stdout.trim().split('\n').at(-1)).secondProcess,
 };
 // The installed reader read the buyer's enrollment, and with that enrollment withdrawn it refuses the buyer's own signed request.
@@ -409,6 +522,24 @@ const repeatAfterRestart = await restarted.propose({ proposal, transportIdentity
 out.restart = { stateSameContribution: core.canonicalize(afterRestart.contribution) === core.canonicalize(first.contribution),
   repeatSameContribution: core.canonicalize(repeatAfterRestart.contribution) === core.canonicalize(first.contribution) };
 await host.close();
+
+// With delegatedSessions the installed host owns the delegated session keys: a key's claim survives a restart on the same key, and
+// neither the result nor anything printed carries the key.
+const delegatedDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-delegated-')));
+const sessionKey = randomBytes(32);
+const startDelegated = async () => activeHost = await seller.startSellerHost({ dataDirectory: delegatedDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(sessionKey) },
+  buildCapabilities: async (lease) => members(lease) });
+const delegatedScope = { jobId: freshJob(), buyer: buyerKey.claim, listingPin: pin, expiresAt: now + 600000 };
+let delegatedHost = await startDelegated();
+const firstClaim = delegatedHost.sessions.begin(delegatedScope).claim;
+await delegatedHost.close();
+delegatedHost = await startDelegated();
+out.delegated = { resultKeys: Object.keys(delegatedHost).sort(), sessionKeys: Object.keys(delegatedHost.sessions).sort(),
+  claim: /^did:demos:agent:[0-9a-f]{64}$/.test(firstClaim), sameClaim: delegatedHost.sessions.begin(delegatedScope).claim === firstClaim,
+  sweep: delegatedHost.sessions.sweep(), codes: delegatedHost.sessions.reports().items.map((item) => item.code) };
+await delegatedHost.close();
+out.delegated.keyPrinted = [sessionKey.toString('hex'), sessionKey.toString('base64'), sessionKey.toString('base64url')].some((text) => JSON.stringify(out).includes(text));
+rmSync(delegatedDirectory, { recursive: true, force: true });
 } catch (error) {
   out.hostError = { name: error.name, code: error.code ?? null, message: String(error.message).slice(0, 300) };
   process.exitCode = 1;
@@ -418,7 +549,6 @@ out.reached = reached;
 const label = (id) => id === jobId ? 'vetted' : id === unvettedJobId ? 'unvetted' : id === fabricatedJobId ? 'fabricated' : id === replayedJobId ? 'replayed' : id === bareJobId ? 'bare' : 'other';
 out.vetContextJobs = [...new Set(vetContextCalls)].map(label);
 out.admittedJobs = [...new Set(admissionCalls)].map(label);
-journal.close();
 rmSync(dataDirectory, { recursive: true, force: true });
 rmSync(journalDirectory, { recursive: true, force: true });
 process.stdout.write(`${JSON.stringify(out)}\n`);

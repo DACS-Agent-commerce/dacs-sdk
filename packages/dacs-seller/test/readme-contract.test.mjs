@@ -14,7 +14,6 @@ test('the packaged readers\' authority claim names the TEST- label and the bound
   // A blanket claim that the kit cannot reach a real Demos node is therefore false.
   assert.doesNotMatch(readme, /cannot start against, or read from, a real Demos node/);
   assert.match(readme, /native DEM delivery capability and the DEM delivery context accept a fixture\s+`TEST-` authority, or a TP-1 token admitted for the composition's own binding/);
-  assert.match(readme, /createNativePaymentEvidenceConsumer` accepts only a literal `127\.0\.0\.1` RPC\s+origin/);
   assert.match(readme, /`agreementAnchor` and `artifactAnchor` only by shape/);
   assert.match(readme, /`broadcast` is the operator's own callback/);
 });
@@ -28,8 +27,9 @@ test('the README and ADMISSION.md warn operators that a buyer with several enrol
 
 test('the required-capability bullet does not claim the host cannot start against a real node', () => {
   assert.doesNotMatch(readme, /so the host does not start against a real node/);
+  assert.doesNotMatch(readme, /keep them on the fixture too/);
   const bullet = readme.match(/It starts only with the whole chain to delivery:[\s\S]*?\n- It signs no completed DACS-5 bundle/)?.[0] ?? '';
-  assert.match(bullet, /accept a `TEST-` authority or a bound TP-1 token, and native payment\s+evidence only a loopback fixture node\./);
+  assert.match(bullet, /accept a `TEST-` authority or a bound TP-1 token, and native payment\s+evidence a loopback fixture node or the\s+Node wallet's own source capability\./);
   assert.match(bullet, /`agreementAnchor` and `artifactAnchor` only by shape/);
   assert.match(bullet, /`broadcast`\s+is the operator's own callback/);
 });
@@ -74,12 +74,18 @@ test('the inline payload bound matches the storage CREATE cap the host enforces'
 });
 
 test('the host option example documents every option the host accepts', () => {
-  // host.mjs:33-35 is the authority for the accepted option names.
-  const hostSource = readFileSync(new URL('src/host.mjs', packageUrl), 'utf8');
-  const list = (name) => JSON.parse(hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\((\\[[^\\]]*\\])\\)`))[1].replace(/'/g, '"'));
-  const start = readme.indexOf('const host = await startSellerHost({');
-  const block = readme.slice(start, readme.indexOf('```', start));
-  for (const name of [...list('REQUIRED'), ...list('OPTIONAL')]) {
+  // The REQUIRED and OPTIONAL lists in host-start-options.mjs are the authority for the capability names the factory returns.
+  const hostSource = readFileSync(new URL('src/dacs/host-start-options.mjs', packageUrl), 'utf8');
+  // A list holds quoted names and `...OTHER` spreads of another frozen list in the same file.
+  const list = (name) => {
+    const body = hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\(\\[([^\\]]*)\\]\\)`))[1];
+    return [...body.matchAll(/'([^']+)'|\.\.\.(\w+)/g)].flatMap((entry) => (entry[1] === undefined ? list(entry[2]) : [entry[1]]));
+  };
+  assert.ok(list('OPTIONAL').includes('reconcilePaymentEvidence'), 'spread entries are resolved');
+  // The fenced block that holds the startSellerHost call, which also takes the two top-level options.
+  const call = readme.indexOf('await startSellerHost({'), start = readme.lastIndexOf('```js', call);
+  const block = readme.slice(start, readme.indexOf('```', call));
+  for (const name of ['dataDirectory', 'buildCapabilities', ...list('REQUIRED'), ...list('OPTIONAL')]) {
     assert.match(block, new RegExp(`\\b${name}\\b`), `the README option example documents ${name}`);
   }
 });

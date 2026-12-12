@@ -35,7 +35,7 @@ export interface ExplicitCreateResumePayload {
   seller: string;
   listingPin: ListingPin;
   jobId: string;
-  /** The lane: the effect route the request is sent to. */
+  /** The effect route the request is sent to. */
   path: string;
   agreementHash: string;
   /** `wireRequestHash` of the request that carries the header. */
@@ -49,16 +49,24 @@ export interface ExplicitCreateResumePayload {
   nonce: string;
   expiresAt: number;
   profile: Tp1WireProfile;
+  /** The retained CREATE the buyer asks to resume, as the seller reported it: its non-empty operation id. */
+  operationId: string;
+  /** The seller wallet lane that holds that CREATE, as the seller reported it; non-empty. */
+  lane: string;
+  /** That CREATE's transaction hash: 64 lower-case hex characters. */
+  hash: string;
 }
 
-const FIELDS = ["version", "kind", "buyer", "seller", "listingPin", "jobId", "path", "agreementHash", "requestHash", "nonce", "expiresAt", "profile"];
+const FIELDS = ["version", "kind", "buyer", "seller", "listingPin", "jobId", "path", "agreementHash", "requestHash", "nonce", "expiresAt", "profile", "operationId", "lane", "hash"];
 const CREATE_LANES: ReadonlySet<string> = new Set(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect").map((r) => r.path));
+const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
 function isResumePayload(p: unknown): p is ExplicitCreateResumePayload {
   return hasKeys(p, FIELDS) && p.version === "1" && p.kind === KIND && isClaim(p.buyer) && isClaim(p.seller) && p.buyer !== p.seller &&
     isListingPin(p.listingPin) && isCanonicalJobId(p.jobId) && typeof p.path === "string" && CREATE_LANES.has(p.path) &&
     isHash(p.agreementHash) && isHash(p.requestHash) && typeof p.nonce === "string" && NONCE.test(p.nonce) &&
-    Buffer.from(p.nonce, "base64url").toString("base64url") === p.nonce && isUint(p.expiresAt) && isTp1WireProfile(p.profile);
+    Buffer.from(p.nonce, "base64url").toString("base64url") === p.nonce && isUint(p.expiresAt) && isTp1WireProfile(p.profile) &&
+    isNonEmptyString(p.operationId) && isNonEmptyString(p.lane) && isHash(p.hash);
 }
 
 /** The bytes signed for a payload; `status` is 401 for a received proof and 500 for the signer's own. */
@@ -94,8 +102,9 @@ export interface ExplicitResumeSigningContext {
  * `tp1_participant_profile_mismatch` and the others of `assertTp1Binding`,
  * `assertPeerProfile` and `assertTp1Authority`); and
  * `explicit_resume_signature_invalid` (500) for a signature the signer returned
- * malformed. The longest payload the members allow gives a header under
- * `maxHeaderLength`, so no size check is needed here.
+ * malformed. `operationId` and `lane` have no length bound of their own, so a
+ * header longer than `maxHeaderLength`, which every receiver refuses, is
+ * refused here as `explicit_resume_invalid` (500) instead of being returned.
  */
 export async function signExplicitCreateResume(supplied: ExplicitCreateResumePayload, context: ExplicitResumeSigningContext): Promise<string> {
   const { signer, binding, local, now } = ownedFields(context, ["signer", "binding", "local", "now"]) as unknown as ExplicitResumeSigningContext;
@@ -109,7 +118,9 @@ export async function signExplicitCreateResume(supplied: ExplicitCreateResumePay
   await assertTp1Authority(binding, local, participants, payload.jobId);
   const signature = envelopeSignatureBytes(await signer.sign(bytes), SIGNATURE_INVALID, 500).toString("base64url");
   await assertTp1Authority(binding, local, participants, payload.jobId);
-  return encodeHeader(payload, signature);
+  const header = encodeHeader(payload, signature);
+  if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) fail(INVALID, 500, "HEADER-TOO-LONG");
+  return header;
 }
 
 /** Records proofs as used. A host that must survive a restart supplies a durable one. */
@@ -210,7 +221,8 @@ async function claimProof(ledger: ExplicitResumeLedger, key: string, expiresAt: 
 /**
  * Verifies an `x-dacs-seller-resume` header against the request that carries it
  * and uses the proof up; returns a copy of its payload. A refused proof is not
- * used up. Order: scope, TP-1 binding, header size and encoding, admission,
+ * used up. It checks the form of `operationId`, `lane` and `hash` but not their
+ * values: the host compares them with the CREATE it retained. Order: scope, TP-1 binding, header size and encoding, admission,
  * profile, exact members, signature, participants' authority, request match,
  * expiry, one-use claim.
  * Throws the TP-1 binding, profile and authority errors of `assertTp1Binding`,

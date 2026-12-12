@@ -76,8 +76,11 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   // The seller: the first commit request creates the commitment, every later one replays the stored answer. `drop`
   // loses each answer after the seller acted; `signFor` changes the request payload the answer is signed over.
   const seller = { drop: false, signFor: (signed) => signed };
-  let time = 0;
-  const clock = { now: () => time, async sleep(ms) { time += ms; w.state.time += ms; } };
+  // The chain readback stand-in: `reads` counts its reads, and `verifiesWithoutAnswer` lets it verify the commitment
+  // with no signed CREATE from a seller answer.
+  const readback = { reads: 0, verifiesWithoutAnswer: false };
+  // The seller client's own deadline clock; it stands still.
+  const clock = { now: () => 0 };
   const ordinaryAnswer = () => {
     const member = receipt(made.agreementHash);
     return { status: 'committed', address: `dacs3:commit:${JOB}`, resumed: effects.creates > 0,
@@ -89,7 +92,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
       verifyAgreement: async () => {}, assertReady: async () => {}, readLane: async () => { effects.guards++; return GUARD; } },
     evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
     // The chain authenticates only a signed CREATE it is given; without one it reports the missing pointer.
-    chain: { readCommitment: async ({ signedProjection }) => (signedProjection === undefined
+    chain: { readCommitment: async ({ signedProjection }) => (++readback.reads, signedProjection === undefined && !readback.verifiesWithoutAnswer
       ? { status: 'indeterminate', reason: 'the original signed FinalityCommitment CREATE is not available yet; nothing is inferred from its absence', pointer: POINTER_MISSING }
       : { status: 'verified', ...made.summary, anchored: made.anchored, chainSignedCreate: signedProjection }) },
     exchange: async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
@@ -129,7 +132,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     globalThis[STATE] = state;
     const store = createSqlitePurchaseStore(), now = () => w.state.time;
     protocol = createProtocolPurchases({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), dacsProtocol, admission: w.admission,
-      buyerAccess: { assertWallet() {} }, store, now, chain, feeCeilingOs, ...receiptLimits });
+      buyerAccess: { assertWallet() {} }, store, now, chain, feeCeilingOs, ...receiptLimits, ...p.factory });
     service = createPurchaseService({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), store, chain, verifier, challenges, protocol,
       accounts: { listWallets: () => [{ address: w.buyer.address }] }, config: { demAmountEncoding: 'os-string' }, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, now, feeCeilingOs });
   };
@@ -140,7 +143,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const counted = (result) => { if (result?.payload) effects.payloads++; return result; };
   const get = () => p.get();
   return {
-    w, p, made, seller, effects, hooks, signedResponses, get,
+    w, p, made, seller, readback, effects, hooks, signedResponses, get,
     get protocol() { return protocol; },
     get service() { return service; },
     /** Sends the buyer's signed Agreement on: the exchange anchors it and the seller is asked to commit. */

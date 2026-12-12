@@ -8,6 +8,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { sellerWorld, purchase, challengeSeller, code, setPurchaseAdmission, T0 } from './helpers/wire-client-fixture.mjs';
 import { createSellerSessionKeys } from '../src/dacs/seller-session-keys.mjs';
+import { registerApprovalPort } from '../src/dacs/keyless-brands.mjs';
 
 const CLAIM_PREFIX = 'did:demos:agent:';
 const SPKI_ED25519_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -51,7 +52,7 @@ async function sellerRun(t, kind, keys, beforeRun = () => {}) {
   const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
   const proof = {};
   // The flow's world, with its endpoint proof and its effect boundary, exists only once the flow starts.
-  const effectBoundary = { signerFor: (...args) => proof.boundary.signerFor(...args) };
+  const effectBoundary = { signerFor: (...args) => proof.boundary.signerFor(...args), holdFence: (...args) => proof.boundary.holdFence(...args) };
   const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: (operation) => keys.signerFor(operation), sessionPolicyFor: () => ({ expiresAt: T0 + 1800000 }), endpointProofFor: () => proof.value, effectBoundary });
   const seen = {};
   const run = sellerFlow(t, kind, async (s, state, service) => { proof.value = s.w.endpointProof; proof.boundary = s.w.options.effectBoundary; seen.s = s; seen.service = service; await beforeRun(s, service); }, { sellerTransport });
@@ -93,7 +94,7 @@ test('session_gone_reapprove from the commit and replayed-commit paths, which pr
     noSellerTraffic(seen.s);
   }
   const source = readFileSync(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), 'utf8');
-  assert.equal(source.match(/\bsellerFor\(/g).length, 7, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
+  assert.equal(source.match(/\bsellerFor\(/g).length, 10, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
 });
 
 test('session_gone_reapprove from a plan step\'s DEM context route after a restart is rethrown unchanged and records no note, attempt or seller request', async (t) => {
@@ -345,7 +346,7 @@ test('no renewed delegation is saved without a verified buyer signature, and not
   const files = readdirSync(srcDir, { recursive: true }).filter((name) => name.endsWith('.mjs'));
   const callers = (pattern) => files.filter((name) => pattern.test(readFileSync(join(srcDir, name), 'utf8'))).map((name) => name.replaceAll('\\', '/')).sort();
   assert.deepEqual(callers(/\bsessionRenewalAccept\(/), ['dacs/protocol-purchases.mjs', 'purchases.mjs']);
-  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs', 'index.mjs']);
+  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs']);
 });
 
 test('while purchase actions are held, both renewal methods reject profile_not_admitted before any read', async (t) => {
@@ -444,4 +445,27 @@ test('a renewal before the delegation was accepted: identityRequest returns the 
   assert.deepEqual([...new Set(s.signed.map((entry) => entry.claim))], [`${CLAIM_PREFIX}${renewal.delegation.payload.sessionPublicKey}`]);
   await s.p.service.planRequest(s.p.get(), s.w.buyer.sign(Buffer.from(message)).toString('base64url'));
   assert.notEqual(protocolOf(s.p).planned, undefined);
+});
+
+test('after a restart a guarded registry holds no key until a start with its own registered port, the old handle refuses, and the new key reaches one signature', async () => {
+  const deadline = T0 + 1800000, now = () => T0;
+  const scope = { purchaseId: 'TEST-purchase', buyer: 'did:demos:agent:TEST-buyer', binding: { profile: 'TEST-profile' } };
+  const portFor = (keys) => {
+    const port = { readForStart: () => ({ ...scope, originalDeadline: deadline, approvedAt: T0, terminal: false }),
+      read: () => ({ current: true, ...scope, currentDeadline: deadline, terminal: false, withdrawn: false }) };
+    registerApprovalPort(keys, port);
+    return port;
+  };
+  const retained = (claim) => ({ id: scope.purchaseId, state: { protocol: { sessionDelegation: { payload: { sessionPublicKey: keyOf(claim), notBefore: T0 - 1000, expiresAt: deadline } } } } });
+  const before = createSellerSessionKeys({ guarded: true }), oldPort = portFor(before);
+  const old = before.start(scope.purchaseId, { approval: oldPort, now }), oldHandle = before.signerFor(retained(old.claim));
+  assert.equal(before.stopAll(), 1);
+  const after = createSellerSessionKeys({ guarded: true });
+  assert.throws(() => after.signerFor(retained(old.claim)), code('session_gone_reapprove'));
+  await assert.rejects(oldHandle.sign(Buffer.from('TEST-late')), code('session_gone_reapprove'));
+  assert.throws(() => after.start(scope.purchaseId, { approval: oldPort, now }), (error) => error instanceof TypeError && error.message === 'session_start_approval_unregistered');
+  const fresh = after.start(scope.purchaseId, { approval: portFor(after), now }), bytes = Buffer.from('TEST-renewed');
+  assert.notEqual(fresh.claim, old.claim);
+  assert.equal(verifiesUnder(fresh.claim, bytes, await after.signerFor(retained(fresh.claim)).sign(bytes)), true);
+  after.stopAll();
 });

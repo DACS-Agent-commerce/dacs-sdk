@@ -6,6 +6,7 @@ import { mnemonicBytes } from './helpers/tp1-node-fixture.mjs';
 const names = ["a fresh child with no NODE_OPTIONS, loaders or helper imports constructs the source node-wallet entry, imports a generated valid mnemonic, completes an offline native-send and storage-CREATE control, and writes nothing to stdout or stderr, also when preparation fails or answers malformed", "a fresh child speaking a JSON-RPC line protocol on stdout answers a request, makes an offline native send, then answers a second request; every stdout line parses as a frame"];
 const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs',import.meta.url),'utf8');
 const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'),fixture.indexOf('export async function world')).replace('export ','');
+const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json',import.meta.url),'utf8');
 const agreementSource = fixture.slice(fixture.indexOf('export async function agreementRequest')).replace('export ','').replace("'../../src/dacs/wallet-transactions.mjs'",JSON.stringify(new URL('../src/dacs/wallet-transactions.mjs',import.meta.url).href));
 const source = `
 import assert from 'node:assert/strict';
@@ -17,6 +18,7 @@ const { bindTp1Profile,TP1_APPROVED_IDENTITY_RECORD }=await import(${JSON.string
 
 const {buildNativeTransferPayload}=await import(${JSON.stringify(new URL('../src/dacs/wallet-transactions.mjs',import.meta.url).href)});
 const T0=1793102400000,ok=response=>({result:200,response,require_reply:false,extra:null});
+const recordedReads=${recordedReads};
 ${nodeSource}
 ${agreementSource.replaceAll("'@kynesyslabs/dacs'",JSON.stringify(import.meta.resolve('@kynesyslabs/dacs')))}
 const node=scriptedNode(),owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});

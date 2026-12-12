@@ -209,6 +209,34 @@ test('closed seller diagnostics refuse unknown codes and hostile context without
   assert.equal(inspected, 0);
 });
 
+test('the seller diagnostic projection keeps only the proof cause list', async () => {
+  const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
+  const causes = ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
+    'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'];
+  assert.deepEqual(sellerDiagnostic('revocation_proof_present'), { code: 'revocation_proof_present' });
+  for (const proofCause of causes) {
+    assert.deepEqual(sellerDiagnostic('revocation_proof_unproven', { proofCause }), { code: 'revocation_proof_unproven', proofCause });
+  }
+  for (const proofCause of ['proven-absent', 'present', 'INPUT_INVALID', '', 7, null, { toString: () => 'input_invalid' }]) {
+    assert.deepEqual(sellerDiagnostic('revocation_proof_unproven', { proofCause }), { code: 'revocation_proof_unproven' });
+  }
+  assert.equal(sellerDiagnostic('revocation_proof_absent', { proofCause: 'input_invalid' }).code, 'seller_diagnostic_unknown');
+});
+
+test('the seller diagnostic projection keeps the Listing publication\'s held, evidence and deployment refusal codes and the details of its stop, confirmation and node build refusals', async () => {
+  const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
+  for (const code of ['listing_publication_held', 'listing_evidence_unavailable', 'listing_evidence_invalid', 'deployment_unqualified']) {
+    assert.deepEqual(sellerDiagnostic(code), { code });
+  }
+  const details = ['confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
+    'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
+    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'];
+  for (const detail of details) {
+    assert.deepEqual(sellerDiagnostic('listing_publication_unresolved', { detail }), { code: 'listing_publication_unresolved', detail });
+  }
+  assert.deepEqual(sellerDiagnostic('deployment_unqualified', { detail: 'node_build_other' }), { code: 'deployment_unqualified' });
+});
+
 test('no environment variable turns message output on in the approval module', async () => {
   const source = await readFile(new URL('../src/devnet-demo/operator-approval.mjs', import.meta.url), 'utf8');
   assert.ok(!source.includes('DACS_TEST_TRACE'));

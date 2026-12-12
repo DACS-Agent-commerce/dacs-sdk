@@ -11,7 +11,7 @@
   },
   "packages/dacs-client/src/dacs/demos-sr2-adapter.mjs": {
     "no-unused-vars": {
-      "count": 3
+      "count": 2
     }
   },
   "packages/dacs-client/src/dacs/protocol-purchases.mjs": {
@@ -362,9 +362,6 @@
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
     "no-unsafe-finally": {
       "count": 1
-    },
-    "no-unused-vars": {
-      "count": 4
     }
   },
   "packages/dacs-seller/src/dacs/seller-transport-auth.mjs": {
@@ -388,11 +385,6 @@
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {
-    "no-useless-assignment": {
-      "count": 1
-    }
-  },
-  "packages/dacs-seller/src/devnet-demo/seller-state-lock.mjs": {
     "no-useless-assignment": {
       "count": 1
     }
@@ -444,7 +436,7 @@
   },
   "packages/dacs-seller/test/helpers/installed-seller-host.mjs": {
     "no-unused-vars": {
-      "count": 6
+      "count": 3
     }
   },
   "packages/dacs-seller/test/helpers/proposal-admission-fixture.mjs": {

@@ -1,29 +1,121 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants, readFileSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import npa from "npm-package-arg";
 import semver from "semver";
+import { MAX_ARCHIVE_BYTES } from "./publish-exact-local-registry.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
+import { isRecord as record, pathPattern, validateExactExports, validatePackedContent, validatePolicy } from "./release-policy-rules.mjs";
 
-const policy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url)));
-export const { packages, plannedVersion } = policy;
+const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
+const POLICY_PATH = "scripts/release-policy.json";
+const READ_CHUNK_BYTES = 64 * 1024;
+// The checked-in policy, for the readers that are not yet handed one; every release check takes a validated policy.
+const checkedInPolicy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url)));
+export const { packages, plannedVersion } = checkedInPolicy;
+
+// Refuses a policy that fails the policy rules, before the caller checks anything else.
+function requirePolicy(policy) {
+  try { validatePolicy(policy); }
+  catch (error) { throw new Error(`release policy refused: invalid: ${error.message.split("\n").join("; ")}`, { cause: error }); }
+}
+
+const readCause = error => (error?.code === "ENOENT" || error?.code === "ENOTDIR" ? "missing" : "unreadable");
+
+async function readAtMost(handle, limit) {
+  const chunks = [];
+  let total = 0;
+  while (total <= limit) {
+    const buffer = Buffer.alloc(Math.min(READ_CHUNK_BYTES, limit + 1 - total));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    chunks.push(buffer.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/**
+ * Reads the regular file at `relativePath` under the directory `base` through one descriptor, at most MAX_ARCHIVE_BYTES
+ * bytes. Resolves the bytes. Rejects `source read refused: <cause>: <path>`, where the cause is absolute, parent,
+ * out-of-artifact, symlinked (any component under the base), missing, unreadable, not-regular or too-large.
+ */
+export async function readBoundedFile(base, relativePath) {
+  const refuse = (cause, error) => { throw new Error(`source read refused: ${cause}: ${relativePath}`, error === undefined ? undefined : { cause: error }); };
+  if (typeof relativePath !== "string" || relativePath === "" || relativePath === "." || relativePath.includes("\0")) refuse("out-of-artifact");
+  if (/^[\\/]/.test(relativePath) || /^[A-Za-z]:/.test(relativePath)) refuse("absolute");
+  if (relativePath.split(/[\\/]/).includes("..")) refuse("parent");
+  if (relativePath.includes("\\")) refuse("out-of-artifact");
+  let path, stats;
+  try { path = await realpath(base); } catch (error) { refuse(readCause(error), error); }
+  for (const segment of relativePath.split("/")) {
+    path = join(path, segment);
+    try { stats = await lstat(path); } catch (error) { refuse(readCause(error), error); }
+    if (stats.isSymbolicLink()) refuse("symlinked");
+  }
+  if (!stats.isFile()) refuse("not-regular");
+  if (stats.size > MAX_ARCHIVE_BYTES) refuse("too-large");
+  let handle;
+  try { handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); }
+  catch (error) { refuse(error?.code === "ELOOP" ? "symlinked" : readCause(error), error); }
+  try {
+    const bytes = await readAtMost(handle, MAX_ARCHIVE_BYTES).catch(error => refuse("unreadable", error));
+    if (bytes.length > MAX_ARCHIVE_BYTES) refuse("too-large");
+    return bytes;
+  } finally { await handle.close(); }
+}
+
+/** Returns a reader of a package's source files: `(relativePath) => Promise<Buffer>` through readBoundedFile under the package directory. */
+export function createBoundedSourceReader(root, definition) {
+  if (typeof root !== "string" || typeof definition?.directory !== "string") throw new TypeError("a source reader needs a root and a package directory");
+  const base = resolve(root, definition.directory);
+  return relativePath => readBoundedFile(base, relativePath);
+}
+
+/**
+ * Reads and validates `<root>/scripts/release-policy.json` through readBoundedFile. Resolves the parsed policy. Rejects
+ * `release policy refused: <reason>` (root must be a path, root missing, the reader's refusal, unparsable, invalid: <defects>)
+ * with the original error as its cause. Runs no command.
+ */
+export async function loadPolicy(root) {
+  if (typeof root !== "string") throw new Error("release policy refused: root must be a path");
+  let base, bytes, policy;
+  try { base = await realpath(root); } catch (error) { throw new Error("release policy refused: root missing", { cause: error }); }
+  try { bytes = await readBoundedFile(base, POLICY_PATH); } catch (error) { throw new Error(`release policy refused: ${error.message}`, { cause: error }); }
+  try { policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch (error) { throw new Error("release policy refused: unparsable", { cause: error }); }
+  requirePolicy(policy);
+  return policy;
+}
+
+/**
+ * The release label of each policy package, in policy order. A package's SBOM is written as `<label>.cdx.json` and made in
+ * a directory named `sbom-<label>`, which npm names as the SBOM's root component.
+ */
+export const RELEASE_PACKAGE_LABELS = Object.freeze({
+  "@kynesyslabs/dacs": "core",
+  "@kynesyslabs/dacs-node": "host",
+  "@kynesyslabs/dacs-client": "client",
+  "@kynesyslabs/dacs-seller": "seller",
+  "create-dacs-agent": "generator",
+});
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
-function registrySpec(value) {
+function registrySpec(value, policy) {
   if (typeof value !== "string") return false;
   try {
     const parsed = npa.resolve("dependency", value);
     const spec = parsed.type === "alias" ? parsed.subSpec : parsed;
     return ["version", "range", "tag"].includes(spec.type) &&
-      !(parsed.type === "alias" && packages.some(p => p.name === spec.name));
+      !(parsed.type === "alias" && policy.packages.some(p => p.name === spec.name));
   } catch { return false; }
 }
 // Node can load these from an export target; maps, declarations and other files cannot be imported.
 const runtimeTarget = /\.(?:[cm]?js|json)$/;
 const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const fail = message => { throw new Error(message); };
-const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
 function entryTargets(p) {
   return ["bin", "main", "types"].flatMap(field => {
@@ -105,13 +197,8 @@ function collectProblems(checks) {
   return errors;
 }
 
-function manifestSnapshot(p) {
-  const json = JSON.stringify(p, (_, value) => value && typeof value === "object" && !Array.isArray(value) ?
-    Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value);
-  return createHash("sha256").update(json).digest("hex");
-}
-
-function validateDependencies(p) {
+// The generator check still reads the checked-in policy; every other caller passes the policy it was handed.
+function validateDependencies(p, policy = checkedInPolicy) {
   const errors = [];
   for (const section of sections) for (let [path, value] of Object.hasOwn(p, section) ?
     dependencyTargets(p[section], ["overrides", "resolutions"].includes(section), section) : []) {
@@ -119,41 +206,46 @@ function validateDependencies(p) {
       const name = value.slice(1);
       value = p.dependencies?.[name] ?? p.devDependencies?.[name] ?? p.optionalDependencies?.[name];
     }
-    if (!registrySpec(value)) errors.push(`non-registry dependency in ${section}: ${value} (${path.slice(section.length + 1)})`);
+    if (!registrySpec(value, policy)) errors.push(`non-registry dependency in ${section}: ${value} (${path.slice(section.length + 1)})`);
   }
   if (errors.length) fail(errors.join("\n"));
 }
 
-function validateInternalPins(p, version) {
+function validateInternalPins(p, version, policy) {
   const errors = [];
   for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
-    for (const name of packages.map(d => d.name)) if (Object.hasOwn(p[section] ?? {}, name) && p[section][name] !== version) errors.push(`internal dependency must use exact release version: ${name}`);
+    for (const name of policy.packages.map(d => d.name)) if (Object.hasOwn(p[section] ?? {}, name) && p[section][name] !== version) errors.push(`internal dependency must use exact release version: ${name}`);
   }
   if (errors.length) fail(errors.join("\n"));
 }
 
-export function validateArtifactSet(artifacts, planned = false) {
+// Checks an artifact set under a validated `policy`; when `planned`, exactly its five valid packages at its planned version.
+export function validateArtifactSet(artifacts, planned = false, policy) {
+  requirePolicy(policy);
+  const { packages: definitions } = policy;
   if (planned) {
-    if (artifacts.length !== packages.length || packages.some(definition =>
+    if (artifacts.length !== definitions.length || definitions.some(definition =>
       artifacts.filter(a => a.manifest.name === definition.name && a.releasable).length !== 1))
       fail("strict release requires all five publicly releasable package identities");
-    for (const { manifest } of artifacts) validateManifest(manifest, packages.find(p => p.name === manifest.name));
+    for (const { manifest } of artifacts) validateManifest(manifest, definitions.find(p => p.name === manifest.name), policy);
   }
-  const version = planned ? plannedVersion : artifacts[0]?.manifest.version;
+  const version = planned ? policy.plannedVersion : artifacts[0]?.manifest.version;
   const names = new Set();
   for (const { manifest: p } of artifacts) {
-    if (!packages.some(d => d.name === p.name) || names.has(p.name)) fail(`unknown or duplicate release package identity: ${p.name}`);
+    if (!definitions.some(d => d.name === p.name) || names.has(p.name)) fail(`unknown or duplicate release package identity: ${p.name}`);
     names.add(p.name);
     validateReleaseIdentity(p, p.name);
     if (p.version !== version) fail(`release versions differ: ${p.version} vs ${version}`);
-    validateDependencies(p);
-    validateInternalPins(p, version);
+    validateDependencies(p, policy);
+    validateInternalPins(p, version, policy);
   }
 }
 
-function manifestProblems(p, definition) {
+function manifestProblems(p, definition, policy) {
   return collectProblems([
-    () => validateDependencies(p),
+    () => validateDependencies(p, policy),
+    () => { if (p.engines?.node !== policy.engines.node) fail(`engines.node must be the release range ${policy.engines.node}`); },
+    () => validateExactExports(definition, p),
     () => Object.values(exportMap(p.exports)).flatMap(exportTargets),
     () => entryTargets(p),
     () => { if (Object.hasOwn(p, "private") && p.private !== false) fail("private package is not releasable"); },
@@ -171,15 +263,11 @@ function manifestProblems(p, definition) {
   ]);
 }
 
-export function validateManifest(p, definition) {
-  const errors = manifestProblems(p, definition);
+// Checks one manifest against its `definition` under a validated `policy`; throws one Error with one problem per line.
+export function validateManifest(p, definition, policy) {
+  requirePolicy(policy);
+  const errors = manifestProblems(p, definition, policy);
   if (errors.length) fail(errors.join("\n"));
-}
-
-function pattern(glob) {
-  // Only * and **/ are supported; everything else is a literal path character.
-  return new RegExp("^" + glob.split(/(\*\*\/|\*)/).map(part =>
-    part === "**/" ? "(?:.*/)?" : part === "*" ? "[^/]*" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("") + "$");
 }
 
 export function publicEntries(p, files) {
@@ -223,7 +311,7 @@ export function publicEntries(p, files) {
 export function validateFiles(definition, p, files) {
   for (const file of files) {
     if (isAbsolute(file) || file.split("/").some(s => s === ".." || s === ".") || file.includes("\\")) fail(`invalid packed path: ${file}`);
-    if (!definition.allow.some(glob => pattern(glob).test(file))) fail(`outside allow-list: ${file}`);
+    if (!definition.allow.some(glob => pathPattern(glob).test(file))) fail(`outside allow-list: ${file}`);
   }
   const literalExportTargets = Object.entries(exportMap(p.exports)).flatMap(([key, value]) =>
     exportTargets(value).filter(target => !key.includes("*") || !target.includes("*")));
@@ -279,7 +367,9 @@ function requireCompletion(output, accepted, what) {
   return output.trim();
 }
 
-export async function checkInstalled(consumer, artifacts) {
+// Checks each installed artifact in `consumer` under a validated `policy`: inside the consumer, same identity, valid manifest.
+export async function checkInstalled(consumer, artifacts, policy) {
+  requirePolicy(policy);
   const base = await realpath(consumer);
   for (const { manifest: p } of artifacts) {
     const dir = join(consumer, "node_modules", p.name);
@@ -287,46 +377,47 @@ export async function checkInstalled(consumer, artifacts) {
     if ((await lstat(dir)).isSymbolicLink() || relative(base, actual).startsWith("..")) fail(`installed package link/outside consumer: ${p.name}`);
     const installed = JSON.parse(await readFile(join(dir, "package.json"), "utf8"));
     if (installed.name !== p.name || installed.version !== p.version) fail(`installed identity mismatch: ${p.name}`);
-    validateManifest(installed, packages.find(d => d.name === p.name));
+    validateManifest(installed, policy.packages.find(d => d.name === p.name), policy);
   }
 }
 
+// Loads `root`'s policy before any command, then builds, packs and checks each package. Every problem is an error and a
+// not-ready reason; a package with one is packed but left out of `artifacts`. Resolves { artifacts, errors, notReady, policy }.
 export async function prepare(root, scratch, log = console.log, execute = run) {
+  const policy = await loadPolicy(root);
   await mkdir(scratch, { recursive: true });
   const artifacts = [], errors = [], notReady = [];
   let version;
   log("Dependency graph: all five nodes below; edges are declared manifest dependencies.");
-  for (const definition of packages) {
+  for (const definition of policy.packages) {
     const dir = resolve(root, definition.directory);
-    log(`${definition.name}: planned ${plannedVersion}`);
+    log(`${definition.name}: planned ${policy.plannedVersion}`);
+    const recordProblems = problems => {
+      for (const message of new Set(problems)) {
+        const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
+        if (!notReady.includes(reason)) notReady.push(reason);
+        if (!errors.includes(reason)) errors.push(reason);
+      }
+    };
     try {
       let source;
       try { source = JSON.parse(await readFile(join(dir, "package.json"), "utf8")); }
       catch (error) {
         if (error.code !== "ENOENT") throw error;
         notReady.push(`${definition.name}: missing package manifest`);
-        if (!definition.preparationBlockers?.includes("missing package manifest")) errors.push(`${definition.name}: missing package manifest`);
+        errors.push(`${definition.name}: missing package manifest`);
         continue;
       }
       log(`  source ${source.version}${source.private ? " (private)" : ""}`);
       for (const section of sections) for (const [name, spec] of Object.entries(source[section] ?? {})) {
-        if (packages.some(d => d.name === name)) log(`  ${section}: ${source.name} -> ${name} (${spec})`);
+        if (policy.packages.some(d => d.name === name)) log(`  ${section}: ${source.name} -> ${name} (${spec})`);
       }
       version ??= source.version;
-      const recordProblems = (manifest, problems) => {
-        const snapshot = manifestSnapshot(manifest) === definition.preparationManifestSha256;
-        for (const message of new Set(problems)) {
-          const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
-          if (!notReady.includes(reason)) notReady.push(reason);
-          if (!definition.preparationBlockers?.includes(message) &&
-              !(snapshot && definition.preparationSnapshotBlockers?.includes(message)) && !errors.includes(reason)) errors.push(reason);
-        }
-      };
-      const sourceProblems = [...manifestProblems(source, definition), ...collectProblems([
+      const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
-        () => validateInternalPins(source, version),
+        () => validateInternalPins(source, version, policy),
       ])];
-      recordProblems(source, sourceProblems);
+      recordProblems(sourceProblems);
       if (source.scripts?.build) {
         if (source.scripts.clean) execute("npm", ["run", "clean"], dir);
         log(execute("npm", ["run", "build"], dir));
@@ -344,35 +435,49 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       if (JSON.stringify([...files].sort()) !== JSON.stringify(pack[0].files.map(f => f.path).sort())) fail("archive members disagree with npm pack file list");
       const extracted = await mkdtemp(join(scratch, "extract-")); execute("tar", ["-xzf", tarball, "-C", extracted], root);
       const manifest = JSON.parse(await readFile(join(extracted, "package", "package.json"), "utf8"));
-      const packedProblems = [...manifestProblems(manifest, definition), ...collectProblems([
+      const readPacked = relativePath => readBoundedFile(join(extracted, "package"), relativePath);
+      const contentProblems = await validatePackedContent(definition, files, readPacked, createBoundedSourceReader(root, definition))
+        .then(() => [], error => error.message.split("\n"));
+      const packedProblems = [...manifestProblems(manifest, definition, policy), ...collectProblems([
         () => { if (manifest.version !== source.version) fail(`packed version changed: ${source.version} -> ${manifest.version}`); },
         () => { if (manifest.version !== version) fail(`release versions differ: ${manifest.version} vs ${version}`); },
-        () => validateInternalPins(manifest, version),
-      ])];
-      recordProblems(manifest, packedProblems);
+        () => validateInternalPins(manifest, version, policy),
+      ]), ...contentProblems];
+      recordProblems(packedProblems);
       validateFiles(definition, manifest, files);
       const releasable = sourceProblems.length === 0 && packedProblems.length === 0;
-      // Unexpectedly invalid archives are not supplied to dry-runs or consumers.
+      // An archive with any problem is not supplied to dry-runs or consumers.
       if (errors.some(error => error.startsWith(`${definition.name}:`))) continue;
       artifacts.push({ definition, manifest, tarball, files, releasable });
       log(`  packed ${pack[0].filename}: ${files.length} allowed files`);
-    } catch (error) { errors.push(`${definition.name}: ${error.message}`); }
+    } catch (error) { recordProblems([error.message]); }
   }
-  return { artifacts, errors, notReady };
+  return { artifacts, errors, notReady, policy };
 }
 
-export async function consume(artifacts, scratch, log = console.log, options = {}) {
-  const execute = options.execute ?? run;
-  if (!artifacts.length) fail("no release artifacts to install");
-  validateArtifactSet(artifacts);
+// The external peer requirements of the given release manifests, by name. A consumer install names them beside the
+// archives, so the peer graph comes from the manifests rather than from an optional dependency of another package.
+export function externalPeers(manifests, policy) {
   const peers = new Map();
+  for (const p of manifests) for (const [name, version] of Object.entries(p.peerDependencies ?? {})) {
+    if (!policy.packages.some(d => d.name === name)) peers.set(name, version);
+  }
+  return peers;
+}
+
+// Installs and checks the artifacts in a clean consumer under `options.policy`, else the policy of `options.sourceRoot`,
+// else the repository's own checked-in policy.
+export async function consume(artifacts, scratch, log = console.log, options = {}) {
+  const policy = options.policy ?? await loadPolicy(options.sourceRoot ?? repositoryRoot);
+  const execute = options.execute ?? run;
+  validateArtifactSet(artifacts, false, policy);
+  if (!artifacts.length) fail("no release artifacts to install");
+  const peers = externalPeers(artifacts.map(({ manifest }) => manifest), policy);
   const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
   if (nativeVersion && semver.valid(nativeVersion) !== nativeVersion) fail("native dependency must use an exact version: better-sqlite3");
   for (const { manifest: p } of artifacts) for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
-    for (const [name, version] of Object.entries(p[section] ?? {})) {
-      if (packages.some(d => d.name === name)) {
-        if (!artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
-      } else if (section === "peerDependencies") peers.set(name, version);
+    for (const name of Object.keys(p[section] ?? {})) {
+      if (packages.some(d => d.name === name) && !artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
     }
   }
   const directory = join(scratch, "consumer"); await mkdir(directory);
@@ -383,15 +488,15 @@ export async function consume(artifacts, scratch, log = console.log, options = {
   execute("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", ...tarballs, ...[...peers].map(([name, version]) => `${name}@${version}`)], consumer);
   await retainConsumerReceipt(consumer, artifacts, options.outputDirectory, "without-native");
   validateLock(JSON.parse(await readFile(join(consumer, "package-lock.json"))), artifactResolutions, consumer, true);
-  await checkInstalled(consumer, artifacts);
+  await checkInstalled(consumer, artifacts, policy);
   if (nativeVersion) {
     try { await lstat(join(consumer, "node_modules/better-sqlite3")); fail("optional native dependency unexpectedly installed"); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
-    await consumeImports(consumer, artifacts, log, (artifact, entry) => !(artifact.manifest.name === "@kynesyslabs/dacs-node" && entry.subpath === "./sqlite"));
+    await consumeImports(consumer, artifacts, log, (artifact, entry) => !(artifact.manifest.name === "@kynesyslabs/dacs-node" && entry.subpath === "./sqlite"), policy);
     execute("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", "--save-exact", `better-sqlite3@${nativeVersion}`], consumer);
     await retainConsumerReceipt(consumer, artifacts, options.outputDirectory, "with-native");
     validateLock(JSON.parse(await readFile(join(consumer, "package-lock.json"))), artifactResolutions, consumer, true);
-    await checkInstalled(consumer, artifacts);
+    await checkInstalled(consumer, artifacts, policy);
     const installed = JSON.parse(await readFile(join(consumer, "node_modules/better-sqlite3/package.json"), "utf8"));
     if (installed.name !== "better-sqlite3" || installed.version !== nativeVersion) fail("native dependency identity mismatch: better-sqlite3");
     // The initial install disables every lifecycle hook. Only this exact native
@@ -408,25 +513,65 @@ export async function consume(artifacts, scratch, log = console.log, options = {
       finished = true;
       console.log(${JSON.stringify(nativeReady)});`], consumer), [nativeReady], "native sqlite smoke"));
   }
-  await consumeImports(consumer, artifacts, log);
+  await consumeImports(consumer, artifacts, log, undefined, policy);
   await checkGenerator(consumer, artifacts, log);
 }
 
-export async function consumeImports(consumer, artifacts, log = console.log, include = () => true) {
+/**
+ * Says whether an import error is the one refusal Node 20 may give a listed subpath: true only when `rejections` is an array
+ * holding `subpath`, `node` is a Node 20 version string, and `error` is the ERR_UNKNOWN_BUILTIN_MODULE refusal of node:sqlite.
+ * Returns false for anything else and never throws. It reads nothing but its arguments, because the import child runs its
+ * source text.
+ */
+export function expectedNode20Rejection(rejections, subpath, error, node) {
+  try {
+    return Array.isArray(rejections) && typeof subpath === "string" && rejections.includes(subpath) &&
+      typeof node === "string" && node.split(".")[0] === "20" &&
+      error?.code === "ERR_UNKNOWN_BUILTIN_MODULE" && error.message === "No such built-in module: node:sqlite";
+  } catch { return false; }
+}
+
+// Each artifact's Node 20 rejection list from the policy entry of its package, checked for every artifact before any
+// import child runs: each listed subpath must be one of that artifact's public entries. Only an absent key means none.
+function node20Rejections(artifacts, policy) {
+  return artifacts.map(({ manifest, files }) => {
+    const entry = policy.packages.find(definition => definition.name === manifest.name);
+    const list = entry?.node20ImportRejections === undefined ? [] : entry.node20ImportRejections;
+    const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
+    for (const item of list) {
+      if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);
+    }
+    return list;
+  });
+}
+
+// Imports each public entry in its own child, which gets its package's Node 20 rejection list from the validated `policy`.
+export async function consumeImports(consumer, artifacts, log = console.log, include = () => true, policy) {
+  requirePolicy(policy);
+  const rejectionLists = node20Rejections(artifacts, policy);
   const base = await realpath(join(consumer, "node_modules"));
   const errors = [];
-  for (const artifact of artifacts) for (const entry of publicEntries(artifact.manifest, artifact.files)) {
+  for (const [index, artifact] of artifacts.entries()) for (const entry of publicEntries(artifact.manifest, artifact.files)) {
     if (!include(artifact, entry)) continue;
     const spec = artifact.manifest.name + (entry.subpath === "." ? "" : entry.subpath.slice(1));
-    const imported = `imported ${spec}`;
+    const imported = `imported ${spec}`, rejected = `rejected ${spec}: node:sqlite is not available on Node 20`;
+    // The child gets the list and the rule's source as literals; a resolve failure or an early exit is never excused.
     const code = `import {fileURLToPath} from 'node:url';
       ${CHILD_EXIT_GUARD}
       const spec = ${JSON.stringify(spec)};
+      const rejections = ${JSON.stringify(rejectionLists[index])};
+      const expectedNode20Rejection = ${expectedNode20Rejection.toString()};
       const filename = fileURLToPath(import.meta.resolve(spec));
       if (!filename.startsWith(${JSON.stringify(base + "/")})) throw Error('export resolves outside consumer');
       const attributes = filename.endsWith('.json') ? {with:{type:'json'}} : {};
-      await import(spec, attributes); finished = true; console.log(${JSON.stringify(imported)});`;
-    try { log(requireCompletion(run(process.execPath, ["--input-type=module", "-e", code], consumer), [imported], spec)); }
+      let completion = ${JSON.stringify(imported)};
+      try { await import(spec, attributes); }
+      catch (error) {
+        if (!expectedNode20Rejection(rejections, ${JSON.stringify(entry.subpath)}, error, process.versions.node)) throw error;
+        completion = ${JSON.stringify(rejected)};
+      }
+      finished = true; console.log(completion);`;
+    try { log(requireCompletion(run(process.execPath, ["--input-type=module", "-e", code], consumer), [imported, rejected], spec)); }
     catch (error) { errors.push(`${spec}: ${error.message}`); }
   }
   if (errors.length) fail(errors.join("\n"));
@@ -504,8 +649,7 @@ export async function dryRun(artifacts, log = console.log, execute = run) {
 export async function release(mode, options = {}) {
   if (!["check", "dry-run"].includes(mode)) fail(`unknown release mode: ${mode}`);
   const { tmpdir } = await import("node:os");
-  const { fileURLToPath } = await import("node:url");
-  const root = options.root ?? fileURLToPath(new URL("..", import.meta.url));
+  const root = options.root ?? repositoryRoot;
   const log = options.log ?? console.log;
   const scratch = await mkdtemp(join(tmpdir(), "dacs-release-"));
   let outputDirectory;
@@ -514,21 +658,30 @@ export async function release(mode, options = {}) {
       const outputRoot = options.outputDirectory ?? join(root, "package-artifacts/five-package", `node-${process.versions.node}`);
       await mkdir(outputRoot, { recursive: true });
       outputDirectory = await mkdtemp(join(outputRoot, "run-"));
-      await writeFile(join(outputDirectory, "result.json"), JSON.stringify({ status: "preparing", plannedVersion }));
+      await writeFile(join(outputDirectory, "result.json"), JSON.stringify({ status: "preparing" }));
     }
-    const result = await prepare(root, scratch, log);
-    if (mode === "check") for (const a of result.artifacts) if (a.manifest.version !== plannedVersion)
-      result.notReady.push(`${a.manifest.name}: planned release version ${plannedVersion}, got ${a.manifest.version}`);
+    let result;
+    try { result = await prepare(root, scratch, log); }
+    catch (error) {
+      // A refused policy stops preparation before any pack; the run's result must not stay "preparing".
+      if (outputDirectory) await writeFile(join(outputDirectory, "result.json"), JSON.stringify({ status: "blocked", errors: [error.message] }, null, 2) + "\n");
+      throw error;
+    }
+    const { policy } = result;
+    if (mode === "check") for (const a of result.artifacts) if (a.manifest.version !== policy.plannedVersion)
+      result.notReady.push(`${a.manifest.name}: planned release version ${policy.plannedVersion}, got ${a.manifest.version}`);
     for (const reason of result.notReady) log(`not ready: ${reason}`);
-    try { if (mode === "dry-run") await dryRun(result.artifacts, log); else await consume(result.artifacts.filter(a => a.releasable), scratch, log, { outputDirectory, execute: options.execute }); }
-    catch (error) { result.errors.push(error.message); }
-    if (mode === "check") try { validateArtifactSet(result.artifacts, true); }
+    try {
+      if (mode === "dry-run") await dryRun(result.artifacts, log);
+      else await consume(result.artifacts.filter(a => a.releasable), scratch, log, { outputDirectory, execute: options.execute, policy, sourceRoot: root });
+    } catch (error) { result.errors.push(error.message); }
+    if (mode === "check") try { validateArtifactSet(result.artifacts, true, policy); }
     catch (error) { result.errors.push(error.message); }
     // Preparation reports source readiness; broken builds/artifacts/dry-runs always fail.
     const blockers = [...result.errors, ...(mode === "check" ? result.notReady : [])];
     const ready = result.notReady.length === 0 && result.errors.length === 0;
     if (outputDirectory) await writeFile(join(outputDirectory, "result.json"), JSON.stringify({
-      status: ready ? "passed" : "blocked", plannedVersion, errors: result.errors, notReady: result.notReady,
+      status: ready ? "passed" : "blocked", plannedVersion: policy.plannedVersion, errors: result.errors, notReady: result.notReady,
       artifacts: result.artifacts.map(a => ({ name: a.manifest.name, version: a.manifest.version })),
     }, null, 2) + "\n");
     if (blockers.length) fail(`Release checks blocked:\n${blockers.join("\n")}`);

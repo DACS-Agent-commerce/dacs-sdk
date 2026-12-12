@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicPurchaseService } from '../src/purchases.mjs';
-import { OperationError } from '../src/client-errors.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
-import { passiveNativeWorld, HASH, NOW, IDENTITY, PAYER, PAYEE } from './helpers/passive-native-world.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPublicPurchaseService } = await import('../src/purchases.mjs');
+const { OperationError } = await import('../src/client-errors.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { passiveNativeWorld, HASH, NOW, IDENTITY, PAYER, PAYEE } = await import('./helpers/passive-native-world.mjs');
 
 function diagnostic(t, chain, { native = false, chainReadTimeoutMs = 8000 } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });

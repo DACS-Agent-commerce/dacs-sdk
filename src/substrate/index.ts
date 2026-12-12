@@ -24,6 +24,10 @@ export {
   type DemosRawClient,
 } from "./DemosAdapter.js";
 export {
+  DemosSdkUnavailableError,
+  isMissingDemosdkError,
+} from "./demosSdkLoaders.js";
+export {
   DEMOS_WRITE_JOURNAL_VERSION,
   createInMemoryDemosWriteJournal,
   type DemosIndexObservation,
@@ -64,6 +68,7 @@ export type {
   CandidateOutcome,
   OwnedAnchor,
   OwnedAnchorScan,
+  OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 export { classifyAnchorResolution } from "./anchorResolution.js";
 

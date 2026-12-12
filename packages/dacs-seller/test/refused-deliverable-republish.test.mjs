@@ -66,7 +66,10 @@ test('the new submission signs one replacement through the seller\'s authorizati
  w.controls.nonce=1;
  const accepted=await submitNativeDemDelivery(capability(),input,authorize);
  assert.equal(accepted.status,'accepted');
- assert.deepEqual(stages,['intent','signing','intent','signing'],'the replacement is asked through the same two checks as the first send');
+ // Each send asks the intent check, the signing check at its approval before the pass, the intent check again after the approval,
+ // the signing check just before the pass opens and the signing check in the pass.
+ const send=['intent','signing','intent','signing','signing'];
+ assert.deepEqual(stages,[...send,...send],'the replacement is asked through the same checks as the first send');
  assert.equal(w.captured.length,2);assert.deepEqual(w.captured.map(request=>request.transaction.content.nonce),[1,2]);
  assert.equal((await readNativeDemDelivery(capability(),input)).status,'present');
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');

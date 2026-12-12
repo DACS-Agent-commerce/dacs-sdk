@@ -12,9 +12,16 @@ import { createSellerTransportStore } from '../../../dacs-seller/test/helpers/bo
 import { exchange } from '../../../dacs-seller/test/helpers/d5-http-fixture.mjs';
 import { TEST_CONNECTION, authorityReader } from '../../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
 
-/** Builds only the kit's challenge route; any journal access fails the test. Returns a host factory for bootstrapWorld. */
+/**
+ * Builds only the kit's challenge route; any journal access fails the test. Returns a host start for bootstrapWorld, which takes the
+ * factory form `{ dataDirectory, buildCapabilities }`: it calls the factory with a minimal lease whose registrations its host's close()
+ * closes, newest first, reads the Listing, the signer and the clock from the result and closes the result's unused wallet session.
+ */
 export function challengeHostFor(t) {
-  return async ({ listing, signer, now }) => {
+  return async ({ dataDirectory, buildCapabilities }) => {
+    const registered = [];
+    const { listing, signer, now, walletSession } = await buildCapabilities(Object.freeze({ dataDirectory, register: (close) => { registered.push(close); } }));
+    await walletSession?.close?.();
     const directory = await mkdtemp(join(tmpdir(), 'TEST-bootstrap-challenge-'));
     const store = createSellerTransportStore({ path: join(directory, 'transport.sqlite'), now, contextSessionState: () => null,
       maxChallenges: 100, contextStartLimits: { maxStartsPerHour: 100, maxStartsPerBuyerPerHour: 100 } });
@@ -28,7 +35,7 @@ export function challengeHostFor(t) {
     const transport = createWireContext({ binding, tp1Network: { connection: () => ({ ...TEST_CONNECTION }) }, signer, effectBoundary, store, journal,
       ready: () => true, stopped: () => false, now, agent, requireDelegation: true, readCommitmentReceipt: async () => 'valid' });
     const handler = createSellerHttpHandler(agent, { context, wire: transport });
-    return { listingPin, url: listing.seller.publicEndpoint, close: async () => {}, async fetch(url, init) {
+    return { listingPin, url: listing.seller.publicEndpoint, close: async () => { for (const close of registered.reverse()) await close(); }, async fetch(url, init) {
       const response = await exchange(handler, { url: new URL(url).pathname, text: init.body, headers: init.headers, method: init.method });
       return new Response(response.text, { status: response.status, headers: response.headers });
     } };

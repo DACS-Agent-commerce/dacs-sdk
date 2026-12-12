@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { WRITE_FEE_CEILING_OS, createEffectBoundary } from '../../src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../../src/dacs/seller-durable-state.mjs';
 import { createSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
 import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
@@ -65,7 +66,8 @@ export function testEffectBoundary({ stopped = () => false, dataDirectory = null
     histories.push(dataDirectory);
   }
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-  const effectBoundary = createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs: String(WRITE_FEE_CEILING_OS), history: createEffectHistory({ dataDirectory }), clock });
+  const effectBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding, currentLocal, feeCeilingOs: String(WRITE_FEE_CEILING_OS), history: createEffectHistory({ dataDirectory }), clock,
+    suspensions: createOperationSuspensions({ dataDirectory, now: () => Date.now() }) });
   return { effectBoundary, dataDirectory };
 }
 

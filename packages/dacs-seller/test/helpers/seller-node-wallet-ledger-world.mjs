@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { canonicalize, contentHash, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createSellerNodeWallet, fixtureClaim, inWalletPass, keyRecordBytes, privateDataDirectory, replayNode, sellerWalletWorld, T0 } from './seller-node-wallet-world.mjs';
-import { agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, pin, PAYMENT_TX_REF, requestFor, sourceBinding as fixtureBinding } from './d5-policy-fixtures.mjs';
+import { agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, pin, PAYMENT_TX_REF, requestFor, sourceBinding as fixtureBinding, transportBinding } from './d5-policy-fixtures.mjs';
 import { journalOverAdapter } from './payment-evidence-test-journals.mjs';
 
 const { composeSellerApproval, createExactOperatorApproval, heldPolicyBudget, parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
@@ -25,7 +25,7 @@ const SHARED_BINDING_MEMBERS = ['network', 'chainIdentity', 'pinVersion', 'bindi
 export { JOBS };
 
 /** A SettlementEvidence anchor input for `job`, written by `claim`: a pay-dem artifact the ledger's policy admits. */
-function evidenceInputFor(claim, job = JOBS[0]) {
+export function evidenceInputFor(claim, job = JOBS[0]) {
   const request = requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job, editArtifact: artifact => { artifact.signature.signer = claim; } });
   const artifact = JSON.parse(request.content.exactStorageBytes);
   return { logicalAddress: paymentEvidenceAddress(job, 'demos-native:DEM', PAYMENT_PHASE_INDEX), artifact, writer: claim, artifactKind: 'SettlementEvidence', jobId: job,
@@ -33,6 +33,17 @@ function evidenceInputFor(claim, job = JOBS[0]) {
 }
 
 const linesOf = text => text.split('\n').filter(Boolean).map(line => JSON.parse(line));
+
+/**
+ * The seller's policy approval over the real ledger at `evidencePath`: createExactOperatorApproval in policy mode with `limits`,
+ * `inputs` (the policy's purchase source; it may be changed later, as the policy reads it at each decision) and the clock `now`,
+ * composed with composeSellerApproval, whose operator fails the test when asked. Returns `{ approve, policy }`.
+ */
+export function policyApprovalFor({ t, evidencePath, inputs, now = () => T0, limits = {} }) {
+  const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath, now, sellerApproval: { mode: 'policy', ...limits }, policy: inputs });
+  t.after(() => policy.stop());
+  return { approve: composeSellerApproval({ mode: 'policy', policy, manual: () => assert.fail('the operator was asked') }), policy };
+}
 
 /**
  * Builds a seller Node wallet whose approval is the real policy ledger over `approvals.jsonl` in its data directory. `limits` are the
@@ -44,8 +55,12 @@ const linesOf = text => text.split('\n').filter(Boolean).map(line => JSON.parse(
  */
 export async function ledgerWorld(t, { limits = {}, node = replayNode(), directory = privateDataDirectory(t) } = {}) {
   const claim = await fixtureClaim(), address = `0x${claim.slice(CLAIM_PREFIX.length)}`;
-  const sourceBinding = { ...fixtureBinding, network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity };
-  const paid = { seller: claim, buyer, listingPin: pin, sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false };
+  // The buyer's binding over `tuple`'s network, chain identity and pin version, with the fixture's endpoint and authority.
+  const buyerBindingOver = (tuple) => transportBinding({ network: tuple.network, chainIdentity: tuple.chainIdentity, pinVersion: tuple.pinVersion,
+    endpoint: fixtureBinding.endpoint, transportAuthority: fixtureBinding.transportAuthority });
+  const sourceBinding = buyerBindingOver({ ...fixtureBinding, network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+  const paid = { seller: claim, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: { ...sourceBinding }, agreementHash, amountOs: '1000000000',
+    paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false };
   const state = { purchase: paid, paid, now: T0, purchaseError: null, confirmations: { shared: 0, retained: 0 }, retainedCalls: [], faults: {} };
   const evidencePath = join(directory, LEDGER_FILE);
   const policyInputs = { address, seller: claim, sourceBinding, artifactAuthority, listingPin: () => pin, paymentPhaseIndex: () => PAYMENT_PHASE_INDEX, deliveryPhaseIndex: () => 3,
@@ -53,9 +68,7 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
     resolvePurchase: async jobId => { if (state.purchaseError) throw state.purchaseError; return state.purchase && { jobId, ...state.purchase }; } };
 
   const openApproval = () => {
-    const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath, now: () => state.now, sellerApproval: { mode: 'policy', ...limits }, policy: policyInputs });
-    t.after(() => policy.stop());
-    const approve = composeSellerApproval({ mode: 'policy', policy, manual: () => assert.fail('the operator was asked') });
+    const { approve } = policyApprovalFor({ t, evidencePath, inputs: policyInputs, now: () => state.now, limits });
     const { confirm } = approve, { retained } = approve;
     approve.confirm = (...args) => { state.confirmations.shared++; return confirm(...args); };
     // Each retained call is recorded, and runs through `faults[name](real, args)` when a test set one.
@@ -73,7 +86,8 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
   // authority and shares only the tuple with it. The fixture binding above only lets the policy be constructed before the wallet.
   const sellerBinding = JSON.parse(canonicalize(world.wallet.sourceCapability.transportBinding));
   policyInputs.sourceBinding = sellerBinding;
-  paid.sourceBinding = { ...fixtureBinding, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map(key => [key, sellerBinding[key]])) };
+  paid.sourceBinding = buyerBindingOver(sellerBinding);
+  paid.verifiedAgreementBinding = { ...paid.sourceBinding };
   const assertBindings = () => {
     const transportBinding = canonicalize(world.wallet.sourceCapability.transportBinding);
     assert.equal(canonicalize(policyInputs.sourceBinding), transportBinding, 'the policy binds the seller transport');

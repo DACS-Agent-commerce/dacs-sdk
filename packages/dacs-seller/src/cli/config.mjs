@@ -1,38 +1,37 @@
+import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
-import { admitRawJson, canonicalize } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
+import { canonicalNodeEndpoint, isPublicEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
+import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { SellerConfigError } from './config-error.mjs';
 
-// The size limit of seller.json, the format string it carries and the names of the two files in the data directory.
+// The size limit of seller.json, the format string it carries and the names of the three files in the data directory:
+// the key, the config and the approval ledger both seller approvers share.
 export const CONFIG_MAX_BYTES = 65_536;
 export const SELLER_CONFIG_FORMAT = 'dacs-seller-config/v1';
 export const SELLER_KEY_FILE = 'seller-key.json';
 export const SELLER_CONFIG_FILE = 'seller.json';
-const NULL_IS_A_CHOICE_FIELD = 'directoryOrigin';
+export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
+const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+// The fields whose null is a real choice: no Directory hint, and the seller policy default for approval.
+const NULL_IS_A_CHOICE_FIELDS = new Set(['directoryOrigin', 'sellerApproval']);
 const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
-const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', 'maxRecords', 'maxJobs'];
+// Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
+const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity'];
+const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
+// An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
+const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
+const RECEIPT_FEE_CEILING_KEYS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
 
-/**
- * A refused seller.json or Listing: `code` says why, `field` is the key path at
- * fault ('$' for the whole document), `cause` keeps the underlying error and
- * `canonical` (origins only) gives the spelling that would have been accepted.
- */
-export class SellerConfigError extends TypeError {
-  constructor(code, field, cause, canonical) {
-    super(`${code}{${field}}`, cause === undefined ? undefined : { cause });
-    this.name = 'SellerConfigError';
-    this.code = code;
-    this.field = field;
-    if (canonical !== undefined) this.canonical = canonical;
-  }
-}
+export { SellerConfigError };
 const fail = (field, cause, code = 'seller_config_invalid', canonical) => {
   throw new SellerConfigError(code, field, cause, canonical);
 };
@@ -52,6 +51,17 @@ function httpsUrl(value, field) {
   try { url = new URL(value); } catch (cause) { fail(field, cause); }
   requireValue(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, field);
   return url;
+}
+// The node root `rpcUrl` names, with its closing `/` (`https://h` and `https://h/` are one root); http only under the approved chain
+// identity. A refusal is rpc_url_not_canonical_root when the scheme is allowed but credentials, a path, a query or a fragment follow.
+function nodeRoot(rpcUrl, chainIdentity) {
+  const options = { chainIdentity };
+  const root = typeof rpcUrl === 'string' ? canonicalNodeEndpoint(rpcUrl, options) ?? canonicalNodeEndpoint(`${rpcUrl}/`, options) : null;
+  if (root !== null) return root;
+  let protocol;
+  try { ({ protocol } = new URL(rpcUrl)); } catch { protocol = null; }
+  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
+  return fail('rpcUrl', undefined, schemeAllowed ? 'rpc_url_not_canonical_root' : 'seller_config_invalid');
 }
 function origin(value, field) {
   const url = httpsUrl(value, field);
@@ -144,6 +154,18 @@ function approvalConfig(value) {
   if (settings.mode === 'policy') requireValue(BigInt(settings.maxWriteTotalOs) <= BigInt(SELLER_POLICY_DEFAULTS.maxWriteTotalOs), 'sellerApproval.maxWriteTotalOs');
   return settings;
 }
+// The node's enrollment attestation key, as the verified enrollment reader requires its trusted node pin's key.
+function attestationKey(value) {
+  requireValue(typeof value === 'string' && value.length === ATTESTATION_KEY_LENGTH && isCanonicalBase64Url(value)
+    && Buffer.from(value, 'base64url').length === ATTESTATION_KEY_BYTES, 'enrollmentAttestationKey');
+}
+// The host's own ceiling check (exact pair, canonical OS text, combined bound), and above zero. Returns its frozen copy.
+function receiptFeeCeilings(value) {
+  let ceilings;
+  try { ceilings = receiptFeeCeilingsConfig(value); } catch (cause) { fail('receiptFeeCeilings', cause); }
+  requireValue(ceilings !== null && RECEIPT_FEE_CEILING_KEYS.every((key) => ceilings[key] !== '0'), 'receiptFeeCeilings');
+  return ceilings;
+}
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
@@ -155,18 +177,22 @@ export function parseSellerConfig(bytes) {
     fail('$', cause);
   }
   checkRawValues(bytes);
-  closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => key !== 'maxRecords' && key !== 'maxJobs'));
+  closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => !OPTIONAL_KEYS.includes(key)));
   requireValue(config.format === SELLER_CONFIG_FORMAT, 'format');
   absolutePath(config.dataDirectory, 'dataDirectory');
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
-  // seller.json pins no chain identity, so canonicalNodeEndpoint admits an https root only.
-  if (config.rpcUrl !== null) requireValue(canonicalNodeEndpoint(config.rpcUrl) !== null, 'rpcUrl');
+  // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
+  // The root is judged first, so an http root under another pin is refused as the rpcUrl.
+  if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
+  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
   if (config.service !== null) serviceConfig(config.service);
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
+  if (Object.hasOwn(config, 'enrollmentAttestationKey')) attestationKey(config.enrollmentAttestationKey);
+  if (Object.hasOwn(config, 'receiptFeeCeilings')) receiptFeeCeilings(config.receiptFeeCeilings);
   const capacity = {};
   for (const key of ['maxRecords', 'maxJobs']) {
     capacity[key] = config[key] === undefined ? DEFAULT_SELLER_MAX_JOBS : config[key];
@@ -182,22 +208,81 @@ export function assertConfigBindsDirectory(config, dataDirectory) {
   }
 }
 
+// Reads at most CONFIG_MAX_BYTES + 1 bytes of the regular file at `path`, never following a link (ELOOP) and never blocking on a
+// FIFO; parseSellerConfig refuses an oversized result. Throws seller_config_invalid (field `$`) for a non-file and
+// seller_data_directory_unavailable with the filesystem error as its cause.
+async function readConfigBytes(path) {
+  let handle;
+  try {
+    handle = await open(path, CONFIG_READ_FLAGS);
+    if (!(await handle.stat()).isFile()) fail('$');
+    const buffer = Buffer.alloc(CONFIG_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch (cause) {
+    if (cause instanceof SellerConfigError) throw cause;
+    throw Object.assign(new Error('seller_data_directory_unavailable', { cause }), { code: 'seller_data_directory_unavailable' });
+  } finally { await handle?.close(); }
+}
+
+/**
+ * Reads `<dataDirectory>/seller.json` bounded, parses it and checks that it names `dataDirectory`, creating nothing. Operator
+ * fields may still be unset: completeness is the caller's check. Resolves the parsed config. Rejects seller_config_invalid
+ * (field `$` for an oversized file or anything but a regular file), seller_config_directory_mismatch naming `dataDirectory` or
+ * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
+ */
+export async function readBoundSellerConfig(dataDirectory) {
+  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
+  assertConfigBindsDirectory(config, dataDirectory);
+  return config;
+}
+
+/**
+ * The verified enrollment reader's trusted node pin from a parsed config: frozen `{ chainIdentity, publicKey }`, the approved
+ * TP-1 chain identity and the operator's hand-reviewed `enrollmentAttestationKey`. There is no default key.
+ * Throws seller_config_incomplete{enrollmentAttestationKey} when the field is absent.
+ */
+export function sellerEnrollmentTrustPin(config) {
+  if (!Object.hasOwn(config, 'enrollmentAttestationKey')) fail('enrollmentAttestationKey', undefined, 'seller_config_incomplete');
+  return Object.freeze({ chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, publicKey: config.enrollmentAttestationKey });
+}
+
+/**
+ * The host's receipt fee ceilings from a parsed config: the frozen exact `{ payFeeCeilingOs, anchorFeeCeilingOs }`. There is no
+ * default. Throws seller_config_incomplete naming each absent `receiptFeeCeilings.<member>`, comma-separated, and
+ * seller_config_invalid{receiptFeeCeilings} for a pair the parser would refuse.
+ */
+export function sellerReceiptFeeCeilings(config) {
+  const absent = RECEIPT_FEE_CEILING_KEYS.filter((key) => !Object.hasOwn(config.receiptFeeCeilings ?? {}, key));
+  if (absent.length > 0) fail(absent.map((key) => `receiptFeeCeilings.${key}`).join(','), undefined, 'seller_config_incomplete');
+  return receiptFeeCeilings(config.receiptFeeCeilings);
+}
+
 // The paths of the null fields in a parsed config, except those where null is a real choice.
 function unsetFields(value, prefix) {
   return Object.entries(value).flatMap(([key, child]) => {
     const field = pathOf(prefix, key);
-    if (child === null) return field === NULL_IS_A_CHOICE_FIELD ? [] : [field];
+    if (child === null) return NULL_IS_A_CHOICE_FIELDS.has(field) ? [] : [field];
     return typeof child === 'object' && !Array.isArray(child) ? unsetFields(child, field) : [];
   });
 }
 
 /**
  * Checks that a parsed config has every operator field set. Throws seller_config_incomplete whose `field` lists
- * each unset path, comma-separated. A null `directoryOrigin` is the choice to skip the Directory hint, not an unset field.
+ * each unset path, comma-separated. A null `directoryOrigin` is the choice to skip the Directory hint, and a null
+ * `sellerApproval` the choice of the seller policy defaults; neither is an unset field.
  */
 export function assertSellerConfigComplete(config) {
   const unset = unsetFields(config, '');
   if (unset.length > 0) fail(unset.join(','), undefined, 'seller_config_incomplete');
+}
+
+/**
+ * The approval setting of a parsed config: for a null `sellerApproval` the frozen seller policy defaults
+ * (sellerApprovalSettings(undefined)), otherwise the parser's validated setting unchanged.
+ */
+export function sellerApprovalFromConfig(config) {
+  return config.sellerApproval === null ? sellerApprovalSettings(undefined) : config.sellerApproval;
 }
 
 /** Returns canonical-comparable Listing terms from a complete config and seller claim; throws on an invalid price. */

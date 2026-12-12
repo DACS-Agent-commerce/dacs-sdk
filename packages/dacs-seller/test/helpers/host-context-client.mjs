@@ -7,9 +7,10 @@ import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
 import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
+import { provenUnsignedAbsence } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { purchaseSupport } from '../../src/dacs/listing.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
-import { commitmentFixture } from './commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
 import { presentationFor } from './context-wire-world.mjs';
 import { HOST_CONTEXT_CALLBACKS, presentContextAnswer } from './host-context-callbacks.mjs';
 import { JOB, NOW, buyer, seller, testWallet } from './protocol-fixture.mjs';
@@ -24,24 +25,34 @@ const signerOf = (wallet) => ({ claim: wallet.claim, sign: wallet.signBytes });
 
 export { presentContextAnswer };
 
+/** The fixture's artifact anchor with the devnet anchor's no-intent proof: an address with no retained CREATE is proven unsigned. */
+export const provingNoIntent = (anchor) => ({ ...anchor, readRetained: async (query, options) => {
+  const read = await anchor.readRetained(query, options);
+  return query.proofOfNoIntent === true && read.status === 'absent' ? provenUnsignedAbsence('TEST no CREATE intent') : read;
+} });
+
 /** A registered context capability in the host's Vet mode; `overrides` replace only the callbacks they name. */
 export const contextCapability = (overrides = {}) => createDemDeliveryContext({ authority: 'TEST-host-context', vetMode: KIT_TP1_VET_MODE, resolveSeller: async () => null,
   resolveBuyer: async (input) => presentContextAnswer(input), ...HOST_CONTEXT_CALLBACKS, ...overrides });
 
 /**
  * The kit's commitment fixture composed through `startSellerHost` with a complete context capability. `start(changes)` starts a host on the one
- * data directory (`changes` replace host options); every host it started is closed, and the directory removed, when the test ends.
+ * data directory in the factory form, `startHost({ dataDirectory, buildCapabilities })`: a `dataDirectory` in `changes` replaces the top-level
+ * one, and every other member of `changes` replaces a member of the factory's result. The factory opens the wallet-session port and the
+ * payment-evidence journal under the host's lease. Every host it started is closed, and the directory removed, when the test ends.
  * A `publicEndpoint` is put in the Listing, so the host serves its discovery document there.
  */
 export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT, startHost = startSellerHost } = {}) {
-  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-context-'));
-  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger and has no early commit.
+  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger. Without the early commitment
+  // setting the host leaves that route unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [];
-  const start = async (changes = {}) => {
-    const host = await startHost({ ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(), ...changes });
+  const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
+    const host = await startHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
+      ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(), ...changes }) });
     hosts.push(host);
     return host;
   };
@@ -56,7 +67,7 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
  * buyer's own key instead; with `direct` the buyer signs each request itself, with no session delegation. `scopeFor(jobId)` is the
  * challenge scope the buyer sends, and `admit(jobId)` the first admission a proposal needs. `connection` and `readAuthority` are the buyer's own (the fixture authority by default). `signChallenge(jobId, options)` signs a
  * challenge request without sending it, `signContext(jobId, nonce, options)` the context request over that nonce, `signedChallenge(jobId)` does the
- * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed)` sends a signed request as it is (its answer also carries the
+ * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed, { headers })` sends a signed request as it is, with any extra `headers` (its answer also carries the
  * response `header` and the request `payload`, and `verify(answer)` resolves when its response signature verifies under the buyer's binding), and `send(path, jobId, body)` signs `body` under a new envelope at the buyer's clock and posts it. Each
  * request sent is also pushed, as `{ url, init }`, onto `requests` when given.
  */
@@ -75,8 +86,8 @@ export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: b
   const sign = (path, jobId, body, { delegated = !direct } = {}) => wire.signRequest(path, body, { jobId, agreementHash: sha256Hex(canonicalize(body.scope)),
     delegation: delegated ? delegationFor(jobId) : null, signer: signerOf(delegated ? session : buyerKey), text: JSON.stringify(body) });
   const hostFetch = fetchAsHost({ ca, ...(listing.seller.publicEndpoint ? { authority: new URL(listing.seller.publicEndpoint).host } : {}) });
-  const post = async (path, signed, { signal } = {}) => {
-    const init = { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header }, body: signed.text, signal };
+  const post = async (path, signed, { signal, headers = {} } = {}) => {
+    const init = { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header, ...headers }, body: signed.text, signal };
     requests?.push({ url: host.url + path, init });
     const response = await hostFetch(host.url + path, init);
     const text = await response.text();

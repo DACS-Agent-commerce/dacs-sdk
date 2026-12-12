@@ -8,8 +8,8 @@ import * as wire from '@kynesyslabs/dacs/wire';
 import { world, validReceipt, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 import { bodyFor } from './helpers/stored-request-fixture.mjs';
-import { startHttpsSeller, SELLER_HOST, NO_TRANSMIT_GUARDS } from './helpers/seller-https-rig.mjs';
-import { createSellerHttpsConnector } from '../src/dacs/seller-https-connector.mjs';
+import { startHttpsSeller, connectorFromFetch, SELLER_HOST, NO_TRANSMIT_GUARDS } from './helpers/seller-https-rig.mjs';
+import { createSellerHttpsConnector, SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
 // The fixture installs the admission double, so the modules that read admission state load after it.
 const { createSellerHttpsClient, SellerRefusedError, SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 
@@ -64,23 +64,25 @@ test('requests carry exactly the allowlisted headers and never cookies or author
   assert.deepEqual(Object.keys(seller.seen.requests[0].headers).sort(), ['accept', 'accept-encoding', 'connection', 'content-length', 'content-type', 'host', 'user-agent', PEER_HEADER]);
 });
 
-test('an explicit resume sends its proof header to the seller on the first attempt only: not on an automatic retry, a different route or a later call', async (t) => {
+test('an explicit resume sends its proof header to the seller once: not on a different route or a later call', async (t) => {
   const resumed = PATHS.proposals;
   let armed = true;
-  const explicitResume = (path) => armed && path === resumed && !(armed = false);
-  // Stored attempts, so an unknown answer is retried; the clock never moves, so both retries fit the 15 second deadline.
+  const scope = { operationId: 'TEST-retained-operation', lane: 'TEST-seller-wallet-lane', hash: 'e'.repeat(64) };
+  const explicitResume = (path) => (armed && path === resumed && !(armed = false) ? scope : null);
+  // Stored attempts whose records never hold a route, so each call reaches the seller and sends once.
   const requestRecords = { start: (_path, body) => ({ text: JSON.stringify(body), stored: true, check() {}, finish() {} }), failure() {} };
   const { client, seller, sends } = await sellerRig(t, (res, record, answer) => answer(503, '{"error":"seller_effect_pending"}'),
-    { explicitResume, requestRecords, timeoutMs: 15000, clock: { now: () => 0, sleep: async () => {} } });
+    { explicitResume, requestRecords, timeoutMs: 15000, clock: { now: () => 0 } });
   unavailable(await failure(client.propose(bodyFor(resumed))), 'status-5xx');
   unavailable(await failure(client.request(PATHS.commitments, bodyFor(PATHS.commitments))), 'status-5xx');
   unavailable(await failure(client.propose(bodyFor(resumed))), 'status-5xx');
   const received = seller.seen.requests.map((record) => [record.path, wire.DACS_SELLER_RESUME_HEADER in record.headers]);
-  assert.deepEqual(received, [[resumed, true], [resumed, false], [resumed, false],
-    [PATHS.commitments, false], [PATHS.commitments, false], [PATHS.commitments, false], [resumed, false], [resumed, false], [resumed, false]]);
+  assert.deepEqual(received, [[resumed, true], [PATHS.commitments, false], [resumed, false]]);
   const header = seller.seen.requests[0].headers[wire.DACS_SELLER_RESUME_HEADER];
   assert.equal(header, sends[0].headers[wire.DACS_SELLER_RESUME_HEADER], 'the seller receives the proof the client sent, unchanged');
   assert.ok(header.length > 0 && header.length <= wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength);
+  const { operationId, lane, hash } = JSON.parse(Buffer.from(header, 'base64url')).payload;
+  assert.deepEqual({ operationId, lane, hash }, scope, 'the proof signs the scope the taker gave');
 });
 
 test('a 512 KiB response passes and 512 KiB plus one byte is refused before decode, declared and streamed', async (t) => {
@@ -233,4 +235,18 @@ test('http and loopback endpoints and any fetch, resolver or CA option are refus
     assert.throws(build({ publicEndpoint: `https://${SELLER_HOST}`, [option]: () => {} }), TypeError, option);
   }
   assert.throws(() => createSellerHttpsClient({ publicEndpoint: `https://${SELLER_HOST}`, connector: seller.connector }), TypeError, 'authentication is required');
+});
+
+test('the stand-in connector ends a send that outlives its deadline with the real connector\'s timeout error and passes an answer that comes in time', async () => {
+  const send = { origin: `https://${SELLER_HOST}`, path: '/p', method: 'POST', headers: {}, body: new Uint8Array() };
+  const answered = await connectorFromFetch(async () => new Response('in time', { status: 200 })).send({ ...send, deadlineMs: 5000 });
+  assert.deepEqual([answered.status, Buffer.from(answered.body).toString()], [200, 'in time']);
+  let release;
+  const held = connectorFromFetch(() => new Promise((resolve) => { release = () => resolve(new Response('late', { status: 200 })); }));
+  const refusal = await held.send({ ...send, deadlineMs: 50 }).then(() => null, (error) => error);
+  assert.ok(refusal instanceof SellerHttpsConnectorError);
+  assert.deepEqual([refusal.phase, refusal.causeCode], ['response', 'timeout']);
+  // The reply that comes after the deadline is dropped.
+  release();
+  await new Promise((resolve) => { setImmediate(resolve); });
 });

@@ -23,7 +23,8 @@ Before approving the workflow:
 3. verify that the manifests of all five packages (core, host, client, kit and
    generator) carry one exact version and the publish policy;
 4. create the matching tag on that exact `main` commit; and
-5. enter the exact version in the workflow dispatch form.
+5. enter the exact version, the reviewed qualification manifest and its SHA-256
+   in the workflow dispatch form (see "Admitting the qualified release").
 
 The `publish-environment` job checks the dispatch first, before the `verify`
 job starts: the entered version must equal the version in `package.json`, the
@@ -52,7 +53,9 @@ requires a clean build tree and builds again. It creates the release set once
 with `--strict`, which refuses unless all five packages are releasable at the
 planned version and each package's internal dependencies come earlier in the
 order below. The strict run packs each package twice and compares the bytes; a
-package that does not pack to the same bytes both times fails the run. Before
+package that does not pack to the same bytes both times fails the run. It also
+refuses an archive that lacks a file the release policy requires, holds one
+whose bytes differ from the source, or holds a path the policy forbids. Before
 its publish step it uploads, as an artifact named for the commit and the run
 attempt (so a re-run of the job does not reuse a name), the
 five exact tarballs, SHA-256 receipts, combined source provenance (recording
@@ -105,6 +108,47 @@ provenance on npm. Generate a clean project from the registry packages and run
 the clean-VPS restart, replay and capped funded acceptance before promoting a
 prerelease or changing the stable `latest` tag.
 
+## Admitting the qualified release
+
+Every dispatch carries the reviewed qualification manifest. After reviewing it,
+the owner sets the variable `DACS_QUALIFICATION_MANIFEST_SHA256` on the
+`npm-prerelease-gated` environment to the SHA-256 of the manifest's canonical
+JSON text, in lower-case hex. The operator then dispatches the workflow with
+that exact text in `qualification_manifest` (at most 32 KiB) and the same
+SHA-256 in `qualification_manifest_sha256`.
+
+The `publish` job admits the release in its `Admit qualified release` step,
+after it builds the release set and before it uploads anything. The text and
+both digests must agree. The manifest must then name the checkout's commit,
+tree and lock, the measured Node and npm versions, the five rebuilt archives
+and their SBOMs, and one passed production result of each required kind. The
+step reads the serving node once and compares it with the manifest. It then
+runs strict consume on those five archives and checks both consumed dependency
+graphs against the manifest. The node endpoint and the observer identity are in
+source, never dispatch inputs. Each refusal prints `qualification refused:
+<code>` and stops the job before the upload and the publish:
+
+- `qualification_node_timeout`: the node did not answer in time, or the job's
+  time budget was already spent. Use "Re-run failed jobs"; qualify again only
+  if the node itself has changed.
+- Other `qualification_node_*`, `qualification_chain_mismatch`: the serving
+  node or chain is not the one qualified. An expired packaged node record also
+  refuses here: refresh it, review it and qualify a new release.
+- `qualification_dependency_graph_changed`, `graph_*`, `qualification_sbom_changed`,
+  `qualification_archive_changed`, `qualification_package_mismatch`,
+  `qualification_source_mismatch`, `qualification_lockfile_changed`,
+  `qualification_toolchain_mismatch`: what was built differs from what was
+  qualified. Qualify again and dispatch the new manifest.
+- `qualification_result_*`, `manifest_*`, `qualification_manifest_digest_*`: the
+  manifest or its digests are wrong. Fix the manifest or the recorded digest.
+- `qualification_consume_failed`, `qualification_evidence_unreadable`,
+  `qualification_input_invalid`, `qualification_admission_failed`: an archive
+  failed the strict checks or install, or the release set or job is not as the
+  workflow left it. Investigate before running again.
+
+A rerun runs the whole admission again, with a new node read and a new strict
+consume, and never reuses an earlier result.
+
 ## Rerunning an interrupted or timed-out publication
 
 Rerun the same workflow for the same tag. Every error below is raised by the
@@ -113,13 +157,27 @@ Rerun the same workflow for the same tag. Every error below is raised by the
 and `verify` results stay. "Re-run all jobs" and a new dispatch of the same tag
 also repeat the acceptance and `verify` jobs. Every artifact upload in the
 workflow, including the acceptance workflow's, carries the run attempt in its
-name, so both kinds of rerun can upload again. The publisher skips each version whose
+name, so both kinds of rerun can upload again. "Re-run failed jobs" repeats the
+release admission before the publisher runs. The publisher skips each version whose
 registry integrity equals the reviewed receipt and whose `next` is the release
 version, and publishes the rest. It never retries `npm publish` and never moves a
 tag. After a failed or timed-out publish it reads the registry back: an exact
 version counts as published, an absent one stops the run. Every read is bounded,
 and the run ends 40 minutes after it starts or 2 minutes before the job's
-45-minute limit; a publish starts only with 6 minutes left. Errors:
+45-minute limit; a publish starts only with 6 minutes left.
+
+The publisher repeats two checks of its own. It reads the manifest and its two
+digests again on every run. When a package is still missing, it then reads the
+serving node once more, right before its first `npm publish`, and nothing else
+is read in between. Once publication has started the run completes the set. After
+the last readback it installs the five versions from the registry once, without
+credentials and into an empty directory and cache. The whole graph of that
+install's lock must equal the manifest's `consume:without-native` graph. That is
+the graph of strict consume's first install, which has the same composition:
+the five packages and their peers, with optional dependencies left out. A run that
+finds every version already published skips the node read but still repeats the
+install and the comparison. The success line is printed only after both pass.
+Errors:
 
 - `publish_outcome_unknown`: the version is not visible after a failed publish;
   the cause holds npm's message. Check npm, then use "Re-run failed jobs".
@@ -132,6 +190,22 @@ and the run ends 40 minutes after it starts or 2 minutes before the job's
   (not "Re-run all jobs"), so the `verify` job's result stays.
 - `registry_*`: a read stopped; the cause says why. After a timeout or
   `registry_unavailable`, use "Re-run failed jobs". Investigate the others first.
+- `qualification_node_*`, `qualification_manifest_digest_*`, `manifest_*`: the
+  node changed since admission, could not be read in time, or the manifest
+  inputs are wrong. This run published nothing. Qualify against the serving
+  node again, or fix the inputs, and dispatch again.
+- `final_install_failed`, `graph_receipt_*`, `graph_lock_malformed`,
+  `final_install_lock_invalid`: the final install failed, or its lock is not a
+  readable install of exactly the five published versions. The five versions
+  are published. Investigate, then use "Re-run failed jobs": the rerun publishes
+  nothing and repeats the install.
+- `qualification_dependency_graph_changed` after publication: the final install
+  resolved another dependency graph than the qualified one. The error prints the
+  qualified and the observed graph identity. The five versions are already
+  published, and npm's publish-time `--tag next` may already point at them;
+  versions cannot be replaced, so the publisher runs no tag command and
+  unpublishes nothing. The release is not complete: repeat the affected
+  qualification against the changed graph before treating it as complete.
 
 Only `npm publish` gets credentials: the job's setup-node configuration with the
 first-release token or, later, trusted publishing. Every other release npm

@@ -1,13 +1,15 @@
 // Builds, with the guard on, the capability each constructor in RETURNED_CLASSIFICATION returns, over fixtures that already build
 // it, so kit-operation-guard.test.mjs can enumerate what each one hands out. Keys are '<file>#<constructor>', and
 // '<file>#<constructor>.<method>()' for the capability a returned method resolves.
-// The wallet-session world comes first: it installs the client's purchase-admission hook before any module reaches the client.
+// The importing test installs the client's purchase-admission hook before it loads this module: this module's static imports
+// link before any of them runs, so a hook installed by one of them comes too late for the others.
 import { walletSessionWorld } from './seller-wallet-session-world.mjs';
+import { sessionCapabilityInputs, startCliFixtureNode } from './cli-fixture-node.mjs';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { inspectWireOperation, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { inspectWireOperation, openWireRequestJournal, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { contextWireWorld } from './context-wire-world.mjs';
 import { countedKeyRoles } from './counted-key-roles.mjs';
 import { durableFixture } from './durable-state-fixture.mjs';
@@ -34,15 +36,25 @@ import { createCosignatureAnswer } from '../../src/dacs/cosignature-answer.mjs';
 import { createDeliverableWalletJournal, deliverableJournalFor } from '../../src/dacs/deliverable-wallet-journal.mjs';
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../src/dacs/dem-delivery-context-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
-import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createAppendOnlyLanes, createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
+import { createHostOwnership } from '../../src/dacs/host-ownership.mjs';
+import { createHostEffectGate } from '../../src/host-effect-gate.mjs';
+import { createOwnedWork } from '../../src/host-owned-work.mjs';
+import { createHostPhases } from '../../src/host-phases.mjs';
+import { createResumeProofLedger } from '../../src/dacs/resume-proof-ledger.mjs';
+import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
 import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payment-evidence-consumer.mjs';
+import { createPaymentCreateMarkers } from '../../src/dacs/payment-create-markers.mjs';
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
+import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/approval-hold.mjs';
 import { commitmentReader } from '../../src/dacs/purchase-protocol.mjs';
-import { admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
+import { admissionRecordReader, admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
+import { createOperatorAbort } from '../../src/dacs/operator-abort.mjs';
 import { createSellerChallengeLedger } from '../../src/dacs/seller-challenge-ledger.mjs';
 import { createCompletionRecords } from '../../src/dacs/seller-completion-records.mjs';
 import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs';
@@ -50,12 +62,23 @@ import { createAcceptedContinuation, createContextOutcomeRevalidation, createCon
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute } from '../../src/dacs/seller-context-route.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
+import { createHostReadiness } from '../../src/readiness.mjs';
+import { wireJournalState } from '../../src/journal-directory-state.mjs';
+import { createPublicRoutes } from '../../src/public-routes.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
+import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
+import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
+import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
+import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
+import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
+import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
+import { createEffectCommandRows } from '../../src/dacs/seller-effect-rows.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -69,12 +92,28 @@ import { createNodeAuthorityReader } from '../../src/devnet-demo/seller-wallet-s
 import { createNodeChainReaders, createReadOnlyDemosSr2Journal } from '../../src/devnet-demo/node-chain-readers.mjs';
 import { composeSellerApproval, createExactOperatorApproval, createSellerContextAdmission } from '../../src/devnet-demo/operator-approval.mjs';
 import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
+import { createPrivateDirectory } from '../../src/private-directory.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
+import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
+import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
+import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
+import { createTestnetAdmission } from '../../src/cli/testnet-admission.mjs';
 import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrollment-reader.mjs';
+import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
+import { parseSellerConfig } from '../../src/cli/config.mjs';
+import { createSellerApprovers } from '../../src/cli/seller-approvers.mjs';
+import { createTestnetListingAdmission, createTestnetListingAdmissionLog } from '../../src/devnet-demo/testnet-listing-admission.mjs';
+import { openApprovalChannel } from '../../src/cli/approval-channel.mjs';
+import { currentCreateOperation, runCreateOperation } from '../../src/devnet-demo/create-operation.mjs';
+import { createSellerCapabilityFactory } from '../../src/cli/seller-composition.mjs';
+import { loadServiceProducer } from '../../src/cli/service-producer.mjs';
+import { completeConfig } from './listing-publish-world.mjs';
+import { fixtureListing } from '../fixtures/listings.mjs';
 import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
+import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
 import { loadKeyFile } from '../../src/seller-key.mjs';
 import { createImmutableReadbacks } from '../../src/util/immutable-readbacks.mjs';
 
@@ -92,10 +131,20 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  * The builders, in order: `[key, build(worlds)]`. `worlds` holds the fixtures the builders share, made once by `returnedCapabilities`.
  * A builder answers the capability its constructor returned.
  */
+// A hold over an approval attempt that recorded no request, with a stop check that answers false.
+const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {}, settleSent: async () => {} });
+// A parsed seller.json complete for `start`, over `dataDirectory`.
+const startConfig = (dataDirectory) => parseSellerConfig(Buffer.from(JSON.stringify({ ...completeConfig(dataDirectory),
+  enrollmentAttestationKey: trustedNodeFor(testOnlyNodeKey()).publicKey, receiptFeeCeilings: { payFeeCeilingOs: '1', anchorFeeCeilingOs: '1' } })));
+
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
   const onClose = (value) => { t.after(() => value.close?.()); return value; };
+  const delegatedStore = () => onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
+  const delegatedCustody = (store = delegatedStore()) => openDelegatedCustody({
+    store, lockHeld: () => true, stopped: () => false,
+    closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
   return [
     ['src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider', (w) => w.provider],
     ['src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession', (w) => w.session.port],
@@ -105,9 +154,24 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/deployment-qualification.mjs#createVerifiedDeploymentEvidenceReader', () => createVerifiedDeploymentEvidenceReader({ recordBytes: new Uint8Array(0),
       evidenceMaxAgeMs: 2_592_000_000, clock: { now: never('clock.now') } })],
     ['src/devnet-demo/doctor-node.mjs#openDoctorNode', (w) => onClose(openDoctorNode({ rpcUrl: 'https://rpc.example.invalid/', sellerClaim: seller.claim, fetchImpl: w.nodeWallet.node.fetch }))],
+    ['src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader', () => onClose(createPassiveListingReader({ endpoint: 'https://rpc.example.invalid/', fetchImpl: never('a fetch') }))],
+    ['src/cli/listing-history-scan.mjs#createListingHistoryScanner', () => createListingHistoryScanner({ endpoint: 'https://rpc.example.invalid/' })],
+    ['src/cli/testnet-capabilities.mjs#buildSessionCapabilities', async () => buildSessionCapabilities((await sessionCapabilityInputs(t, startCliFixtureNode(t))).inputs)],
+    ['src/cli/testnet-admission.mjs#createTestnetAdmission', () => createTestnetAdmission({ sessionAdmission: Object.fromEntries(['admit', 'resolveVetRecord',
+      'readVetAnchorReceipt', 'verifyVetAnchorReceipt', 'readRevocationSurfaces', 'readRevocationMarker'].map((name) => [name, never(name)])),
+    chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, observeIdentity: never('observeIdentity'), reader: null, logicalAddress: null,
+    listing: fixtureListing(seller, { now: 0 }), reference: null, signedProjection: null, endpoint: 'https://rpc.example.invalid/', stdout: null, now: never('now') })],
     ['src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ anchor: { publish: async () => {}, read: async () => {}, verifyReceipt: async () => {} },
       sign: signer.sign, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: async () => null, runCreate: testRunCreate().runCreate })],
     ['src/devnet-demo/create-pass.mjs#createSellerCreatePass', () => testRunCreate()],
+    ['src/cli/listing-publish-effects.mjs#openListingPublication', async () => {
+      const { commandWorld, openedPublication, storeIntent } = await import('./listing-publish-command-world.mjs');
+      const world = await commandWorld(t);
+      await storeIntent(world);
+      const opened = await openedPublication(world);
+      t.after(() => opened.close());
+      return opened.effects;
+    }],
     ['src/devnet-demo/create-pass.mjs#lateSellerCreatePass', () => lateSellerCreatePass(() => testRunCreate().runCreate)],
     ['src/devnet-demo/create-pass.mjs#currentAuthorizationFor', () => currentAuthorizationFor({ held: () => true, revision: null })],
     ['src/seller-key.mjs#openSellerKey', (w) => w.key.key],
@@ -129,6 +193,15 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#createSellerContextRoute', (w) => createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true })],
     ['src/dacs/seller-context-route.mjs#createSellerContextRecords', (w) => createSellerContextRecords({ listing: w.context.listing, admission: () => null, contextOutcome: () => null })],
     ['src/kill-switch.mjs#createStopCheck', () => createStopCheck('/TEST-missing-data-directory')],
+    ['src/readiness.mjs#createHostReadiness', () => createHostReadiness(Object.fromEntries(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending',
+      'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],
+    ['src/journal-directory-state.mjs#wireJournalState', () => {
+      const journalDirectory = directory();
+      return wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: () => 0 }));
+    }],
+    // The wire world's publisher signs through its wire context's read-only signing path, over its binding, clocks and readiness.
+    ['src/discovery-document.mjs#createDiscoveryPublisher', (w) => w.wire.handle.discovery],
+    ['src/public-routes.mjs#createPublicRoutes', (w) => createPublicRoutes({ readiness: w.wire.readiness, discovery: w.wire.handle.discovery, listingPin: w.wire.agent.listingPin })],
     ['src/dacs/seller-context-route.mjs#contextOperationView', (w) => contextOperationView(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-route.mjs#completedContextOutcome', (w) => completedContextOutcome(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-recovery.mjs#resumeContext', (w) => resumeContext(w.provider, w.vet.input)],
@@ -143,12 +216,52 @@ export function capabilityBuilders(t) {
     ['src/dacs/dem-delivery-context-consumer.mjs#demDeliveryContextHost', (w) => demDeliveryContextHost(w.demContext)],
     ['src/dacs/seller-admission-transaction.mjs#createContextAdmissionTransaction', (w) => w.context.admission],
     ['src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals', (w) => admissionTransactionInternals(w.context.admission)],
+    ['src/dacs/seller-admission-transaction.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
+    ['src/dacs/operator-abort.mjs#createOperatorAbort', (w) => createOperatorAbort(w.context.admission)],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator', (w) => w.context.coordinator],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationAccounting', () => createReservationAccounting({ store: {}, now: () => 0,
       limits: { maxRecords: 1, maxJobs: 1, maxContextRecords: 1, maxNoncesPerBuyerPerWindow: 1 } })],
     ['src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate', (w) => createLiveAttemptGate({ accounting: w.context.store.reservationAccounting, now: () => 0 })],
     ['src/dacs/seller-transport-auth.mjs#createSellerTransportStore', (w) => w.context.store],
     ['src/dacs/seller-transport-auth.mjs#sellerStoreInternals', (w) => sellerStoreInternals(w.context.store)],
+    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => delegatedCustody()],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => {
+      const store = delegatedStore();
+      return sellerDelegatedKeyInternals(store, delegatedCustody(store).hostLease);
+    }],
+    ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
+      const custody = delegatedCustody();
+      return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
+        sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: 'https://seller.example.invalid', now: () => 0,
+        context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), capabilityStore: sellerCapabilityStore(custody.internals) });
+    }],
+    ['src/dacs/seller-delegated-commands.mjs#createDelegatedCommands', (w) => createDelegatedCommands({ delegatedCommands: { command: null, handlers: {} }, wire: w.context.wire,
+      agent: {}, auth: {}, runBaseRoute: async () => null, assertAnswerable: () => () => {}, write: () => {}, refuseUnsigned: async () => {} })],
+    ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => createDelegatedCommand({ handle: {}, hostLease: {}, sessions: {}, sessionStore: {}, capabilities: {},
+      listing: w.context.listing, now: () => 0, endpointProof: { current: never('current'), signEnvelope: never('signEnvelope') }, rows: {} })],
+    ['src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof', (w) => {
+      const custody = delegatedCustody();
+      return createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
+        readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
+    }],
+    ['src/dacs/seller-delegated-context.mjs#createContextCommandRows', (w) => {
+      const custody = delegatedCustody();
+      return createContextCommandRows({ context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), wire: w.context.wire,
+        agent: { transportAgreementOf: () => null }, listing: w.context.listing, sessionStore: sellerSessionStore(custody.internals),
+        capabilityStore: sellerCapabilityStore(custody.internals), lease: custody.hostLease, admissionRecord: () => null, endpointProof: {} });
+    }],
+    ['src/dacs/seller-effect-rows.mjs#createEffectCommandRows', () => createEffectCommandRows({ agent: { transportAgreementOf: () => null }, publicSignedCreates: null })],
+    ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => {
+      const custody = delegatedCustody();
+      const endpointProof = createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
+        readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
+      return createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease, sessions: custody.sessions, sessionStore: sellerSessionStore(custody.internals),
+        capabilities: sellerCapabilityStore(custody.internals), listing: w.context.listing, now: () => 0, endpointProof, rows: {} });
+    }],
+    ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {
       const store = onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite') }));
       return createPurchaseCapacity({ store, now: () => 0, sessionState: sellerStoreInternals(store).sessionState });
@@ -167,12 +280,20 @@ export function capabilityBuilders(t) {
     ['src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState', () => createAbandonedPurchaseState({ admissionRecord: () => null, operationState: () => null, retainsCommitmentWork: () => false,
       holdsPayment: () => false, agreementDeadline: () => null, now: () => 0 })],
     ['src/dacs/context-work-registry.mjs#createContextWorkRegistry', () => createContextWorkRegistry()],
+    ['src/dacs/host-ownership.mjs#createHostOwnership', () => createHostOwnership({ release: never('release') })],
+    ['src/host-effect-gate.mjs#createHostEffectGate', () => createHostEffectGate(never('the stop check'))],
+    ['src/host-owned-work.mjs#createOwnedWork', () => createOwnedWork()],
+    ['src/host-phases.mjs#createHostPhases', () => createHostPhases({ dataDirectory: '/never', gate: createHostEffectGate(never('the stop check')), writers: createOwnedWork() })],
     ['src/dacs/compensation-proof.mjs#createContextEffectEvidence', () => createContextEffectEvidence({ readRetained: async () => ({ status: 'absent' }) })],
     ['src/dacs/cosignature-answer.mjs#createCosignatureAnswer', () => createCosignatureAnswer({ effectBoundary: testEffectBoundary().effectBoundary })],
     ['src/dacs/agent-effect-signer.mjs#createAgentEffectSigner', (w) => createAgentEffectSigner({ effectBoundary: testEffectBoundary().effectBoundary, effectSigner: signer, durable: w.durable.store,
       pinVersion: TEST_BINDING.profile.pinVersion })],
     ['src/dacs/effect-boundary.mjs#createEffectBoundary', () => testEffectBoundary().effectBoundary],
     ['src/dacs/effect-history.mjs#createEffectHistory', () => createEffectHistory({ dataDirectory: directory() })],
+    ['src/dacs/explicit-resume.mjs#createExplicitResume', () => createExplicitResume({ wire: { binding: TEST_BINDING, local: () => TEST_CONNECTION, now: () => 0 }, ledger: { claim: never('claim') } })],
+    ['src/dacs/resume-proof-ledger.mjs#createResumeProofLedger', () => createResumeProofLedger({ dataDirectory: directory() })],
+    ['src/dacs/operation-suspension.mjs#createOperationSuspensions', () => createOperationSuspensions({ dataDirectory: directory(), now: () => 0 })],
+    ['src/dacs/effect-history.mjs#createAppendOnlyLanes', () => createAppendOnlyLanes({ dataDirectory: directory(), root: ['lanes'], parseRecord: JSON.parse, maxRecords: 1 })],
     ['src/dacs/seller-durable-state.mjs#createSellerDurableState', (w) => w.durable.store],
     ['src/dacs/seller-agent.mjs#createSellerAgent', (w) => w.agent.agent],
     // The agent's own settlement for a simulated fixture: its signer, anchors and durable state are the agent's, never called here.
@@ -187,6 +308,7 @@ export function capabilityBuilders(t) {
       return paymentEvidenceWalletJournalOf(journal.anchorEvidence);
     }],
     ['src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal', () => onClose(createSignedCreateJournal({ ...journalOptions(directory(), 'creates.sqlite'), table: 'inventory_creates' }))],
+    ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],
@@ -203,6 +325,7 @@ export function capabilityBuilders(t) {
       read: never('read'), verifyReceipt: never('verifyReceipt') })],
     ['src/dacs/dem-delivery-context-consumer.mjs#createDemDeliveryContext', (w) => w.demContext],
     ['src/devnet-demo/late-write-watch.mjs#lateWriteWatchOpen', () => lateWriteWatchOpen(0, 1)],
+    ['src/private-directory.mjs#createPrivateDirectory', () => createPrivateDirectory(join(directory(), 'private'))],
     ['src/dacs/demos-sr2-adapter.mjs#createInMemoryDemosSr2Journal', () => createInMemoryDemosSr2Journal()],
     ['src/devnet-demo/node-chain-readers.mjs#createNodeChainReaders', () => createNodeChainReaders({ claim: () => seller.claim, chain: never('the finalized session') })],
     ['src/devnet-demo/node-chain-readers.mjs#createReadOnlyDemosSr2Journal', () => createReadOnlyDemosSr2Journal()],
@@ -211,6 +334,8 @@ export function capabilityBuilders(t) {
       claim: seller.claim, listingPin: w.context.pin, bootstrap: { current: () => null }, retainedJob: () => null, participantImplementations: { entriesFor: () => [] } })],
     ['src/dacs/process-lease.mjs#takeLease', () => onClose(takeLease(directory()))],
     ['src/dacs/host-stages.mjs#openSellerStages', (w) => w.session.stages],
+    ['src/devnet-demo/approval-hold.mjs#createApprovalHold', () => createApprovalHold(UNUSED_HOLD)],
+    ['src/devnet-demo/approval-hold.mjs#takeApprovalHold', () => takeApprovalHold(createApprovalHold(UNUSED_HOLD))],
     ['src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor', (w) => w.anchor.open()],
     ['src/devnet-demo/native-delivery.mjs#createDevnetDemoDeliveryCapability', (w) => w.delivery],
     ['src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim })],
@@ -221,12 +346,37 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/party-vet-store.mjs#createInMemoryPartyVetStore', () => createInMemoryPartyVetStore()],
     ['src/devnet-demo/party-vet-store.mjs#openPartyVetStore', () => onClose(openPartyVetStore({ path: join(directory(), 'party.sqlite'), mode: 'create' }))],
     ['src/devnet-demo/seller-node-wallet.mjs#createSellerNodeWallet', (w) => w.nodeWallet.wallet],
+    ['src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource', (w) => onClose(createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/',
+      transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
+    ['src/cli/seller-composition.mjs#createSellerCapabilityFactory', () => createSellerCapabilityFactory(startConfig(directory()), { identity: {},
+      now: never('now'), railAuthority: null, readDeploymentEvidence: never('readDeploymentEvidence'), enrollmentSourceFactory: never('enrollmentSourceFactory'), fetchImpl: never('a fetch') })],
+    ['src/cli/seller-approvers.mjs#createSellerApprovers', async () => {
+      const dataDirectory = directory();
+      const approvers = await createSellerApprovers({ config: startConfig(dataDirectory), dataDirectory, claim: seller.claim, listing: fixtureListing(seller, { now: 0 }),
+        buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('durableSessionOf') }, observePayment: never('observePayment'),
+        artifactAuthority: 'TEST-inventory', manualApprovalSignal: new AbortController().signal, now: () => 0 });
+      t.after(() => approvers.stop());
+      return approvers;
+    }],
+    ['src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmissionLog', () => createTestnetListingAdmissionLog({ dataDirectory: directory() })],
+    ['src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmission', () => createTestnetListingAdmission({ stage5: null, session: null, binding: null,
+      observeIdentity: never('observeIdentity'), admissionLog: null })],
+    ['src/cli/approval-channel.mjs#openApprovalChannel', async () => {
+      const channel = await openApprovalChannel({ dataDirectory: directory(), signal: new AbortController().signal });
+      t.after(() => channel.close());
+      return channel;
+    }],
+    ['src/devnet-demo/create-operation.mjs#currentCreateOperation', () => runCreateOperation({ operationId: 'TEST-inventory-operation', operationClass: 'job-create',
+      currentAuthorization: () => true, approvalRef: null, askWindowMs: () => 0 }, () => currentCreateOperation())],
+    ['src/cli/service-producer.mjs#loadServiceProducer', () => loadServiceProducer({ kind: 'fixed-text', text: 'TEST inventory text' }, seller.claim)],
     ['src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader', (w) => onClose(openVerifiedEnrollmentReader({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
     ['src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver', () => sellerRecordsPurchaseResolver({ sessionOf: () => null, buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim }),
       now: () => 0, observePayment: never('observePayment') })],
     ['src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock', (w) => w.nodeWallet.stateLock],
     ['src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner', () => storageWriteRpcSigner(signer, seller.claim)],
+    ['src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery', () => createRetainedCreateRecovery({ journal: never('journal'), sourceCapability: {}, runCreate: never('runCreate'),
+      stopped: never('stopped'), qualify: never('qualify'), signRpc: never('signRpc'), claim: seller.claim, keyFor: never('keyFor'), projectionAuthentic: never('projectionAuthentic'), lane: 'TEST-lane' })],
     ['src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule', () => createWriteExclusionRule({ hash: 'a'.repeat(64), nonce: 1, readRpc: never('readRpc'), readAccountNonce: never('readAccountNonce') })],
     ['src/util/immutable-readbacks.mjs#createImmutableReadbacks', () => createImmutableReadbacks()],
     ['src/host.mjs#startSellerHost', (w) => w.host],

@@ -13,7 +13,6 @@ import { CHALLENGE, JOB, JOB2, TEST_CONNECTION, buyer, seller, bootstrapThroughC
 
 const { createDemDeliveryContextRouteCaller, DEM_DELIVERY_CONTEXT_SOURCE } = await import('@kynesyslabs/dacs-client');
 const { readBackDemDeliveryContext, resolveDemDeliveryBuyerContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
-const { SELLER_RETRY_DELAY_MS, SELLER_UNKNOWN_RETRIES } = await import('../src/dacs/seller-http.mjs');
 const { startSellerHost, KIT_TP1_VET_MODE } = await import('../../dacs-seller/src/host.mjs');
 const sellerContext = await import('../../dacs-seller/src/dacs/dem-delivery-context-consumer.mjs');
 const { createDevnetDemoAgreementContextProvider } = await import('../../dacs-seller/src/devnet-demo/agreement-context.mjs');
@@ -44,12 +43,18 @@ async function sellerProviderHost(t) {
   t.after(async () => { for (const store of stores) store.close(); await rm(directory, { recursive: true, force: true }); });
   const sellerAnchor = { ...anchor, publish: async (input) => { host.published++; return anchor.publish(input); } };
   host.vetWrites = () => host.published;
-  host.start = async (options) => {
+  // The fixture's start is in the factory form: this host's factory runs the fixture's factory under the host's lease, then
+  // replaces its wallet session, enrollment and DEM context with this test's own.
+  host.start = async ({ dataDirectory, buildCapabilities }) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
+    const members = await buildCapabilities(lease);
+    // The host owns only the port it is returned, so the fixture's superseded one is closed here.
+    await members.walletSession.close?.();
     const finalized = {};
     const { walletSession } = testWalletSession({ finalize: async (input) => { Object.assign(finalized, input); return { close: async () => {} }; } });
     const store = openPartyVetStore({ path: join(directory, 'party.sqlite'), mode: stores.length ? 'open' : 'create' });
     stores.push(store);
-    host.provider = createDevnetDemoAgreementContextProvider({ anchor: sellerAnchor, vetMode: KIT_TP1_VET_MODE, listing: options.listing, store, log: () => {}, now: () => Date.now(),
+    lease.register(() => store.close());
+    host.provider = createDevnetDemoAgreementContextProvider({ anchor: sellerAnchor, vetMode: KIT_TP1_VET_MODE, listing: members.listing, store, log: () => {}, now: () => Date.now(),
       wallet: { claim: seller.claim, signBytes: async (bytes) => seller.signBytes(bytes) },
       runCreate: lateSellerCreatePass(() => createSellerCreatePass({ effectBoundary: finalized.effectBoundary, session: TEST_PASS_SESSION, stopped: () => finalized.stopped(),
         feeCeilingOs: finalized.feeCeilingOs, clock: { now: () => Date.now() } }).runCreate),
@@ -58,8 +63,8 @@ async function sellerProviderHost(t) {
     const { provider } = host;
     const demDeliveryContext = sellerContext.createDemDeliveryContext({ authority: 'TEST-route-caller-seller', vetMode: provider.vetMode, resolveSeller: provider.resolveSeller,
       release: provider.release, resolveBuyer: provider.resolveBuyer, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
-    return startSellerHost({ ...options, walletSession, participantImplementations: enrollment(), demDeliveryContext });
-  };
+    return { ...members, walletSession, participantImplementations: enrollment(), demDeliveryContext };
+  } });
   return host;
 }
 
@@ -70,9 +75,6 @@ async function sellerProviderHost(t) {
  * delegation steps and answers `{purchase, signature}`; `plan(purchase, signature)` asks for the plan.
  */
 async function routeWorld(t, { stopped } = {}) {
-  // The client's wait between sends after an unknown answer elapses at once, so no test waits on it.
-  const wait = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (work, ms, ...rest) => wait(work, ms === SELLER_RETRY_DELAY_MS ? 0 : ms, ...rest));
   const host = await sellerProviderHost(t);
   const capability = createDemDeliveryContextRouteCaller({ authority: AUTHORITY });
   const world = await bootstrapWorld(t, { demDeliveryContext: capability, startHost: host.start, stopped });
@@ -155,8 +157,8 @@ test('the public DEM context caller uses the purchase\'s authenticated seller ro
 
 // The wire's own refusal of an answer it cannot authenticate; the purchase keeps it as the attempt's reason.
 const UNAUTHENTICATED = 'seller agent response is unavailable or unauthenticated';
-// An answer whose outcome is unknown is sent again within the call, a bounded number of times, always with the stored body.
-const SENDS_PER_UNKNOWN_CALL = 1 + SELLER_UNKNOWN_RETRIES;
+// A plan step sends its context request once; after an unknown outcome the next plan step sends the stored body again.
+const SENDS_PER_UNKNOWN_CALL = 1;
 
 test('an unsigned or wrong-seller context answer cannot plan an Agreement', async (t) => {
   const world = await routeWorld(t);
@@ -298,7 +300,7 @@ test('an unknown context dispatch reuses its retained body after restart', async
   // The host served the request; its answer never reached the client.
   world.replace = () => new TypeError('TEST the answer was lost');
   await assert.rejects(world.plan(flow), held(UNAUTHENTICATED));
-  assert.equal(world.sent(CONTEXT).length, SENDS_PER_UNKNOWN_CALL, 'an unknown dispatch is sent again a bounded number of times');
+  assert.equal(world.sent(CONTEXT).length, SENDS_PER_UNKNOWN_CALL, 'an unknown dispatch is sent once in its call');
   assertNothingPlanned(world, flow.purchase, 'lost answer');
   const sent = world.sent(CONTEXT).length;
   world.replace = null;

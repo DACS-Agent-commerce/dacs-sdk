@@ -20,11 +20,12 @@ const packageFiles = (path) => JSON.parse(repositoryFile(path)).files;
 const HARNESS_PATHS = ['test/kit-client', 'scripts/run-kit-client-tests.mjs'];
 const HARNESS_STEP = 'npm run kit-client:test';
 const SELLER_STEP = 'npm run seller:test';
-const NODE_22_ONLY = "matrix.node-version == '22'";
+const KIT_CLIENT_SHARD_ONLY = "matrix.suite == 'kit-client'";
 
 const entryReaches = (entry, path) => { const base = entry.replace(/\/+$/, ''); return path === base || path.startsWith(`${base}/`); };
 const workflowJobs = () => Object.values(parse(repositoryFile('.github/workflows/ci.yml')).jobs);
 const stepsRunning = (command, steps) => steps.filter((step) => step.run === command);
+const shardPlan = async () => (await import(new URL('../../scripts/ci-shards.mjs', import.meta.url).href)).plan;
 
 test("P06 off state: no package's files list reaches test/kit-client or the runner", () => {
   for (const entry of packageFiles('package.json')) {
@@ -38,11 +39,17 @@ test("P06 off state: no package's files list reaches test/kit-client or the runn
   }
 });
 
-test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` step, on the Node 22 leg only, and keeps `run: npm run seller:test` exactly once', () => {
+test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` step, on the Node 22 leg only, and keeps `run: npm run seller:test` exactly once', async () => {
   const jobs = workflowJobs();
   const harness = stepsRunning(HARNESS_STEP, jobs.flatMap((job) => job.steps));
   assert.equal(harness.length, 1);
-  assert.equal(harness[0].if, NODE_22_ONLY);
+  // The step runs only in the kit-client job of the build-test shard matrix, and the shard plan has that job once per
+  // event, on the Node 22 leg only.
+  assert.equal(harness[0].if, KIT_CLIENT_SHARD_ONLY);
+  const plan = await shardPlan();
+  for (const event of ['pull_request', 'push', 'merge_group', 'workflow_dispatch']) {
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === 'kit-client').map((entry) => entry['node-version']), ['22'], event);
+  }
   assert.equal(stepsRunning(SELLER_STEP, jobs.flatMap((job) => job.steps)).length, 1);
   const { steps } = jobs.find((job) => job.steps.includes(harness[0]));
   const position = (command) => steps.indexOf(stepsRunning(command, steps)[0]);
@@ -127,10 +134,18 @@ test('preload drift fails closed and child processes retain real public admissio
   assert.ok((process.env.NODE_OPTIONS ?? '').includes(LOADER_OPTION), 'the runner hands the loader to every child through NODE_OPTIONS');
   const admittedIn = (env) => JSON.parse(spawnNode(['test/kit-client/admission-probe.mjs'], env).stdout).admitted;
   assert.equal(admittedIn({ NODE_OPTIONS: LOADER_OPTION }), true, 'a child with the preload runs the real wrapper admitted');
-  assert.equal(admittedIn({ NODE_OPTIONS: '' }), false, 'a child without the preload stays held: the shipped source is unchanged');
-  const held = readFileSync(CLIENT_ADMISSION_STATE, 'utf8');
-  assert.equal(admitPurchases(held, 'checkout').includes(ADMITTED_DECLARATION), true);
-  for (const drifted of [held.replace(HELD_DECLARATION, "export const PURCHASE_ADMISSION = 'held' ;"), '', held + held.slice(held.indexOf(HELD_DECLARATION))]) {
-    assert.throws(() => admitPurchases(drifted, 'drifted'), /cannot find the one hold declaration in drifted/);
+  assert.equal(admittedIn({ NODE_OPTIONS: '' }), true, 'a child without the preload is admitted by the shipped source');
+  assert.equal(admitPurchases(readFileSync(CLIENT_ADMISSION_STATE, 'utf8'), 'checkout').includes(ADMITTED_DECLARATION), true, 'the checkout is served admitted');
+});
+
+// The inputs are literal text, so this test holds whichever declaration the checkout ships.
+const stateWith = (declaration) => `// admission state fixture\n${declaration}\nexport const OTHER = 1;\n`;
+test('the harness loader serves the admitted declaration over either shipped declaration and refuses any other text', () => {
+  for (const declaration of [HELD_DECLARATION, ADMITTED_DECLARATION]) {
+    assert.equal(admitPurchases(stateWith(declaration), 'fixture'), stateWith(ADMITTED_DECLARATION), `${declaration} is served admitted`);
   }
+  const malformed = [stateWith("export const PURCHASE_ADMISSION = 'held' ;"), stateWith("export const PURCHASE_ADMISSION = 'on';"), stateWith(''), '',
+    `${stateWith(HELD_DECLARATION)}${HELD_DECLARATION}\n`, `${stateWith(ADMITTED_DECLARATION)}${HELD_DECLARATION}\n`,
+    `${stateWith(HELD_DECLARATION)}${ADMITTED_DECLARATION}\n`, `${stateWith(ADMITTED_DECLARATION)}${ADMITTED_DECLARATION}\n`];
+  for (const source of malformed) assert.throws(() => admitPurchases(source, 'drifted'), /cannot find the one hold declaration in drifted/);
 });

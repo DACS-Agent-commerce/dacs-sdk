@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "TypeScript SDK for building DACS (Demos Agent Commerce Standards) agents — the reusable runtime for the Identify → Vet → Negotiate → Settle → Verify lifecycle.",
   "keywords": [
     "dacs",
@@ -22,7 +22,7 @@
   },
   "type": "module",
   "engines": {
-    "node": "^22.22.2 || ^24.15.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "workspaces": [
     "packages/*"
@@ -87,6 +87,14 @@
     "./wire/node-endpoint": {
       "types": "./dist/wire/node-endpoint.d.ts",
       "import": "./dist/wire/node-endpoint.js"
+    },
+    "./listing/read-only": {
+      "types": "./dist/listing/read-only.d.ts",
+      "import": "./dist/listing/read-only.js"
+    },
+    "./seller/pay-dem-observer": {
+      "types": "./dist/seller/payDemObserverReadOnly.d.ts",
+      "import": "./dist/seller/payDemObserverReadOnly.js"
     },
     "./write-attempt-guard": {
       "types": "./dist/substrate/writeAttemptGuard.d.ts",
@@ -154,6 +162,8 @@
     "release:set:publish": "node scripts/publish-release-set.mjs",
     "acceptance:registry-container": "bash scripts/verify-registry-container-consumer.sh",
     "seller:test": "node scripts/run-seller-tests.mjs",
+    "seller:templates-test": "node scripts/run-seller-template-tests.mjs",
+    "seller:node20-root-import": "node --test packages/dacs-seller/test/node20-root-import.test.mjs",
     "kit-client:test": "node scripts/run-kit-client-tests.mjs test/kit-client/*.test.mjs",
     "client-keys:test": "node --test test/client-key-validation.test.mjs",
     "seller:prepare": "node scripts/prepare-seller-consumer.mjs"

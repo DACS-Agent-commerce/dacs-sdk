@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -172,11 +172,16 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
   const parsed = parseSellerConfig(bytes(config()));
   assert.equal(parsed.maxRecords, 10000); assert.equal(parsed.maxJobs, 10000);
   // seller.json pins no chain identity, so a plain-http RPC URL is refused even on a root; and the URL is a node root, with no path.
-  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid',
-    'https://rpc.invalid/rpc', 'https://rpc.invalid']) {
+  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'ftp://rpc.invalid/', 7, ['https://rpc.invalid']]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl'));
   }
+  for (const url of ['https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid', 'https://rpc.invalid/rpc', 'https://rpc.invalid//']) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl', 'rpc_url_not_canonical_root'));
+  }
   assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550/'))).rpcUrl, 'https://203.0.113.7:53550/');
+  // A root without its closing slash is the same root.
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550'))).rpcUrl, 'https://203.0.113.7:53550/');
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://rpc.invalid'))).rpcUrl, 'https://rpc.invalid/');
   for (const [field, replacement] of [['listener.host', '0.0.0.0'], ['listener.port', 0], ['listener.port', 65536],
     ['listener.port', 1.5], ['listener.mode', 'http'], ['maxRecords', 0], ['maxJobs', 1.5], ['maxRecords', Number.MAX_SAFE_INTEGER + 1]]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
@@ -257,10 +262,44 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   const dataDirectory = join(root, 'seller');
   await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
   const initial = parseSellerConfig(readFileSync(join(dataDirectory, 'seller.json')));
-  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service', 'sellerApproval'];
+  // init's null sellerApproval is the seller policy default, a complete choice like a null directoryOrigin.
+  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service'];
+  assert.equal(initial.sellerApproval, null);
   assert.throws(() => assertSellerConfigComplete(initial), fieldError(unset.join(','), 'seller_config_incomplete'));
   const complete = parseSellerConfig(bytes(config()));
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
+  assert.doesNotThrow(() => assertSellerConfigComplete(parseSellerConfig(bytes({ ...config(), sellerApproval: null }))));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
+});
+
+/** A fresh private directory, removed after the test; its `seller` member does not exist yet. */
+function freshRoot(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-config-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('readBoundSellerConfig returns seller.json with its operator fields unset once it names its directory', async t => {
+  const { parseSellerConfig, readBoundSellerConfig } = await load();
+  const { runInit } = await import('../src/cli/init.mjs');
+  const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+  const dataDirectory = join(freshRoot(t), 'seller'), configPath = join(dataDirectory, 'seller.json');
+  await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
+  const initial = await readBoundSellerConfig(dataDirectory);
+  assert.deepEqual(initial, parseSellerConfig(readFileSync(configPath)));
+  assert.equal(initial.rpcUrl, null, 'operator fields stay unset: no completeness check');
+  writeFileSync(configPath, bytes({ ...config(), dataDirectory, keyPath: join(dataDirectory, 'seller-key.json') }));
+  assert.deepEqual(await readBoundSellerConfig(dataDirectory), parseSellerConfig(readFileSync(configPath)));
+});
+
+test('readBoundSellerConfig refuses a seller.json naming another directory by its field, and a missing one with its ENOENT cause, and creates nothing', async t => {
+  const { readBoundSellerConfig } = await load();
+  const named = join(freshRoot(t), 'seller');
+  mkdirSync(named, { mode: 0o700 });
+  writeFileSync(join(named, 'seller.json'), bytes(config()));
+  await assert.rejects(readBoundSellerConfig(named), fieldError('dataDirectory', 'seller_config_directory_mismatch'));
+  const missing = join(freshRoot(t), 'seller');
+  await assert.rejects(readBoundSellerConfig(missing), error => error.code === 'seller_data_directory_unavailable' && error.cause?.code === 'ENOENT');
+  assert.equal(existsSync(missing), false, 'the missing data directory was not created');
 });

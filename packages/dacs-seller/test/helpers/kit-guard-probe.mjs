@@ -1,8 +1,9 @@
-// Child process for kit-operation-guard.test.mjs: runs one named case against
-// the real modules and prints its answer as one line of JSON. The parent
-// decides whether the guard fixture loader is present (it removes it for the
-// off-state cases).
+// Child process for kit-operation-guard.test.mjs and kit-operation-switch.test.mjs: runs one named case against
+// the real modules and prints its answer as one line of JSON. The parent starts it through runProbe
+// (kit-guard-sites.mjs), which picks the held, admitted or no guard preload.
 import fs from 'node:fs';
+import https from 'node:https';
+import tls from 'node:tls';
 import { mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -131,6 +132,31 @@ async function effectEntries() {
     inspectOperation: never('the inspection') });
 
   await attempt('startSellerHost', () => startSellerHost({}));
+  const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
+  await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { postDirectoryHint } = await import('../../src/cli/directory-hint.mjs');
+  const directoryHintNetwork = { lookups: 0, connects: 0, requests: 0, socketWrites: 0 };
+  const request = https.request;
+  https.request = (...args) => { directoryHintNetwork.requests++; return Reflect.apply(request, https, args); };
+  const socketWrite = tls.TLSSocket.prototype.write;
+  tls.TLSSocket.prototype.write = function countedWrite(...args) { directoryHintNetwork.socketWrites++; return Reflect.apply(socketWrite, this, args); };
+  await attempt('postDirectoryHint', () => postDirectoryHint({ directoryOrigin: 'https://directory.example.invalid',
+    hint: { primaryClaim: seller.claim, displayName: 'TEST probe', listingAnchors: [`stor-${'c'.repeat(40)}`] } },
+  { resolveHost: () => { directoryHintNetwork.lookups++; return ['1.2.3.4']; }, connectTls: () => { directoryHintNetwork.connects++; throw new Error('TEST no connection'); } }));
+  https.request = request;
+  tls.TLSSocket.prototype.write = socketWrite;
+  const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
+  await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
+    fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
+    trustedNode: { chainIdentity: 'c'.repeat(64), publicKey: 'A'.repeat(43) } }));
+  const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
+  await attempt('createSellerCapabilityFactory', () => createSellerCapabilityFactory({}, { now: () => 0, enrollmentSourceFactory: () => { effects.sends++; },
+    fetchImpl: () => { effects.sends++; } }));
+  const { runStart } = await import('../../src/cli/start.mjs');
+  await attempt('runStart', () => runStart({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { createTestnetAdmission } = await import('../../src/cli/testnet-admission.mjs');
+  await attempt('createTestnetAdmission', () => createTestnetAdmission({ sessionAdmission: {}, observeIdentity: () => { effects.sends++; },
+    stdout: { write: () => { effects.sends++; } } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();
@@ -156,14 +182,18 @@ async function effectEntries() {
   await attempt('signAnchorWrite', () => signAnchorWrite(signBytes, 'logical', 'hash'));
   await attempt('submitNativeDemDelivery', () => submitNativeDemDelivery({}, {}));
   await attempt('signatureCommitmentAnchor', () => signatureCommitmentAnchor({ onCreateAuthorized: () => { effects.sends++; }, anchorAgreement: async () => { effects.sends++; } }, {}, true).anchorAgreement({}));
-  const probeBoundary = createEffectBoundary({ stopped: () => { effects.sends++; return false; }, binding: { profile: { pinVersion: 'probe' }, localDigest: 'probe' }, currentLocal: () => ({}),
-    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} } });
+  const probeBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => { effects.sends++; return false; }, binding: { profile: { pinVersion: 'probe' }, localDigest: 'probe' }, currentLocal: () => ({}),
+    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} },
+    suspensions: { latest: async () => { effects.sends++; return null; }, suspend: async () => { effects.sends++; }, resumeIfLatest: async () => { effects.sends++; return null; } } });
   // The publisher is built with an issued runCreate over the probe boundary, so its call, not its construction, reaches the guard.
   const { createSellerCreatePass } = await import('../../src/devnet-demo/create-pass.mjs');
   const probeSession = { acquireConnectionFence: async () => { effects.sends++; }, effectPass: () => { effects.sends++; }, runInEffectPass: async () => { effects.sends++; } };
   const { runCreate } = createSellerCreatePass({ effectBoundary: probeBoundary, session: probeSession, stopped: () => false, feeCeilingOs: null, clock: { now: () => 0 } });
   await attempt('createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ sign: signBytes, scanOwnListings: async () => [], loadRailResolution: async () => null, runCreate,
     anchor: { publish: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } })({}));
+  const { resumeDevnetDemoListingPublication } = await import('../../src/devnet-demo/listing.mjs');
+  await attempt('resumeDevnetDemoListingPublication', () => resumeDevnetDemoListingPublication({ logicalAddress: 'dacs4:probe',
+    anchor: { resumeRetained: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } }));
   await attempt('effectBoundary', () => probeBoundary.pass({}, () => { effects.signs++; }, () => { effects.sends++; }));
   await attempt('storageWriteRpcSigner', () => storageWriteRpcSigner({ claim: 'writer', sign: signBytes }, 'writer')('message'));
   const { createSellerNodeWallet } = await import('../../src/devnet-demo/seller-node-wallet.mjs');
@@ -232,11 +262,68 @@ async function effectEntries() {
   readable.readyFalseSigned = cryptoCalls.signs - keySignaturesBefore - keySignatures;
   sellerKey.close();
 
+  // Making a delegated key is not an effect and works while off; signing with it refuses before any row is read.
+  const { openDelegatedCustody } = await import('../../src/dacs/seller-delegated-keys.mjs');
+  const { createSellerTransportStore } = await import('../../src/dacs/seller-transport-auth.mjs');
+  const { buyer: probeBuyer } = await import('./protocol-fixture.mjs');
+  const { sha256Hex } = await import('@kynesyslabs/dacs');
+  const custodyStore = createSellerTransportStore({ path: join(directory, 'delegated-keys.sqlite'), delegatedKeys: true });
+  const listingPin = { listingId: 'TEST-guard-probe', version: 1, contentHash: sha256Hex('TEST guard probe') };
+  const custody = openDelegatedCustody({ store: custodyStore, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => 1,
+    encryptionKey: new Uint8Array(32).fill(9), seller: seller.claim, listingPin });
+  custody.sessions.begin({ jobId: ARTIFACT_JOB, buyer: probeBuyer.claim, listingPin, expiresAt: 2 });
+  const delegatedSignaturesBefore = cryptoCalls.signs;
+  await attempt('sellerDelegatedKey.sign', () => custody.internals.signDelegatedRequest({ jobId: ARTIFACT_JOB, request: {}, generation: 0, lease: custody.hostLease }));
+  const delegatedKeySignatures = cryptoCalls.signs - delegatedSignaturesBefore;
+  custodyStore.close();
+
   const anchors = await anchorFixture();
   await attempt('publish', () => anchors.publish(anchors.open(), ARTIFACT_JOB));
+  const { LISTING_RESUME_ACTION } = await import('../../src/devnet-demo/artifact-anchor.mjs');
+  await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
+    currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
-  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
+  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, delegatedKeySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size,
+    directoryHintNetwork };
 }
 
-const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };
+// One group of kit-guard-admitted-worlds.mjs, admitted or held as the preload registered the guard: the mode is read from the
+// loaded guard module, never from an argument. With no guard preload the guard module has no setter and the mode is 'shipped':
+// the worlds are built and called as admitted, and the shipped constants alone decide. `clientStates` is the client's purchase
+// admission seen before each target; shipped, it is read through the client's own readers, which kit-guard-client-shipped.mjs
+// linked before any fixture, and `shippedClient` is what they read once every fixture of the group has loaded. A second
+// argument 'client-seam' marks a shipped child started with the client admitted through its test seam (runProbe's
+// `clientSeam`): its client is read as an admitted child's is. The answer is serialised before the group's cleanups run, in
+// reverse order, whether or not a target failed.
+async function admittedGroup([name, client]) {
+  const guard = await import('../../src/kit-operation-guard.mjs');
+  const shipped = typeof guard.setKitOperationGuardForTest !== 'function';
+  const mode = shipped ? 'shipped' : guard.kitOperationAdmitted() ? 'admitted' : 'held';
+  const readsShipped = shipped && client !== 'client-seam';
+  const clientState = readsShipped ? null : await import('../../../dacs-client/src/dacs/purchase-admission-state.mjs');
+  const { purchaseActionsAdmitted } = await import('../../../dacs-client/src/public-admission.mjs');
+  const { shippedClientAdmission } = readsShipped ? await import('./kit-guard-client-shipped.mjs') : {};
+  const clientRead = () => (readsShipped ? Object.values(shippedClientAdmission()).join(':') : `${clientState.PURCHASE_ADMISSION}:${purchaseActionsAdmitted()}`);
+  const { ADMITTED_GROUPS } = await import('./kit-guard-admitted-worlds.mjs');
+  const cleanups = [], controls = {}, clientStates = new Set();
+  const after = (cleanup) => cleanups.push(cleanup);
+  // The context stands in for a node:test context in the fixtures a group copies: `after` and `mock.method` collect their cleanups here.
+  const mock = { method: (object, name, implementation) => { const original = object[name]; object[name] = implementation; after(() => { object[name] = original; }); } };
+  const context = { guard: shipped ? 'admitted' : mode, shipped, setGuard: guard.setKitOperationGuardForTest, after, mock, controls, noteClient: () => clientStates.add(clientRead()) };
+  try {
+    const entries = await ADMITTED_GROUPS[name].run(context);
+    const shippedClient = readsShipped ? shippedClientAdmission() : undefined;
+    return JSON.parse(JSON.stringify({ group: name, guard: mode, clientStates: [...clientStates], shippedClient, controls, entries }));
+  } finally { for (const cleanup of cleanups.reverse()) await cleanup(); }
+}
+
+// The shipped constants alone: the client's two admission readers, which kit-guard-client-shipped.mjs linked before anything
+// else, and the kit's guard, with no seam and no fixture in the child.
+async function shippedConstants() {
+  const { KIT_OPERATION_GUARD, kitOperationAdmitted } = await import('../../src/kit-operation-guard.mjs');
+  const { shippedClientAdmission } = await import('./kit-guard-client-shipped.mjs');
+  return { client: shippedClientAdmission(), kit: { guard: KIT_OPERATION_GUARD, admitted: kitOperationAdmitted() } };
+}
+
+const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup, shippedConstants };
 process.stdout.write(JSON.stringify(await CASES[caseName](caseArguments)) + '\n');

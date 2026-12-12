@@ -4,8 +4,8 @@
 // state URI-encoded). Each record has its own key and is only ever added,
 // through the journal's appendUnderLock, never `put`, and never to the native
 // transport's own `lane(...)` and `intent(...)` keys. The journal's commit
-// order is the history's order. A lane's records can also be read for one
-// operation across all its artifacts. The package's `./wallet/effect-history`
+// order is the history's order. A lane's records can also be read whole, or
+// for one operation across all its artifacts. The package's `./wallet/effect-history`
 // entry exports the readers and the lane key below; the appender stays internal.
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
@@ -18,6 +18,10 @@ const ARTIFACT_HASH_LENGTH = 64;
 const HISTORY_KEY_SUFFIX_RESERVE_BYTES = 64;
 const NATIVE_WALLET_LANE_PREFIX = 'devnet/native-wallet/';
 const BARE_CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
+const OPERATION_FIELDS = ['operationId', 'lane', 'kind', 'paidWrite', 'debitOs', 'approvalRef', 'needsApproval', 'k1Rev', 'pinVersion'];
+
+/** Returns the operation members (`operationId`, `lane`, `kind`, `paidWrite`, `debitOs`, `pinVersion`, ...) every record of an operation repeats, omitting absent ones. */
+export const operationMetadata = (record) => Object.fromEntries(OPERATION_FIELDS.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
 const lanePrefix = (lane) => `eb/${encodeURIComponent(lane)}/`;
 const historyPrefix = (lane, artifactHash) => `${lanePrefix(lane)}${artifactHash}/`;
@@ -97,6 +101,10 @@ async function storedRecords(readEntries, lane, prefix) {
  * artifact on that lane whose `operationId` matches, in commit order, with the
  * same checks and refusals as `read`. It throws `TypeError` without a lane and
  * an operationId.
+ *
+ * `readLane({ lane })` resolves every record on that lane, across all
+ * artifacts and operations, in commit order, with the same checks and
+ * refusals as `read`. It throws `TypeError` without a lane.
  */
 export function createEffectHistory({ journal }) {
   async function classifyExisting(key, record) {
@@ -126,6 +134,10 @@ export function createEffectHistory({ journal }) {
     async readOperation({ lane, operationId } = {}) {
       if (!isText(lane) || !isText(operationId)) throw new TypeError('reading an operation needs a lane and an operationId');
       return (await storedRecords(readEntries, lane, lanePrefix(lane))).filter((record) => record.operationId === operationId);
+    },
+    async readLane({ lane } = {}) {
+      if (!isText(lane)) throw new TypeError('reading a lane needs a lane');
+      return storedRecords(readEntries, lane, lanePrefix(lane));
     },
   };
 }

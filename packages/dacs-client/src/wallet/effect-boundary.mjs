@@ -8,7 +8,10 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
+import { registryOfWireWrapper } from '../dacs/keyless-brands.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
+import { operationMetadata } from './effect-history.mjs';
+import { notSentRefusal, wasNotSent } from './not-sent-refusal.mjs';
 
 const UINT = /^(0|[1-9][0-9]*)$/;
 const OPERATION_KINDS = new Set(['native', 'confirm', 'create', 'wire', 'signature']);
@@ -21,7 +24,6 @@ const STAGES = ['dispatch', 'confirm', 'recovery-confirm', 'recovery-dispatch'];
 const STAGE_RECORDS = ['started', 'withheld', 'acknowledged', 'unknown'];
 const HISTORY_STATES = new Set(['signed', 'signed-held', 'observed', ...STAGES.flatMap((stage) => STAGE_RECORDS.map((record) => `${stage}-${record}`))]);
 const STAGE_ANSWER_NOT_ACCEPTED = 'stage_answer_not_accepted';
-const OPERATION_FIELDS = ['operationId', 'lane', 'kind', 'paidWrite', 'debitOs', 'approvalRef', 'k1Rev', 'pinVersion'];
 const FIRST_PASS = 'p1';
 const systemClock = { now: () => performance.now(), setTimer: setTimeout, clearTimer: clearTimeout };
 
@@ -36,12 +38,12 @@ const passKey = (state, passId) => `${stageOf(state)}:${passId}`;
 const failureCode = (cause) => ({ code: typeof cause?.code === 'string' ? cause.code : 'effect_failed' });
 // The operation as the fee check reads it: the fees of the confirmed transaction replace the declared debit when the caller has it.
 const feeView = (operation, confirmedDebitOs) => (confirmedDebitOs === undefined ? operation : { ...operation, debitOs: confirmedDebitOs });
-const operationMetadata = (record) => Object.fromEntries(OPERATION_FIELDS.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
 // A private copy of the operation as it is authorized and retained: later changes by the caller change nothing.
 function snapshotOperation(operation) {
   if (!operation || typeof operation.operationId !== 'string' || !operation.operationId || typeof operation.lane !== 'string' || !operation.lane
-    || !OPERATION_KINDS.has(operation.kind) || typeof operation.paidWrite !== 'boolean') throw new TypeError('an effect operation needs operationId, lane, kind and paidWrite');
+    || !OPERATION_KINDS.has(operation.kind) || typeof operation.paidWrite !== 'boolean'
+    || !['undefined', 'boolean'].includes(typeof operation.needsApproval)) throw new TypeError('an effect operation needs operationId, lane, kind and paidWrite, and a boolean needsApproval if any');
   const artifact = operation.artifactHash === undefined ? {} : { artifactHash: operation.artifactHash };
   return structuredClone({ ...operationMetadata(operation), ...artifact });
 }
@@ -132,15 +134,21 @@ function createKeyedQueue() {
  * missing: `binding` (from bindTp1Profile), `currentLocal()`, `stopped()` (called with no
  * arguments; returns a boolean or a promise), the dispatch `history` and the actor `fence`. `feeCeilingOs` (decimal OS,
  * no default) is needed by a paid write and refuses `fee_ceiling_required` without it.
+ * The optional `assertLocalEffectAdmission()` is a seller host's synchronous local admission, which throws to refuse: it is
+ * called before and right after each awaited stop check and last in the synchronous checks before every effect, and its
+ * error passes through unchanged (a TypeError when it is given and is not a function).
  * `clock` is `{ now, setTimer, clearTimer }`, monotonic by default. An operation
  * carrying an `approvalRef` `{ rev }` needs a synchronous `currentApproval(approvalRef)`
- * that returns `{ rev, open }`; one carrying `k1Rev` needs a synchronous
- * `currentRevision(operationId)`. `replayPolicy(operation, records)` (synchronous,
+ * that returns `{ rev, open, approved? }`; one carrying `k1Rev` needs a synchronous
+ * `currentRevision(operationId)`. An operation with `needsApproval: true` is refused
+ * `approval_missing` unless it carries an `approvalRef` whose current answer is open, of
+ * the same `rev` and `approved: true`. `replayPolicy(operation, records)` (synchronous,
  * `true` to allow) is the only way a CREATE or wire artifact with a possible dispatch
- * is replayed; a native or confirm artifact never is.
+ * is replayed; a native or confirm artifact never is. `keylessRegistry` is set only by
+ * `createKeylessEffectBoundary` (see its module).
  *
- * An operation is `{ operationId, lane, kind, paidWrite, debitOs?, approvalRef?, k1Rev?,
- * pinVersion }`. Right before each effect (calling `sign()`, handing out a signature or
+ * An operation is `{ operationId, lane, kind, paidWrite, debitOs?, approvalRef?, needsApproval?,
+ * k1Rev?, pinVersion }`. Right before each effect (calling `sign()`, handing out a signature or
  * an artifact, calling `send()`) the boundary re-reads admission, the stop seam, the fee
  * and approval, the binding and the stop seam again, then checks admission, fee,
  * connection and revision with no await before the effect. Pass entry points reject with
@@ -150,16 +158,17 @@ function createKeyedQueue() {
  * instead: the work's return value (a send's result, a signed artifact) is
  * `error.details.result` and the release failure is `error.cause`.
  *
- * - `signPass(operation, sign)`: refuses `eb_operation_signed` (with the recorded
+ * - `signPass(operation, sign, { confirmedDebitOs })`: refuses `eb_operation_signed` (with the recorded
  *   `artifactHash` in `details`) once the operation has a record on its lane, without
- *   calling `sign`. Calls `sign({ signal })` with a deadline of its own
+ *   calling `sign`. `confirmedDebitOs` (optional) replaces the operation's `debitOs` in each
+ *   fee check, before and after the signed record, as `dispatchPass` does. Calls `sign({ signal })` with a deadline of its own
  *   (AUTHORITY_READ_DEADLINE_MS, apart from the reads' budget); expiry aborts the
  *   signal and refuses `eb_sign_timeout`, ignoring late bytes. Resolves
  *   the artifact `{ ...operation, artifactHash }` after the signer's
  *   bytes are durable; a refusal after that leaves `signed-held`. Calls for one operation
  *   and lane that run together are queued: a later one is refused as above once the
  *   earlier one has recorded its artifact, and signs if the earlier one failed.
- * - `dispatchPass(artifact, send, { explicit, stage, material, confirmedDebitOs, authorize })`: passes the retained
+ * - `dispatchPass(artifact, send, { explicit, stage, material, confirmedDebitOs, authorize, postAcknowledgedStop })`: passes the retained
  *   bytes to `send(bytes, final)` once, after recording `<stage>-started`; a refusal then records
  *   `<stage>-withheld`. `authorize()` (optional, synchronous) runs with the dispatch checks, before `send` is
  *   called, so what `send` writes before its own last check is never written for a send that is already refused.
@@ -171,13 +180,16 @@ function createKeyedQueue() {
  *   them, then calls `final(check, effect)` and returns what it returns: `final` awaits the stop check,
  *   runs the admission, fee, connection and revision checks and `check()` synchronously, and calls
  *   `effect()` in that same run. A refusal there (nothing was transmitted) records `<stage>-withheld`
- *   with its cause, where any other failure of `send` records `<stage>-unknown`.
+ *   with its cause, and so does a failure whose cause chain holds a refusal marked not sent (markNotSent:
+ *   the host's local admission refused in a gate before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
  *   `confirmedDebitOs` (decimal OS, or `null` for a debit that could not be read) replaces the
  *   artifact's own `debitOs` in the fee check only, so `null` refuses `write-fee-cap`; the records
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
  *   gives the extra fields of `<stage>-acknowledged`, or `undefined` when the answer is not
  *   acceptable: the stage then records `<stage>-unknown` with cause
- *   `stage_answer_not_accepted` and resolves the answer all the same.
+ *   `stage_answer_not_accepted` and resolves the answer all the same. When `postAcknowledgedStop(result)`
+ *   (optional) answers true, the stop check runs once more after `<stage>-acknowledged` is durable, and a
+ *   stop rejects with its refusal while that record stays as written.
  *   A non-callable `send` rejects TypeError before reading or writing history.
  *   A held or withheld artifact needs `explicit: true`, which a composition sets only for
  *   a fresh request of its own; a possible dispatch refuses `eb_readback_required`; an
@@ -214,21 +226,38 @@ function createKeyedQueue() {
  * - `replaceConnection(replace)`: the fence's connection replacement; rejects the
  *   fence's own release error if release fails after a successful replacement.
  */
-export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy } = {}) {
+export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy, keylessRegistry,
+  assertLocalEffectAdmission = () => {} } = {}) {
   requireSources({ binding, currentLocal, stopped, history, fence, clock });
+  if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
   const operations = new AsyncLocalStorage();
   // The history key of a signed record includes the artifact hash, so the store cannot
   // tell two different signatures of one operation apart. Signing is queued per
   // operation and lane: a later call reads the earlier one's record before it signs.
   const signingQueue = createKeyedQueue();
 
+  function assertNotStopped(isStopped) {
+    if (typeof isStopped !== 'boolean') throw refusal('stop_check_invalid');
+    if (isStopped) throw refusal('writes_stopped');
+  }
+
+  // A keyless boundary's stop check answers synchronously, so it also runs in the synchronous final gate.
+  function checkStopNow() {
+    let isStopped;
+    try { isStopped = stopped(); } catch (cause) { throw refusal('stop_check_failed', cause); }
+    assertNotStopped(isStopped);
+  }
+
+  // The local admission runs before the stop check and again once its answer arrives, outside stop_check_failed.
   async function checkStop(read) {
+    if (keylessRegistry) return checkStopNow();
+    assertLocalEffectAdmission();
     let isStopped;
     try { isStopped = await read(() => stopped(), 'stop_check_timeout'); } catch (cause) {
       throw cause?.code === 'stop_check_timeout' ? cause : refusal('stop_check_failed', cause);
     }
-    if (typeof isStopped !== 'boolean') throw refusal('stop_check_invalid');
-    if (isStopped) throw refusal('writes_stopped');
+    assertLocalEffectAdmission();
+    assertNotStopped(isStopped);
   }
 
   function checkFee(operation) {
@@ -236,11 +265,26 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       if (!isDecimal(feeCeilingOs)) throw refusal('fee_ceiling_required');
       if (!isDecimal(operation.debitOs) || BigInt(operation.debitOs) > BigInt(feeCeilingOs)) throw refusal('write-fee-cap');
     }
-    if (operation.approvalRef !== undefined) {
-      const current = currentApproval?.(operation.approvalRef);
-      if (isThenable(current) || current?.open !== true || current.rev !== operation.approvalRef.rev) throw refusal('write-fee-cap');
+    if (operation.approvalRef === undefined) {
+      if (operation.needsApproval === true) throw refusal('approval_missing');
+      return;
     }
+    const current = currentApproval?.(operation.approvalRef);
+    const open = !isThenable(current) && current?.open === true && current.rev === operation.approvalRef.rev;
+    if (operation.needsApproval === true && !(open && current.approved === true)) throw refusal('approval_missing');
+    if (!open) throw refusal('write-fee-cap');
   }
+
+  // A keyless boundary signs only a transient seller-wire request with no payment, through a signer the wire branded over a
+  // key of the boundary's own registry, and only under an approval reference.
+  function assertKeylessSigner(operation, signer, transient) {
+    if (!transient || operation.kind !== 'wire' || operation.paidWrite || operation.k1Rev !== undefined || registryOfWireWrapper(signer) !== keylessRegistry) {
+      throw refusal('keyless_operation_forbidden');
+    }
+    if (operation.approvalRef === undefined) throw refusal('approval_missing');
+  }
+  // Every other method that takes a signing or sending callback refuses on a keyless boundary before calling it.
+  const refuseKeyless = async () => { throw refusal('keyless_operation_forbidden'); };
 
   async function checkBinding(read, operation) {
     // The wire's own `tp1_binding_required` comes first for a value that is no binding.
@@ -269,19 +313,22 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     await checkStop(read);
   }
 
-  // The synchronous half, run right before the effect: nothing may await between the two.
+  // The synchronous half, run right before the effect: nothing may await between the two. The host's local admission is last.
   function gate(frame, operation) {
     assertPurchaseActionsAdmitted();
+    if (keylessRegistry) checkStopNow();
     checkFee(operation);
     assertSameConnection(frame.capability);
     if (operation.k1Rev !== undefined) {
       const revision = currentRevision?.(operation.operationId);
       if (revision === undefined || isThenable(revision) || revision !== operation.k1Rev) throw refusal('context_admission_closed');
     }
+    assertLocalEffectAdmission();
   }
 
-  // One pass under the operation's fence capability, its own or the enclosing operation's.
-  async function runPass(operation, work) {
+  // One pass under the operation's fence capability, its own or the enclosing operation's. `checked` is the operation the
+  // precheck's fee check reads when it differs from the recorded one.
+  async function runPass(operation, work, checked = operation) {
     assertPurchaseActionsAdmitted();
     const read = createReadBudget(clock);
     const enclosing = operations.getStore();
@@ -297,7 +344,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       return heldScope.runInAsyncScope(() => fence.withFence(operation.operationId,
         () => caller.runInAsyncScope(() => work(enclosing, read)), { capability: enclosing.capability }));
     }
-    await precheck(read, operation);
+    await precheck(read, checked);
     let finished;
     try {
       return await fence.withFence(operation.operationId, async (capability) => {
@@ -377,21 +424,22 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     if (recorded) throw refusal('eb_operation_signed', undefined, { artifactHash: recorded.artifactHash });
   }
 
-  async function signPass(input, sign) {
+  async function signPass(input, sign, { confirmedDebitOs } = {}) {
     const operation = snapshotOperation(input);
+    const checked = feeView(operation, confirmedDebitOs);
     return runPass(operation, (frame, read) => signingQueue(JSON.stringify([operation.lane, operation.operationId]), async () => {
       assertPurchaseActionsAdmitted();
       await refuseSignedOperation(operation);
-      await refresh(read, operation);
-      gate(frame, operation);
+      await refresh(read, checked);
+      gate(frame, checked);
       const bytes = await createReadBudget(clock)(sign, 'eb_sign_timeout');
       if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw new TypeError('the signer must return a non-empty Uint8Array');
       await refuseSignedOperation(operation);
       const stored = Buffer.from(bytes);
       const artifact = { ...operation, artifactHash: sha256Hex(stored) };
       await persist({ ...artifact, bytes: stored.toString('base64'), passId: FIRST_PASS, state: 'signed' });
-      return authorizeOrHold(frame, read, artifact, FIRST_PASS, 'signed-held', () => artifact);
-    }));
+      return authorizeOrHold(frame, read, artifact, FIRST_PASS, 'signed-held', () => artifact, { checked: feeView(artifact, confirmedDebitOs) });
+    }), checked);
   }
 
   // Hands the operation's retained bytes to `release(bytes, passId)` once the history
@@ -483,7 +531,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     return sign();
   }
 
-  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', material, confirmedDebitOs, authorize } = {}) {
+  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', material, confirmedDebitOs, authorize, postAcknowledgedStop } = {}) {
     if (typeof send !== 'function') throw new TypeError('the effect boundary needs a callable send');
     if (!STAGES.includes(stage)) throw new TypeError(`an effect stage is one of ${STAGES.join(', ')}`);
     const operation = snapshotOperation(input);
@@ -495,8 +543,9 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       try {
         result = await send(bytes, finalCheck(frame, read, feeView(operation, confirmedDebitOs), refused));
       } catch (cause) {
-        if (refused.cause === undefined) await recordUnknown(cause);
-        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause) }).catch(() => {});
+        // Withheld when this boundary's last check refused, or when the host's admission in a gate further down refused before its transport was invoked.
+        if (refused.cause === undefined && !wasNotSent(cause)) await recordUnknown(cause);
+        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
         throw cause;
       }
       const acknowledged = material ? material(result) : {};
@@ -510,17 +559,20 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         await recordUnknown(cause);
         throw new OperationError('eb_ack_not_persisted', 'the artifact was sent but its acknowledgement record was not persisted', { result }, { cause });
       }
+      // A stop that arrived while the node answered is reported once the acknowledgement is durable; the record stays as written.
+      if (postAcknowledgedStop?.(result) === true) await checkStop(createReadBudget(clock));
       return result;
     }));
   }
 
   return {
-    signPass,
-    dispatchPass,
+    signPass: keylessRegistry ? refuseKeyless : signPass,
+    dispatchPass: keylessRegistry ? refuseKeyless : dispatchPass,
     holdFence,
     withOperation: async (input, work) => runPass(snapshotOperation(input), () => work()),
     signerFor(input, signer, { transient = false } = {}) {
       const operation = snapshotOperation(input);
+      if (keylessRegistry) assertKeylessSigner(operation, signer, transient);
       let signing;
       if (transient) {
         return {
@@ -547,7 +599,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         guardTransmit: () => guardTransmission(signing),
       };
     },
-    signAuthentication,
+    signAuthentication: keylessRegistry ? refuseKeyless : signAuthentication,
     replaceConnection: (replace) => fence.replaceConnection(replace),
   };
 }

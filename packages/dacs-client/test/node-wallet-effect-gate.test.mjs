@@ -4,13 +4,15 @@ import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { inspect } from 'node:util';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { OperationError } from '../src/client-errors.mjs';
-import { loadNodeDemos } from '../src/wallet/node-demos-loading.mjs';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { OperationError } = await import('../src/client-errors.mjs');
+const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
 const PHASES = ['sign', 'confirmTx', 'broadcastTx'];
 const SENTINEL_CODE = 'TEST_SENTINEL';
@@ -560,4 +562,46 @@ test("a Demos whose crypto cannot be put behind the class accessor (a non-config
     assert.equal(instances.length, 2, `${name}: one refused instance per composition`);
     assert.deepEqual(signs, [], `${name}: no inner signature`);
   }
+});
+
+test("the host's local admission refuses a request before it is marked dispatched: not_dispatched for a request whose attempt sent nothing, dispatched_no_ack only after the node was already sent a request of its attempt, and nothing is sent after the refusal", async t => {
+  const hostClosed = () => Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' });
+  // Runs one signature, confirmation and broadcast; the host's admission refuses at its first call once `refuseWhen(node)` holds.
+  const run = async refuseWhen => {
+    let w, seen = null;
+    w = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (seen === null && refuseWhen(w.node)) { seen = w.node.calls.length; throw hostClosed(); } } });
+    const result = await (await openPass(w)).run(() => w.send());
+    return { w, result, seen, stage: causesOf(w, result).find(error => error.stage)?.stage };
+  };
+  const control = await run(() => false);
+  assert.equal(control.result.success, true, 'the control signs and sends');
+  const buyer = await gateWorld(t, { seller: false });
+  assert.equal((await (await openPass(buyer)).run(() => buyer.send())).success, true, 'the buyer composition, which has no host admission, sends as before');
+  const afterFirstRead = await run(node => node.calls.length === 1);
+  const afterTenReads = await run(node => node.calls.length === 10);
+  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the tenth node request', afterTenReads]]) {
+    assert.notEqual(refused.result.success, true, name);
+    assert.ok(refused.seen !== null, `${name}: the host's admission refused`);
+    assert.ok(causesOf(refused.w, refused.result).some(error => error.reason === 'host-closed'), `${name}: the refusal carries the host-closed reason`);
+    assert.equal(refused.w.node.calls.length, refused.seen, `${name}: no node request after the refusal`);
+  }
+  assert.equal(afterFirstRead.stage, 'not_dispatched', 'a request refused before its attempt sent anything is not dispatched');
+  assert.equal(afterTenReads.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
+});
+
+test("only the host's local admission finishes a refused broadcast withheld: a qualify or final stop refusal at the broadcast, in a seller or a buyer composition, leaves the lane at its dispatch intent, and the host's refusal at the same point finishes it withheld", async t => {
+  const refuseAtBroadcast = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
+  const laneAfter = async (w, pass) => {
+    await (await openPass(w, { pass })).run(() => w.send());
+    assert.equal(w.node.broadcasts.length, 0, 'nothing is transmitted');
+    const { stage, failure } = await w.lane();
+    return [stage, failure];
+  };
+  const unknown = ['broadcast-started', undefined];
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); })), unknown, 'a seller qualify refusal');
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t), { finalStop: refuseAtBroadcast }), unknown, 'a seller final stop refusal');
+  assert.deepEqual(await laneAfter(await gateWorld(t, { seller: false }), { finalStop: refuseAtBroadcast }), unknown, 'a buyer final stop refusal');
+  let hostClosed = false;
+  const host = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (hostClosed) throw Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' }); } });
+  assert.deepEqual(await laneAfter(host, { finalStop: ({ phase }) => { if (phase === 'broadcastTx') hostClosed = true; } }), ['failed', { withheld: true }], 'the host refusal');
 });

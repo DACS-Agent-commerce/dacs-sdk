@@ -19,7 +19,7 @@ import DatabaseSync from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, assertTp1Authority, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { ORCHESTRATOR_MODE } from './helpers/proposal-admission-fixture.mjs';
 import { T } from './helpers/d5-http-fixture.mjs';
 import { privateModule } from './helpers/private-module.mjs';
@@ -33,10 +33,10 @@ import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs'
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore as createUnboundTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const HOST_URL = new URL('../src/host.mjs', import.meta.url);
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
-const GUARD_FIXTURE = 'kit-guard-fixture.mjs';
 const MARKER_FILE = 'kit-format.json';
 const STATE_ENTRIES = ['seller', 'transport', 'wire-journal'];
 const JOURNAL_DIRECTORY = 'wire-journal';
@@ -69,8 +69,10 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const derive = (label) => createHash('sha256').update(String(label)).digest('hex');
 const claim = (label) => `did:demos:agent:${derive(label)}`;
 const jobId = (label) => `0${derive(`job-${label}`).slice(0, 25).toUpperCase()}`;
-const namesIn = (directory) => readdirSync(directory).sort();
-const ownLockFile = (name) => name.startsWith(LOCK_FILE_PREFIX) || name.startsWith('holders');
+// The capability factory's payment-evidence journal, which each start opens in the data directory under the host's lease.
+const FACTORY_JOURNAL = 'TEST-payment-evidence.sqlite';
+const namesIn = (directory) => readdirSync(directory).filter((name) => name !== FACTORY_JOURNAL).sort();
+const ownLockFile = (name) => name.startsWith(LOCK_FILE_PREFIX) || name.startsWith('holders') || name === FACTORY_JOURNAL;
 const sub = (source, from, to) => {
   assert.ok(from instanceof RegExp ? from.test(source) : source.includes(from), `host source contains ${from}`);
   return source.replace(from, to);
@@ -92,18 +94,20 @@ async function hostFixture(t) {
   const api = await privateModule(HOST_URL, ['setTestRecorder'], (source) => {
     const text = sub(sub(source, 'completeWireEffect, inspectWireOperation, openWireRequestJournal } from', 'completeWireEffect, inspectWireOperation, openWireRequestJournal as REAL_OPEN_JOURNAL } from'),
       'import { openSellerStages } from', 'import { openSellerStages as REAL_OPEN_STAGES } from');
-    return sub(text, 'const REQUIRED =', `let testRecorder = { bindings: [], journals: [] }; function setTestRecorder(value) { testRecorder = value; }
+    return sub(text, 'const KIT_JOURNAL_LEASE_MS =', `let testRecorder = { bindings: [], journals: [] }; function setTestRecorder(value) { testRecorder = value; }
 const openSellerStages = async (options) => { const stages = await REAL_OPEN_STAGES(options); testRecorder.bindings.push(stages.binding); return stages; };
 const openWireRequestJournal = (...args) => { const journal = REAL_OPEN_JOURNAL(...args); testRecorder.journals.push(journal); return journal; };
-const REQUIRED =`);
+const KIT_JOURNAL_LEASE_MS =`);
   });
   // The private module is one cached instance for every fixture: each fixture records into its own lists.
   const recorded = { bindings: [], journals: [] };
   api.setTestRecorder(recorded);
   const hosts = [];
-  const options = { ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener(), now: () => NOW };
-  const start = async (changes = {}) => {
-    const host = await api.startSellerHost({ ...options, ...changes });
+  // Factory-form starts: a `dataDirectory` in `changes` goes to the top level, every other member into the factory's result,
+  // which opens the wallet-session port and the payment-evidence journal under the lease.
+  const options = { ...withoutPaymentEvidence(config), artifactAnchor: nativeArtifactAnchor, listener: proxyListener(), now: () => NOW };
+  const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
+    const host = await api.startSellerHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
     hosts.push(host);
     return host;
   };
@@ -650,7 +654,7 @@ test('the reader each signed request calls is bounded: a stalled read is pending
   }
 });
 
-test('P10-T09 a plain-HTTP endpoint or a revision-1 chain refuses before the lock and before any file', async (t) => {
+test('a plain-HTTP endpoint or a revision-1 chain refuses after the state lock and before any state of the host\'s own, and releases the lock', async (t) => {
   const plainHttp = (endpoint) => () => {
     const { walletSession } = testWalletSession();
     return { ...walletSession, authority: { ...walletSession.authority, context: () => ({ ...walletSession.authority.context(), endpoint }) } };
@@ -665,7 +669,8 @@ test('P10-T09 a plain-HTTP endpoint or a revision-1 chain refuses before the loc
     await t.test(label, async (subtest) => {
       const f = await hostFixture(subtest);
       assert.equal((await rejection(f.start({ walletSession: walletSession() }))).code, code);
-      assert.deepEqual(namesIn(f.dataDirectory), [], 'no lock, marker or state file exists');
+      // Only the released lock's own holders entry remains: no lock, marker or state of the host's own.
+      assert.deepEqual(namesIn(f.dataDirectory), ['holders'], 'no lock, marker or state file of the host exists');
     });
   }
 });
@@ -676,7 +681,7 @@ test('P10-T10 a rejecting reader keeps its cause, a stalled one times out at 10,
     const cause = new Error('TEST authority unavailable');
     const error = await rejection(f.start({ walletSession: withConnection(() => Promise.reject(cause)) }));
     assert.equal(error, cause);
-    assert.deepEqual(namesIn(f.dataDirectory), []);
+    assert.deepEqual(namesIn(f.dataDirectory), ['holders'], 'the lock was released and no state of the host\'s own was opened');
   });
   await t.test('a TimeoutError the reader raises itself is its own error, not the host\'s deadline', async (subtest) => {
     const f = await hostFixture(subtest);
@@ -684,7 +689,7 @@ test('P10-T10 a rejecting reader keeps its cause, a stalled one times out at 10,
     const error = await rejection(f.start({ walletSession: withConnection(() => Promise.reject(cause)) }));
     assert.equal(error, cause);
     assert.equal(isBoundedCallTimeout(error), false);
-    assert.deepEqual(namesIn(f.dataDirectory), []);
+    assert.deepEqual(namesIn(f.dataDirectory), ['holders'], 'the lock was released and no state of the host\'s own was opened');
   });
   for (const late of ['answer', 'failure']) {
     await t.test(`a stalled reader times out at 10,000 ms, and its late ${late} opens nothing and is never unhandled`, async (subtest) => {
@@ -699,6 +704,8 @@ test('P10-T10 a rejecting reader keeps its cause, a stalled one times out at 10,
       try {
         let outcome = 'pending';
         const starting = f.start({ walletSession }).then(() => { outcome = 'started'; }, (error) => { outcome = error; });
+        // The binding reads after the state lock and the factory: its deadline starts with the first read.
+        while (reads === 0) await new Promise((resolve) => setImmediate(resolve));
         mock.timers.tick(AUTHORITY_DEADLINE_MS - 1);
         await flush();
         assert.equal(outcome, 'pending', 'still waiting at 9,999 ms');
@@ -709,7 +716,7 @@ test('P10-T10 a rejecting reader keeps its cause, a stalled one times out at 10,
         settleLate();
         await flush();
         await flush();
-        assert.deepEqual(namesIn(f.dataDirectory), [], 'no lock, marker or state was opened, before or after the late outcome');
+        assert.deepEqual(namesIn(f.dataDirectory), ['holders'], 'the lock was released and no marker or state was opened, before or after the late outcome');
         assert.equal(f.journals.length, 0);
         assert.equal(reads, 1, 'the reader was called once');
         assert.deepEqual(unhandled, []);
@@ -732,7 +739,7 @@ test('P10-T11 the host binds only the SDK\'s approved record; no option or envir
   assert.equal((await rejection(f.start({ walletSession: undefined }))).message, 'the seller host requires walletSession');
   assert.equal((await rejection(f.start({ participantImplementations: undefined }))).message, 'the seller host requires participantImplementations');
   assert.match((await rejection(f.start({ walletSession: { authority: {} } }))).message, /walletSession/);
-  assert.deepEqual(namesIn(f.dataDirectory), [], 'every refusal came before any file');
+  assert.deepEqual(namesIn(f.dataDirectory), ['holders'], 'every refusal came before any state of the host\'s own, and released the lock');
   const names = ['DACS_TP1_RECORD', 'DACS_TP1_IDENTITY_RECORD', 'TP1_RECORD'];
   for (const name of names) process.env[name] = JSON.stringify(forged);
   // A record carried on the wallet-session port is never read either.
@@ -742,7 +749,7 @@ test('P10-T11 the host binds only the SDK\'s approved record; no option or envir
   assert.deepEqual(binding.profile, PROFILE);
 });
 
-test('P10-T14 with the shipped guard off, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
+test('P10-T14 with the guard re-held, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-host-wire-guard-')));
   chmodSync(directory, 0o700);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -753,8 +760,7 @@ test('P10-T14 with the shipped guard off, start refuses before the binding read,
     const walletSession = { authority: { authorityRpc: read, context: () => { reads++; return {}; }, connectionGeneration: read }, connectionAuthority: read, finalize: read };
     try { await startSellerHost({ dataDirectory: process.env.DATA_DIRECTORY, walletSession }); }
     catch (error) { process.stdout.write(JSON.stringify({ code: error.code, reads }) + '\\n'); }`;
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes(GUARD_FIXTURE)).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept, DATA_DIRECTORY: directory } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), DATA_DIRECTORY: directory } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { code: 'kit_operation_guard_off', reads: 0 });
   assert.deepEqual(namesIn(directory), []);

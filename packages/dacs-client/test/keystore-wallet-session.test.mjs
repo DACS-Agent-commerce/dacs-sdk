@@ -7,11 +7,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agreementRequest, api, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
-import { finalizedWorld } from './helpers/finalized-node-world.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { confirmThroughFacade, sha, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { addressOfFixture, buildCountingSigns, inPlainPass, keystoreDir, keystoreOf, keystoreWorld, knownFixtureAddress, N_TEST, PASSPHRASE, PHRASE, scryptKey } from './helpers/keystore-world.mjs';
 // After the fixture installed the admission hook (test/helpers/purchase-admission-hook.mjs): src/ modules load dynamically.
+const { finalizedWorld } = await import('./helpers/finalized-node-world.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { confirmThroughFacade, sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { addressOfFixture, buildCountingSigns, inPlainPass, keystoreDir, keystoreOf, keystoreWorld, knownFixtureAddress, N_TEST, PASSPHRASE, PHRASE, scryptKey } = await import('./helpers/keystore-world.mjs');
 const { createKeystoreWalletOpener, JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 
@@ -230,7 +230,7 @@ test("keystore-file.mjs and keystore-wallet-opener.mjs import no file-writing, S
     assert.doesNotMatch(source, /\bimport\s*\(|\brequire\s*\(|\bfetch\s*\(|\bconsole\.|process\.std(out|err)|writeFile|appendFile|sqlite|journal\.(put|appendUnderLock)/i, file);
   }
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(Object.keys(manifest.exports).length, 8);
+  assert.equal(Object.keys(manifest.exports).length, 12);
   for (const [entry, path] of Object.entries(manifest.exports)) {
     const names = Object.keys(await import(new URL('../' + path, import.meta.url).href));
     assert.ok(!names.includes('readKeystorePhrase') && !names.includes('createKeystoreWalletOpener'), entry);

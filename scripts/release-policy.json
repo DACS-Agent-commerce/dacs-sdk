@@ -1,9 +1,10 @@
 {
   "plannedVersion": "0.1.0-alpha.1",
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
   "packages": [
     {
       "name": "@kynesyslabs/dacs", "directory": ".",
-      "requiredExports": [".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./wire/node-endpoint", "./write-attempt-guard"],
+      "requiredExports": [".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"],
       "allow": [
         "package.json", "README.md", "LICENSE", "SECURITY.md",
         "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map",
@@ -17,30 +18,36 @@
         "docs/pay-dem-execution.md", "docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "docs/dacs-seller-http-v1.md",
         "vectors/dacs-seller-http-v1.json",
         "conformance/tp1-register.json", "conformance/tp1-provenance-ids.json"
-      ]
+      ],
+      "packedContent": {
+        "required": ["docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "conformance/tp1-register.json"]
+      }
     },
     {
       "name": "@kynesyslabs/dacs-node", "directory": "packages/dacs-node",
-      "preparationBlockers": ["non-registry dependency in devDependencies: file:../.. (@kynesyslabs/dacs)"],
       "requiredExports": [".", "./transport", "./sqlite", "./public-fetch", "./public-json", "./secrets", "./demos-loader", "./vectors/dacs-http-envelope-v1.json"],
       "allow": ["package.json", "README.md", "LICENSE", "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map", "vectors/dacs-http-envelope-v1.json"]
     },
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
-      "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "c34c3de486d3cde789a54e7aceba31b2d367d696901904fb4eb0fa1a8ef1fb66",
-      "preparationSnapshotBlockers": ["@kynesyslabs/dacs-client: release identity or publish policy is invalid"],
-      "requiredExports": [".", "./wallet/durable-journal", "./substrate/demos", "./rpc-endpoint", "./purchase/wallet-bridge"],
+      "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
+        "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
+        "./effect-sources"],
+      "exactExports": true,
+      "node20ImportRejections": ["./wallet/durable-journal"],
       "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]
     },
     {
       "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
-      "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "eefa44774f47002bc05a67ac9ba381345b6ff2f91e54fbeadde7f4e3bf8a39c3",
-      "preparationSnapshotBlockers": ["@kynesyslabs/dacs-seller: release identity or publish policy is invalid"],
-      "requiredExports": ["."],
+      "requiredExports": [".", "./package.json", "./PROFILE.json"],
+      "exactExports": true,
+      "packedContent": {
+        "forbidden": ["src/devnet-demo/operator-custody.mjs", "src/devnet-demo/seller-issuance.mjs", "test/**/*"]
+      },
       "allow": ["package.json", "README.md", "LICENSE", "bin/**/*.mjs", "src/**/*.mjs", "PROFILE.json", "ADMISSION.md", "SOURCES.md",
-        "vectors/testnet-records/deployment-record.json", "vectors/testnet-records/deployment.sha256", "vectors/testnet-records/deployer-public-key.json"]
+        "templates/Caddyfile", "templates/dacs-seller.service",
+        "vectors/testnet-records/deployment-record.json", "vectors/testnet-records/deployment.sha256", "vectors/testnet-records/deployer-public-key.json",
+        "vectors/testnet-records/rail-record.json", "vectors/testnet-records/rail.sha256", "vectors/testnet-records/steward-public-key.json"]
     },
     {
       "name": "create-dacs-agent", "directory": "packages/create-dacs-agent",

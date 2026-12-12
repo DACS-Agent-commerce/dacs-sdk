@@ -18,27 +18,32 @@ test("route, stage, exact body bytes, body hash and attempt id are durable befor
   } }); await c.propose(bodyFor(P)); assert.equal(s.record(P).lastClass, 'result');
 });
 
-test("a crash after the record and before the send resends the stored bytes on restart with a fresh nonce", async (t) => {
+test("a crash after the record and before the send holds the route on restart, and a readback replay sends the stored bytes with a fresh nonce", async (t) => {
   const s = await storedWorld(t); const r = s.records().start(P, bodyFor(P));
   const held = await s.auth.request(P, bodyFor(P), r.text);
-  s.advance(100); s.restart(); await s.client().propose(bodyFor(P)); assert.equal(s.fetches[0].body, r.text);
+  s.advance(100); s.restart();
+  await assert.rejects(s.client().propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  assert.equal(s.fetches.length, 0); assert.equal(s.record(P).attempts, 1);
+  await s.client({ readbackReplay: true }).propose(bodyFor(P)); assert.equal(s.fetches[0].body, r.text);
   assert.notEqual(nonce(s.fetches[0]).nonce, held.payload.nonce); assert.ok(nonce(s.fetches[0]).expiresAt > held.payload.expiresAt);
   assert.equal(s.record(P).attempts, 2); assert.equal(s.record(P).clearAttempts, 0);
 });
 
-test("a timed-out send is recorded unknown, and the next explicit call resends the stored bytes", async (t) => {
+test("a timed-out send is recorded unknown, the next ordinary call is refused, and a readback replay resends the stored bytes", async (t) => {
   const s = await storedWorld(t); let expired = false;
   const respond = async init => { if (!expired) { expired = true; s.advance(15000); throw Object.assign(new Error('TEST-timeout'), { name: 'TimeoutError' }); } return s.reply(init); };
   await assert.rejects(s.client({ respond }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
   assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.fetches.length, 1);
-  s.restart(); await s.client({ respond }).propose(bodyFor(P)); sameBodies(s.fetches);
+  s.restart();
+  await assert.rejects(s.client({ respond }).propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  await s.client({ respond, readbackReplay: true }).propose(bodyFor(P)); sameBodies(s.fetches); assert.equal(s.fetches.length, 2);
 });
 
-test("in-call retries are at most SELLER_UNKNOWN_RETRIES, spaced SELLER_RETRY_DELAY_MS, inside the deadline", async (t) => {
+test("a call whose answer is unknown sends once, with no retry and no delay inside the call", async (t) => {
   const s = await storedWorld(t); const times = [];
   await assert.rejects(s.client({ respond: init => { times.push(s.clock.now()); return s.reply(init, 503, { error: 'seller_effect_pending' }); } }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
-  assert.equal(transport.SELLER_UNKNOWN_RETRIES, 2); assert.equal(transport.SELLER_RETRY_DELAY_MS, 5000);
-  assert.deepEqual(times, [0, 5000, 10000]); assert.deepEqual(s.delays, [5000, 5000]); sameBodies(s.fetches);
+  assert.deepEqual(times, [0]); assert.equal(s.w.state.signs.length, 1);
+  assert.equal('SELLER_UNKNOWN_RETRIES' in transport, false); assert.equal('SELLER_RETRY_DELAY_MS' in transport, false);
 });
 
 test("a late response for stage n after the row moved to n+1 is ignored (K5-C4)", async (t) => {
@@ -47,11 +52,12 @@ test("a late response for stage n after the row moved to n+1 is ignored (K5-C4)"
   assert.equal(s.p.get().state.protocol.stage, 'agreement-anchored'); assert.notEqual(s.record(P).lastClass, 'result');
 });
 
-test("two concurrent flows for one purchase send the same stored bytes; the compare-and-set loser reloads, revalidates and adopts the stored request, and a different body for the same route is refused stored_request_mismatch", async (t) => {
+test("of two concurrent flows for one purchase one sends and the compare-and-set loser reloads and is refused while the first send is unresolved, and a different body for the same route is refused stored_request_mismatch", async (t) => {
   const s = await storedWorld(t); const other = { row: s.p.get() }; const h = { get: () => other.row, set: row => { other.row = row; } };
-  await Promise.all([s.client().propose(bodyFor(P)), s.client({ requestRecords: s.records(h) }).propose(bodyFor(P))]);
-  assert.equal(s.record(P).attempts, 2); sameBodies(s.fetches);
-  await assert.rejects(s.client().propose({ ...bodyFor(P), changed: true }), errorCode('stored_request_mismatch')); assert.equal(s.fetches.length, 2);
+  const [first, second] = await Promise.allSettled([s.client().propose(bodyFor(P)), s.client({ requestRecords: s.records(h) }).propose(bodyFor(P))]);
+  assert.equal(first.status, 'fulfilled'); assert.equal(second.reason?.code, 'seller_request_readback_required');
+  assert.equal(s.record(P).attempts, 1); assert.equal(s.fetches.length, 1);
+  await assert.rejects(s.client().propose({ ...bodyFor(P), changed: true }), errorCode('stored_request_mismatch')); assert.equal(s.fetches.length, 1);
 });
 
 test("a record write racing a stage advance loses the compare-and-set, reloads, and sends nothing for a stage the row no longer authorizes", async (t) => {
@@ -106,33 +112,23 @@ test("keepChainPointers, holdChainReadback, note and save keep every stored requ
   assert.ok(replay.result.state.protocol.sellerRequests[PATHS.commitments]);
 });
 
-test("a context-shaped body keeps generatedAt across retries (K5-C3)", async (t) => {
-  const s = await storedWorld(t, { accepted: false }); let first = true;
-  await s.client({ respond: init => { if (first) { first = false; return s.reply(init, 503, { error: 'context_attempt_pending' }); } return s.reply(init); } }).request(PATHS.context, bodyFor(PATHS.context));
+test("a context-shaped body keeps generatedAt when a readback replay sends it again", async (t) => {
+  const s = await storedWorld(t, { accepted: false });
+  await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'context_attempt_pending' }) }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
+  await s.client({ readbackReplay: true }).request(PATHS.context, bodyFor(PATHS.context));
   sameBodies(s.fetches); assert.equal(JSON.parse(s.fetches[1].body).scope.generatedAt, bodyFor(PATHS.context).scope.generatedAt);
 });
 
-test("a retry sleep that wakes at or past the route deadline records and sends nothing more and rethrows the unknown answer", async (t) => {
-  for (const [route, wake] of [[P, 15000], [P, 20000], [PATHS.context, transport.SELLER_REQUEST_POLICY[PATHS.context].timeoutMs + 1000]]) {
-    const s = await storedWorld(t, route === PATHS.context ? { accepted: false } : {});
-    s.clock.sleep = async ms => { s.delays.push(ms); s.advance(wake); };
-    await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).request(route, bodyFor(route)), e => e.answerClass === 'unknown', `${route} ${wake}`);
-    assert.equal(s.fetches.length, 1, route); assert.equal(s.w.state.signs.length, 1, route);
-    assert.equal(s.record(route).attempts, 1, route); assert.equal(s.record(route).lastClass, 'unknown', route);
-  }
-});
-
-test("a retry after the delay re-checks admission and the row and signs nothing for a purchase cancelled, expired or re-held during the delay", async (t) => {
+test("a readback replay after an unknown answer re-checks admission and the row and signs nothing for a purchase cancelled, expired, re-held or suspended since", async (t) => {
   for (const mode of ['cancelled', 'expired', 'held', 'suspended']) {
     const s = await storedWorld(t);
-    s.clock.sleep = async ms => {
-      s.advance(ms);
-      if (mode === 'held') setPurchaseAdmission('held');
-      else if (mode === 'expired') s.advance(3600000);
-      else if (mode === 'suspended') s.patch({ sellerSuspension: { cause: 'TEST' } });
-      else s.patch({}, 'cancelled');
-    };
-    await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)));
+    await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
+    if (mode === 'held') setPurchaseAdmission('held');
+    else if (mode === 'expired') s.advance(3600000);
+    else if (mode === 'suspended') s.patch({ sellerSuspension: { cause: 'TEST' } });
+    else s.patch({}, 'cancelled');
+    s.restart();
+    await assert.rejects(s.client({ readbackReplay: true }).propose(bodyFor(P)), e => e.code !== 'seller_request_readback_required', mode);
     assert.equal(s.fetches.length, 1, mode); assert.equal(s.w.state.signs.length, 1, mode); setPurchaseAdmission('testnet-tp1');
   }
 });
@@ -146,7 +142,7 @@ test("a purchase cancelled while its request is being signed sends nothing and k
 
 test("two concurrent first requests: only the compare-and-set winner is a new-purchase request", async (t) => {
   const s = await storedWorld(t, { accepted: false }); let row = s.p.get(); const other = { get: () => row, set: next => { row = next; } };
-  const a = s.records().start(PATHS.context, bodyFor(PATHS.context)); const b = s.records(other).start(PATHS.context, bodyFor(PATHS.context));
+  const a = s.records().start(PATHS.context, bodyFor(PATHS.context)); const b = s.records(other, undefined, undefined, true).start(PATHS.context, bodyFor(PATHS.context));
   assert.equal(a.newPurchase, true); assert.equal(b.newPurchase, false); assert.equal(s.record(PATHS.context).attempts, 2);
 });
 
@@ -187,13 +183,13 @@ test("stored request byte and metadata bounds fail closed before signing", async
   assert.equal(s.fetches.length, 0); assert.equal(s.w.state.signs.length, 0);
 });
 
-// Budgets passed to AbortSignal.timeout while `work` runs. The transport's clock is held still, so a send's budget is
-// the whole route deadline.
+// Budgets the seller client passed to AbortSignal.timeout while `work` runs; a committed request's chain source reads keep their own.
+// The transport's clock is held still, so a send's budget is the whole route deadline.
 const budgetsDuring = async (t, work) => {
   const now = t.mock.method(performance, 'now', () => 0);
   const spy = t.mock.method(AbortSignal, 'timeout');
   await work();
-  const budgets = spy.mock.calls.map(call => call.arguments[0]);
+  const budgets = spy.mock.calls.filter(call => call.stack.stack.includes('/src/dacs/seller-http.mjs')).map(call => call.arguments[0]);
   spy.mock.restore();
   now.mock.restore();
   return budgets;
@@ -249,7 +245,7 @@ test("a stored proposals request is not resent once the row has moved past its s
   assert.equal(s.fetches.length, 1);
 });
 
-test("a failed record write rolls back and sends nothing, and a failed outcome write leaves an unknown attempt that a restart completes once", async (t) => {
+test("a failed record write rolls back and sends nothing, and a failed outcome write leaves an unknown attempt that only a readback replay after restart completes, once", async (t) => {
   const { transaction } = createSqlitePurchaseStore();
   const s = await storedWorld(t), before = s.p.get();
   const abortAll = (db, work) => transaction(db, () => { work(); throw new Error('TEST-record-commit-failed'); });
@@ -259,6 +255,8 @@ test("a failed record write rolls back and sends nothing, and a failed outcome w
   const effects = new Set(), respond = init => { effects.add(init.body); return s.reply(init); };
   await assert.rejects(s.client({ requestRecords: s.records(s.holder, abortOutcome), respond }).propose(bodyFor(P)), /TEST-outcome-commit-failed/);
   assert.equal(s.record(P).lastClass, 'unknown');
-  s.restart(); await s.client({ respond }).propose(bodyFor(P));
-  assert.equal(effects.size, 1); assert.equal(s.record(P).lastClass, 'result'); sameBodies(s.fetches);
+  s.restart();
+  await assert.rejects(s.client({ respond }).propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  await s.client({ respond, readbackReplay: true }).propose(bodyFor(P));
+  assert.equal(s.fetches.length, 2); assert.equal(effects.size, 1); assert.equal(s.record(P).lastClass, 'result'); sameBodies(s.fetches);
 });
