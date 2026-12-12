@@ -51,7 +51,7 @@ async function seedCommitment(s, { retainCreate }) {
   const pins = { network: 'testnet', chainIdentity: w.binding.profile.chainIdentity, pinVersion: w.binding.profile.pinVersion, endpoint: w.local.endpoint, transportAuthority: w.local.transportAuthority };
   const seller = party(2), record = made.anchored.record;
   const projection = signedCreate(record, { writer: { owner: seller.address, sign: seller.sign }, logicalAddress: finalityCommitmentAddress(JOB), pins });
-  const node = await commitmentFixtureNode({ record, projection, settlement: true, pins });
+  const node = await commitmentFixtureNode({ record, projection, settlement: true, pins, transportOwner: s.w.requests.owner });
   if (STORED_BLOCK_SECONDS * 1000 !== made.summary.committedAt) throw new TypeError('the fixture node block is not the stored commitment time');
   if (canonicalize(node.sourceCapability.transportBinding) !== canonicalize(s.p.config.walletAgreement.sourceCapability.transportBinding)) throw new TypeError('the fixture node source is not the stored world source');
   const anchored = await node.offer();
@@ -128,18 +128,51 @@ export const requestMembers = ({ path, jobId, agreementHash, buyer }) => ({ path
 
 /**
  * From now on, each seller client the flow's service builds records the route preparations it asks for: `{ path, request,
- * expired }`, where `expired` says whether a session was refreshed. Returns that list.
+ * expired }`, where `expired` says whether a session was refreshed. Returns that list. The one expiry refetch runs inside
+ * the seller client, so the prepared session's own `refresh` is recorded too: both the initial selection and the refetch
+ * name their path and four request members (`expired: true` for the refresh).
  */
 export function recordPreparations(state) {
   const prepared = [];
-  state.authentication = (authentication) => ({ ...authentication, prepareRoute(path, options = {}) {
-    prepared.push({ path, request: options.request, expired: options.expired !== undefined });
-    return authentication.prepareRoute(path, options);
-  } });
+  state.authentication = (authentication) => {
+    let lastRequest;
+    return { ...authentication,
+      committedRequest(path, text) {
+        lastRequest = authentication.committedRequest(path, text);
+        return lastRequest;
+      },
+      prepareRoute(path, options = {}) {
+        const route = authentication.prepareRoute(path, options);
+        if (options.expired !== undefined) return route;
+        return Promise.resolve(route).then((resolved) => {
+          prepared.push({ path, request: options.request, expired: false });
+          const session = resolved?.session;
+          if (typeof session?.refresh !== 'function') return resolved;
+          const { refresh } = session;
+          return { ...resolved, session: Object.freeze({ ...session, refresh: () => {
+            prepared.push({ path, request: lastRequest, expired: true });
+            return refresh();
+          } }) };
+        });
+      } };
+  };
   return prepared;
 }
 
 /** Moves the stored purchase's row on with one request-only write on another route, as a competing request does. */
 export function competingWrite(s) {
   s.records({ get: () => s.p.get(), set() {} }).start(PATHS.bundleCountersignature, bodyFor(PATHS.bundleCountersignature));
+}
+
+/**
+ * Wins a competing reservation of `path` with `body`: the same request-only `preview` and `reserve` a seller client
+ * makes, taken from the row as it is now. `body` may be a different serialization of the same JSON value, as another
+ * caller's request would be, so the stored bytes are that serialization. Returns the winning attempt with its stored
+ * `text`; throws a TypeError when the row moved between the preview and the reserve, so a test's reservation cannot
+ * quietly lose.
+ */
+export function competingReservation(s, path, body) {
+  const records = s.records({ get: () => s.p.get(), set() {} }), reserved = records.reserve(path, body, records.preview(path, body));
+  if (reserved?.conflict) throw new TypeError('the competing reservation did not win the row');
+  return reserved;
 }

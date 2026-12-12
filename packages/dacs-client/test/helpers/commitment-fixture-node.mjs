@@ -68,10 +68,11 @@ const reply = (value) => new Response(JSON.stringify(value), { headers: { 'conte
  * is called. With `settlement`, the source is the SettlementEvidence transport for the pay-dem phase.
  * Given `pins` (the stored world's source pins), the source, its connection and the chain identity are those pins', the settlement
  * authority is the stored world's 'TEST-wire', the block is at STORED_BLOCK_SECONDS and sources observe at STORED_OBSERVATION_MS;
- * the commitment is read at `record`'s own job address for its signer. Resolves `{ sourceCapability, facts, trace, projection, record,
+ * the commitment is read at `record`'s own job address for its signer. `transportOwner` reuses a production node owner
+ * the caller also fences with; otherwise the node builds its own. Resolves `{ sourceCapability, facts, trace, projection, record,
  * sites(), offer(), fail(name, failure), failBindingAfterStorage(error), hold(name) }`.
  */
-export async function commitmentFixtureNode({ record: given, projection: givenProjection, settlement = false, pins: givenPins } = {}) {
+export async function commitmentFixtureNode({ record: given, projection: givenProjection, settlement = false, pins: givenPins, transportOwner: sharedOwner } = {}) {
   const stored = givenPins !== undefined, pins = givenPins ?? PINS;
   const record = given ?? await signedRecord(), projection = givenProjection ?? signedCreate(record);
   const observedAt = stored ? STORED_OBSERVATION_MS : FIRST_OBSERVATION_MS;
@@ -106,9 +107,19 @@ export async function commitmentFixtureNode({ record: given, projection: givenPr
     return answer(message, reply({ result: 200, response: known[message] }));
   };
   const journal = { get: async () => null, put: async () => { throw new Error('TEST read-only journal'); }, entries: async () => [], withWalletLock: (_key, work) => work() };
-  const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
-  const options = { boundary: readOnlyBoundary, expected: pins, journal, now: () => observedAt, fetchImpl,
-    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: () => ({ context: { ...context }, release() {} }) } };
+  // The source reads take the production node owner's connection fence, as the buyer's own source does. A caller that holds
+  // the same owner for its effect boundary hands it in, so a source read that kept that fence would wait. The fixture's pins
+  // carry a TEST network label, so the owner's approved network is replaced by that label in the context it reports.
+  const { createNodeTransportOwner } = await import('../../src/wallet/node-wallet-session.mjs');
+  const owner = sharedOwner ?? createNodeTransportOwner({ endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, fetchImpl, chainIdentity: pins.chainIdentity });
+  const transportOwner = Object.freeze({
+    getContext: async () => ({ ...(await owner.getContext()), network: pins.network }),
+    acquireConnectionFence: async (claim) => {
+      const lease = await owner.acquireConnectionFence(claim);
+      return { ...lease, context: { ...lease.context, network: pins.network } };
+    },
+  });
+  const options = { boundary: readOnlyBoundary, expected: pins, journal, now: () => observedAt, fetchImpl, transportOwner };
   const authority = stored ? 'TEST-wire' : 'TEST-offered';
   const sourceCapability = settlement
     ? createDevnetSettlementTransport({ ...options, settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority } })

@@ -15,26 +15,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as core from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import * as seller from '@kynesyslabs/dacs-seller';
-import { createSellerAgent } from '@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs';
-import { createEffectBoundary } from '@kynesyslabs/dacs-seller/src/dacs/effect-boundary.mjs';
-import { createEffectHistory } from '@kynesyslabs/dacs-seller/src/dacs/effect-history.mjs';
-import { createOperationSuspensions } from '@kynesyslabs/dacs-seller/src/dacs/operation-suspension.mjs';
-import { createSellerTransportStore } from '@kynesyslabs/dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { AGREEMENT_CONTEXT_SOURCE } from '@kynesyslabs/dacs-seller/src/dacs/agreement-context-consumer.mjs';
-import { purchaseSupport } from '@kynesyslabs/dacs-seller/src/dacs/listing.mjs';
-import { createDemDeliveryContext } from '@kynesyslabs/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
-import { KIT_TP1_VET_MODE } from '@kynesyslabs/dacs-seller/src/host.mjs';
-import { createNativeDemDeliveryCapability } from '@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs';
-import { createNativePaymentEvidenceConsumer } from '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs';
-// Copied next to this file by the test; it imports only through package names.
-import { signedBuyerClient } from './signed-buyer-driver.mjs';
+// Copied next to this file by the test; it imports through package names and the installed seller's files.
+import { sellerSource, signedBuyerClient } from './signed-buyer-driver.mjs';
+
+// The kit's own modules, which the package does not export, are read from the installed package's files for this test's
+// composition only: an installed copy of the package has no supported import of them.
+const { createSellerAgent } = await sellerSource('src/dacs/seller-agent.mjs');
+const { createEffectBoundary } = await sellerSource('src/dacs/effect-boundary.mjs');
+const { createEffectHistory } = await sellerSource('src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await sellerSource('src/dacs/operation-suspension.mjs');
+const { createSellerTransportStore } = await sellerSource('src/dacs/seller-transport-auth.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await sellerSource('src/dacs/agreement-context-consumer.mjs');
+const { purchaseSupport } = await sellerSource('src/dacs/listing.mjs');
+const { createDemDeliveryContext } = await sellerSource('src/dacs/dem-delivery-context-consumer.mjs');
+const { KIT_TP1_VET_MODE } = await sellerSource('src/host.mjs');
+const { createNativeDemDeliveryCapability } = await sellerSource('src/dacs/native-dem-delivery-consumer.mjs');
+const { createNativePaymentEvidenceConsumer } = await sellerSource('src/dacs/native-payment-evidence-consumer.mjs');
 
 const require = createRequire(import.meta.url);
 const packageRoot = dirname(require.resolve('@kynesyslabs/dacs-seller/package.json'));
 const out = { environment: { execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? null }, packageRoot: relative(process.cwd(), packageRoot) };
 // While the installed kit's guard is off (no fixture loader), the run only
 // proves that the host refuses to start, and ends there.
-const guard = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+const guard = await sellerSource('src/kit-operation-guard.mjs');
 if (!guard.kitOperationAdmitted()) {
   let refusal = null;
   try { await seller.startSellerHost({}); } catch (error) { refusal = { name: error.name, code: error.code, entry: error.entry }; }
@@ -46,6 +49,8 @@ if (!guard.kitOperationAdmitted()) {
 const second = process.argv[2] === '--second' ? process.argv[3] : null;
 // `--readme`: run the packed README's host example against doubles instead of the negotiation run.
 const readmeMode = process.argv[2] === '--readme';
+// `--early-route-probe`: ask a started host for the early commitment route and the ordinary commitment route instead of the negotiation run.
+const earlyRouteProbe = process.argv[2] === '--early-route-probe';
 
 // Every installed module, each imported by itself.
 if (second === null) {
@@ -58,8 +63,8 @@ if (second === null) {
     catch (error) { out.imports.push({ file: relative(packageRoot, path), loaded: false, code: error.code ?? null, message: String(error.message).slice(0, 300) }); }
   }
   out.exports = Object.keys(seller).sort();
-  out.subpath = {
-    artifactAnchor: typeof (await import('@kynesyslabs/dacs-seller/src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
+  out.kitModules = {
+    artifactAnchor: typeof (await sellerSource('src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
     contextRoute: typeof seller.createSellerContextRoute,
   };
 }
@@ -272,6 +277,8 @@ if (readmeMode) {
     demDeliveryContext: doubles.demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt: doubles.readCommitmentReceipt, ...doubles.receiptFeeCeilings,
     participantImplementations, artifactWrites: {}, walletPorts: {},
     createArtifactAnchor: () => ({ ...doubles.artifactAnchor, close() {} }), createExampleWalletSession: () => walletSession(),
+    // The two kit constructors the README leaves to a repository checkout, here the installed package's own.
+    createNativePaymentEvidenceConsumer, createNativeDemDeliveryCapability,
   });
   // Runs `source` as a module beside the installed packages, on a fresh data directory, and returns its exports.
   let runs = 0;
@@ -406,16 +413,20 @@ const clientFor = (url, listingPin = pin, agreementHash = plan.agreementHash) =>
     return wire.verifyWireResponse(request, { header, status, body: responseBytes, now, binding, local: buyerNetwork.connection() });
   },
 } });
-// The buyer's own signed request to a context route, with no delegation: `answer` is the status and parsed body the host sent.
+// The buyer's own signed POST of `body` to `path` for `jobId`, naming `agreementHash`, with no delegation: `{ payload, response }`.
+const signedPost = async (url, path, jobId, body, agreementHash) => {
+  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
+  const text = JSON.stringify(body);
+  const { payload, header } = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
+    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash, profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
+  return { payload, response: await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header }, body: text }) };
+};
+// The buyer's own signed request to a context route: `answer` is the status and parsed body the host sent.
 const support = purchaseSupport(listing);
 const contextScopeFor = (jobId) => ({ source: AGREEMENT_CONTEXT_SOURCE, wallet: buyerKey.address, jobId, buyer: buyerKey.claim, seller: sellerKey.claim, listingPin: pin,
   rail: { railId: 'demos-native:DEM', railVersion: 1 }, payee: support.payee, price: support.price, generatedAt: now });
 const postContextRoute = async (url, path, jobId, body) => {
-  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
-  const text = JSON.stringify(body);
-  const signed = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
-    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash: core.sha256Hex(core.canonicalize(body.scope)), profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
-  const response = await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: signed.header }, body: text });
+  const { response } = await signedPost(url, path, jobId, body, core.sha256Hex(core.canonicalize(body.scope)));
   return { status: response.status, body: await response.json() };
 };
 const requestChallenge = (url, jobId) => postContextRoute(url, wire.DACS_SELLER_HTTP_PATHS.contextChallenge, jobId, { scope: contextScopeFor(jobId) });
@@ -428,6 +439,27 @@ const independentVerifier = ({ party, algorithm, value, signedBytes }) => {
   return verify(null, Buffer.from(signedBytes), publicKey, Buffer.from(value, 'base64url')) ? 'valid' : 'invalid';
 };
 const refusedCode = async (work) => { try { await work(); return null; } catch (error) { return { name: error.name, code: error.code, status: error.status ?? null }; } };
+
+// The probe sends one signed request to each commitment route for a job the host was never offered. The buyer verifies the ordinary
+// route's signed answer over its exact bytes here, before anything is reported; the early route's answer carries no signature.
+if (earlyRouteProbe) {
+  const host = await start(), probeJobId = freshJob(), agreementHash = core.sha256Hex('installed early-route probe');
+  const answerOf = async (path, body) => {
+    const { payload, response } = await signedPost(host.url, path, probeJobId, body, agreementHash);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return { payload, status: response.status, header: response.headers.get(wire.DACS_SELLER_HTTP_HEADER), bytes, body: JSON.parse(bytes.toString('utf8')) };
+  };
+  const signature = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitmentSignature, { jobId: probeJobId, agreement: {}, signedProjection: {} });
+  const commitment = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitments, { jobId: probeJobId });
+  const commitmentVerified = await wire.verifyWireResponse(commitment.payload, { header: commitment.header, status: commitment.status, body: commitment.bytes, now,
+    binding: (await wireBuyerReady).binding, local: buyerNetwork.connection() }).then(() => true, (error) => error.code ?? String(error.message));
+  await host.close();
+  rmSync(dataDirectory, { recursive: true, force: true });
+  rmSync(journalDirectory, { recursive: true, force: true });
+  process.stdout.write(`${JSON.stringify({ started: true, signatureStatus: signature.status, signatureBody: signature.body, signatureSigned: signature.header !== null,
+    commitmentStatus: commitment.status, commitmentBody: commitment.body, commitmentVerified })}\n`);
+  process.exit(0);
+}
 
 // Whatever stops the run is reported with everything observed before it.
 try {
@@ -490,6 +522,24 @@ const repeatAfterRestart = await restarted.propose({ proposal, transportIdentity
 out.restart = { stateSameContribution: core.canonicalize(afterRestart.contribution) === core.canonicalize(first.contribution),
   repeatSameContribution: core.canonicalize(repeatAfterRestart.contribution) === core.canonicalize(first.contribution) };
 await host.close();
+
+// With delegatedSessions the installed host owns the delegated session keys: a key's claim survives a restart on the same key, and
+// neither the result nor anything printed carries the key.
+const delegatedDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-delegated-')));
+const sessionKey = randomBytes(32);
+const startDelegated = async () => activeHost = await seller.startSellerHost({ dataDirectory: delegatedDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(sessionKey) },
+  buildCapabilities: async (lease) => members(lease) });
+const delegatedScope = { jobId: freshJob(), buyer: buyerKey.claim, listingPin: pin, expiresAt: now + 600000 };
+let delegatedHost = await startDelegated();
+const firstClaim = delegatedHost.sessions.begin(delegatedScope).claim;
+await delegatedHost.close();
+delegatedHost = await startDelegated();
+out.delegated = { resultKeys: Object.keys(delegatedHost).sort(), sessionKeys: Object.keys(delegatedHost.sessions).sort(),
+  claim: /^did:demos:agent:[0-9a-f]{64}$/.test(firstClaim), sameClaim: delegatedHost.sessions.begin(delegatedScope).claim === firstClaim,
+  sweep: delegatedHost.sessions.sweep(), codes: delegatedHost.sessions.reports().items.map((item) => item.code) };
+await delegatedHost.close();
+out.delegated.keyPrinted = [sessionKey.toString('hex'), sessionKey.toString('base64'), sessionKey.toString('base64url')].some((text) => JSON.stringify(out).includes(text));
+rmSync(delegatedDirectory, { recursive: true, force: true });
 } catch (error) {
   out.hostError = { name: error.name, code: error.code ?? null, message: String(error.message).slice(0, 300) };
   process.exitCode = 1;
