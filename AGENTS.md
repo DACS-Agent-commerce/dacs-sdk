@@ -15,8 +15,9 @@ DACS here means Demos Agent Commerce Standards. It is not related to other softw
 | `src/` | The core TypeScript SDK, package name `@kynesyslabs/dacs`. Subpath exports declared in `package.json` "exports": `canonical`, `crypto`, `artifacts`, `identity`, `discovery`, `negotiate`, `rails`, `seller`, `commerce`, `registry`, `cli`, `substrate`, `wire`. Everything else, including `createAgent` (`src/agent/Agent.ts`), comes from the package root. `src/bin/dacs.ts` is the `dacs` command. |
 | `packages/dacs-node/` | `@kynesyslabs/dacs-node`: Node.js host contracts and adapters (filesystem, SQLite, HTTP envelope). |
 | `packages/create-dacs-agent/` | `create-dacs-agent`: project generator for the quickstart. |
-| `packages/dacs-seller/` | `@kynesyslabs/dacs-seller`: self-hosted seller kit (plain ESM JavaScript, `private: true`, loopback). |
-| `packages/dacs-client/` | `@kynesyslabs/dacs-client`: buyer purchase services and read-only diagnostics (plain ESM JavaScript, `private: true`). |
+| `packages/dacs-seller/` | `@kynesyslabs/dacs-seller`: self-hosted seller kit (plain ESM JavaScript, loopback). |
+| `packages/dacs-client/` | `@kynesyslabs/dacs-client`: buyer purchase services and read-only diagnostics (plain ESM JavaScript). |
+| `packages/dev-workspace-links/` | Private workspace member that only links the core package into the workspace for development; never released. |
 | `test/` | Root vitest suite and the `node --test` script and seller/client tests. |
 | `conformance/`, `vectors/` | Declared conformance register (`conformance/`) and the seller HTTP vector (`vectors/`). `npm run conformance:sync` clones the Standard's vectors into `vendor/DACS-Standard`. |
 | `docs/` | Design and operation notes. Start with `docs/about-the-testnet-release.md` and `docs/testnet-profile-tp1.md`. |
@@ -27,7 +28,7 @@ The packages are not yet published to npm, so install from source.
 
 ## Install and run the checks from source
 
-Node `^22.22.2 || ^24.15.0` (avoid Node 25 or newer; see `CONTRIBUTING.md`). Use npm and the committed lockfile.
+Node `^22.22.2 || ^24.15.0`, the development floor rather than the package range (avoid Node 25 or newer; see `CONTRIBUTING.md`). Use npm and the committed lockfile.
 
 ```bash
 npm ci

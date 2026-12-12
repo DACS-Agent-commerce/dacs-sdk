@@ -85,42 +85,49 @@ export function packedArchive(manifest) {
 
 const registryTarball = (name, version = PLANNED) => `https://registry.npmjs.org/${name}/-/${basename(name)}-${version}.tgz`;
 
-/** The host's optional native dependency, which every install here omits. */
+/** The native dependency: optional for the host, required by the seller. */
 export const NATIVE = "node_modules/test-native";
 
 /**
  * The lock npm writes for the registry install of `receipts`' five releases with optional dependencies omitted: one
- * external dependency, and the host's native dependency kept in the lock with its optional flag.
+ * external dependency, and the native dependency the seller requires, installed without an optional flag.
  */
 export function registryLock(receipts) {
   const packages = { "": { name: "dacs-final-install", version: "1.0.0", dependencies: Object.fromEntries(FIVE.map((name) => [name, PLANNED])) } };
   for (const name of FIVE) packages[`node_modules/${name}`] = { version: PLANNED, resolved: registryTarball(name), integrity: receipts[name].integrity };
   packages[`node_modules/${HOST}`].optionalDependencies = { "test-native": "1.0.0" };
+  packages[`node_modules/${SELLER}`].dependencies = { "test-native": "1.0.0" };
   packages[EXTERNAL] = { version: "1.0.0", resolved: registryTarball("test-external", "1.0.0"), integrity: integrityOf("TEST-external 1.0.0") };
-  packages[NATIVE] = { version: "1.0.0", resolved: registryTarball("test-native", "1.0.0"), integrity: integrityOf("TEST-native 1.0.0"), optional: true };
+  packages[NATIVE] = { version: "1.0.0", resolved: registryTarball("test-native", "1.0.0"), integrity: integrityOf("TEST-native 1.0.0") };
   return { name: "dacs-final-install", version: "1.0.0", lockfileVersion: 3, requires: true, packages };
 }
 
-/** `lock` after strict consume's native step: the native dependency is a root dependency, so npm drops its optional flag. */
-export function withNativeLock(lock) {
+/**
+ * The lock of strict consume's three-package install beside a five-package `lock`: core, the host and the client only, so
+ * the native dependency is only the host's optional one and keeps its optional flag.
+ */
+export function withoutNativeLock(lock) {
   const copy = structuredClone(lock);
-  copy.packages[""].dependencies = { ...copy.packages[""].dependencies, "test-native": "1.0.0" };
-  delete copy.packages[NATIVE].optional;
+  for (const name of [SELLER, GENERATOR]) {
+    delete copy.packages[`node_modules/${name}`];
+    delete copy.packages[""].dependencies[name];
+  }
+  copy.packages[NATIVE].optional = true;
   return copy;
 }
 
 const lockFileBytes = (lock) => (typeof lock === "string" || Buffer.isBuffer(lock) ? lock : JSON.stringify(lock, null, 2));
 
-// The qualified manifest for `bytesOf` (name to archive bytes) whose node is the fixture node, whose consume:without-native
-// is the graph of `qualifiedLock` and whose consume:with-native is that graph after the native step; returns the
-// environment that carries it.
+// The qualified manifest for `bytesOf` (name to archive bytes) whose node is the fixture node, whose consume:with-native
+// is the graph of the five-package `qualifiedLock` and whose consume:without-native is the graph of its three-package
+// counterpart; returns the environment that carries it.
 function qualifiedEnvironment(bytesOf, qualifiedLock) {
   const archives = FIVE.map((name) => ({ name, version: PLANNED, integrity: integrityOf(bytesOf[name]) }));
   return admissionFixture({ edit: (pieces) => {
     for (const name of FIVE) pieces.archives[name].bytes = bytesOf[name];
     pieces.manifest.node = { ...NODE.expectedNode };
-    pieces.manifest.dependencyGraphs["consume:without-native"] = dependencyGraphIdentity(qualifiedLock, archives);
-    pieces.manifest.dependencyGraphs["consume:with-native"] = dependencyGraphIdentity(withNativeLock(qualifiedLock), archives);
+    pieces.manifest.dependencyGraphs["consume:with-native"] = dependencyGraphIdentity(qualifiedLock, archives);
+    pieces.manifest.dependencyGraphs["consume:without-native"] = dependencyGraphIdentity(withoutNativeLock(qualifiedLock), archives);
   } }).environment;
 }
 

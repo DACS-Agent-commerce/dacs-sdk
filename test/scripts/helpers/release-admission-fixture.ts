@@ -28,6 +28,7 @@ const qualification: QualificationModule = await import(qualificationPath);
 const { packages, plannedVersion, RELEASE_PACKAGE_LABELS }: ReleaseChecksModule = await import(releaseChecksPath);
 
 const REPOSITORY_URL = "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git";
+const ENGINES = "^20.19.0 || >=22.12.0";
 const PLUGINS = ["http-mcp", "stdio"];
 const TEST_RUN_KINDS = ["r1", "r2", ...PLUGINS.map((plugin) => `plugin-regression:${plugin}`)];
 const CONSUME_PHASES = ["without-native", "with-native"];
@@ -54,10 +55,12 @@ export type ReleaseSet = { directory: string; archives: ReleaseArchive[]; proven
 /**
  * `editPackage(name, manifest, files)` changes a package before it is packed, `editSbom(name, sbom)` an SBOM before it is
  * written (digests follow both), and `editProvenance(provenance)` the provenance last, so its digests can go stale.
+ * `archives` (package name to bytes) replaces the generated archives with real packed ones.
  */
 export type ReleaseSetOptions = {
   source: ReleaseSource;
   toolchain: Toolchain;
+  archives?: Record<string, Buffer>;
   editPackage?: (name: string, manifest: PackageManifest, files: Record<string, string>) => void;
   editSbom?: (name: string, sbom: Sbom) => void;
   editProvenance?: (provenance: Provenance) => void;
@@ -72,7 +75,7 @@ function exportTarget(definition: PolicyPackage, key: string) {
 function packageArchive(definition: PolicyPackage, editPackage: ReleaseSetOptions["editPackage"]) {
   const targets = Object.fromEntries(definition.requiredExports.map((key) => [key, `./${exportTarget(definition, key)}`]));
   const manifest: PackageManifest = { name: definition.name, version: plannedVersion, license: "MIT", type: "module",
-    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, exports: targets };
+    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, engines: { node: ENGINES }, exports: targets };
   if (definition.name === "@kynesyslabs/dacs-node") manifest.peerDependencies = { "@kynesyslabs/dacs": plannedVersion };
   const files = Object.fromEntries(Object.values(targets).map((target) => [target.slice(2), "export {};\n"]));
   editPackage?.(definition.name, manifest, files);
@@ -91,7 +94,8 @@ function sbomOf(name: string, version: string, archive: Buffer): Sbom {
 export function buildReleaseSet(directory: string, options: ReleaseSetOptions): ReleaseSet {
   mkdirSync(directory, { recursive: true });
   const archives = packages.map((definition): ReleaseArchive => {
-    const bytes = packageArchive(definition, options.editPackage);
+    if (options.archives !== undefined && options.archives[definition.name] === undefined) throw new Error(`no archive given for ${definition.name}`);
+    const bytes = options.archives?.[definition.name] ?? packageArchive(definition, options.editPackage);
     const label = RELEASE_PACKAGE_LABELS[definition.name] ?? "";
     const filename = `${definition.name.replace("@", "").replace("/", "-")}-${plannedVersion}.tgz`;
     const sbom = sbomOf(definition.name, plannedVersion, bytes);

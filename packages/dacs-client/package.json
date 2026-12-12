@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs-client",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients, admitting purchases on the DACS TP-1 testnet only.",
   "exports": {
     ".": "./src/index.mjs",
@@ -25,11 +25,11 @@
     "src/host/local-account.mjs", "src/host/purchase-challenges.mjs", "src/host/purchase-ops.mjs",
     "src/dacs/action-admission.mjs", "src/dacs/agreement-context-consumer.mjs",
     "src/dacs/bootstrap-outcome.mjs", "src/dacs/artifact-reference.mjs", "src/dacs/buyer-chain-readback.mjs",
-    "src/dacs/chain.mjs", "src/dacs/commit-on-signature.mjs", "src/dacs/continuation-evidence.mjs",
+    "src/dacs/chain.mjs", "src/dacs/commit-on-signature.mjs", "src/dacs/commitment-receipt-reader.mjs", "src/dacs/continuation-evidence.mjs",
     "src/dacs/delegated-commands.mjs", "src/dacs/delegated-payment-resume.mjs", "src/dacs/delivery-deadline-watch.mjs", "src/dacs/delivery-evidence.mjs", "src/dacs/keyless-brands.mjs",
     "src/dacs/dem-delivery-consumer.mjs", "src/dacs/dem-delivery-context-consumer.mjs",
     "src/dacs/demos-sr2-adapter.mjs", "src/dacs/demos-sr2-wallet-bridge.mjs",
-    "src/dacs/directory.mjs", "src/dacs/receipt-label-read-profile.mjs", "src/dacs/listing.mjs", "src/dacs/listing-read-only.mjs",
+    "src/dacs/directory.mjs", "src/dacs/endpoint-proof.mjs", "src/dacs/receipt-label-read-profile.mjs", "src/dacs/listing.mjs", "src/dacs/listing-eligibility-reader.mjs", "src/dacs/listing-read-only.mjs",
     "src/dacs/native-agreement-payment-consumer.mjs", "src/dacs/native-dem-delivery-consumer.mjs",
     "src/dacs/native-payment-evidence-consumer.mjs", "src/dacs/network-binding.mjs",
     "src/dacs/protocol-purchases.mjs", "src/dacs/purchase-admission-state.mjs", "src/dacs/purchase-completion.mjs", "src/dacs/purchase-protocol.mjs", "src/dacs/read-only-address.mjs",
@@ -61,7 +61,7 @@
     "src/public-admission.mjs", "src/public-guidance.mjs", "src/public-verification.mjs"
   ],
   "engines": {
-    "node": "^22.22.2 || ^24.15.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "license": "MIT",
   "repository": {
@@ -74,12 +74,15 @@
     "url": "https://github.com/DACS-Agent-commerce/dacs-sdk/issues"
   },
   "dependencies": {
-    "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+    "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
     "@kynesyslabs/demosdk": "^4.0.16",
     "@scure/bip39": "2.2.0"
   },
   "peerDependencies": {
-    "@kynesyslabs/dacs": "0.1.0-alpha.0"
+    "@kynesyslabs/dacs": "0.1.0-alpha.1"
   },
-  "private": true
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

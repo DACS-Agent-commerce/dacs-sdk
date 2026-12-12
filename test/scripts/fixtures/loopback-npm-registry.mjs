@@ -79,8 +79,10 @@ function pinnedVersions(upstream) {
 /**
  * Starts the registry; resolves to { url, requests, failures, close }. `requests` holds one { method, path, headers }
  * per request; `failures` holds each refused upstream read's message. `archives` is [{ manifest, bytes }].
+ * `responseFor(request, response)` sees every request after it is recorded and returns true when it answered it; false
+ * leaves the request to the publish and GET answers above. `close` ends every open connection, stalled ones included.
  */
-export async function startLoopbackNpmRegistry({ requiredToken, archives = [], upstream = [] } = {}) {
+export async function startLoopbackNpmRegistry({ requiredToken, archives = [], upstream = [], responseFor = () => false } = {}) {
   const requests = [];
   const failures = [];
   const local = new Map(archives.map(({ manifest, bytes }) => [manifest.name, { manifest, bytes }]));
@@ -141,6 +143,7 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
   const server = createServer((request, response) => {
     requests.push({ method: request.method, path: request.url, headers: request.headers });
     request.resume();
+    if (responseFor(request, response)) return;
     request.on("end", async () => {
       const authorized = requiredToken === undefined || request.headers.authorization === `Bearer ${requiredToken}`;
       if (!authorized || request.method !== "GET") {
@@ -165,6 +168,9 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
     url: origin,
     requests,
     failures,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
   };
 }

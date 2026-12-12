@@ -399,15 +399,15 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 }
 
 /**
- * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:without-native`. Both
- * installs omit optional dependencies and add nothing else, so their locks agree entry for entry, optional flags included.
- * The with-native receipt differs: its added root dependency clears `optional` on the native subtree. Returns the observed
- * identity. Throws
+ * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`. Both
+ * installs hold the same five packages and external peers with optional dependencies omitted, so their locks agree entry
+ * for entry: the seller's mandatory native driver is in both without a root dependency, and the driver's rebuild changes
+ * no lock. The without-native receipt holds only core, dacs-node and the client. Returns the observed identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
  */
 export function assertFinalInstallGraph({ manifest, lockBytes }) {
-  const graph = "consume:without-native", expected = manifest.dependencyGraphs[graph];
+  const graph = "consume:with-native", expected = manifest.dependencyGraphs[graph];
   if (!(lockBytes instanceof Uint8Array)) refuse("graph_lock_malformed", "the final install lock is missing");
   const observed = dependencyGraphIdentity(admitLock(lockBytes, "the final install lock"), admittedArchivesOf(manifest));
   if (observed !== expected) {

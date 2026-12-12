@@ -239,17 +239,46 @@ const deadline = (t) => {
   return () => controllers.forEach(controller => controller.abort(new DOMException('TEST-deadline', 'TimeoutError')));
 };
 const turn = () => new Promise(resolve => setImmediate(resolve));
-// The method's own admission check reads the authority first and answers; every later read never does.
-const silentAfterEntry = (w) => {
-  let reads = 0;
-  w.state.gate = () => ++reads > 1 ? new Promise(() => {}) : undefined;
-};
+// Every authority read of the session named `sessionId` never answers; the others answer. Resolves once a read is left unanswered.
+const silentFor = (w, sessionId) => new Promise((resolve, reject) => {
+  setTimeout(() => reject(new Error('no authority read was left unanswered')), 5000).unref();
+  w.state.gate = (scope) => {
+    if (scope.sessionId !== sessionId) return undefined;
+    resolve();
+    return new Promise(() => {});
+  };
+});
+// The read for the job's wallet message and the seller's delegation checks never answers.
+const silentForJob = (w) => silentFor(w, JOB);
 const outcome = (call) => Promise.race([call.then(() => 'resolved', (error) => error), turn().then(() => 'pending')]);
+test('an authority read that never answers while the discovery proof is verified ends at the seller deadline with nothing saved or signed', async (t) => {
+  const w = await world(t), p = await purchase(t, w), expire = deadline(t);
+  const hung = silentFor(w, wire.DACS_SELLER_DISCOVERY_FORMAT);
+  const call = identity(p);
+  await hung;
+  expire();
+  assert.equal((await outcome(call)).code, 'seller_authority_timeout');
+  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
+  assert.equal(w.state.signs.length, 0);
+  w.state.gate = null;
+  assert.equal((await identity(p)).delegation.payload.jobId, JOB);
+});
+test('an authority read that never answers while an expired discovery proof is read again at the delegation acceptance ends at the seller deadline and saves no signature', async (t) => {
+  const w = await world(t), p = await purchase(t, w), expire = deadline(t), r = await identity(p);
+  w.state.time += 700000;
+  const hung = silentFor(w, wire.DACS_SELLER_DISCOVERY_FORMAT);
+  const call = delegate(p, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
+  await hung;
+  expire();
+  assert.equal((await outcome(call)).code, 'seller_authority_timeout');
+  assert.equal(p.get().state.protocol.sessionDelegation.signature, undefined);
+  assert.equal(w.state.signs.length, 0);
+});
 test('an authority read that never answers ends the wallet message at the seller deadline, and the saved payload is reused after it', async (t) => {
   const w = await world(t), p = await purchase(t, w), expire = deadline(t);
-  silentAfterEntry(w);
+  const hung = silentForJob(w);
   const call = identity(p);
-  await turn();
+  await hung;
   expire();
   assert.equal((await outcome(call)).code, 'seller_authority_timeout');
   const saved = p.get().state.protocol.sessionDelegation.payload;
@@ -258,9 +287,9 @@ test('an authority read that never answers ends the wallet message at the seller
 });
 test('an authority read that never answers while the wallet delegation is accepted ends at the seller deadline and saves no signature', async (t) => {
   const w = await world(t), p = await purchase(t, w), expire = deadline(t), r = await identity(p);
-  silentAfterEntry(w);
+  const hung = silentForJob(w);
   const call = delegate(p, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
-  await turn();
+  await hung;
   expire();
   assert.equal((await outcome(call)).code, 'seller_authority_timeout');
   assert.equal(p.get().state.protocol.sessionDelegation.signature, undefined);
