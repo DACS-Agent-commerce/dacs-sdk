@@ -18,11 +18,11 @@ permissions:
 jobs:
   release-packages:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        node-version: ["22.22.2", "24.15.0"]
+        node-version: ["20.19.0", "22.22.2", "24.15.0"]
     name: five-package preparation (node ${{ matrix.node-version }})
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -80,7 +80,7 @@ jobs:
   release-candidate:
     if: github.event_name == 'workflow_dispatch' && inputs.releaseCandidate
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     name: release-candidate archives (node 22.22.2)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

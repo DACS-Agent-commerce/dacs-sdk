@@ -53,7 +53,9 @@ requires a clean build tree and builds again. It creates the release set once
 with `--strict`, which refuses unless all five packages are releasable at the
 planned version and each package's internal dependencies come earlier in the
 order below. The strict run packs each package twice and compares the bytes; a
-package that does not pack to the same bytes both times fails the run. Before
+package that does not pack to the same bytes both times fails the run. It also
+refuses an archive that lacks a file the release policy requires, holds one
+whose bytes differ from the source, or holds a path the policy forbids. Before
 its publish step it uploads, as an artifact named for the commit and the run
 attempt (so a re-run of the job does not reuse a name), the
 five exact tarballs, SHA-256 receipts, combined source provenance (recording
@@ -170,9 +172,11 @@ serving node once more, right before its first `npm publish`, and nothing else
 is read in between. Once publication has started the run completes the set. After
 the last readback it installs the five versions from the registry once, without
 credentials and into an empty directory and cache. The whole graph of that
-install's lock must equal the manifest's `consume:without-native` graph. That is
-the graph of strict consume's first install, which has the same composition:
-the five packages and their peers, with optional dependencies left out. A run that
+install's lock must equal the manifest's `consume:with-native` graph. That is
+the graph of strict consume's five-package install, which has the same
+composition: the five packages and their peers, with optional dependencies left
+out. The seller's required native driver is in both. Strict consume's first
+install holds only core, dacs-node and the client. A run that
 finds every version already published skips the node read but still repeats the
 install and the comparison. The success line is printed only after both pass.
 Errors:

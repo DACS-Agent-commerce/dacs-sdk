@@ -178,6 +178,32 @@ test('on Node 22.12.0 or 23.3.0 the composition refuses runtime_unsupported befo
   }
 });
 
+test('when the client journal module fails to load inside the composition, the construction rejects with its error, opens no journal, sends nothing and zeroes the key record', async t => {
+  const directory = privateDataDirectory(t), helper = (name) => JSON.stringify(pathToFileURL(join(packageDirectory, name)).href);
+  const probe = `import { registerHooks } from 'node:module';
+    import { readdirSync } from 'node:fs';
+    // Only the wallet module's own import of the journal module fails; the test helpers load it as usual.
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === '@kynesyslabs/dacs-client/wallet/durable-journal' && context.parentURL?.endsWith('/src/devnet-demo/seller-node-wallet.mjs')) {
+        throw Object.assign(new Error('TEST-journal-module-unavailable'), { code: 'TEST-journal-module-unavailable' });
+      }
+      return next(specifier, context);
+    } });
+    const world = await import(${helper('test/helpers/seller-node-wallet-world.mjs')});
+    const { acquireSellerStateLock } = await import(${helper('src/devnet-demo/seller-state-lock.mjs')});
+    const { createSellerNodeWallet } = await import(${JSON.stringify(pathToFileURL(WALLET_MODULE).href)});
+    world.setPurchaseAdmission('testnet-tp1');
+    const directory = process.argv[1], connection = await world.nodeConnection(), stateLock = await acquireSellerStateLock(directory);
+    const options = await world.walletOptions({ connection, directory, stateLock }), before = readdirSync(directory);
+    const error = await createSellerNodeWallet(options).then(() => null, (refused) => refused.code);
+    const added = readdirSync(directory).filter((name) => !before.includes(name));
+    stateLock.release(); await connection.owner.close();
+    console.log(JSON.stringify({ error, added, calls: connection.node.calls.length, keyZeroed: options.keyRecord.every((byte) => byte === 0) }));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe, directory], { cwd: packageDirectory, encoding: 'utf8', env: process.env });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { error: 'TEST-journal-module-unavailable', added: [], calls: 0, keyZeroed: true });
+});
+
 test('without the seller state lock, or with a released one, createSellerNodeWallet refuses state_ownership_required before any journal opens', async t => {
   const other = privateDataDirectory(t), otherLock = await acquireSellerStateLock(other);
   t.after(() => otherLock.release());
