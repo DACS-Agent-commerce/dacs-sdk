@@ -217,6 +217,32 @@ function valueOfCase({ form, input }) {
   return input;
 }
 
+test('nodeCanonicalJson refuses every non-plain object nodeJcs refuses, at top level and nested', () => {
+  class Box {
+    constructor() {
+      this.a = 1;
+    }
+  }
+  const nonPlain = () => [
+    ['Map', new Map([['a', 1]])],
+    ['Set', new Set([1])],
+    ['Date', new Date(0)],
+    ['Uint8Array', Uint8Array.of(1, 2)],
+    ['RegExp', /a/],
+    ['boxed String', Object('x')],
+    ['class instance', new Box()],
+  ];
+  for (const [label, value] of nonPlain()) {
+    for (const [where, wrapped] of [['top level', value], ['object member', { inner: value }], ['array item', [value]]]) {
+      assert.throws(() => nodeCanonicalJson(wrapped), { name: 'TypeError', message: 'canonical_json_unsupported' }, `${label} at ${where}`);
+      assert.throws(() => nodeJcs(wrapped), { name: 'TypeError', message: 'jcs_unsupported' }, `${label} at ${where} for JCS`);
+    }
+  }
+  const bare = Object.assign(Object.create(null), { b: 1, a: 2 });
+  assert.equal(nodeCanonicalJson(bare), '{"a":2,"b":1}');
+  assert.equal(nodeCanonicalJson({ list: [bare] }), '{"list":[{"a":2,"b":1}]}');
+});
+
 // ---- a test-local sparse path, used to build roots for changed entries ----
 
 const bitAt = (bytes, index) => (bytes[index >> 3] >> (7 - (index & 7))) & 1;
