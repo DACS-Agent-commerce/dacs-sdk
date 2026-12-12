@@ -26,11 +26,12 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * state: it receives the service's own seller client. `rebuild()` builds the same service again, as after a clean restart.
  * Every other kind is committed: its purchase keeps the commitment a fixture node (`s.node`, also returned as `node`) serves with the
  * stored world's pins, and the service reads that node through its own buyer chain readback; `state.readCommitment` answers that
- * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window.
+ * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window, and
+ * `configOverrides.effectClock` the effect boundary's clock.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
-  const { listingValidity, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
-  const s = await storedWorld(t, { paid: true, listingValidity, configureTerms(terms, listing) {
+  const { listingValidity, effectClock, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
+  const s = await storedWorld(t, { paid: true, listingValidity, effectClock, configureTerms(terms, listing) {
     Object.assign(terms, termsPatch);
     const unsigned = { ...listing };
     delete unsigned.signature;
@@ -161,4 +162,17 @@ export function recordPreparations(state) {
 /** Moves the stored purchase's row on with one request-only write on another route, as a competing request does. */
 export function competingWrite(s) {
   s.records({ get: () => s.p.get(), set() {} }).start(PATHS.bundleCountersignature, bodyFor(PATHS.bundleCountersignature));
+}
+
+/**
+ * Wins a competing reservation of `path` with `body`: the same request-only `preview` and `reserve` a seller client
+ * makes, taken from the row as it is now. `body` may be a different serialization of the same JSON value, as another
+ * caller's request would be, so the stored bytes are that serialization. Returns the winning attempt with its stored
+ * `text`; throws a TypeError when the row moved between the preview and the reserve, so a test's reservation cannot
+ * quietly lose.
+ */
+export function competingReservation(s, path, body) {
+  const records = s.records({ get: () => s.p.get(), set() {} }), reserved = records.reserve(path, body, records.preview(path, body));
+  if (reserved?.conflict) throw new TypeError('the competing reservation did not win the row');
+  return reserved;
 }
