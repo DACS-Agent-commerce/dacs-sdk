@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { api, agreementRequest, finalization, mnemonicBytes, setPurchaseAdmission, world } from './helpers/tp1-node-fixture.mjs';
-import { inPass, sellerPublications as publications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { createWorld } from './helpers/native-create-world.mjs';
-import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
-import { installNoEgress } from './helpers/no-egress.mjs';
-import { writingBoundary } from './helpers/transport-boundary.mjs';
-import * as nativeTransport from '../src/wallet/devnet-native-transport.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { inPass, sellerPublications: publications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { createWorld } = await import('./helpers/native-create-world.mjs');
+const { recordingApproval } = await import('./helpers/payment-evidence-approval-double.mjs');
+const { installNoEgress } = await import('./helpers/no-egress.mjs');
+const { writingBoundary } = await import('./helpers/transport-boundary.mjs');
+const nativeTransport = await import('../src/wallet/devnet-native-transport.mjs');
 
 const trap = installNoEgress();
 test.after(() => trap.restore());
