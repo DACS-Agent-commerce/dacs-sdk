@@ -45,10 +45,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// The SBOM consumers that name the external peers of the release packages they include. The client and seller archives
-// reach the SDK's optional peer graph through the demos stack, whose tree can satisfy a peer range with an incompatible
-// version; naming the peers pins the versions their manifests declare.
-const SBOM_NAMES_EXTERNAL_PEERS = new Set(["client", "seller"]);
+// The SBOM consumers `SBOM_OMITS_OPTIONAL` names are installed the same way the strict consumer does: optional packages
+// left out and every external peer named, so the client and kit archives see a peer graph from their manifests, not
+// from the optional tree of the demos stack.
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
 // The largest SBOM written, in bytes: release admission reads each SBOM whole up to this size.
@@ -229,7 +228,8 @@ function sbomConsumerManifest(definition, artifacts) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
-  if (SBOM_NAMES_EXTERNAL_PEERS.has(definition.label)) {
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
     for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
       const at = peer.lastIndexOf("@");
       dependencies[peer.slice(0, at)] = peer.slice(at + 1);

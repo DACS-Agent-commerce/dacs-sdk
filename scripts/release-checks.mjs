@@ -109,10 +109,10 @@ export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "create-dacs-agent": "generator",
 });
 /**
- * The release labels whose SBOM consumer installs and writes its tree without optional packages. Only core's does;
- * every other SBOM consumer keeps the optional packages its tree installs.
+ * The labels of the packages whose dependency trees come from the registry. A consumer installs them with
+ * `--omit=optional`, so their SBOM consumers are resolved and their SBOMs written without the optional packages.
  */
-export const SBOM_OMITS_OPTIONAL = new Set(["core"]);
+export const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
 function registrySpec(value, policy) {
   if (typeof value !== "string") return false;
