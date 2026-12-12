@@ -503,7 +503,7 @@ export const WEIGHTS = {
     "test/scripts/installation-closure.test.ts": 9.8,
     "test/scripts/policy-reference-cache.test.ts": 4.3,
     "test/scripts/publish-exact-local-registry.test.ts": 12.0,
-    "test/scripts/publish-gated-workflow.test.ts": 69.3,
+    "test/scripts/publish-gated-workflow.test.ts": 735,
     "test/scripts/reference-installation-cache.test.ts": 21.9,
     "test/scripts/reference-installation-sources.test.ts": 15.3,
     "test/scripts/reference-installation.test.ts": 141.2,

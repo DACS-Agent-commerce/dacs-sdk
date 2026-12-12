@@ -6,6 +6,7 @@ import {tmpdir}from'node:os';
 import {join}from'node:path';
 import {fileURLToPath,pathToFileURL}from'node:url';
 import {staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
+import {installedSellerFile}from'./helpers/installed-consumer.mjs';
 import {heldNodeOptions}from'./helpers/kit-guard-fixture-register.mjs';
 import {networkTrapLogs,networkTrapNodeOptions}from'./helpers/network-trap-log.mjs';
 import {caddyTestLines,readmeInstallSteps,readmeOwnedParts}from'./helpers/readme-steps.mjs';
@@ -75,15 +76,18 @@ function runInConsumer(app, source) {
   return JSON.parse(child.stdout);
 }
 
-// The functions the README introduction and custody text name, and the module each is exported from.
+// The functions the README introduction and custody text name, and the module each is exported from: a package specifier, or
+// for the kit's internal modules, which its package does not export, the file in the installed seller.
 const README_EXPORTS = {
-  createNativePaymentEvidenceConsumer: '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs',
-  createSellerNodeWallet: '@kynesyslabs/dacs-seller/src/devnet-demo/seller-node-wallet.mjs',
-  openSellerKey: '@kynesyslabs/dacs-seller/src/seller-key.mjs',
+  createNativePaymentEvidenceConsumer: 'src/dacs/native-payment-evidence-consumer.mjs',
+  createSellerNodeWallet: 'src/devnet-demo/seller-node-wallet.mjs',
+  openSellerKey: 'src/seller-key.mjs',
   loadDacsSecretV1: '@kynesyslabs/dacs-node/secrets',
-  createSellerAgent: '@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs',
-  createWireContext: '@kynesyslabs/dacs-seller/src/dacs/seller-wire-requests.mjs',
+  createSellerAgent: 'src/dacs/seller-agent.mjs',
+  createWireContext: 'src/dacs/seller-wire-requests.mjs',
 };
+const readmeModules = (app) => Object.fromEntries(Object.entries(README_EXPORTS).map(([name, module]) =>
+  [name, module.startsWith('src/') ? installedSellerFile(app, module) : module]));
 
 // The number words the README introduction counts its commands with.
 const NUMBER_WORDS = Object.freeze({ zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 });
@@ -122,7 +126,7 @@ test('every function, installed path and root script the README introduction, in
   const text = readme(), { intro, install, custody } = readmeOwnedParts(text), owned = intro + install + custody;
   const named = new Set([...owned.matchAll(/`((?:create|open|load|start)[A-Z]\w*)`/g)].map((match) => match[1]));
   assert.deepEqual([...named].sort(), Object.keys(README_EXPORTS).sort(), 'each named function has a module to resolve it from');
-  const types = runInConsumer(app, `const names = ${JSON.stringify(README_EXPORTS)}; const types = {};
+  const types = runInConsumer(app, `const names = ${JSON.stringify(readmeModules(app))}; const types = {};
     for (const [name, specifier] of Object.entries(names)) types[name] = typeof (await import(specifier))[name];
     console.log(JSON.stringify(types));`);
   assert.deepEqual(types, Object.fromEntries(Object.keys(README_EXPORTS).map((name) => [name, 'function'])));
@@ -152,7 +156,7 @@ test('the README install fee amounts are the policy defaults and the per-write f
 
 test('the README guard sentence names start, listing publish and the refusal code exactly while the packed operation guard is off', () => {
   const app = preparedConsumer();
-  const { admitted } = runInConsumer(app, `const { kitOperationAdmitted } = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+  const { admitted } = runInConsumer(app, `const { kitOperationAdmitted } = await import(${JSON.stringify(installedSellerFile(app, 'src/kit-operation-guard.mjs'))});
     console.log(JSON.stringify({ admitted: kitOperationAdmitted() }));`);
   const guard = sentences(readmeOwnedParts(readme()).intro).filter((sentence) => sentence.includes('`kit_operation_guard_off`'));
   assert.equal(guard.length, admitted ? 0 : 1, guard.join('\n'));

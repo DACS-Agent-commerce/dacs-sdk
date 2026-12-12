@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { createDacsAgentProject } from "../src/index.js";
+import { CREATE_DACS_AGENT_VERSION, createDacsAgentProject } from "../src/index.js";
 import { parseCreateDacsAgentArguments } from "../src/cli.js";
 import { publishCompleteStagingDirectory } from "../src/publication.js";
 
@@ -77,12 +77,7 @@ describe("create-dacs-agent", () => {
     });
   });
 
-  test("generated projects declare the SDK's Node engines and build on its lowest supported Node", async () => {
-    const core = JSON.parse(
-      await readFile(new URL("../../../package.json", import.meta.url), "utf8"),
-    ) as { engines: { node: string } };
-    const floor = /^\^(\d+\.\d+\.\d+) /.exec(core.engines.node)?.[1];
-    expect(floor).toBeDefined();
+  test("generated projects declare their own Node range and build on its lowest supported Node", async () => {
     const parent = await temporaryDirectory();
     const offline = join(parent, "offline");
     const live = join(parent, "live");
@@ -97,11 +92,11 @@ describe("create-dacs-agent", () => {
     });
     for (const target of [offline, live]) {
       const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
-      expect(manifest.engines, target).toEqual({ node: core.engines.node });
+      expect(manifest.engines, target).toEqual({ node: "^22.22.2 || ^24.15.0" });
       const images = (await readFile(join(target, "Dockerfile"), "utf8")).match(/^FROM \S+/gm);
       expect(images, target).toEqual([
-        `FROM node:${floor}-bookworm-slim`,
-        `FROM node:${floor}-bookworm-slim`,
+        "FROM node:22.22.2-bookworm-slim",
+        "FROM node:22.22.2-bookworm-slim",
       ]);
     }
   });
@@ -143,8 +138,8 @@ describe("create-dacs-agent", () => {
     ]);
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
     });
     const generatedSources = await Promise.all(
       (await filesBelow(target)).map((file) => readFile(join(target, file), "utf8")),
@@ -231,6 +226,24 @@ describe("create-dacs-agent", () => {
     ).rejects.toThrow(/symbolic link/);
   });
 
+  test("the generated upgrade tests derive their newer registry release from the installed version", async () => {
+    const target = join(await temporaryDirectory(), "live-agent");
+    await createDacsAgentProject({
+      targetDirectory: target,
+      mode: "live-demos",
+      profile: "dacs-sdk:fixed-price-x402:v1",
+      role: "buyer",
+      deployment: "docker",
+      rails: "both",
+      install: false,
+    });
+    const source = await readFile(join(target, "test/live-bootstrap.test.ts"), "utf8");
+    expect(source).toContain(`const NEWER_REGISTRY_VERSION = "${CREATE_DACS_AGENT_VERSION}.1";`);
+    expect(source.match(/readRegistryManifest: async/gu)).toHaveLength(2);
+    expect(source.match(/version: NEWER_REGISTRY_VERSION,/gu)).toHaveLength(2);
+    expect(source).not.toMatch(/version: "\d+\.\d+\.\d+[^"]*"/u);
+  });
+
   test("generates a guarded authority-separated dual-rail Docker bootstrap", async () => {
     const parent = await temporaryDirectory();
     const target = join(parent, "live-agent");
@@ -277,8 +290,8 @@ describe("create-dacs-agent", () => {
     }
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
       "@kynesyslabs/demosdk": "4.0.19",
       "@x402/core": "2.15.0",
       "@x402/evm": "2.15.0",
@@ -287,7 +300,7 @@ describe("create-dacs-agent", () => {
       "viem": "2.55.19",
     });
     expect(packageSource.dacs).toEqual({
-      generatorVersion: "0.1.0-alpha.0",
+      generatorVersion: "0.1.0-alpha.1",
       releaseMetadataVersion: 1,
       standardRevision: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
       configSchemaVersion: 1,
@@ -517,8 +530,8 @@ describe("create-dacs-agent", () => {
     expect(result).toMatchObject({ rails: "pay-dem", installed: false });
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
       "@kynesyslabs/demosdk": "4.0.19",
       "better-sqlite3": "12.6.2",
     });

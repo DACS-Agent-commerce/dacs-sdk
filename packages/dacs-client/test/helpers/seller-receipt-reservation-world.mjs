@@ -133,7 +133,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     globalThis[STATE] = state;
     const store = createSqlitePurchaseStore(), now = () => w.state.time;
     protocol = createProtocolPurchases({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), dacsProtocol, admission: w.admission,
-      buyerAccess: { assertWallet() {} }, store, now, chain, feeCeilingOs, ...receiptLimits });
+      buyerAccess: { assertWallet() {} }, store, now, chain, feeCeilingOs, ...receiptLimits, ...p.factory });
     service = createPurchaseService({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), store, chain, verifier, challenges, protocol,
       accounts: { listWallets: () => [{ address: w.buyer.address }] }, config: { demAmountEncoding: 'os-string' }, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, now, feeCeilingOs });
   };
