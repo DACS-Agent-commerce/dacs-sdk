@@ -7,7 +7,6 @@ import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/da
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 import { EXPLICIT_RESUME_REQUIRED, sellerFailureCause } from './seller-http.mjs';
-import { classifySellerAnswer, SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { admitNewSessionRequest } from './seller-session-records.mjs';
 
 /** The most UTF-16 code units of stored strings one purchase row keeps in its handoff entries: 64 MiB. */
@@ -16,14 +15,6 @@ const HANDOFF_STRINGS_MAX = 64 * 1024 * 1024;
 const ANSWER_RESERVE = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
 /** What a resume entry's own members (its scope, links, mark and readback) count for it at most. */
 const RESUME_MEMBERS_RESERVE = 4096;
-/**
- * The answer classes whose outcome is not established: the buyer is told the seller's code once, and a later readback step may
- * send the same command bytes again, from which the seller answers its recorded operation.
- */
-const RETRYABLE_ANSWER_CLASSES = new Set([SELLER_ANSWER_CLASS.UNKNOWN, SELLER_ANSWER_CLASS.HELD, SELLER_ANSWER_CLASS.READBACK_ONLY, SELLER_ANSWER_CLASS.NOT_STARTED]);
-
-/** True for an answered handoff entry whose outcome is not established, so a readback step may send its command again. */
-export const retryableCommandAnswer = (entry) => entry?.answer !== undefined && RETRYABLE_ANSWER_CLASSES.has(entry.answerClass);
 
 const entryLength = (entry) => entry.bodyB64.length + (entry.answer === undefined ? ANSWER_RESERVE : canonicalize(entry.answer).length);
 const handoffLimit = () => new OperationError('seller_request_limit', 'the purchase has used up the space kept for seller command records; nothing was sent');
@@ -130,10 +121,9 @@ function withSignedCreates(answer) {
 /**
  * `entry` answered: the verified derived `request` and the seller's authenticated `bodyBytes`, kept as `{request, result: {answer}}`.
  * A refusal (any `status` outside 2xx) is kept as well, with `refusal: {status, error, message}`, and must answer exactly a nonempty
- * public code and message. The answer is also classified by the seller answer table, so an outcome that is not established (a 5xx,
- * a held answer) is marked retryable for a later readback. The one other refusal kept is the seller's withheld payment: a 503 on
- * the payment route answering `seller_stopped`, a nonempty message and the cause `explicit_resume_required`, kept with
- * `refusal.cause`. The seller sends each signed CREATE of an answer as its signed JSON text, which is kept as sent.
+ * public code and message. The one other refusal kept is the seller's withheld payment: a 503 on the payment route answering
+ * `seller_stopped`, a nonempty message and the cause `explicit_resume_required`, kept with `refusal.cause`. The seller sends
+ * each signed CREATE of an answer as its signed JSON text, which is kept as sent.
  * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not one
  * of those closed shapes, or a signed CREATE is not the JSON text of an object.
  */
@@ -146,12 +136,9 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
     && answer.cause === EXPLICIT_RESUME_REQUIRED;
   if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
   withSignedCreates(answer);
-  const { answerClass } = classifySellerAnswer({ status, signed: true, body: answer }, { path: entry.route, dispatched: true, continuation: false, newPurchase: false });
-  const kept = { ...entry, request: { ...request, listingPin: { ...request.listingPin } }, wireBodyHash: request.wireBodyHash, answer: { request: outer.request, result: { answer } },
-    answerClass, stage: 'answered' };
-  if (refused) kept.refusal = { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) };
-  else delete kept.refusal;
-  return kept;
+  const kept = { ...request, listingPin: { ...request.listingPin } };
+  return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
+    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), stage: 'answered' };
 }
 
 /**
