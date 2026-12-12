@@ -87,8 +87,8 @@ test('with no cut, an ordinary commitment request over the real host sends its C
 });
 
 test('with commitment on signature, a commitment CREATE withheld on the signature route is sent once by an admitted new request on the ordinary commitment route carrying a verified proof for that route, and that request answers the committed commitment', RESUME_TEST, async (t) => {
-  // The shipped host has no commitOnSignature option, so this world composes the host's agent, purchase capacity and handler with it
-  // by hand (signature-commitment-host.mjs); the session, the proof ledger and the manual approval are the host world's.
+  // The installed start's capability factory returns no commitOnSignature, so this world sets the host's setting to true through
+  // signature-commitment-host.mjs; the session, the proof ledger and the manual approval are the host world's.
   withCommitmentOnSignature(t);
   const r = await resumeHostWorld(t);
   const jobId = resumeJob(20);

@@ -640,11 +640,11 @@ expiry, and the suspended command's payment body:
   request ID as the same signed request: the wire refuses it as a replay
   (`peer_request_replayed`, 409) once the CREATE may have been sent, and as
   expired (`peer_expired`, 408) after its request expired. When the journal
-  proves the CREATE was never sent, it answers the signed 503
-  `explicit_resume_required` again and the CREATE can be resumed under a
-  new request ID once that attempt's 5-minute lease has ended; a new ID
-  before then is refused `seller_effect_pending` (503). Nothing is signed or
-  sent a second time.
+  proves the CREATE was never sent, that replay answer is kept as the route
+  wrote it too. Once that attempt's 5-minute lease has ended, a new payment
+  command answers the signed 503 `explicit_resume_required` again and holds
+  the CREATE for a further explicit resume. Nothing is signed or sent a
+  second time.
 
 ## Discovery document and endpoint proof (new)
 
