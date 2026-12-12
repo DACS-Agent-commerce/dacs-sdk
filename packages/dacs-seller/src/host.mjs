@@ -74,6 +74,7 @@ import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity }
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
+import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
@@ -100,7 +101,7 @@ import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerH
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
-import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
+import { createDelegatedCommand, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
@@ -201,14 +202,8 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   }
 }
 
-// The delegated command rows by label, for each label whose route has a row on this host: `contextRows` joined with `effectRows`; a member both have is a TypeError.
-function mergedCommandRows(contextRows, effectRows) {
-  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).filter((label) => typeof (effectRows[label] ?? contextRows[label]).path === 'string').map((label) => {
-    const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
-    if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
-    return [label, Object.freeze({ ...gates, ...effect })];
-  }));
-}
+// The early commitment setting: false when absent, else exactly true or false; any other value is refused with `commit_on_signature_invalid`.
+const admitCommitOnSignature = (value) => { try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); } };
 
 // A native artifact readback is an operator capability. Every accepted read
 // gets the host's shutdown signal and the request deadline, and answers with an
@@ -405,6 +400,9 @@ function admitListener(listener, listing) {
 // commitment in the commit answer, and the job's Deliverable and delivery evidence in a
 // payments answer that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before any state of the host's own.
+// `commitOnSignature: true` (default false) mounts the early commitment route, `commitments/signature`, and allots each purchase
+// a slot for it. A value that is not a boolean is refused with a TypeError of code `commit_on_signature_invalid`, after the lock and
+// the factory and before any state of the host's own. The setting is not stored: start one data directory with the same value.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
 // after the lock and the factory and before any state of the host's own; the effect history's or the wallet
@@ -482,6 +480,8 @@ export async function startSellerHost(options) {
     }
     // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
     const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
+    // One early commitment setting for the capacity, the agent and the handler, checked here, before any state of the host's own.
+    const commitOnSignature = admitCommitOnSignature(capabilities.commitOnSignature);
     if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
     if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
     if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
@@ -563,7 +563,7 @@ export async function startSellerHost(options) {
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, sessionState: sellerStoreInternals(store).sessionState });
+    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
@@ -585,7 +585,7 @@ export async function startSellerHost(options) {
     const agent = await startup.step('agent', createSellerAgent({ effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
       afterPaymentObservation, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
-      contextRequest: records.exactRequest, receiptFeeCeilings }), (made) => {
+      contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature }), (made) => {
       ownership.adopt('agent', () => made.close());
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
@@ -679,7 +679,7 @@ export async function startSellerHost(options) {
     const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
     const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore });
+      capabilityStore, commitOnSignature });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
@@ -704,12 +704,12 @@ export async function startSellerHost(options) {
     let delegatedCommands = null;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
-        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates }));
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
         sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
