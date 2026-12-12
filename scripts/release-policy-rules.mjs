@@ -122,7 +122,6 @@ export function validatePolicy(policy) {
 export function validateExactExports(definition, manifest) {
   if (definition.exactExports !== true) return;
   const declared = isRecord(manifest) ? manifest.exports : undefined;
-  if (isRecord(declared) && Object.keys(declared).some(key => !key.startsWith("."))) throw new Error("exports must be a map of subpaths");
   const exports = isRecord(declared) ? declared : {};
   const keys = Object.keys(exports);
   const missing = definition.requiredExports.filter(key => !keys.includes(key));
