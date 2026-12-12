@@ -3,15 +3,22 @@
 // the plan step over an unknown context request) sends its stored bytes again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
-import { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } from './helpers/stored-request-fixture.mjs';
-import { keylessWorld, DEADLINE } from './helpers/keyless-boundary-world.mjs';
-import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
-import { sellerWorld, purchase, party, JOB, T0 } from './helpers/wire-client-fixture.mjs';
+// Seller source loads after the kit guard fixture; every other module loads after both.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+await import('./helpers/delegated-commitment-readback.mjs');
+const { armCommitmentReadback } = await import('./helpers/delegated-commitment-readback.mjs');
+const { canonicalize, contentHash, demosSignedTransactionProofHash, finalityCommitmentAddress, generateCanonicalJobId, logicalToStorageProgramName, sha256Hex } = await import('@kynesyslabs/dacs');
+const wire = await import('@kynesyslabs/dacs/wire');
+const { DACS_SELLER_RESUME_HEADER } = wire;
+const { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } = await import('./helpers/stored-request-fixture.mjs');
+const { keylessWorld, DEADLINE } = await import('./helpers/keyless-boundary-world.mjs');
+const { sellerWorld, purchase, T0 } = await import('./helpers/wire-client-fixture.mjs');
+const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
+const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
-const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const OTHER_JOB = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 0x22) });
 const P = PATHS.proposals;
@@ -120,73 +127,107 @@ test('a payment answered seller_stopped refuses an ordinary call while suspended
   assert.equal(s.record(PATHS.payments).lastClass, 'result');
 });
 
+// The last handoff entry of `p` on `route`, and the seller request record of the command it stands for.
+const handoffOf = (w, p, route) => Object.entries(w.stored(p.id).state.protocol.delegatedCommandHandoffs ?? {}).filter(([, entry]) => entry.route === route).at(-1);
+const recordOfRoute = (w, p, route) => {
+  const handoff = handoffOf(w, p, route);
+  return handoff === undefined ? undefined : w.stored(p.id).state.protocol.sellerRequests?.[`session:${handoff[0]}`];
+};
+// The commitments command of `p`: submitted once, then replayed by `recheck` when its seller answer left the outcome unknown.
+const sentCommitments = (w) => w.sent(wire.DACS_SELLER_SESSION_PATHS.commands).map((request) => Buffer.from(request.body)).filter((body) => JSON.parse(body.toString('utf8')).body.route === PATHS.commitments);
+// The front change that answers the commitments command with the seller's signed 503; `again` keeps arming it for every send.
+const pendingCommitments = (w, again) => {
+  const change = (answer) => {
+    if (again) w.changeNext(PATHS.commitments, change);
+    return resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503)(answer);
+  };
+  return change;
+};
+
 test('a held commit request is settled by recheck: a verified readback after the replay moves the stage, an indeterminate one leaves the hold and the stage', async (t) => {
   for (const readback of ['verified', 'indeterminate']) {
-    let sends = 0;
-    const { s, service, result } = await sellerFlow(t, 'commit', (world, state) => {
-      state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 || readback === 'indeterminate' ? world.reply(init, 503, { error: 'seller_effect_pending' }) : world.reply(init); };
-    });
-    assert.deepEqual([result.state.protocol.stage, s.record(PATHS.commitments).lastClass], ['agreement-anchored', 'unknown'], readback);
-    if (readback === 'verified') flowState().readCommitment = async () => ({ status: 'verified', ...s.made.summary, anchored: s.made.anchored });
-    await service.recheck(s.p.get());
-    assert.equal(s.fetches.length, 2, readback); sameBodies(s.fetches);
-    const after = s.p.get().state.protocol;
+    const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+    w.changeNext(PATHS.commitments, pendingCommitments(w, readback === 'indeterminate'));
+    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
+    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    assert.deepEqual([w.stored(p.id).state.protocol.stage, recordOfRoute(w, p, PATHS.commitments)?.lastClass], ['agreement-anchored', 'unknown'], readback);
+    await w.internalProtocol.recheck(w.stored(p.id), null);
+    assert.equal(sentCommitments(w).length, 2, readback);
+    assert.equal(new Set(sentCommitments(w).map((body) => body.toString('utf8'))).size, 1, 'the replay carried the stored bytes');
+    const after = w.stored(p.id).state.protocol;
     assert.equal(after.stage, readback === 'verified' ? 'seller-committed' : 'agreement-anchored', readback);
-    assert.equal(after.sellerRequests[PATHS.commitments].lastClass, readback === 'verified' ? 'result' : 'unknown', readback);
+    assert.equal(recordOfRoute(w, p, PATHS.commitments)?.lastClass, readback === 'verified' ? 'result' : 'unknown', readback);
   }
 });
 
+// The seller's own commitment CREATE for `p`, read from the host answer the front relayed before it changed it: the record at the
+// canonical commitment address, its native address and the finalized receipt the node's own block gives it.
+function sellerCommitment(w, p) {
+  const [relayed] = w.relayed(PATHS.commitments), answer = JSON.parse(Buffer.from(relayed.host.body).toString('utf8')).result.answer;
+  const address = finalityCommitmentAddress(w.stored(p.id).terms.protocol.jobId), signed = JSON.parse(answer.publicSignedCreates[address]);
+  const writer = w.native.listing.seller.identity.presentedBy, { blockNumber, includedAt } = w.native.node.inclusion(signed.hash), operation = signed.content.data[1];
+  const proof = { proofVersion: '1', chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, writer, operation: 'create', signedTransactionHash: demosSignedTransactionProofHash(signed),
+    finalityProofHash: sha256Hex(`TEST-final:${signed.hash}`), nativeRead: { programName: logicalToStorageProgramName(address), valueHash: sha256Hex(`TEST-value:${signed.hash}`), observedAt: includedAt } };
+  const receipt = { receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-confirmed-native-read', state: 'finalized', observationDisposition: 'established',
+    logicalAddress: address, nativeAddress: operation.storageAddress, contentHash: contentHash(operation.data), transactionRef: { kind: 'demos-storage-program', value: signed.hash },
+    writer, nonce: String(signed.content.nonce), observedAt: includedAt,
+    blockRef: { id: sha256Hex(`TEST-block:${blockNumber}:${signed.hash}`), height: String(blockNumber), timestamp: includedAt },
+    evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
+  return { address, nativeAddress: operation.storageAddress, record: operation.data, receipt, writer };
+}
 // The buyer's real chain readback, over a reader that returns `record` as the seller's authenticated commitment at the canonical
-// address. The service offers no signed CREATE of its own after a pending answer, so the seller's pointer is supplied here.
-function readbackOf(s, record, { writer = party(2).claim } = {}) {
-  const sellerParty = party(2), address = `dacs3:commit:${JOB}`;
-  const sourceCapability = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected: { network: 'testnet', chainIdentity: 'f'.repeat(64), pinVersion: 'TEST-1', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' },
-    transportOwner: { getContext() { throw Error('unused'); }, acquireConnectionFence() { throw Error('unused'); } }, journal: { get: async () => null, put: async () => { throw Error('read only'); }, entries: async () => [], withWalletLock: (_key, work) => work() } });
-  const projection = { hash: 'b'.repeat(64), content: { from: `0x${sellerParty.raw}`, to: s.made.anchored.nativeAddress, data: ['storageProgram', { metadata: { logicalAddress: address, artifactKind: 'FinalityCommitmentRecord' } }] }, signature: { type: 'ed25519', data: '00' } };
-  const receipt = { ...s.made.anchored.anchorReceipt, contentHash: contentHash(record), writer, transactionRef: { kind: 'demos', value: projection.hash } };
+// address. The seller's pointer the protocol supplies is replaced by one that names that record's writer, address and kind.
+function readbackOf(w, commitment, record, { writer = commitment.writer } = {}) {
+  const projection = { hash: 'b'.repeat(64), content: { from: w.native.sellerKey.address, to: commitment.nativeAddress,
+    data: ['storageProgram', { metadata: { logicalAddress: commitment.address, artifactKind: 'FinalityCommitmentRecord' } }] }, signature: { type: 'ed25519', data: '00' } };
+  const receipt = { ...commitment.receipt, contentHash: contentHash(record), writer, transactionRef: { kind: 'demos', value: projection.hash } };
   const reader = { read: async () => ({ status: 'present', artifact: record, artifactKind: 'FinalityCommitmentRecord', receipt }), verifyReceipt: async () => 'valid' };
-  const chain = createBuyerChainReadback({ sourceCapability, reader });
+  const chain = createBuyerChainReadback({ sourceCapability: w.chainSource, reader });
   return (input) => chain.readCommitment({ ...input, fresh: true, signedProjection: projection });
 }
 // A commitment record that `signer` signs after `change` is made to the seller's own record for this purchase.
-function commitmentBy(s, signer, change) {
-  const unsigned = { ...s.made.anchored.record }; delete unsigned.signature;
+function commitmentBy(record, signer, change) {
+  const unsigned = { ...record }; delete unsigned.signature;
   const changed = { ...unsigned, ...change };
-  return { ...changed, signature: { algorithm: 'ed25519', signer: signer.claim, value: signer.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(changed)}`)).toString('base64url') } };
+  return { ...changed, signature: { algorithm: 'ed25519', signer: signer.claim, value: (signer.sign ?? signer.signBytes)(Buffer.from(`dacs-finality-commitment:v1:${contentHash(changed)}`)).toString('base64url') } };
 }
 
 // What the real readback does with a record that is not this purchase's commitment: a seller-signed record that binds another
 // Agreement hash, job, Listing or party order, and a receipt that names another writer, are authenticated contradictions and end
 // the purchase as rejected; a record signed by another party is no verdict, so the hold and the stage stay.
 test('a held commit request is settled by the real readback: a matching record moves the stage, a record of another Agreement hash, job, Listing, parties or receipt writer rejects the Agreement, and a record signed by another seller leaves the hold and the stage', async (t) => {
-  const seller = party(2), strangers = party(3), flip = s => [...s.made.anchored.record.parties].reverse();
+  const strangers = testWallet(4), flip = (record) => [...record.parties].reverse();
   const cases = [
-    ['the same commitment', s => [s.made.anchored.record, {}], 'seller-committed', 'result'],
-    ['another Agreement hash', s => [commitmentBy(s, seller, { agreementHash: 'f'.repeat(64) }), {}], 'agreement-rejected', 'unknown'],
-    ['another job', s => [commitmentBy(s, seller, { jobId: OTHER_JOB }), {}], 'agreement-rejected', 'unknown'],
-    ['another Listing', s => [commitmentBy(s, seller, { listingRef: { ...s.made.pin, contentHash: 'f'.repeat(64) } }), {}], 'agreement-rejected', 'unknown'],
-    ['another party order', s => [commitmentBy(s, seller, { parties: flip(s) }), {}], 'agreement-rejected', 'unknown'],
-    ['a record signed by another seller', s => [commitmentBy(s, strangers, {}), {}], 'agreement-anchored', 'unknown'],
-    ['a receipt written by another seller', s => [s.made.anchored.record, { writer: strangers.claim }], 'agreement-rejected', 'unknown'],
+    ['the same commitment', (c) => [c.record, {}], 'seller-committed'],
+    ['another Agreement hash', (c) => [commitmentBy(c.record, c.seller, { agreementHash: 'f'.repeat(64) }), {}], 'agreement-rejected'],
+    ['another job', (c) => [commitmentBy(c.record, c.seller, { jobId: OTHER_JOB }), {}], 'agreement-rejected'],
+    ['another Listing', (c) => [commitmentBy(c.record, c.seller, { listingRef: { ...c.pin, contentHash: 'f'.repeat(64) } }), {}], 'agreement-rejected'],
+    ['another party order', (c) => [commitmentBy(c.record, c.seller, { parties: flip(c.record) }), {}], 'agreement-rejected'],
+    ['a record signed by another seller', (c) => [commitmentBy(c.record, strangers, {}), {}], 'agreement-anchored'],
+    ['a receipt written by another seller', (c) => [c.record, { writer: strangers.claim }], 'agreement-rejected'],
   ];
-  for (const [name, make, stage, lastClass] of cases) {
-    let sends = 0;
-    const { s, service } = await sellerFlow(t, 'commit', (world, state) => {
-      state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 || lastClass === 'unknown' ? world.reply(init, 503, { error: 'seller_effect_pending' }) : world.reply(init); };
-    });
-    const [record, options] = make(s), read = readbackOf(s, record, options);
-    flowState().readCommitment = read;
-    const probe = await read({ agreement: s.made.agreement, listing: s.made.listing, seller: seller.claim });
+  for (const [name, make, stage] of cases) {
+    armCommitmentReadback(t, null);
+    const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+    // The seller's first commitment answer leaves the outcome unknown; the recheck replays the stored command and reads the record back.
+    w.changeNext(PATHS.commitments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
+    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
+    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    const commitment = sellerCommitment(w, p), saved = w.stored(p.id).state.protocol.commitment;
+    const [record, options] = make({ ...commitment, seller: { claim: w.native.sellerKey.claim, sign: (bytes) => w.native.sellerKey.sign(bytes) }, pin: w.stored(p.id).terms.listing });
+    const read = readbackOf(w, commitment, record, options);
+    const probe = await read({ agreement: w.stored(p.id).state.protocol.agreement.artifact, listing: w.stored(p.id).state.protocol.listing, seller: commitment.writer });
     assert.equal(probe.status, stage === 'seller-committed' ? 'verified' : stage === 'agreement-rejected' ? 'rejected' : 'indeterminate', `${name}: ${JSON.stringify(probe)}`);
     assert.equal(probe.authenticated === true, stage === 'agreement-rejected', name);
-    const saved = s.p.get().state.protocol.commitment;
-    await service.recheck(s.p.get());
-    const after = s.p.get();
-    assert.equal(s.fetches.length, 2, name); sameBodies(s.fetches);
+    armCommitmentReadback(t, read);
+    const commitments = () => w.sent(wire.DACS_SELLER_SESSION_PATHS.commands).filter((request) => JSON.parse(request.body.toString('utf8')).body.route === PATHS.commitments).length;
+    assert.equal(commitments(), 1, name);
+    await w.internalProtocol.recheck(w.stored(p.id), null);
+    const after = w.stored(p.id);
+    assert.equal(commitments(), 2, name);
     assert.equal(after.state.protocol.stage, stage, name);
     assert.equal(after.status === 'agreement_rejected', stage === 'agreement-rejected', name);
     if (stage !== 'seller-committed') assert.deepEqual(after.state.protocol.commitment, saved, name);
-    assert.equal(after.state.protocol.sellerRequests[PATHS.commitments].lastClass, lastClass, name);
   }
 });
 

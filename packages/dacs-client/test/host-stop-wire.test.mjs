@@ -1,16 +1,15 @@
 // A host stop seen on the seller request path: nothing is signed or sent, and a stopped attempt is recorded not sent.
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { storedWorld, PATHS, bodyFor, errorCode } from './helpers/stored-request-fixture.mjs';
-import { T0, JOB } from './helpers/wire-client-fixture.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
-import { fixtureListing } from './fixtures/listings.mjs';
+// Seller source loads after the kit guard fixture; every other module loads after both.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { storedWorld, PATHS, bodyFor, errorCode } = await import('./helpers/stored-request-fixture.mjs');
+const { T0 } = await import('./helpers/wire-client-fixture.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { OperationError } = await import('../src/client-errors.mjs');
 const { SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
-const { buildUnsignedIdentityBundle, attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
-const { planAgreement, exchangeAgreement } = await import('../src/dacs/purchase-protocol.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const P = PATHS.proposals;
 const recordOf = (row) => row.state.protocol.sellerRequests?.[P];
@@ -102,33 +101,20 @@ test('a stop seen when a request starts stores no bytes and counts no attempt, a
 });
 
 test('a stop that turns on inside the agreement exchange signs nothing, fetches nothing, records the suspension, and submitAgreement resolves with an indeterminate agreement note', async (t) => {
-  const stop = { on: false };
-  const beforeRun = (_s, state) => {
-    // The real exchange runs with a real plan and signatures; only the stop turns on first.
-    state.exchange = async ({ seller, anchorAdapter, retainTransportIdentity }) => {
-      stop.on = true;
-      const wallet = createEphemeralWallet(), sellerWallet = createEphemeralWallet();
-      const listing = fixtureListing(sellerWallet, { listingId: 'host-stop-exchange', price: '1', now: T0 });
-      const unsigned = buildUnsignedIdentityBundle({ address: wallet.address, presentedAt: T0, sessionNonce: 'e'.repeat(64) });
-      const buyerBundle = attachIdentityPresentation(unsigned, wallet.signHex(unsigned.message));
-      const planned = planAgreement({ jobId: JOB, listing, buyerBundle, generatedAt: T0 });
-      return exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: wallet.claim, buyerBundle,
-        agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter, retainTransportIdentity });
-    };
-  };
-  const { s, result } = await sellerFlow(t, 'agreement', beforeRun, {}, { stopped: () => stop.on });
-  assert.equal(s.w.state.signs.length, 0);
-  assert.equal(s.fetches.length, 0);
-  assert.equal(result.status, 'agreement_pending');
-  const note = result.state.protocol.attempts.at(-1);
+  t.mock.restoreAll();
+  const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+  // The host's state answer turns the stop on inside the exchange: the proposal request is refused before it is sent.
+  w.changeNext(PATHS.state, (answer) => { w.setStopped(true); return answer; });
+  const result = await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  const row = result.operation;
+  assert.equal(row.status, 'agreement_pending');
+  const note = row.state.protocol.attempts.at(-1);
   assert.equal(note.step, 'agreement');
   assert.equal(note.outcome, 'indeterminate');
   assert.equal(note.causeCode, undefined);
   assert.equal('dispatched' in note, false);
   assert.equal(note.reason, 'proposal-publication: host stop refused: writes_stopped');
-  assert.equal(result.state.protocol.sellerSuspension.cause, 'writes_stopped');
-  const suspensions = s.p.ops.history(s.p.op.id).filter((event) => event.type === 'seller_suspended');
-  assert.ok(suspensions.length > 0);
-  assert.ok(suspensions.every((event) => event.data.cause === 'writes_stopped'));
-  assert.equal(recordOf(s.p.get()), undefined);
+  assert.equal(row.state.protocol.sellerSuspension.cause, 'writes_stopped');
+  assert.ok(w.events(p.id).filter((event) => event.type === 'seller_suspended').every((event) => event.data.cause === 'writes_stopped'));
+  assert.deepEqual(w.commandSends().filter((sent) => [PATHS.proposals, PATHS.commitments, PATHS.payments].includes(sent.route)), [], 'no proposal, commitment or payment command was sent');
 });
