@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   packages, plannedVersion, validateManifest, validateFiles, publicEntries,
   validateLock, checkInstalled, prepare, consume, dryRun, release, checkGenerator, validateArtifactSet,
-  expectedNode20Rejection, consumeImports as runImportCheck,
+  expectedNode20Rejection, consumeImports as runImportCheck, externalPeers,
 } from "../../scripts/release-checks.mjs";
 import { IMPORT_CHECK_PACKAGE, writeImportCheckFixture } from "./helpers/import-check-fixture.mjs";
 
@@ -26,6 +26,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const client = packages.find(p => p.name === "@kynesyslabs/dacs-client");
+  const peers = externalPeers([
+    { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": "0.1.0-alpha.1", viem: "^2.55.19" } },
+    { name: client.name, peerDependencies: { "@kynesyslabs/dacs": "0.1.0-alpha.1", "@x402/core": "^2.15.0" } },
+  ]);
+  assert.deepEqual([...peers], [["viem", "^2.55.19"], ["@x402/core", "^2.15.0"]]);
+  assert.deepEqual([...externalPeers([{ name: core.name, dependencies: { viem: "^2.55.19" } }])], []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
@@ -686,23 +696,24 @@ test("public packages cannot import the optional driver at module load", { timeo
 const client = packages[2];
 const clientNotReady = [`${client.name}: private package is not releasable`, `${client.name}: release identity or publish policy is invalid`];
 
-// The other packages come from the fixture tree; the named one is the real private package.
+// The other packages come from the fixture tree, at the real package's version; the named one is the real package.
 async function treeWithRealPackage(root, definition) {
-  await sourceTree(root);
+  const real = new URL(`../../${definition.directory}/`, import.meta.url);
+  await sourceTree(root, JSON.parse(readFileSync(new URL("package.json", real), "utf8")).version);
   const dir = join(root, definition.directory);
   await rm(dir, { recursive: true });
-  await cp(new URL(`../../${definition.directory}/`, import.meta.url), dir, { recursive: true });
+  await cp(real, dir, { recursive: true });
   return dir;
 }
 const treeWithRealClient = root => treeWithRealPackage(root, client);
 
-test("the private client package prepares as not ready with exact blockers", { timeout: 120_000 }, () => fixture(async root => {
+test("the real client package prepares as releasable with no blockers", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealClient(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
   assert.equal(result.artifacts.length, 5);
-  assert.deepEqual(result.notReady, clientNotReady);
-  assert.equal(result.artifacts.find(a => a.manifest.name === client.name).releasable, false);
+  assert.deepEqual(result.notReady, []);
+  assert.equal(result.artifacts.find(a => a.manifest.name === client.name).releasable, true);
 }));
 
 test("a changed client manifest is refused, even for a harmless field", { timeout: 120_000 }, () => fixture(async root => {
@@ -739,14 +750,14 @@ const seller = packages[3];
 const sellerNotReady = [`${seller.name}: private package is not releasable`, `${seller.name}: release identity or publish policy is invalid`];
 const treeWithRealSeller = root => treeWithRealPackage(root, seller);
 
-test("the private seller package prepares as not ready with exact blockers and its real files", { timeout: 120_000 }, () => fixture(async root => {
+test("the real seller package prepares as releasable with no blockers and its real files", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealSeller(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
   assert.equal(result.artifacts.length, 5);
-  assert.deepEqual(result.notReady, sellerNotReady);
+  assert.deepEqual(result.notReady, []);
   const packed = result.artifacts.find(a => a.manifest.name === seller.name);
-  assert.equal(packed.releasable, false);
+  assert.equal(packed.releasable, true);
   for (const file of ["PROFILE.json", "ADMISSION.md", "SOURCES.md", "src/index.mjs"]) assert.ok(packed.files.includes(file), `${file} is packed`);
   assert.ok(!packed.files.includes("src/devnet-demo/operator-custody.mjs"), "excluded demo custody module stays out");
 }));

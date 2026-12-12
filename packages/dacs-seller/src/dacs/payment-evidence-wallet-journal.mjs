@@ -151,6 +151,8 @@ import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, unresolvedSend } from './payment-create-markers.mjs';
+import { paymentScopeRefused } from './seller-payment-resume.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Bounds on what signCreate answers before it is kept.
@@ -334,7 +336,8 @@ function assertPrivateDirectory(directory) {
  * made of (createPaymentEvidenceWalletJournal, createDeliverableWalletJournal):
  * the options the header describes, and `table`, the one SQLite table of its
  * kind (a file made for another kind is refused). Returns { anchor, reconcile,
- * ensureEvidence } for evidence and { guardedCreate } for any other kind, with
+ * ensureEvidence } for evidence and { guardedCreate, readWithheldCreateScope,
+ * requireWithheldCreateScope } for any other kind, with
  * readSignedProjection, journalId and close. Throws TypeError for an unusable
  * option, path or file.
  */
@@ -473,24 +476,25 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return () => { approvalWait.throwIfAborted(); permit(); return true; };
   }
   const broadcastTimedOut = (txHash) => () => Object.assign(new Error(`broadcasting the kept signed CREATE ${txHash} did not settle in ${readTimeoutMs} ms; its fate is not known`), { code: 'wallet_broadcast_timeout' });
-  // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass. A journal that
-  // approves ahead first asks the send approval, outside the writer lock and the deadline, and uses it once in the pass.
-  async function sendSigned(signed, permit = allow, input, beforeSend) {
+  // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass; `marked` records
+  // `sending` right before the broadcast and `withheld` after a refusal before it. An approving-ahead journal asks the approval first.
+  async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
-    if (!approvesAhead) {
-      await beforeSend?.();
-      return withDeadline((signal) => { permit(); return broadcast(retained, { signal }); }, broadcastTimedOut(retained.txHash));
-    }
-    const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
-    if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
-    permit();
-    let approval;
-    try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
-    catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
+    let invoking = false;
+    const invoke = (options) => { permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
     try {
-      await beforeSend?.();
-      return await withDeadline((signal) => { permit(); return broadcast(retained, { signal, approval, authorize, jobId: input.jobId }); }, broadcastTimedOut(retained.txHash));
-    } finally { await approval.release(); }
+      if (!approvesAhead) { await beforeSend?.(); return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash)); }
+      const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
+      if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
+      permit();
+      let approval;
+      try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
+      catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
+      try {
+        await beforeSend?.();
+        return await withDeadline((signal) => invoke({ signal, approval, authorize, jobId: input.jobId }), broadcastTimedOut(retained.txHash));
+      } finally { await approval.release(); }
+    } catch (error) { if (!invoking) marked?.withheld(); throw error; }
   }
   // Read the nonce snapshot before the transaction index. The latter must
   // have indexed at least that snapshot, closing the nonce-before-tx-row race.
@@ -690,7 +694,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   }
   // The answer for what liveFor found: nothing live is `unsigned`, an applied
   // CREATE is not sent, and a live one is broadcast again as the kept bytes.
-  async function answerFor(input, named, { live: signed, superseded, applied, reason: unread }, permit = allow) {
+  async function answerFor(input, named, { live: signed, superseded, applied, reason: unread }, permit = allow, marked = null) {
     if (!signed) {
       // Replay the transaction-bound decision after a crash between this
       // journal's supersession and the agent's checkpoint of that answer.
@@ -698,7 +702,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       return { status: 'unsigned', ...(prior ? { txHash: typeof named === 'string' ? named : prior.tx_hash } : {}), reason: superseded?.reason ?? 'the wallet journal keeps no live signed CREATE for this address' };
     }
     if (applied) return { status: 'applied', txHash: signed.txHash };
-    try { await sendSigned(signed, permit, input); }
+    try { await sendSigned(signed, permit, input, undefined, marked); }
     catch (error) {
       if (error?.code === 'wallet_not_authorized') throw error;
       return { status: 'pending', txHash: signed.txHash, reason: `the same signed CREATE was not broadcast again: ${reason(error)}` };
@@ -706,24 +710,31 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return { status: 'rebroadcast', txHash: signed.txHash, ...(unread ? { reason: unread } : {}) };
   }
 
-  // The only wallet operation of a non-evidence (Deliverable) journal. The
-  // caller names this journal (else wallet_journal_changed) and authorize()
-  // must answer true, synchronously, under the lease and right before
-  // signCreate and each broadcast, with no await in between (else
-  // wallet_not_authorized; a kept row stays). `resume` never signs and answers
-  // as reconcileCreate; otherwise it answers { status: 'submitted' | 'applied', txHash }.
-  async function guardedCreate({ expectedJournalId, authorize, ...input }, { resume }) {
+  const markers = createPaymentCreateMarkers({ db, table, journalId });
+  // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else wallet_journal_changed)
+  // and authorize() must answer true, synchronously, under the lease and before each signature and broadcast (else wallet_not_authorized;
+  // a kept row stays). `paymentCreateAdmission` must be this call's and job's private admission (admittedScope), checked at entry and
+  // before each signature and broadcast; a delegated CREATE's marker decides whether its kept bytes may be sent (payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate, else `payment_create_unresolved`.
+  async function guardedCreate({ expectedJournalId, authorize, paymentCreateAdmission: mode, ...input }, { resume }) {
     assertKitOperationAdmitted('guardedCreate');
     if (typeof authorize !== 'function') throw new TypeError('a guarded wallet journal call needs its authorization callback');
-    const permit = () => permitted(authorize);
     assertOwner(expectedJournalId);
-    const kept = await lockedAfterObserving(input, async (observed) => {
+    assertMarkerBound(mode, input.jobId); admittedScope(mode, input.jobId);
+    const permit = () => { admittedScope(mode, input.jobId); permitted(authorize); };
+    const kept = await keptWithApproval(input, permit, async (observed, ahead) => {
       permit();
-      return resume ? liveFor(input, observed) : prepareAnchor(input, observed, permit);
+      const scope = admittedScope(mode, input.jobId), found = await liveFor(input, observed);
+      if (found.live) return { ...found, send: markers.sendDecision(input, found, scope) };
+      if (resume) return found;
+      if (scope !== null) throw paymentScopeRefused();
+      const live = await prepareAnchor(input, observed, permit, ahead);
+      return { live, send: { marker: mode === 'delegated' ? markers.keepPrepared(input, live.txHash) : null } };
     });
-    if (resume) return answerFor(input, undefined, kept, permit);
-    if (!kept.applied) await sendSigned(kept, permit);
-    return { status: kept.applied ? 'applied' : 'submitted', txHash: kept.txHash };
+    const marked = markers.markedSend(input.logicalAddress, kept.send?.marker ?? null);
+    if (kept.send?.readback) { if (!resume) throw unresolvedSend(kept.live.txHash); return { status: 'pending', txHash: kept.live.txHash, reason: unresolvedSend(kept.live.txHash).message }; }
+    if (resume) return answerFor(input, undefined, kept, permit, marked);
+    if (!kept.applied) await sendSigned(kept.live, permit, input, undefined, marked);
+    return { status: kept.applied ? 'applied' : 'submitted', txHash: kept.live.txHash };
   }
 
   // Read only: the live kept CREATE's public signed projection, as signCreate gave it.
@@ -768,7 +779,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     });
   }
 
-  const operations = table === EVIDENCE_TABLE ? { anchor: anchorCreate, reconcile: reconcileCreate, ensureEvidence } : { guardedCreate };
+  const operations = table === EVIDENCE_TABLE ? { anchor: anchorCreate, reconcile: reconcileCreate, ensureEvidence } : { guardedCreate, readWithheldCreateScope: markers.readWithheldCreateScope, requireWithheldCreateScope: markers.requireWithheldCreateScope };
   const close = () => { closingJournal.abort(Object.assign(new Error(JOURNAL_CLOSED), { code: CLOSING })); db.close(); };
   return Object.freeze({ ...operations, readSignedProjection, clearHeldWrite, journalId, close });
 }

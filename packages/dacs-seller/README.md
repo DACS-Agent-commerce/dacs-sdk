@@ -33,10 +33,11 @@ host's own reading of abandoned purchases (described below) supplies.
 Native writes refuse unless the serving node's build qualifies (see
 `createSellerNodeWallet` below).
 
-The repository's `engines` require Node.js `^22.22.2 || ^24.15.0`; the
+The package `engines` admit Node.js `^20.19.0 || >=22.12.0` for installation;
+the seller key and wallet operations need Node `^22.22.2 || ^24.15.0`. The
 durable stores use the native `better-sqlite3` module. Use the same version of
 `@kynesyslabs/dacs` as this kit.
-The private package uses a core tarball built from the same checkout.
+Install the kit and the core from the same revision.
 This build's `start`, `listing publish` and every other entry that signs for a
 send or sends run for DACS TP-1 testnet operation only. A
 durable store still signs its own local records, with the key's integrity role
@@ -61,7 +62,7 @@ angle brackets before the line runs. While the operation guard is off (see above
 1. The package is published under the `next` tag at release. Until then,
 install it from a checkout of this repository, as step 3 does.
 
-2. Install Node.js `^22.22.2 || ^24.15.0` (the repository's `engines`) so that
+2. Install Node.js `^22.22.2 || ^24.15.0` (the seller key and wallet range) so that
 `node` is on the PATH of root and of the `dacs-seller` user. The same absolute
 Node binary must prepare the package, run `init` and `listing publish`, and be
 `<node-path>` in the unit (step 9): a binary of another version can fail to load
@@ -87,7 +88,7 @@ sudo node scripts/prepare-seller-consumer.mjs /opt/dacs-seller
 The command is then `/opt/dacs-seller/node_modules/.bin/dacs-seller`, and the
 templates are in `/opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/templates/`.
 Once the package is published, this line replaces the checkout steps; it is not
-available yet, because the package is still private:
+available until then:
 
 ```sh
 sudo npm install --prefix /opt/dacs-seller @kynesyslabs/dacs-seller@next
@@ -1183,7 +1184,9 @@ must send the public `Host`, or it is answered 421.
   `expectedJournalId` (else `wallet_journal_changed`) and an `authorize` that
   answers `true`, synchronously, under the journal's lock and right before each
   signature and broadcast (else `wallet_not_authorized`: nothing more is signed
-  or sent); the agent passes its job fence and settlement-credit check.
+  or sent); the agent passes its job fence and settlement-credit check. Both
+  also require the agent's own admission of the payment running now (`paymentCreateAdmission`, else `session_scope_refused`). A
+  delegated payment's CREATE whose send stopped before any broadcast is kept withheld: only the buyer's explicit resume sends it.
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for

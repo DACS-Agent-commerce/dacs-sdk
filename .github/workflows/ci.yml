@@ -183,7 +183,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both supported lines (engines ^22.22.2 || ^24.15.0). The jobs pinned to 22.22.2 below cover the floor.
+        # Both lines of the purchase runtime range (^22.22.2 || ^24.15.0). The jobs pinned to 22.22.2 below cover the purchase runtime floor.
         node-version: ["22", "24"]
     name: build-test main (node ${{ matrix.node-version }})
     steps:
@@ -243,14 +243,15 @@ jobs:
 
       - name: Package smoke (core install without live peers)
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           smoke_root="$RUNNER_TEMP/dacs-package-smoke"
           mkdir -p "$smoke_root/app"
           cp test/package-consumer/package.json test/package-consumer/tsconfig.json test/package-consumer/tsconfig.live.json test/package-consumer/index.ts test/package-consumer/live.ts "$smoke_root/app/"
           node -e "require('node:fs').rmSync('dist', { recursive: true, force: true })"
           npm pack --pack-destination "$smoke_root"
           test -f dist/index.js
-          tar -tf "$smoke_root"/kynesyslabs-dacs-0.1.0-alpha.0.tgz | grep -Fx package/dist/index.js
-          tar -tf "$smoke_root"/kynesyslabs-dacs-0.1.0-alpha.0.tgz | grep -Fx package/dist/commerce/index.js
+          tar -tf "$smoke_root"/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/index.js
+          tar -tf "$smoke_root"/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/commerce/index.js
           npm install --prefix "$smoke_root/app" --no-audit --save-dev typescript@^5 @types/node@^20
           npm install --prefix "$smoke_root/app" --no-audit --omit=optional --ignore-scripts "$smoke_root"/*.tgz
           test ! -d "$smoke_root/app/node_modules/@kynesyslabs/demosdk"
@@ -282,7 +283,7 @@ jobs:
       - name: Package smoke (every entry point imports with the lowest allowed demosdk)
         run: node scripts/verify-packed-entry-imports.mjs
 
-      # The packed buyer must refuse Node below the engines floor. The node 22 leg installs Node 20.19.0 and then
+      # The packed buyer must refuse purchases on Node below the purchase runtime floor. The node 22 leg installs Node 20.19.0 and then
       # 22.13.0 for these checks only, and sets up its own Node again after them.
       - name: Use Node 20.19.0 for the buyer refusal check
         if: matrix.node-version == '22'
@@ -347,18 +348,19 @@ jobs:
 
       - name: Package smoke (Node host kit boundary)
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           mkdir -p host-package-smoke/app
           npm pack --pack-destination host-package-smoke
           node -e "require('node:fs').rmSync('packages/dacs-node/dist', { recursive: true, force: true })"
           npm pack --workspace @kynesyslabs/dacs-node --pack-destination host-package-smoke
           test -f packages/dacs-node/dist/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/transport/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/sqlite.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/index.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/transport/index.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/sqlite.js
           node -e "const core=require('./package.json'); const host=require('./packages/dacs-node/package.json'); if (host.peerDependencies?.['@kynesyslabs/dacs'] !== core.version || host.peerDependenciesMeta?.['@kynesyslabs/dacs']?.optional === true) process.exit(1)"
           npm install --prefix host-package-smoke/app --no-audit --ignore-scripts --strict-peer-deps \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz
           (cd host-package-smoke/app && node --input-type=module -e "Promise.all([import('@kynesyslabs/dacs'), import('@kynesyslabs/dacs-node'), import('@kynesyslabs/dacs-node/transport'), import('@kynesyslabs/dacs-node/sqlite')]).then(([core, host, transport, sqlite]) => { if (typeof core.createFixedPriceOfflineBuyerCoordinator !== 'function' || typeof host.validateDacsAgentConfig !== 'function' || typeof host.runOfflineVerifierSimulation !== 'function' || typeof host.createDacsBuyerServiceV1 !== 'function' || typeof host.createDacsSellerServiceV1 !== 'function' || typeof host.createDacsBuyerLiveCommerceGraphV1 !== 'function' || typeof host.createDacsSellerLiveCommerceGraphV1 !== 'function' || typeof host.createDacsUnavailableLiveCommerceGraphV1 !== 'function' || typeof host.createDacsBuyerLiveCommerceAssemblyV1 !== 'function' || typeof host.createDacsSellerLiveCommerceAssemblyV1 !== 'function' || typeof host.createDacsFixedPriceX402RoleOrderV1 !== 'function' || typeof host.createDacsFixedPriceX402OrderPairV1 !== 'function' || typeof host.loadDacsSecretV1 !== 'function' || typeof host.installDacsRoleServiceProcessHooksV1 !== 'function' || typeof host.runDacsLiveDoctorV1 !== 'function' || typeof host.createDacsNodeLocalDoctorProbesV1 !== 'function' || typeof host.inspectDacsNodePackageIntegrityV1 !== 'function' || typeof host.createDacsRoleServiceDoctorProbesV1 !== 'function' || typeof host.readDacsRoleServiceStatusesV1 !== 'function' || typeof host.createDacsGuardedSetupPlanV1 !== 'function' || typeof host.createDacsGuardedPurchasePlanV1 !== 'function' || typeof host.createDacsFundedDoctorPlanV1 !== 'function' || typeof host.prepareDacsFundedDoctorV1 !== 'function' || typeof host.createDacsFundedDoctorExecutorV1 !== 'function' || typeof host.runDacsGuardedCommandV1 !== 'function' || typeof transport.createDacsHttpEnvelopeV1 !== 'function' || typeof transport.createDacsHttpMessageClientV1 !== 'function' || typeof transport.startDacsHttpMessageServerV1 !== 'function' || typeof sqlite.inspectExistingDacsNodeSqliteDatabaseV1 !== 'function' || typeof sqlite.inspectDacsNodeSqliteUpgradeSafetyV1 !== 'function') process.exit(1) })")
           node -e "const p=require('./package.json'); if ((p.dependencies && p.dependencies['@kynesyslabs/dacs-node']) || (p.optionalDependencies && p.optionalDependencies['@kynesyslabs/dacs-node']) || (p.peerDependencies && p.peerDependencies['@kynesyslabs/dacs-node'])) process.exit(1)"
 
@@ -381,10 +383,11 @@ jobs:
 
       - name: Packed SQLite host smoke
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           mkdir -p host-sqlite-smoke/app
           npm install --prefix host-sqlite-smoke/app --no-audit \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz
           (cd host-sqlite-smoke/app && node --input-type=module - <<'NODE'
           import { mkdtempSync, rmSync } from "node:fs";
           import { tmpdir } from "node:os";
@@ -460,6 +463,8 @@ jobs:
 
       - name: Packed generator clean-project acceptance
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
+          export PACKAGE_VERSION
           mkdir -p generator-smoke/packs generator-smoke/runner
           npm pack --pack-destination generator-smoke/packs
           npm pack --workspace @kynesyslabs/dacs-node --pack-destination generator-smoke/packs
@@ -467,17 +472,17 @@ jobs:
           npm pack --workspace create-dacs-agent --pack-destination generator-smoke/packs
           test -f packages/create-dacs-agent/dist/bin.js
           npm install --prefix generator-smoke/runner --no-audit --ignore-scripts \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/create-dacs-agent-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/create-dacs-agent-"$PACKAGE_VERSION".tgz
           node generator-smoke/runner/node_modules/create-dacs-agent/dist/bin.js \
             generator-smoke/generated-agent --yes --no-install
           test ! -e generator-smoke/generated-agent/package-lock.json
-          node -e 'const p=require("./generator-smoke/generated-agent/package.json"); const exact={"@kynesyslabs/dacs":"0.1.0-alpha.0","@kynesyslabs/dacs-node":"0.1.0-alpha.0"}; if(JSON.stringify(p.dependencies)!==JSON.stringify(exact)) process.exit(1)'
+          node -e 'const p=require("./generator-smoke/generated-agent/package.json"); const v=process.env.PACKAGE_VERSION; const exact={"@kynesyslabs/dacs":v,"@kynesyslabs/dacs-node":v}; if(JSON.stringify(p.dependencies)!==JSON.stringify(exact)) process.exit(1)'
           # The prerelease packages are intentionally installed from the local
           # tarballs. --no-save preserves the generator's registry-ready exact
           # manifest; npm ci cannot validate it until those versions publish.
           (cd generator-smoke/generated-agent && npm install --no-audit --no-save --ignore-scripts --omit=optional \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz \
             typescript@5.9.2 @types/node@20.19.1)
           (cd generator-smoke/generated-agent && npm run typecheck && npm test && npm run dacs:smoke:offline)
           node - <<'NODE'
@@ -486,8 +491,8 @@ jobs:
           const root = path.resolve("generator-smoke/generated-agent");
           const packageJson = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
           const exact = {
-            "@kynesyslabs/dacs": "0.1.0-alpha.0",
-            "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+            "@kynesyslabs/dacs": process.env.PACKAGE_VERSION,
+            "@kynesyslabs/dacs-node": process.env.PACKAGE_VERSION,
           };
           if (JSON.stringify(packageJson.dependencies) !== JSON.stringify(exact)) process.exit(1);
           if (fs.existsSync(path.join(root, "node_modules", "better-sqlite3"))) process.exit(1);
@@ -546,8 +551,8 @@ jobs:
             --profile dacs-sdk:fixed-price-x402:v1 --rails both \
             --deploy docker --no-install
           (cd generator-smoke/generated-live && npm install --no-save --ignore-scripts --omit=optional \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz \
             typescript@5.9.2 @types/node@20.19.1)
           (cd generator-smoke/generated-live && npm rebuild better-sqlite3)
           test -d generator-smoke/generated-live/node_modules/better-sqlite3
@@ -789,7 +794,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
-      # One failing Node leg must not cancel the other: each leg is its own engine-floor result.
+      # One failing Node leg must not cancel the other: each leg is its own purchase runtime floor result.
       fail-fast: false
       matrix:
         node-version: ["22.22.2", "24"]
@@ -823,7 +828,7 @@ jobs:
           c.createListingVerifier({ directory: {}, chain: {}, admission });
           NODE
       # The public API, the SQLite write lease, transaction nesting and the SQLite iterator tests run here on each leg,
-      # so the engine floor itself runs them. The rest of the client suite (the crash and transaction coverage)
+      # so the purchase runtime floor itself runs them. The rest of the client suite (the crash and transaction coverage)
       # runs in the build-test shards on current Node 22.
       - run: >-
           node --test --test-concurrency=1 --test-reporter=tap

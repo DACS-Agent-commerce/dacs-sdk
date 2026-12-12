@@ -46,9 +46,8 @@ test('assertPurchaseRuntime refuses every REFUSED version and admits every ADMIT
   for (const malformed of ['', 'v22', 'node-22.22.2', undefined, 22]) assert.throws(() => assertPurchaseRuntime(malformed), { code: 'runtime_unsupported' }, String(malformed));
 });
 
-test('the purchase runtime check admits exactly the client package engines range', () => {
-  const engines = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).engines.node;
-  assert.throws(() => assertPurchaseRuntime('v1.0.0'), (error) => error.message.startsWith(`purchases need Node ${engines};`));
+test('the purchase runtime check names its own Node range', () => {
+  assert.throws(() => assertPurchaseRuntime('v1.0.0'), (error) => error.message.startsWith('purchases need Node ^22.22.2 || ^24.15.0;'));
 });
 
 test('each public purchase factory constructed with valid admission under every REFUSED process.version throws runtime_unsupported naming that version, with SQLite statements, journal, custody and signer constructed 0 times and the journal directory unchanged', async (t) => {
