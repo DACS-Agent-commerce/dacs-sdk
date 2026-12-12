@@ -178,7 +178,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   if (record === null || typeof record !== 'object' || typeof record.step !== 'function') throw new TypeError('runPurchase needs the run record');
 
   const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
-  let operation = null, completed = null, token = null, operationId = null;
+  let operation = null, completed, token = null, operationId = null;
   let delegationSignature = null, identitySignature = null, agreementSignatures = null, handoffPayload = null;
   let lastCodes = {}, currentStep = 'prepare';
   const attempted = new Set();

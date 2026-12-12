@@ -221,7 +221,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
   const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
-  let buyer = null, seller = null;
+  let buyer = null, seller = null, shutdownError = null;
   try {
     buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
@@ -266,11 +266,9 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         } else record.step('seller-stop', 'ok');
       }
       if (buyer !== null) await buyer.close();
-    } catch (error) {
-      if (error !== null && typeof error === 'object') error.shutdown = true;
-      throw error;
-    }
+    } catch (error) { shutdownError = error; }
   }
+  if (shutdownError !== null) throw Object.assign(shutdownError, { shutdown: true });
 }
 
 async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow }) {
