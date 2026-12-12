@@ -498,15 +498,27 @@ describe("testnet wallet-spend authority Demos lane settings", () => {
     }
   });
 
-  it("accepts only an https or loopback Demos node URL without credentials", async () => {
+  it("accepts only an https Demos node root URL, the start check's endpoint rule", async () => {
     const { environment } = await demFixture();
-    for (const url of ["http://192.0.2.10:53550", "https://user:pass@192.0.2.10/", "ftp://192.0.2.10/", "demos node"]) {
+    for (const url of [
+      "http://192.0.2.10:53550",
+      "http://127.0.0.1:53550",
+      "http://localhost:53550/",
+      "https://192.0.2.10/rpc",
+      "https://192.0.2.10/?q=1",
+      "https://192.0.2.10/#part",
+      "https://192.0.2.10/?",
+      "https://192.0.2.10/#",
+      "https://user:pass@192.0.2.10/",
+      "ftp://192.0.2.10/",
+      "demos node",
+    ]) {
       const error = await refusal({ ...environment, DACS_DEMOS_RPC_URL: url });
       expect(error.reasonCode, url).toBe("wallet-spend-testnet-authority-demos-rpc-url-refused");
       expect(error.setting).toBe("DACS_DEMOS_RPC_URL");
       expect(errorText(error)).not.toContain("pass@");
     }
-    for (const url of ["http://127.0.0.1:53550", "https://192.0.2.10/"]) {
+    for (const url of ["https://192.0.2.10/", "https://192.0.2.10:8443/", "https://demos.testnet.example"]) {
       const { settings } = await loadDacsWalletSpendTestnetAuthoritySettingsV1({ ...environment, DACS_DEMOS_RPC_URL: url });
       expect(settings.payDem?.demosRpcUrl).toBe(url);
     }
