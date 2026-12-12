@@ -270,12 +270,11 @@ test('the pinned Caddy binary running the shipped Caddyfile, with only its enume
   assert.ok(buyerReads.includes('getParticipantEnrollmentProof') && buyerReads.includes('getBlockByNumber'), buyerReads.join());
   assert.equal(node.chainWrites(), 0);
 
-  // The start child ran only the guard, the record-pinned qualification module and the admitted purchase hold substituted, and
-  // the trap refused none of its connections (it writes them as the child exits).
+  // The start child ran only the guard and the record-pinned qualification module substituted (the shipped purchase hold already
+  // admits, so its source is served as it is), and the trap refused none of its connections (it writes them as the child exits).
   assert.deepEqual(await started.stop(), { status: 0, signal: null });
   const { moduleSubstitutions, connections } = startLoader.transcript();
   const installedUrl = (segments) => pathToFileURL(realpathSync(join(app, ...segments))).href;
-  assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(), [installedGuardUrl(app), installedUrl([...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs']),
-    installedUrl(['node_modules', '@kynesyslabs', 'dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs'])].sort());
+  assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(), [installedGuardUrl(app), installedUrl([...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs'])].sort());
   assert.ok(connections.length > 0 && connections.every((record) => record.admitted), JSON.stringify(connections));
 });

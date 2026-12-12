@@ -658,15 +658,16 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     await refusedUnsent('the request strings would pass 16 MiB');
     w.seedProtocol(p.id, { sellerRequests: kept, delegatedCommandHandoffs: handoffFiller(w, p, payload, 1) });
     await refusedUnsent('the handoff total would pass 64 MiB');
-    w.seedProtocol(p.id, { delegatedCommandHandoffs: handoffFiller(w, p, payload, 0) });
-    // Exactly at the bounds both records are admitted; a competitor for the last slot then loses, and the resume is sent once.
-    const held = w.holdNext(PAYMENTS), acting = act(p, id);
+    // Exactly at both bounds: the stored request strings plus this resume's two reach 16 MiB, and the handoff total reaches 64 MiB.
+    w.seedProtocol(p.id, { sellerRequests: { ...kept, [fillers[0]]: { ...kept[fillers[0]], bodyB64: `${kept[fillers[0]].bodyB64}${'A'.repeat(room)}` } },
+      delegatedCommandHandoffs: handoffFiller(w, p, payload, 0) });
+    const payments = w.commandSends(PAYMENTS).length, held = w.holdNext(PAYMENTS), acting = act(p, id);
     await held.reached;
     assert.equal(w.records(p.id).length, 1024);
     assert.throws(() => w.requestRecords(p.id).start(COMMANDS, stateFiller(w, p)()), refusedWith('seller_request_limit'));
     held.release();
     await acting;
-    assert.deepEqual([w.records(p.id).length, deliverablesOn(w).length], [1024, 1]);
+    assert.deepEqual([w.records(p.id).length, w.commandSends(PAYMENTS).length, deliverablesOn(w).length], [1024, payments + 1, 1]);
     assertPaidResume(w, p);
   });
 
