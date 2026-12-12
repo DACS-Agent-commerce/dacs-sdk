@@ -8,7 +8,7 @@ const files = process.argv.slice(2);
 if (files.length === 0) throw new Error('no test files given: run npm run kit-client:test');
 const loader = pathToFileURL(fileURLToPath(new URL('../test/kit-client/test-loader.mjs', import.meta.url))).href;
 const nodeOptions = [process.env.NODE_OPTIONS, '--import=' + loader].filter(Boolean).join(' ');
-const args = ['--experimental-vm-modules', '--test', '--test-concurrency=1', ...files];
+const args = ['--experimental-vm-modules', '--experimental-test-module-mocks', '--test', '--test-concurrency=1', ...files];
 const child = spawnSync(process.execPath, args, { cwd: root, stdio: 'inherit', env: { ...process.env, NODE_OPTIONS: nodeOptions } });
 if (child.error) throw child.error;
 process.exitCode = child.status ?? 1;
