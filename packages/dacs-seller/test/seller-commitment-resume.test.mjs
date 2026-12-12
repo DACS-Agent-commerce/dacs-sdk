@@ -21,7 +21,6 @@ const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs')
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { refusedBeforeRegister } = await import('../src/devnet-demo/artifact-anchor.mjs');
 const { SELLER_POLICY_WINDOW_MS, heldPolicyBudget, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
-const { resumeBuyer } = await import('./helpers/seller-resume-buyer-world.mjs');
 
 // The wire's longest signed lifetime of a proof.
 const PROOF_LIFETIME_MS = 30_000;
@@ -85,49 +84,6 @@ test('with no cut, an ordinary commitment request over the real host sends its C
   assert.deepEqual(COMMITTED(answer), [200, 'committed', 'result'], JSON.stringify(answer.body));
   assert.equal(r.broadcasts(jobId).length, 1, 'one commitment CREATE was broadcast');
   assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing is withheld');
-});
-
-test('through the commitment route over the real host, a commitment CREATE withheld by a re-applied purchase hold is sent once, after restart, only by an admitted live recovery carrying a verified, durably consumed proof with the exact signed retained scope under the job\'s current authorization, in manual approval mode with a new exact approval of the retained bytes; the buyer first saves and reloads the coordinator\'s exact six-member agreementTransportIdentity, records the authenticated explicit_resume_required answer cause, and reads the signed agreementState resumeHint with that stored identity before clearing the withheld suspension; its shipped seller client sends the one-shot scoped authentication.resumeProof output accepted by the host; the recovery answers the committed commitment and the commitment readback reads it; exactly one broadcast occurs', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t);
-  const jobId = resumeJob(2);
-  await r.agree(jobId);
-  // The buyer's shipped coordinator saves the proposal identity, then its commitment request finds the CREATE withheld.
-  const buyerSide = await resumeBuyer(t, r, jobId);
-  await r.withholding(jobId, () => buyerSide.service.submitAgreement(buyerSide.get()));
-  const [withheld] = buyerSide.sent;
-  assert.deepEqual([withheld.path, withheld.status, withheld.answer.cause], [PATHS.commitments, 503, 'explicit_resume_required'], JSON.stringify(withheld.answer));
-  const retained = r.withheldTransaction(jobId);
-  assert.deepEqual(r.broadcasts(jobId), [], 'the commitment was not broadcast');
-  assert.equal(await r.eligibility(jobId), 'never-transmitted');
-  const stored = buyerSide.get().state.protocol;
-  assert.deepEqual(Object.keys(stored.agreementTransportIdentity).sort(), ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller']);
-  assert.deepEqual(stored.agreementTransportIdentity, buyerSide.identity, 'the coordinator saved the exact identity of the proposal');
-  assert.deepEqual([stored.sellerSuspension.cause, stored.sellerSuspension.path], ['explicit_resume_required', PATHS.commitments], 'the verified answer\'s cause is recorded');
-
-  // Both peers restart; the attempt's lease ends; the buyer reloads its row and asks for the explicit resume of that suspension.
-  await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
-  buyerSide.reload();
-  assert.deepEqual(buyerSide.get().state.protocol.agreementTransportIdentity, buyerSide.identity, 'the reloaded row keeps the identity');
-  const approvals = r.approvals(), before = r.effects(), since = r.world.trace.baseline();
-  await buyerSide.service.recheck(buyerSide.get(), undefined, { resumeSuspensionId: stored.sellerSuspension.id });
-  const [state, resumed, ...more] = buyerSide.sent.slice(1);
-  assert.deepEqual(more, [], 'the resume sent one state read and one commitment request');
-  const { operationId, lane, hash } = await r.scope(jobId);
-  assert.deepEqual([state.path, state.suspended, state.body.transportIdentity], [PATHS.state, true, buyerSide.identity], 'the hint is read under the stored identity before the suspension clears');
-  assert.deepEqual(state.answer.resumeHint, { path: PATHS.commitments, operationId, lane, hash }, 'the signed state answer names the withheld CREATE');
-  assert.deepEqual([resumed.path, resumed.suspended, resumed.status, resumed.answer.status], [PATHS.commitments, false, 200, 'committed'], JSON.stringify(resumed.answer));
-  const proof = JSON.parse(Buffer.from(resumed.resumeProof, 'base64url').toString('utf8')).payload;
-  assert.deepEqual({ path: proof.path, operationId: proof.operationId, lane: proof.lane, hash: proof.hash }, { path: PATHS.commitments, operationId, lane, hash }, 'the proof is scoped to the hint');
-  assert.equal(proof.requestHash, wireRequestHash(JSON.parse(Buffer.from(resumed.header, 'base64url').toString('utf8')).payload), 'the proof is for that request');
-  assert.equal(r.ledgerFiles().length, 1, 'the host used up exactly that proof');
-  assert.deepEqual(r.broadcasts(jobId), [retained], 'one broadcast of the identical retained CREATE');
-  assert.equal(r.effects().confirmTx, before.confirmTx, 'the restored confirmation asks the node nothing');
-  const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
-  assert.equal(read.status, 'present', 'the commitment readback reads it');
-  const added = r.approvals().slice(approvals.length);
-  assert.deepEqual(added.map((line) => [line.decision, line.requestBytes]), [['approved', approvals.find((line) => isCommitmentApproval(line.requestBytes, jobId)).requestBytes]], 'one new exact approval of the same bytes was recorded');
-  assert.equal(r.world.trace.events().slice(since).filter((event) => event === 'approve').length, 1, 'the resume asked for that one approval');
 });
 
 test('with commitment on signature, a commitment CREATE withheld on the signature route is sent once by an admitted new request on the ordinary commitment route carrying a verified proof for that route, and that request answers the committed commitment', RESUME_TEST, async (t) => {

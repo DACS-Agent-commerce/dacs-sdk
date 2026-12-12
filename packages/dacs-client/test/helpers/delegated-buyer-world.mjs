@@ -9,7 +9,6 @@ import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToSt
 import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { withSeller } from './seller-stand-in.mjs';
-import { answerDiscovery } from './discovery-connector-loader.mjs';
 
 // Everything that loads client or seller source comes after the admission hook and the stored-flow loader above.
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
@@ -64,8 +63,6 @@ const ANSWER_HEADERS = ['content-type', 'x-dacs-session-answer', 'x-dacs-seller-
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
 // The key a test names a request by: the path, or for a seller command the Base route it carries.
 const routeOf = (record) => (record.path === COMMANDS_PATH ? JSON.parse(record.body.toString('utf8')).body.route : record.path);
-// A session claim of the right form for the counting signer double; nothing ever signs with it.
-const SIGNER_CLAIM = `did:demos:agent:${'d'.repeat(64)}`;
 const PUBLIC_ORIGIN = 'https://portal.example.invalid';
 const APPROVE_PURPOSE = 'TEST-approve';
 const APPROVAL_TTL_MS = 5 * 60 * 1000;
@@ -285,7 +282,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `holdAuthority(answered = 0)`: the next `answered` authority reads of the binding answer, and every later one never does;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
- * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
+ * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
  * - `connector`: the buyer's pinned connector, through the front;
@@ -322,7 +319,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * at every open, restarts included. `sessionLifetimeMs` (default `SESSION_LIFETIME_MS`) is how long after the buyer's clock the
  * expiry policy puts each begin scope's expiry.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
+export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
   configure = (composed) => composed, sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
@@ -346,12 +343,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   let answeredReads = null;
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION },
     readAuthority: (scope) => (answeredReads !== null && answeredReads-- <= 0 ? new Promise(() => {}) : readAuthority(scope)) });
-  const support = purchaseSupport(listing), listingPinOf = listingPin(listing);
-  // The Listing verifier the purchase factory reads before a new purchase's first signature is the world's chain Listing.
-  const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing }) };
-  // Start reads the seller's signed discovery document at the Listing's endpoint; this world's host serves it.
-  answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, signer: { claim: seller, sign: native.sellerKey.signBytes }, listingPin: listingPinOf, publicEndpoint: endpoint, now: () => native.clock() });
-  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, proofCalls = 0, jobs = FIRST_JOB;
+  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
@@ -387,11 +379,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const deadlines = [];
   const connector = { send: (options) => { deadlines.push({ route: routeOf(options), deadlineMs: options.deadlineMs }); return pinned.send(options); } };
 
-  // The transport: the delegated resolver names the Listing's endpoint; the signer double only counts.
+  // The transport: the delegated resolver names the Listing's endpoint.
   let resolveEndpoint = () => ({ endpoint });
-  const sessionSignerFor = () => { signerCalls++; return { claim: SIGNER_CLAIM, sign() { throw new Error('TEST the session signer double never signs'); } }; };
   const delegatedCommandsFor = (operation) => resolveEndpoint(operation);
-  const optional = { both: { sessionSignerFor, delegatedCommandsFor }, 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
+  const optional = { 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
+  if (!optional) throw new TypeError('TEST unknown resolvers');
   const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + sessionLifetimeMs }),
     endpointProofFor: () => { proofCalls++; throw new OperationError('endpoint_proof_unavailable', 'TEST a delegated purchase never reads the endpoint proof'); }, effectBoundary: requestBoundary(t, admission).boundary });
   const source = passiveNativeWorld();
@@ -412,7 +404,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
   const context = operatorContext ? { agreementContext: operatorContext } : { demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: 'TEST-delegated-buyer-context' }) };
   const dacsProtocol = configure({ ...(paidSide?.dacsProtocol ?? { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal,
-    bridgeFor: () => agreementWallet } }), sellerTransport: transport, ...context });
+    bridgeFor: () => agreementWallet } }), sellerTransport: transport, sellerEndpoint: () => endpoint, ...context });
   const isStopped = () => stopped;
 
   // The store: one file, opened again by each restart; the operation store's reads and writes are counted.
@@ -436,8 +428,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     const db = openDatabase(file), store = createSqlitePurchaseStore(), raw = createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now }), ops = counted(raw);
     connections.push(db);
     const coordinates = createCoordinateStore({ db, now });
-    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol,
-      listingVerifier, service: { kind: 'fixed-text' }, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
+    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
     const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
     if (fixtureReceipts) for (const built of [protocol, internalProtocol]) useFixtureReceiptReadProfile(built.chainReadback);
     // A paid purchase is approved through real challenges over the purchase's own Listing terms.
@@ -456,6 +447,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   });
   current.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(now()).toISOString());
 
+  const support = purchaseSupport(listing);
   const purchase = ({ agreementContext } = {}) => {
     const jobId = jobOf(jobs++);
     const transportBinding = (paidSide?.source ?? source.source).transportBinding;
@@ -520,7 +512,6 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     storeCalls: () => ({ ...calls }),
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
     signatures: () => signed,
-    signerCalls: () => signerCalls,
     endpointProofCalls: () => proofCalls,
     walletSign: (message) => { signed++; return buyerKey.signBytes(Buffer.from(message, 'utf8')).toString('base64url'); },
     gate: (path, kind) => gates.set(path, kind),

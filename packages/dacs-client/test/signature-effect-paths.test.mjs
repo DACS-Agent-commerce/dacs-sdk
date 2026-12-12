@@ -325,7 +325,7 @@ test('a session-key request authentication and a seller transport are refused wi
   const w = await wireWorld(t);
   assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: undefined }), { name: 'TypeError', message: /effect_boundary_required/ });
   assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: {} }), { name: 'TypeError', message: /effect_boundary_required/ });
-  const resolvers = { authority: 'TEST-wire', sessionSignerFor: () => w.options.sessionSigner, sessionPolicyFor: () => ({ expiresAt: 1 }), endpointProofFor: () => w.endpointProof };
+  const resolvers = { authority: 'TEST-wire', sessionPolicyFor: () => ({ expiresAt: 1 }), endpointProofFor: () => w.endpointProof };
   assert.throws(() => createSourceDemoSellerTransport(resolvers), { name: 'TypeError', message: /effect boundary/ });
   assert.ok(createSourceDemoSellerTransport({ ...resolvers, effectBoundary: w.options.effectBoundary }));
 });

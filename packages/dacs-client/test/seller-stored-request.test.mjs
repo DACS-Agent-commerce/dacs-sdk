@@ -73,33 +73,6 @@ test("a record write racing a stage advance loses the compare-and-set, reloads, 
   await assert.rejects(s.client({ requestRecords: records }).propose(bodyFor(P)), errorCode('protocol_check_stale')); assert.equal(s.fetches.length, 0);
 });
 
-test("in each of the five seller flows the record write advances the revision and the flow's later stage save succeeds from the advanced row", async (t) => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  for (const kind of ['agreement', 'commit', 'replay', 'payment', 'signature']) {
-    const { s, result, path } = await sellerFlow(t, kind);
-    assert.ok(s.fetches.length > 0, kind);
-    assert.equal(s.record(path).lastClass, 'result', kind);
-    assert.equal(result.state.protocol.revision, s.p.get().state.protocol.revision, kind);
-    assert.ok(!result.state.protocol.notSaved, kind);
-    if (kind !== 'replay') assert.ok(s.p.ops.history(s.p.op.id).some(event => event.type.startsWith('protocol_') && event.type !== 'protocol_check_not_saved'), kind);
-  }
-});
-
-test("the fire-and-forget commitments/signature request records its bytes through the anchor flow's holder, and the anchor flow's later saves succeed", async (t) => {
-  const s = await storedWorld(t); let notify; let pending;
-  const client = s.client({ respond: async init => { await pending; return s.reply(init); } });
-  let sent; const seller = { ...client, commitOnSignature(...args) { sent = client.commitOnSignature(...args); return sent; } };
-  let release; pending = new Promise(resolve => { release = resolve; });
-  const anchor = signatureCommitmentAnchor({ onCreateAuthorized(_input, fn) { notify = fn; }, async anchorAgreement() { notify({ version: 1 }); return {}; } }, seller, true);
-  await anchor.anchorAgreement({ artifact: { jobId: s.w.job.jobId } });
-  await Promise.resolve(); assert.ok(s.record(PATHS.commitmentSignature));
-  assert.equal(s.holder.get().state.protocol.revision, s.p.get().state.protocol.revision);
-  release(); await sent;
-  assert.equal(s.holder.get().state.protocol.revision, s.p.get().state.protocol.revision);
-  const saved = await s.p.service.identityRequest(s.holder.get(), s.w.buyer.address);
-  assert.equal(saved.operation.state.protocol.sellerRequests[PATHS.commitmentSignature].lastClass, 'result');
-});
-
 test("a stored record whose bytes do not match its hash is refused stored_request_corrupt and never re-derived", async (t) => {
   const s = await storedWorld(t); s.records().start(P, bodyFor(P)); s.patch({ sellerRequests: { [P]: { ...s.record(P), bodyB64: Buffer.from('{}').toString('base64url') } } }); s.restart();
   await assert.rejects(s.client().propose(bodyFor(P)), errorCode('stored_request_corrupt')); assert.equal(s.fetches.length, 0);
@@ -217,29 +190,6 @@ const budgetsDuring = async (t, work) => {
   now.mock.restore();
   return budgets;
 };
-
-test("in each of the five seller flows an authenticated send gets the approval-capable default budget", async (t) => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  for (const kind of ['agreement', 'commit', 'replay', 'payment', 'signature']) {
-    let flow;
-    const budgets = await budgetsDuring(t, async () => { flow = await sellerFlow(t, kind); });
-    assert.ok(flow.s.fetches.length > 0, kind);
-    assert.ok(budgets.length > 0 && budgets.every(budget => budget === 240000), `${kind}: ${budgets}`);
-  }
-});
-
-test("a configured sellerRequestTimeoutMs is the send budget on every route but context, which keeps 240 through 300 seconds", async (t) => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  for (const configured of [1000, 300000]) {
-    const budgets = await budgetsDuring(t, () => sellerFlow(t, 'commit', undefined, { sellerRequestTimeoutMs: configured }));
-    assert.ok(budgets.length > 0 && budgets.every(budget => budget === configured), `${configured}: ${budgets}`);
-  }
-  const s = await storedWorld(t);
-  for (const [timeoutMs, expected] of [[1000, 240000], [400000, 300000]]) {
-    const budgets = await budgetsDuring(t, () => s.client({ timeoutMs }).request(PATHS.context, bodyFor(PATHS.context)).catch(() => {}));
-    assert.deepEqual(budgets, [expected], `${timeoutMs}`);
-  }
-});
 
 test("the transport defaults to 15 seconds on every route but context, which defaults to 240 seconds", async (t) => {
   const s = await storedWorld(t);

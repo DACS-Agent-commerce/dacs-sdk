@@ -120,12 +120,12 @@ export async function startWorld(t, { listing = {}, effectClock } = {}) {
 }
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
 // delegatedCommandsFor, when given, is the transport's delegated resolver: the purchase then sends seller commands through it.
-export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, sessionSignerFor = () => w.options.sessionSigner, delegatedCommandsFor } = {}) {
+export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor } = {}) {
   const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
   const { createProtocolPurchases } = await import('../../src/index.mjs');
   let policies = 0;
   const transport = createSourceDemoSellerTransport({
-    authority: 'TEST-wire', sessionSignerFor, ...(delegatedCommandsFor === undefined ? {} : { delegatedCommandsFor }), sessionPolicyFor: (op) => {
+    authority: 'TEST-wire', ...(delegatedCommandsFor === undefined ? {} : { delegatedCommandsFor }), sessionPolicyFor: (op) => {
       policies++;
       return policy(op);
     }, endpointProofFor: () => w.endpointProof, effectBoundary: w.options.effectBoundary

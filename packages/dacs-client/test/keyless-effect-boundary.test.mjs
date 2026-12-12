@@ -3,11 +3,8 @@
 // and the seller-wire rules that apply only on a keyless boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { canonicalize } from '@kynesyslabs/dacs';
-import * as wire from '@kynesyslabs/dacs/wire';
 import { keylessWorld, signedDelegation, sessionDelegationRev, createKeylessEffectBoundary, DEADLINE, PATHS, BODY } from './helpers/keyless-boundary-world.mjs';
-import { world, sellerWorld, purchase, challengeSeller, setPurchaseAdmission, code, JOB, T0, PUBLIC_ENDPOINT } from './helpers/wire-client-fixture.mjs';
+import { world, setPurchaseAdmission, code, JOB, T0, PUBLIC_ENDPOINT } from './helpers/wire-client-fixture.mjs';
 import { flush, settleUntil } from './helpers/effect-boundary-fixture.mjs';
 const { createSellerSessionKeys } = await import('../src/dacs/seller-session-keys.mjs');
 const { brandWireWrapper, isRegisteredApprovalPort, registerApprovalPort } = await import('../src/dacs/keyless-brands.mjs');
@@ -31,24 +28,7 @@ const wireOperation = (k, patch = {}) => ({ operationId: 'seller-request:TEST', 
 const wrapperOf = (signer) => brandWireWrapper({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) }, signer);
 // The next authority read never answers.
 const hangNextAuthorityRead = (k) => { k.w.state.gate = () => { k.w.state.gate = null; return new Promise(() => {}); }; };
-const buyerSigns = (w, payload) => w.buyer.sign(Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url');
-const identity = (p) => p.service.identityRequest(p.get(), p.op.terms.buyer.wallet);
 const settledStates = async (k, count) => { for (let tries = 0; tries < 20 && (await k.states()).length < count; tries++) await flush(); return k.states(); };
-
-// A purchase through the real protocol service whose seller transport is the keyless boundary; its approval port reads the purchase row.
-async function keylessPurchase(t, policy) {
-  const k = await keylessWorld(t, { purchaseId: null, base: await sellerWorld(t) });
-  k.w.options.effectBoundary = k.boundary;
-  let sends = 0;
-  const seller = challengeSeller(k.w);
-  const p = await purchase(t, k.w, { policy, seller: async (...args) => { sends++; return seller(...args); }, sessionSignerFor: (operation) => k.signer(operation) });
-  await k.start(p.op.id);
-  k.read = (answer) => {
-    const retained = p.get().state.protocol.sessionDelegation;
-    return { ...answer, signedDelegation: retained, rev: sessionDelegationRev(retained) };
-  };
-  return { k, p, sends: () => sends };
-}
 
 test('the keyless boundary refuses each bad option with its own code and no effect', async (t) => {
   const k = await keylessWorld(t), unguarded = createSellerSessionKeys(), other = createSellerSessionKeys({ guarded: true });
@@ -173,32 +153,6 @@ test('the approval gate holds a payment-evidence request without a current appro
   assert.equal(open.signatures, 1);
 });
 
-test('the approval revision follows the retained delegation, not the request row', async (t) => {
-  const k = await keylessWorld(t);
-  const exact = createHash('sha256').update(Buffer.from(canonicalize({ payload: k.delegation.payload, signature: k.delegation.signature }), 'utf8')).digest('hex');
-  assert.equal(sessionDelegationRev(k.delegation), exact);
-  assert.match(exact, /^[0-9a-f]{64}$/);
-  for (const bad of [undefined, { payload: k.delegation.payload }, { payload: k.delegation.payload, signature: '' }, { payload: [], signature: 'TEST' }, { payload: { amount: Number.NaN }, signature: 'TEST' }]) {
-    assert.throws(() => sessionDelegationRev(bad), code('approval_unreadable'));
-  }
-  // A renewed delegation has another revision: a request under the old one is refused, one under the new one sends.
-  const old = k.wire(), renewed = await signedDelegation(k.w, k.claim, DEADLINE - 1000);
-  assert.notEqual(sessionDelegationRev(renewed), exact);
-  k.delegation = renewed;
-  k.operation = { id: k.purchaseId, state: { protocol: { sessionDelegation: renewed } } };
-  await refusesQuietly(k, k.request(PATHS.proposals, old), 'approval_revision_changed');
-  await k.send(PATHS.proposals);
-  assert.equal(k.bytes, 1);
-  // The purchase service names the retained signed delegation, after its request record has advanced the row's revision.
-  const service = await keylessPurchase(t), { p } = service;
-  const { delegation } = await identity(p);
-  const before = p.get().state.protocol.revision;
-  const { message } = await p.service.agreementDelegation(p.get(), buyerSigns(service.k.w, delegation.payload));
-  assert.equal(typeof message, 'string');
-  assert.notEqual(p.get().state.protocol.revision, before);
-  assert.deepEqual([service.k.signatures, service.sends()], [1, 1]);
-});
-
 test('a signature made before a change is held and not sent', async (t) => {
   for (const change of [(k) => { k.stopped = true; }, () => setPurchaseAdmission('held'), (k) => { k.patch = { withdrawn: true }; }, (k) => k.fence.replaceConnection(async () => {})]) {
     const k = await keylessWorld(t), signed = await k.request();
@@ -256,39 +210,6 @@ test('a timeout at any step sends nothing and a late signature is dropped', asyn
   await assert.rejects(afterSigning, code('tp1_authority_timeout'));
   assert.equal(after.bytes, 0);
   assert.deepEqual(await after.states(), ['signed', 'signed-held']);
-});
-
-test('the signed scope is checked against the approval record', async (t) => {
-  for (const scope of [() => ({ approvedAmountOs: '1' }), () => ({ approvedAt: T0 + 1 }), (k) => ({ buyer: k.w.other.claim })]) {
-    const k = await keylessWorld(t), patch = scope(k);
-    await k.send(PATHS.payments);
-    k.patch = patch;
-    await refusesQuietly(k, k.request(PATHS.payments), 'approval_scope_changed');
-    assert.equal(k.registry.state(k.operation), 'gone');
-  }
-  // A reader that finds the approval's Agreement changed answers closed.
-  const changed = await keylessWorld(t);
-  changed.read = () => ({ current: false, code: 'approval_missing' });
-  await refusesQuietly(changed, changed.request(PATHS.payments), 'approval_missing');
-  // A first delegation may not end after the purchase's own approval deadline.
-  const { p } = await keylessPurchase(t, (operation) => ({ expiresAt: Date.parse(operation.expiresAt) + 60_000 }));
-  await assert.rejects(identity(p), code('seller_delegation_invalid'));
-  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
-});
-
-test('an ordinary Node-wallet seller request signs and sends once with no approval reference', async (t) => {
-  const w = await sellerWorld(t), keys = createSellerSessionKeys(), seller = challengeSeller(w);
-  t.after(() => keys.stopAll());
-  let signatures = 0, sends = 0;
-  const p = await purchase(t, w, { seller: async (...args) => { sends++; return seller(...args); }, sessionSignerFor: (operation) => {
-    const signer = keys.signerFor(operation);
-    return { claim: signer.claim, async sign(bytes) { signatures++; return signer.sign(bytes); } };
-  } });
-  keys.start(p.op.id);
-  const { delegation } = await identity(p);
-  const { message } = await p.service.agreementDelegation(p.get(), buyerSigns(w, delegation.payload));
-  assert.equal(typeof message, 'string');
-  assert.deepEqual([signatures, sends], [1, 1]);
 });
 
 test('each closed approval answer gives the same code at the guarded signer and at the boundary gate', async (t) => {
