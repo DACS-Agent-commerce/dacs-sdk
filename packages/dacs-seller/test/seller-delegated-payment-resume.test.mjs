@@ -152,7 +152,7 @@ test('a withheld delegated payment gives a signed suspension', async (t) => {
   assert.deepEqual([w.counts.baseCalls.submitPayment, w.counts.baseCalls.submitDelegatedPayment], [0, 1]);
 });
 
-test('a payment claim the route refuses keeps its refusal, not the withheld suspension', async (t) => {
+test('a payment command for another claim under a withheld CREATE answers the withheld suspension', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   // The job's first claim reaches the journal as a delegated payment and keeps its Deliverable CREATE withheld before any broadcast.
   const payload = await w.payload(s, PAYMENTS);
@@ -160,19 +160,19 @@ test('a payment claim the route refuses keeps its refusal, not the withheld susp
     .then((answer) => ({ answer }), (error) => ({ error }));
   const withheld = await w.scopeOf(s.jobId);
   assert.notEqual(withheld, null, `the first claim's CREATE is withheld: ${first.error?.code ?? 'no refusal'}`);
-  // A delegated command for the same job naming another transaction is refused 409 by the Base route and keeps that answer.
+  // A delegated command for the same job naming another transaction is answered the withheld suspension, which names no resume scope.
   const requestId = `TEST-payment-conflict-${s.jobId}`, body = { ...(await w.payload(s, PAYMENTS)), txHash: 'ab'.repeat(32) };
   const command = () => w.command(s, { route: PAYMENTS, requestId, payload: body });
   const refusal = await command();
-  assert.deepEqual([refusal.status, refusal.json.result.answer.error], [409, 'seller_native_evidence_conflict'], refusal.text);
-  assert.equal(refusal.json.result.answer.cause, undefined, 'the conflict keeps its own answer');
+  assert.deepEqual([refusal.status, refusal.json.result.answer.error, refusal.json.result.answer.cause],
+    [503, 'seller_stopped', 'explicit_resume_required'], refusal.text);
   await w.verifyPeer(refusal.text, refusal.peerHeader);
   const row = w.rows().find((candidate) => candidate.requestId === requestId);
-  assert.deepEqual([row.state, row.scope], ['completed', null], 'the conflict is stored as a completed answer');
-  assert.equal(JSON.parse(row.text).result.answer.error, 'seller_native_evidence_conflict', 'the stored answer is the conflict');
+  assert.deepEqual([row.state, row.scope], ['suspended', null], 'the command is suspended and keeps no resume scope of its own');
+  assert.equal(JSON.parse(row.text).result.answer.cause, 'explicit_resume_required', 'the stored answer is the suspension');
   const before = effects(w);
   const again = await command();
-  assert.deepEqual([again.status, again.text, again.peerHeader, again.derivedHeader], [refusal.status, refusal.text, refusal.peerHeader, refusal.derivedHeader], 'the same conflict on repeat');
+  assert.deepEqual([again.status, again.text, again.peerHeader, again.derivedHeader], [refusal.status, refusal.text, refusal.peerHeader, refusal.derivedHeader], 'the same suspension on repeat');
   assert.deepEqual(effects(w), before, 'a repeat dispatches, signs and sends nothing');
   assert.deepEqual(await w.scopeOf(s.jobId), withheld, 'the first claim\'s CREATE stays withheld');
 });
@@ -262,6 +262,21 @@ test('an ordinary paid route reaches the guarded Deliverable journal', async (t)
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], 'no new signature and nothing sent');
   assert.deepEqual(w.wallet.record.admissions.at(-1), { admission: { mode: 'direct', jobId: s.jobId }, delegated: null }, 'the direct payment entered the journal under its own admission');
   assert.deepEqual(await w.scopeOf(s.jobId), withheld, 'the CREATE is still withheld');
+});
+
+test('an ordinary payment whose wallet journal answers pending keeps its progress answer', async (t) => {
+  const o = await controlledOrdinaryPaymentWorld(t), p = await o.native.purchase(), txHash = p.pay();
+  const held = await p.claim(txHash).then((answer) => ({ answer }), (error) => ({ error }));
+  assert.deepEqual([o.wallet.record.sign, o.wallet.record.broadcast], [1, 0], JSON.stringify(held));
+  // The kept CREATE is sent once and its broadcast answer is lost: the wallet journal answers pending for the same bytes.
+  o.wallet.grant.send = 'open';
+  o.wallet.grant.broadcast = 'lost';
+  o.native.advance(ATTEMPT_LEASE_MS + 1);
+  const pending = await p.claim(txHash);
+  assert.deepEqual([pending.delivery?.status, pending.delivery?.reason?.split(':')[0]],
+    ['held', 'the kept signed Deliverable CREATE was answered pending; its readback is awaited'], JSON.stringify(pending));
+  assert.equal(Object.hasOwn(pending.delivery, 'sendUnresolved'), false, 'the ordinary answer keeps its progress shape');
+  assert.deepEqual([o.wallet.record.sign, o.wallet.record.broadcast], [1, 1], 'the kept CREATE is sent once, never signed again');
 });
 
 test('a retained paid CREATE reaches journal recovery after a clean restart', async (t) => {
@@ -683,24 +698,25 @@ async function resumeCutByCrash(w, { s, body, scope }, cut) {
 // What the kept CREATE has cost so far: signatures and broadcasts of the wallet, and calls of the ordinary payment entry.
 const wired = (w) => ({ sign: w.wallet.record.sign, broadcast: w.wallet.record.broadcast, submitPayment: w.counts.baseCalls.submitPayment });
 
-test('a payment resume cut by a crash while its dispatch still runs is held again and sends the CREATE once', async (t) => {
+test('a payment resume cut by a crash while its dispatch still runs keeps the wire\'s replay and a later resume sends the CREATE once', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), suspended = await suspendedPayment(w), { s, requestId, body, scope } = suspended;
   const resumeId = await resumeCutByCrash(w, suspended, RESUME_CUTS.before);
   assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'the host died before the broadcast');
   assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the crash left the resume unanswered and the suspended row held');
   assert.deepEqual(wireAttempts(w, s.jobId), [ENDED_WITH_NO_OUTCOME, null], 'the resume\'s attempt never ended');
 
-  // The same resume again proves from the journal that nothing was sent: it is held for an explicit resume again.
+  // The same resume again is the same signed request, which the wire refuses as a replay: the answer is kept as the route wrote it
+  // and the held row stays held, while the CREATE is still resumable.
   const again = await payWith(w, s, scope, resumeId, body);
-  assert.deepEqual([again.status, refusalOf(again), causeOf(again)], [503, 'seller_stopped', 'explicit_resume_required'], again.text);
+  assert.deepEqual([again.status, refusalOf(again), causeOf(again)], [409, 'peer_request_replayed', undefined], again.text);
   await w.verifyPeer(again.text, again.peerHeader);
   assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'nothing signed or sent');
-  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['suspended', 'suspended'], 'both rows are held for a resume again');
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'the replay answer is kept and the held row stays');
   assert.deepEqual(await w.scopeOf(s.jobId), scope, 'the CREATE is still withheld');
   // Another command before the open attempt's lease ends is refused.
-  for (const [id, pointed] of [[`TEST-resume-second-${s.jobId}`, scope], [`TEST-payment-early-${s.jobId}`, null]]) {
+  for (const [id, pointed, expected] of [[`TEST-resume-second-${s.jobId}`, scope, [403, 'session_scope_refused']], [`TEST-payment-early-${s.jobId}`, null, [503, 'seller_effect_pending']]]) {
     const refused = await payWith(w, s, pointed, id, body);
-    assert.deepEqual([refused.status, refusalOf(refused)], [503, 'seller_effect_pending'], refused.text);
+    assert.deepEqual([refused.status, refusalOf(refused)], expected, refused.text);
   }
   assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'refused with nothing signed or sent');
 

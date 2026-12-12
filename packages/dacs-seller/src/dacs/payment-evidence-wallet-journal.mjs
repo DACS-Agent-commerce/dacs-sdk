@@ -483,10 +483,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     let invoking = false;
     const invoke = (options) => { permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
     try {
-      if (!approvesAhead) {
-        await beforeSend?.();
-        return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash));
-      }
+      if (!approvesAhead) { await beforeSend?.(); return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash)); }
       const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
       if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
       permit();
@@ -715,10 +712,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
 
   const markers = createPaymentCreateMarkers({ db, table, journalId });
   // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else wallet_journal_changed)
-  // and authorize() must answer true, synchronously, under the lease and before signCreate and each broadcast (else
-  // wallet_not_authorized; a kept row stays). `paymentCreateAdmission` must be the seller's private admission of this call and job
-  // (admittedScope), checked at entry and before each signature and broadcast; a delegated CREATE's marker decides whether its kept
-  // bytes may be sent (payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate, else `payment_create_unresolved`.
+  // and authorize() must answer true, synchronously, under the lease and before each signature and broadcast (else wallet_not_authorized;
+  // a kept row stays). `paymentCreateAdmission` must be this call's and job's private admission (admittedScope), checked at entry and
+  // before each signature and broadcast; a delegated CREATE's marker decides whether its kept bytes may be sent (payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate, else `payment_create_unresolved`.
   async function guardedCreate({ expectedJournalId, authorize, paymentCreateAdmission: mode, ...input }, { resume }) {
     assertKitOperationAdmitted('guardedCreate');
     if (typeof authorize !== 'function') throw new TypeError('a guarded wallet journal call needs its authorization callback');

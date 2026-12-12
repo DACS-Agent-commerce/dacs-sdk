@@ -6,6 +6,11 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      releaseCandidate:
+        description: Pack the core, client and node release candidates and upload them with their records for 90 days
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +74,70 @@ jobs:
       - name: Show release plan and offline npm publish dry-runs
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run release:dry-run
+
+  # Manual dispatch with releaseCandidate only. A retry is a new dispatch: the artifact name carries no run attempt, and
+  # the upload refuses a name already used in the same run.
+  release-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.releaseCandidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    name: release-candidate archives (node 22.22.2)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require the checked-out commit to be the run's commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.22.2"
+      - name: Pin release npm client
+        run: |
+          prefix="$RUNNER_TEMP/release-npm"
+          npm install --global --prefix "$prefix" --ignore-scripts npm@11.19.0
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "npm_config_prefix=$prefix" >> "$GITHUB_ENV"
+      - name: Require the pinned release npm client
+        run: |
+          test "$(npm --version)" = 11.19.0
+          test "$(npm root --global)" = "$RUNNER_TEMP/release-npm/lib/node_modules"
+      - name: Install build tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Require a clean build tree
+        run: |
+          test ! -e dist
+          test ! -e packages/dacs-node/dist
+          test ! -e packages/create-dacs-agent/dist
+      - name: Build workspace packages
+        run: |
+          npm run build
+          npm run host:build
+          npm run generator:build
+      - name: Test release gate regressions
+        run: npm run release:test
+      - name: Pack the core, client and node candidates
+        run: |
+          destination="$GITHUB_WORKSPACE/package-artifacts/release-candidates"
+          mkdir -p "$destination"
+          npm pack --ignore-scripts --json --pack-destination "$destination"
+          npm pack --ignore-scripts --json --pack-destination "$destination" --workspace @kynesyslabs/dacs-client
+          npm pack --ignore-scripts --json --pack-destination "$destination" --workspace @kynesyslabs/dacs-node
+      - name: Write the candidate records
+        run: node scripts/release-candidate-records.mjs package-artifacts/release-candidates "$GITHUB_SHA"
+      # The candidate archives hold only publishable content: testnet packages packed from public source at this commit, with
+      # no key, env file, internal host name or report, and a core archive that exports ./write-attempt-guard. This check
+      # enforces that before the upload; any problem fails the job here.
+      - name: Check the candidates hold only publishable content
+        run: node scripts/release-candidate-content.mjs package-artifacts/release-candidates
+      - name: Upload the release candidates and their records
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidates-${{ github.sha }}
+          path: |
+            package-artifacts/release-candidates/*.tgz
+            package-artifacts/release-candidates/candidate-records.json
+          if-no-files-found: error
+          retention-days: 90
 
   package-artifact:
     runs-on: ubuntu-latest
