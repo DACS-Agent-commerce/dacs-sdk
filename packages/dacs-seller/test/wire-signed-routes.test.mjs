@@ -392,12 +392,14 @@ test('with commitOnSignature, commitments/signature is a wire route: a signed re
   const w = await world(t, { commitOnSignature: true });
   const job = await proposeJob(w, 'signature-route');
   assert.equal((await job.post()).status, 200);
-  const signed = await w.buyerWire.signRequest(PATHS.commitmentSignature, { jobId: job.jobId }, { jobId: job.jobId, agreementHash: job.agreementHash });
+  // The early route carries exactly the job, the Agreement and the buyer's signed CREATE.
+  const earlyBody = { jobId: job.jobId, agreement: {}, signedProjection: {} };
+  const signed = await w.buyerWire.signRequest(PATHS.commitmentSignature, earlyBody, { jobId: job.jobId, agreementHash: job.agreementHash });
   const first = await w.send(PATHS.commitmentSignature, signed);
   assert.deepEqual({ status: first.status, body: first.body }, { status: 200, body: { status: 'committed', jobId: job.jobId } });
   await w.verified(first);
   const calls = w.agent.calls.signatureCommits;
-  const replay = await w.post(PATHS.commitmentSignature, { jobId: job.jobId }, { jobId: job.jobId, agreementHash: job.agreementHash });
+  const replay = await w.post(PATHS.commitmentSignature, earlyBody, { jobId: job.jobId, agreementHash: job.agreementHash });
   assert.equal(replay.status, 200);
   await w.verified(replay);
   assert.equal(w.agent.calls.signatureCommits, calls, 'the replay ran no second commitment');

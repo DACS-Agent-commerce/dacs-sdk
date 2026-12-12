@@ -9,13 +9,14 @@ import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { createEffectBoundary, flush } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
 import { startHttpsSeller } from './helpers/seller-https-rig.mjs';
 import { storedWorld, PATHS, bodyFor, nonce } from './helpers/stored-request-fixture.mjs';
 import { world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 import { world as wireWorld, request, setPurchaseAdmission, JOB } from './helpers/wire-client-fixture.mjs';
 
+// Loaded after the fixtures that install the admission hook, so the modules under test see the double.
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');

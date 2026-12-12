@@ -288,25 +288,42 @@ async function effectEntries() {
 }
 
 // One group of kit-guard-admitted-worlds.mjs, admitted or held as the preload registered the guard: the mode is read from the
-// loaded guard module, never from an argument. `clientStates` is the client's purchase admission seen before each target. The
-// answer is serialised before the group's cleanups run, in reverse order, whether or not a target failed.
-async function admittedGroup([name]) {
+// loaded guard module, never from an argument. With no guard preload the guard module has no setter and the mode is 'shipped':
+// the worlds are built and called as admitted, and the shipped constants alone decide. `clientStates` is the client's purchase
+// admission seen before each target; shipped, it is read through the client's own readers, which kit-guard-client-shipped.mjs
+// linked before any fixture, and `shippedClient` is what they read once every fixture of the group has loaded. A second
+// argument 'client-seam' marks a shipped child started with the client admitted through its test seam (runProbe's
+// `clientSeam`): its client is read as an admitted child's is. The answer is serialised before the group's cleanups run, in
+// reverse order, whether or not a target failed.
+async function admittedGroup([name, client]) {
   const guard = await import('../../src/kit-operation-guard.mjs');
-  const mode = guard.kitOperationAdmitted() ? 'admitted' : 'held';
-  const clientState = await import('../../../dacs-client/src/dacs/purchase-admission-state.mjs');
+  const shipped = typeof guard.setKitOperationGuardForTest !== 'function';
+  const mode = shipped ? 'shipped' : guard.kitOperationAdmitted() ? 'admitted' : 'held';
+  const readsShipped = shipped && client !== 'client-seam';
+  const clientState = readsShipped ? null : await import('../../../dacs-client/src/dacs/purchase-admission-state.mjs');
   const { purchaseActionsAdmitted } = await import('../../../dacs-client/src/public-admission.mjs');
+  const { shippedClientAdmission } = readsShipped ? await import('./kit-guard-client-shipped.mjs') : {};
+  const clientRead = () => (readsShipped ? Object.values(shippedClientAdmission()).join(':') : `${clientState.PURCHASE_ADMISSION}:${purchaseActionsAdmitted()}`);
   const { ADMITTED_GROUPS } = await import('./kit-guard-admitted-worlds.mjs');
   const cleanups = [], controls = {}, clientStates = new Set();
   const after = (cleanup) => cleanups.push(cleanup);
   // The context stands in for a node:test context in the fixtures a group copies: `after` and `mock.method` collect their cleanups here.
   const mock = { method: (object, name, implementation) => { const original = object[name]; object[name] = implementation; after(() => { object[name] = original; }); } };
-  const context = { guard: mode, setGuard: guard.setKitOperationGuardForTest, after, mock, controls,
-    noteClient: () => clientStates.add(`${clientState.PURCHASE_ADMISSION}:${purchaseActionsAdmitted()}`) };
+  const context = { guard: shipped ? 'admitted' : mode, shipped, setGuard: guard.setKitOperationGuardForTest, after, mock, controls, noteClient: () => clientStates.add(clientRead()) };
   try {
     const entries = await ADMITTED_GROUPS[name].run(context);
-    return JSON.parse(JSON.stringify({ group: name, guard: mode, clientStates: [...clientStates], controls, entries }));
+    const shippedClient = readsShipped ? shippedClientAdmission() : undefined;
+    return JSON.parse(JSON.stringify({ group: name, guard: mode, clientStates: [...clientStates], shippedClient, controls, entries }));
   } finally { for (const cleanup of cleanups.reverse()) await cleanup(); }
 }
 
-const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup };
+// The shipped constants alone: the client's two admission readers, which kit-guard-client-shipped.mjs linked before anything
+// else, and the kit's guard, with no seam and no fixture in the child.
+async function shippedConstants() {
+  const { KIT_OPERATION_GUARD, kitOperationAdmitted } = await import('../../src/kit-operation-guard.mjs');
+  const { shippedClientAdmission } = await import('./kit-guard-client-shipped.mjs');
+  return { client: shippedClientAdmission(), kit: { guard: KIT_OPERATION_GUARD, admitted: kitOperationAdmitted() } };
+}
+
+const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup, shippedConstants };
 process.stdout.write(JSON.stringify(await CASES[caseName](caseArguments)) + '\n');

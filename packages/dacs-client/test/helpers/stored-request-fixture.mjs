@@ -9,6 +9,7 @@ const { createSellerRequestRecords } = await import('../../src/dacs/protocol-pur
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
 const { createHostStop } = await import('../../src/host-stop.mjs');
 const { createSellerHttpsClient } = await import('../../src/dacs/seller-http.mjs');
+const { createPurchaseService } = await import('../../src/purchases.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 
 export const PATHS = wire.DACS_SELLER_HTTP_PATHS;
@@ -16,6 +17,22 @@ const READS = new Set([PATHS.state, PATHS.bundleBuyerCopy]);
 /** Every client route whose exact body is stored (the two read routes keep no record). */
 export const STORED_PATHS = Object.values(PATHS).filter(path => !READS.has(path));
 export const errorCode = code => error => error.code === code;
+
+/** The seller suspension recorded on the stored world's purchase, or undefined. */
+export const suspension = s => s.p.get().state.protocol.sellerSuspension;
+
+/**
+ * The purchase service over the stored world `s` and the real public protocol object (or `protocol`), which supplies
+ * admission and the request guards. Returns `{ service, counters, request }`: `counters.broadcasts` counts chain
+ * broadcasts, and `request` names the purchase, its handoff token and the current suspension's id.
+ */
+export function reader(s, protocol = s.p.service) {
+  s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
+  const counters = { broadcasts: 0 };
+  const service = createPurchaseService({ db: s.p.db, ops: s.p.ops, coordinates: { get: () => null }, protocol,
+    chain: { broadcastTransaction() { counters.broadcasts++; } }, config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
+  return { service, counters, request: { accountId: s.p.op.accountId, operationId: s.p.op.id, token: s.p.ops.handoffTokenFor(s.p.op.id), resumeSuspensionId: suspension(s)?.id } };
+}
 
 /**
  * A purchase row with a retained Agreement plan, the test wire authentication and an in-process seller that

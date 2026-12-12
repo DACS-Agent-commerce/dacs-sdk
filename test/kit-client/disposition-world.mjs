@@ -273,14 +273,16 @@ function startDispositionBuyer({ work, loader, init }) {
  * Opens the installed rejection world in a new private directory. `close(name, closer)` receives each closer as soon as its
  * object exists, in opening order: directory, node, install, seller, proxy, buyer. Resolves `{ app, directory, node, install,
  * listing, sellerClaim, route, startConfig, fixtureRecord, seller, ready, proxy, buyerIdentity, credit, sellerAuthority, paths,
- * buyer, signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command opens its
- * world), and `approving(during)` runs `during()` while the operator approves the seller's held writes (approvingAsks).
+ * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
+ * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
+ * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's).
  */
-export async function openRejectionWorld({ close }) {
+export async function openRejectionWorld({ close, beforeReply }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
   chmodSync(directory, 0o700);
   close('directory', () => rmSync(directory, { recursive: true, force: true }));
-  const node = await startSharedInstalledPurchaseNode({ directory, stateFile: join(directory, 'ledger.json'), genesisHash: APPROVED_CHAIN });
+  const node = await startSharedInstalledPurchaseNode({ directory, stateFile: join(directory, 'ledger.json'), genesisHash: APPROVED_CHAIN, beforeReply });
   close('node', () => node.close());
   const nodePort = Number(new URL(node.rpcUrl).port);
   const prepareLoader = cliFixtureLoader({ app, work: directory, allowedPorts: [nodePort], nodeCa: node.caFile });
@@ -321,14 +323,19 @@ export async function openRejectionWorld({ close }) {
   const signerLoader = cliFixtureLoader({ app, work: signerWork, allowedPorts: [nodePort], nodeCa: node.caFile });
   const sellerAuthority = `TEST-RUN-installed-seller-${buyerIdentity.address.slice(2, 10)}`;
   const fixture = { listing, listingPin: listingPin(listing), sellerClaim, sellerPublicEndpoint: startConfig.config.publicOrigin, buyerClaim: buyerIdentity.claim };
-  const buyer = startDispositionBuyer({ work: buyerWork, loader: buyerLoader, init: { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route,
-    fixture, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') } });
-  close('buyer', async () => {
-    buyer.send({ type: 'close' });
-    const exit = await Promise.race([buyer.exited, new Promise((resolve) => { setTimeout(resolve, BUYER_CLOSE_TIMEOUT_MS, null); })]);
-    if (exit === null) await buyer.kill();
-  });
+  const init = { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route, fixture, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') };
+  // A new buyer process over the same paths, buyer phrase and seller authority, registered for closing under `name`.
+  const startBuyer = (name) => {
+    const started = startDispositionBuyer({ work: buyerWork, loader: buyerLoader, init });
+    close(name, async () => {
+      started.send({ type: 'close' });
+      const exit = await Promise.race([started.exited, new Promise((resolve) => { setTimeout(resolve, BUYER_CLOSE_TIMEOUT_MS, null); })]);
+      if (exit === null) await started.kill();
+    });
+    return started;
+  };
+  const buyer = startBuyer('buyer');
   const operator = { app, work: startWork, loader: startLoader, dataDirectory };
   return { app, directory, node, install, listing, sellerClaim, route, startConfig, fixtureRecord, seller, ready, proxy, buyerIdentity, credit, sellerAuthority, paths, buyer,
-    signerWork, signerLoader, operator, approving: (during) => approvingAsks(operator, during) };
+    startBuyer, signerWork, signerLoader, operator, approving: (during) => approvingAsks(operator, during) };
 }
