@@ -172,10 +172,8 @@ function snapshotListingArtifact(
 
 /**
  * Authenticate a structurally valid Listing without applying its admission
- * clock. A caller may use this narrower gate only after it has proven an
- * exact, cryptographically authenticated Agreement and successful payment for
- * the requested job. Discovery uses verifyReadableListingArtifact below, which
- * applies the DACS-1 §6.3.4 fresh-admission clock policy.
+ * clock. Callers reach this only through verifyReadableListingArtifact below,
+ * which first applies the DACS-1 §6.3.4 fresh-admission clock policy.
  */
 async function authenticateListingSnapshot(
   raw: Record<string, unknown>,
@@ -251,17 +249,6 @@ async function authenticateListingSnapshot(
     },
   );
   return verdict.status === "valid" ? readable : null;
-}
-
-export async function authenticateReadableListingArtifact(
-  raw: Record<string, unknown>,
-  deps: DiscoverDeps,
-): Promise<ReadableListing | null> {
-  const capturedDeps = captureDiscoverDeps(deps);
-  const snapshot = snapshotListingArtifact(raw);
-  return snapshot
-    ? authenticateListingSnapshot(snapshot, capturedDeps)
-    : null;
 }
 
 /**
