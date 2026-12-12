@@ -77,7 +77,7 @@ export async function startSr2Harness({ sellerSr2Commitment = { commitmentSubstr
   let app;
   try {
     app = await createApp({ config, logger: createLogger({ level: 'debug', sink: (line) => logs.push(line) }),
-      dacsProtocol: { anchorUrl: anchors.url, sellerEndpoint: (claim) => endpoints.get(claim) ?? null, browserAgreement: { journal },
+      dacsProtocol: { anchorUrl: anchors.url, browserAgreement: { journal },
         ...(sellerSr2Commitment ? { sellerSr2Commitment } : {}) } });
   } catch (error) {
     await closer(server)(); await anchors.close(); await chain.close(); await directory.close(); rmSync(dataDir, { recursive: true });

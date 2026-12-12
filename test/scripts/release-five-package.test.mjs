@@ -9,7 +9,7 @@ import { RELEASE_PACKAGE_LABELS, packages as policyPackages, prepare } from "../
 import { discoverTests } from "../../packages/dacs-client/scripts/test.mjs";
 import { CLIENT, CORE, FIVE, GENERATOR, HOST, PLANNED, SELLER, publish, publisherFixture } from "./fixtures/publisher-harness.mjs";
 import {
-  RELEASE_SET_TEST_TIMEOUT_MS, fixtureManifest, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot, tempDirectory,
+  DIRECTORIES, RELEASE_SET_TEST_TIMEOUT_MS, fixtureManifest, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot, tempDirectory,
 } from "./fixtures/release-set-harness.mjs";
 
 function assertRefusedBeforeNetwork(result, pattern) {
@@ -257,19 +257,40 @@ test("client and kit SBOM consumers resolve internal packages from the set's own
   }
 });
 
-// A registry that knows only `better-sqlite3`, at the one version it is asked for.
-function nativeRegistry(version) {
+test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, async () => {
+  const peer = "semver";
+  const version = "7.7.4";
+  const registry = await nativeRegistry(version, peer);
+  try {
+    const root = releaseFixture({ changes: { [CORE]: {
+      peerDependencies: { [peer]: version }, peerDependenciesMeta: { [peer]: { optional: true } },
+    } } });
+    const run = await releaseSetAgainstRegistry(root, registry.url);
+    assert.equal(run.status, 0, run.output);
+    for (const label of ["client", "seller"]) {
+      const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
+      assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+    }
+    const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
+    assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
+  } finally {
+    await registry.close();
+  }
+});
+
+// A registry that knows one package at the version it is asked for.
+function nativeRegistry(version, name = "better-sqlite3") {
   const server = createServer((request, response) => {
     const base = `http://127.0.0.1:${server.address().port}`;
-    if (request.url !== "/better-sqlite3") {
+    if (request.url !== `/${name}`) {
       response.writeHead(404).end();
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
-      name: "better-sqlite3",
+      name,
       "dist-tags": { latest: version },
-      versions: { [version]: { name: "better-sqlite3", version, dist: { tarball: `${base}/better-sqlite3/-/better-sqlite3-${version}.tgz` } } },
+      versions: { [version]: { name, version, dist: { tarball: `${base}/${name}/-/${name}-${version}.tgz` } } },
     }));
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({
@@ -430,4 +451,66 @@ test("every test/**/*.test.mjs and packages/*/test/**/*.test.mjs file is selecte
   const rows = discovered.flatMap((file) => [...commands].filter(([, files]) => files.includes(file)).map(([command]) => [file, command]));
   const unselected = discovered.filter((file) => !rows.some(([selected]) => selected === file));
   assert.deepEqual(unselected, []);
+});
+
+// ---- #987: unconditional packed-file policy validation across compiled packages ----
+
+for (const [pkg, label] of [[CORE, "core"], [HOST, "host"], [GENERATOR, "generator"]]) {
+  for (const strict of [true, false]) {
+    test(`refuses packed file outside allow-list in ${label} (${strict ? "strict" : "preparation"})`, { timeout: 150_000 }, () => {
+      const root = releaseFixture();
+      writeFileSync(join(root, DIRECTORIES[pkg], "dist/leak.env"), "SECRET=not-packed\n");
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, /outside allow-list: dist\/leak\.env/);
+      assert.equal(run.provenance, undefined);
+      assert.equal(existsSync(join(run.outputDirectory, "release-provenance.json")), false);
+    });
+  }
+}
+
+test("refuses missing packed export target on compiled package in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture({
+      changes: {
+        [CORE]: {
+          // Keep the core subpaths the staged qualification module imports, so this case fails on its missing target.
+          exports: {
+            ...fixtureManifest(CORE, PLANNED).exports,
+            "./missing": { types: "./dist/missing.d.ts", import: "./dist/missing.js" },
+          },
+        },
+      },
+    });
+    const run = releaseSet(root, { strict });
+    assert.notEqual(run.status, 0);
+    assert.match(run.output, /missing packed target: \.\/dist\/missing\.d\.ts/);
+    assert.equal(run.provenance, undefined);
+  }
+});
+
+test("retains requiredFiles check for host dist/sqlite.js and generator dist/bin.js", { timeout: 150_000 }, () => {
+  for (const [pkg, missingPath, pattern] of [
+    [HOST, "dist/sqlite.js", /host packed artifact is missing dist\/sqlite\.js/],
+    [GENERATOR, "dist/bin.js", /generator packed artifact is missing dist\/bin\.js/],
+  ]) {
+    for (const strict of [true, false]) {
+      const root = releaseFixture();
+      rmSync(join(root, DIRECTORIES[pkg], missingPath));
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, pattern);
+      assert.equal(run.provenance, undefined);
+    }
+  }
+});
+
+test("allows valid extra compiled dist/*.js files in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture();
+    writeFileSync(join(root, DIRECTORIES[CORE], "dist/helper.js"), "export const ok = true;\n");
+    const run = releaseSet(root, { strict });
+    assert.equal(run.status, 0, run.output);
+    assert.equal(run.provenance.admission, strict ? "strict-five" : "preparation");
+  }
 });

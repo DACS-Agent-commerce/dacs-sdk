@@ -13,9 +13,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+  RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
-import { runConsumerCommand } from "./release-consumer-commands.mjs";
+import { externalPeers, runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
 
@@ -45,9 +45,6 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// Packages whose dependency trees come from the registry. A consumer installs them with
-// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
-const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
 // The largest SBOM written, in bytes: release admission reads each SBOM whole up to this size.
@@ -163,9 +160,7 @@ async function inspectPackedManifest(definition, artifact, scratch) {
   const packageRoot = join(extracted, "package");
   const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   validateReleaseIdentity(manifest, definition.name);
-  if (definition.requiredFiles === undefined) {
-    validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
-  }
+  validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
   for (const file of definition.requiredFiles ?? []) {
     try {
       const observed = await stat(join(packageRoot, file));
@@ -230,6 +225,13 @@ function sbomConsumerManifest(definition, artifacts) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
+      const at = peer.lastIndexOf("@");
+      dependencies[peer.slice(0, at)] = peer.slice(at + 1);
+    }
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;
@@ -275,20 +277,26 @@ function admitSbom(label, raw) {
 }
 
 // Components and dependency rows by bom-ref. Repeats of one component (one package installed at several locations)
-// are kept once, without their install location, when their name, version, purl, hashes and licenses agree; repeated
-// rows unite their dependsOn lists.
+// are kept once, without their install location, when their name, version, purl, hashes and licenses agree; only
+// those components' repeated rows unite their dependsOn lists. A row repeated for any other component refuses.
 function mergeRepeats(label, sbom) {
   const identity = (component) => canonicalSbomJson(label,
     [component.name, component.version, component.purl ?? null, component.hashes ?? null, component.licenses ?? null]);
-  const components = new Map();
+  const components = new Map(), repeated = new Set();
   for (const component of sbom.components) {
     const ref = component["bom-ref"], kept = components.get(ref);
     if (kept === undefined) { components.set(ref, component); continue; }
     if (identity(kept) !== identity(component)) throw refusal("sbom_malformed", `${label} SBOM repeats ${ref} with different content`);
+    repeated.add(ref);
     components.set(ref, { ...kept, properties: (kept.properties ?? []).filter(({ name }) => name !== SBOM_LOCATION_PROPERTY) });
   }
   const rows = new Map();
-  for (const { ref, dependsOn = [] } of sbom.dependencies) rows.set(ref, new Set([...(rows.get(ref) ?? []), ...dependsOn]));
+  for (const { ref, dependsOn = [] } of sbom.dependencies) {
+    if (rows.has(ref) && !repeated.has(ref)) {
+      throw refusal("sbom_malformed", `${label} SBOM repeats the dependency row ${ref} for a component it lists once`);
+    }
+    rows.set(ref, new Set([...(rows.get(ref) ?? []), ...dependsOn]));
+  }
   return { components, rows };
 }
 
@@ -325,10 +333,13 @@ function reroot(label, sbom, { components, rows }, subject) {
   };
 }
 
-// `component` with each release-set archive's file URL replaced by the archive's file name; any other file URL or
-// absolute path in its bom-ref, purl, external references or properties refuses.
+// `component` with each release-set archive's file URL in a distribution reference replaced by the archive's file name;
+// any other file URL or absolute path in its bom-ref, purl, external references or properties refuses.
 function withoutLocalLocations(label, component, archiveFiles) {
-  const externalReferences = component.externalReferences?.map((reference) => ({ ...reference, url: archiveFiles.get(reference.url) ?? reference.url }));
+  const externalReferences = component.externalReferences?.map((reference) => ({
+    ...reference,
+    url: reference.type === "distribution" ? (archiveFiles.get(reference.url) ?? reference.url) : reference.url,
+  }));
   const locations = [component["bom-ref"], component.purl, ...(externalReferences ?? []).map(({ url }) => url),
     ...(component.properties ?? []).map(({ value }) => value)];
   if (locations.some((location) => location !== undefined && LOCAL_LOCATION.test(location))) {

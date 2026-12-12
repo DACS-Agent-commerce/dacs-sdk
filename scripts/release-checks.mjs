@@ -108,6 +108,11 @@ export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "@kynesyslabs/dacs-seller": "seller",
   "create-dacs-agent": "generator",
 });
+/**
+ * The labels of the packages whose dependency trees come from the registry. A consumer installs them with
+ * `--omit=optional`, so their SBOM consumers are resolved and their SBOMs written without the optional packages.
+ */
+export const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
 function registrySpec(value, policy) {
   if (typeof value !== "string") return false;
@@ -397,6 +402,13 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   for (const definition of policy.packages) {
     const dir = resolve(root, definition.directory);
     log(`${definition.name}: planned ${policy.plannedVersion}`);
+    const recordProblems = problems => {
+      for (const message of new Set(problems)) {
+        const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
+        if (!notReady.includes(reason)) notReady.push(reason);
+        if (!errors.includes(reason)) errors.push(reason);
+      }
+    };
     try {
       let source;
       try { source = JSON.parse(await readFile(join(dir, "package.json"), "utf8")); }
@@ -411,13 +423,6 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
         if (policy.packages.some(d => d.name === name)) log(`  ${section}: ${source.name} -> ${name} (${spec})`);
       }
       version ??= source.version;
-      const recordProblems = problems => {
-        for (const message of new Set(problems)) {
-          const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
-          if (!notReady.includes(reason)) notReady.push(reason);
-          if (!errors.includes(reason)) errors.push(reason);
-        }
-      };
       const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
@@ -455,9 +460,18 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       if (errors.some(error => error.startsWith(`${definition.name}:`))) continue;
       artifacts.push({ definition, manifest, tarball, files, releasable });
       log(`  packed ${pack[0].filename}: ${files.length} allowed files`);
-    } catch (error) { errors.push(`${definition.name}: ${error.message}`); }
+    } catch (error) { recordProblems([error.message]); }
   }
   return { artifacts, errors, notReady, policy };
+}
+
+// The canonical SHA-256 digest of a packed manifest: equal manifests share it even when one carries a property, such as
+// an undefined value, that JSON cannot represent. The helpers live in the built package, and a checkout imports this
+// module before its build, so they are loaded at the first comparison.
+async function packedManifestDigest(manifest) {
+  const { canonicalize, sha256Hex } = await import("@kynesyslabs/dacs/canonical");
+  try { return sha256Hex(canonicalize(manifest)); }
+  catch (cause) { throw new Error(`packed manifest has no canonical form: ${manifest.name}`, { cause }); }
 }
 
 // Re-reads one archive and checks it against its artifact and the source under `root`: the same members, the same
@@ -467,7 +481,9 @@ async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
   const packed = readPackedArchive(readArchive(tarball));
   const members = [...packed.files.keys()].map(path => path.slice("package/".length)).sort();
   if (!isDeepStrictEqual(members, [...files].sort())) fail(`packed members differ from the artifact: ${manifest.name}`);
-  if (!isDeepStrictEqual(packed.manifest, manifest)) fail(`packed manifest differs from the artifact: ${manifest.name}`);
+  const packedDigest = await packedManifestDigest(packed.manifest);
+  const artifactDigest = await packedManifestDigest(manifest);
+  if (packedDigest !== artifactDigest) fail(`packed manifest differs from the artifact: ${manifest.name}`);
   const readPacked = async path => packed.files.get(`package/${path}`);
   await validatePackedContent(definition, files, readPacked, createBoundedSourceReader(root, definition));
 }
@@ -476,7 +492,12 @@ async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
 async function readPhaseLock(consumer, phase) {
   const path = join(consumer, "package-lock.json");
   const refuse = () => fail(`${phase} lock is not a regular file within ${RECEIPT_LOCK_MAX_BYTES} bytes`);
-  if (!(await lstat(path)).isFile()) refuse();
+  let stats;
+  try { stats = await lstat(path); } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") refuse();
+    throw error;
+  }
+  if (!stats.isFile()) refuse();
   const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
     const bytes = await readAtMost(handle, RECEIPT_LOCK_MAX_BYTES);
@@ -512,11 +533,13 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
  * before the first install leaves nothing behind. Rejects on the first refusal.
  */
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
-  if (!artifacts.length) fail("no release artifacts to install");
   const { sourceRoot, outputDirectory } = options;
+  const supplied = options.policy;
+  if (!artifacts.length) fail("no release artifacts to install");
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
-  const policy = options.policy ?? await loadPolicy(root);
+  const policy = supplied === undefined ? await loadPolicy(root) : supplied;
+  requirePolicy(policy);
   validateArtifactSet(artifacts, true, policy);
   for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);
   const driver = admittedNativeDriver(artifacts);
@@ -576,11 +599,12 @@ export function expectedNode20Rejection(rejections, subpath, error, node) {
   } catch { return false; }
 }
 
-// Each artifact's Node 20 rejection list from the policy entry of its package (absent means none), checked for every
-// artifact before any import child runs: each listed subpath must be one of that artifact's public entries.
+// Each artifact's Node 20 rejection list from the policy entry of its package, checked for every artifact before any
+// import child runs: each listed subpath must be one of that artifact's public entries. Only an absent key means none.
 function node20Rejections(artifacts, policy) {
   return artifacts.map(({ manifest, files }) => {
-    const list = policy.packages.find(definition => definition.name === manifest.name)?.node20ImportRejections ?? [];
+    const entry = policy.packages.find(definition => definition.name === manifest.name);
+    const list = entry?.node20ImportRejections === undefined ? [] : entry.node20ImportRejections;
     const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
     for (const item of list) {
       if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);
