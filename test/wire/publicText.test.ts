@@ -9,7 +9,7 @@ const root = new URL("../../", import.meta.url);
 const PUBLIC_TEXTS = [
   "conformance/tp1-register.json", "conformance/tp1-provenance-ids.json",
   "docs/testnet-profile-tp1.md", "docs/dacs-seller-http-v1.md", "docs/about-the-testnet-release.md",
-  "README.md", "test/wire/publicText.test.ts", "test/wire/publicTextScan.ts",
+  "README.md", "test/wire/publicText.test.ts", "test/wire/publicTextScan.ts", "docs/releases/0.1.0-alpha.1.md",
   ...readdirSync(new URL("src/wire/", root)).filter(name => name.endsWith(".ts")).map(name => `src/wire/${name}`),
 ];
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
@@ -20,6 +20,10 @@ describe("public TP-1 and wire texts", () => {
   it("includes the guard itself in the published-text scan", () => {
     expect(PUBLIC_TEXTS).toContain("test/wire/publicText.test.ts");
     expect(PUBLIC_TEXTS.filter(path => path.startsWith("src/wire/")).length).toBeGreaterThanOrEqual(9);
+  });
+  it("includes the release notes in the published-text scan and finds nothing in them", () => {
+    expect(PUBLIC_TEXTS).toContain("docs/releases/0.1.0-alpha.1.md");
+    expect(publicTextFindings(read("docs/releases/0.1.0-alpha.1.md"))).toEqual([]);
   });
   it.each(PUBLIC_TEXTS)("%s contains no private source coordinate", path => {
     const text = read(path);
