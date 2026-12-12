@@ -1,5 +1,6 @@
 import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
+import { isRecord } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
@@ -61,9 +62,9 @@ export async function observeTransferReadOnly({sourceCapability,hash}) {
 // Whether a native transfer's content pays a payment handoff's saved tuple: payer, nonce, payee and amount.
 const paysHandoff = (content, { from, expectedNonce, target, amountOs }) => content?.type === 'native'
   && content.from === from && content.nonce === expectedNonce && content.to === target && content.amount === amountOs;
-// A transaction is an object with an object `content`; anything else (`{}`, `null`, a string) names no transfer.
-const isTransaction = (value) => typeof value?.content === 'object' && value.content !== null;
-const samePins =(binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
+// A transaction is a non-array object with a non-array object `content`; anything else (`{}`, `null`, a string, an array) names no transfer.
+const isTransaction = (value) => isRecord(value) && isRecord(value.content);
+const samePins = (binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
 
 /**
  * findIssuedNativeTransfer({ sourceCapability, operation, coordinates }) reads, from the source's durable journal only (no
