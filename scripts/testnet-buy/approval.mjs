@@ -147,7 +147,7 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
   const usable = typeof approval?.stopped === 'function' && typeof approval.promptExact === 'function'
     && ['walletFactory', 'effectPass', 'runInEffectPass'].every((name) => typeof session?.[name] === 'function')
     && typeof owner?.acquireConnectionFence === 'function' && typeof owner.currentLocal === 'function'
-    && isObject(binding) && isDecimalOs(ceilingOs) && ceilingOs !== '0' && typeof now === 'function';
+    && isDecimalOs(ceilingOs) && ceilingOs !== '0' && typeof now === 'function';
 
   async function refreshAuthority({ signal }) {
     signal.throwIfAborted();
@@ -172,6 +172,9 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
   async function paidRequest(request, anchorJournal, agreedAmountOs) {
     const epoch = usable ? now() : undefined;
     if (!Number.isSafeInteger(epoch) || epoch <= 0) return refusedEnvelope();
+    // The wire's own check is the only proof that `binding` came from bindTp1Profile; a plain object or a copy is not one.
+    const bindingCheck = await paidStep(() => assertTp1Binding(binding, owner.currentLocal()));
+    if (bindingCheck.refused) return refusedEnvelope();
     const amountRefused = amountRefusal(request, agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
