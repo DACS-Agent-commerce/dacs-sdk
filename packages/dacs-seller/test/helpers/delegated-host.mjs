@@ -4,8 +4,8 @@
 // `POST /dacs/v1/sessions/commands` route. The endpoint proof, the command path and the HTTP handler's agent are seen through counters.
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalize, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, identityBundleHash,
-  sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, fixedPriceAgreementLogicalAddress,
+  identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, verifyWireResponse } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
 import { addressForClaim } from '../../src/dacs/demos-claims.mjs';
@@ -19,11 +19,12 @@ import { KEY, seamedSellerHost } from './delegated-custody-fixture.mjs';
 import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, PROOF_DOMAIN, jobOf } from './delegated-session-routes-world.mjs';
 import { fetchAsHost } from './listener-host.mjs';
 import { demToOs, nativePaymentWorld } from './native-payment-wire-fixture.mjs';
+import { signatureCommitmentSource, withCommitmentOnSignature } from './signature-commitment-options.mjs';
 import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 const DERIVED_HEADER = 'x-dacs-derived-request';
-const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
-  bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
+const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, commitmentSignature: SIGNATURE, payments: PAYMENTS,
+  bundleRequest: BUNDLE_REQUEST, bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
 // The agent methods the Base effect routes call, each counted in `counts.baseCalls`: a payment command reaches the delegated payment
 // entry, the ordinary payment route the direct one.
 const BASE_METHODS = ['receiveProposal', 'commit', 'submitPayment', 'submitDelegatedPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy'];
@@ -39,15 +40,19 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
  * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
- * of every host start before its routes are built, so a test may wrap its methods; and `capabilities(built)` (none by default),
- * which returns the capabilities each host start takes in place of the world's own `built` ones.
+ * of every host start before its routes are built, so a test may wrap its methods; `capabilities(built)` (none by default),
+ * which returns the capabilities each host start takes in place of the world's own `built` ones; and `commitOnSignature` (default
+ * false), true to compose every start of the host with commitment on signature, so its capabilities and command path offer the
+ * signature commitment route.
  *
  * Returns:
  * - `session()`: begins, bootstraps and identifies the buyer for the next job; resolves `{ jobId, capability, delegation, scope, bundle,
  *   plan, buyerContribution, agreementHash, txHash }`, which stays usable after `restart()`;
  * - `payload(session, route)`: resolves with the body the Base `route` accepts (proposal, commitment, payment, bundle request,
- *   countersignature, buyer copy), without dispatching or signing; rejects with a `TEST` error for another route, a commitment before the
- *   proposal bound an Agreement, or a payment before `paymentTransfer`;
+ *   countersignature, buyer copy, signature commitment), without dispatching or signing; rejects with a `TEST` error for another route,
+ *   a commitment or signature commitment before the proposal bound an Agreement, or a payment before `paymentTransfer`. The signature
+ *   commitment's is `{ jobId, agreement, signedProjectionText }`: the job's Agreement and the JSON text of the buyer's signed CREATE of
+ *   it, built by the scripted node with its keys unsorted;
  * - `paymentTransfer(session)`: the buyer's one transfer of the Agreement's price to its payee on the node; repeats return the same hash;
  * - `command(session, { route, requestId, payload, headers })`: sends the command, with the extra request `headers` (none by default),
  *   and resolves `{ status, text, json, peerHeader, derivedHeader }` (the headers null for an unsigned refusal). A proposal first sends the session's context challenge and context step unless it sent
@@ -62,7 +67,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `counts`: `proofReads` (discovery reads of the endpoint proof), `discoveryReady` (the last read's `ready`), `delegatedSignatures`,
  *   `responseSignatures` (command answers signed), `contextChallenges` (Base context challenges), `commandScopes` (the explicit
  *   resume scope each call of the command path received, in order), `baseCalls` (calls that reached each
- *   agent method of `BASE_METHODS`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
+ *   agent method of `BASE_METHODS`), `signatureCommitments` (calls that reached the agent's `commitOnSignature`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
  *   and `journalRows` (wire-journal attempts);
  * - `failNextStart()`: the next host start starts the host, closes it and throws; returns `{ host }`, a promise of that closed host;
  * - `holdAfterCompletion()`: the next command that resolves waits after its command path returned (its row completed) and before the
@@ -76,14 +81,17 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
-  onAgent, capabilities = (built) => built } = {}) {
+  onAgent, capabilities = (built) => built, commitOnSignature = false } = {}) {
+  if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
+  if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
-  const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, commandScopes: [],
+  const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, commandScopes: [], signatureCommitments: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
     get evidenceSignatures() { return native.counts.evidenceSignatures; },
     get journalRows() { return readdirSync(join(native.dataDirectory, 'wire-journal')).filter((name) => JOURNAL_ATTEMPT.test(name)).length; } };
   const wrap = {
+    ...(commitOnSignature ? { hostSource: signatureCommitmentSource } : {}),
     endpointProof: (create, options) => create({ ...options,
       readDiscovery: async () => { counts.proofReads++; const bytes = await options.readDiscovery(); counts.discoveryReady = readyOf(bytes); return bytes; },
       handle: { ...options.handle, signDelegatedRequest: (input) => { const signed = options.handle.signDelegatedRequest(input); counts.delegatedSignatures++; return signed; } } }),
@@ -115,6 +123,8 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
         };
       }
       onAgent?.(agent);
+      const commitOnSignatureRun = agent.commitOnSignature;
+      agent.commitOnSignature = (...args) => { counts.signatureCommitments++; return commitOnSignatureRun.apply(agent, args); };
       const { challengeOnWire } = options.context;
       return { ...options, context: { ...options.context, challengeOnWire: (...args) => { counts.contextChallenges++; return challengeOnWire(...args); } } };
     },
@@ -204,12 +214,20 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   const payload = async (s, route) => {
     owned(s);
     if (route === PROPOSALS) return proposalBody(s);
-    if (route === COMMITMENTS && s.agreementHash === null) throw new Error('TEST no Agreement is bound before the commitment');
+    if ([COMMITMENTS, SIGNATURE].includes(route) && s.agreementHash === null) throw new Error('TEST no Agreement is bound before the commitment');
+    if (route === SIGNATURE) return signatureCommitmentPayload(s.jobId);
     if (route === PAYMENTS && s.txHash === null) throw new Error('TEST the payment needs paymentTransfer first');
     if (route === PAYMENTS) return { jobId: s.jobId, txHash: s.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE };
     if (route === COUNTERSIGNATURE) return { jobId: s.jobId, buyerSignature: TEST_BUYER_SIGNATURE };
     if ([COMMITMENTS, BUNDLE_REQUEST, BUYER_COPY].includes(route)) return { jobId: s.jobId };
     throw new Error(`TEST the world builds no body for ${route}`);
+  };
+  // The signature commitment body of job `jobId`: its Agreement and the buyer's signed CREATE of it as the scripted node builds it,
+  // keys unsorted, carried as that CREATE's JSON text.
+  const signatureCommitmentPayload = (jobId) => {
+    const agreement = native.agreementOf(jobId);
+    const signed = native.node.create(buyer, { logicalAddress: fixedPriceAgreementLogicalAddress(jobId), artifact: agreement, artifactKind: 'Agreement' });
+    return { jobId, agreement, signedProjectionText: JSON.stringify(signed) };
   };
   const paymentTransfer = (s) => {
     owned(s);

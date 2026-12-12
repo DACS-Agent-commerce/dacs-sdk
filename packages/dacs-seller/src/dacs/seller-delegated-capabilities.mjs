@@ -12,11 +12,25 @@ const { refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exact
   SESSION_STORE_TABLES, ANSWER_ROW_SQL, HOLDING_BEGIN_SQL, USE_ROW_SQL } = delegatedSessionRows;
 
 /**
- * The nine Base paths a delegated capability may call: the seven command routes and the two context routes. The commitment
- * signature route is not delegated. A capability's `allowedRoutes` come only from this frozen array.
+ * The nine Base paths a delegated capability may call on any host: the seven command routes and the two context routes. A host
+ * that commits on signature also delegates the commitment signature route (`delegatedCommandRoutes(true)`). A capability's
+ * `allowedRoutes` come only from this frozen array or that one.
  */
 export const DELEGATED_COMMAND_ROUTES = Object.freeze(['proposals', 'state', 'commitments', 'payments', 'bundleRequest', 'bundleCountersignature',
   'bundleBuyerCopy', 'contextChallenge', 'context'].map((name) => DACS_SELLER_HTTP_PATHS[name]));
+// The nine routes and the commitment signature route, for a host that commits on signature.
+const SIGNATURE_COMMAND_ROUTES = Object.freeze([...DELEGATED_COMMAND_ROUTES, DACS_SELLER_HTTP_PATHS.commitmentSignature]);
+
+/**
+ * The routes a delegated host's capabilities name: `DELEGATED_COMMAND_ROUTES` for `commitOnSignature` false, and a frozen list of
+ * those nine and the commitment signature route for true. Throws a TypeError unless `commitOnSignature` is a boolean.
+ */
+export function delegatedCommandRoutes(commitOnSignature) {
+  if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
+  return commitOnSignature ? SIGNATURE_COMMAND_ROUTES : DELEGATED_COMMAND_ROUTES;
+}
+// The frozen route list `routes` is canonically equal to, or undefined when it is neither.
+const admittedRoutes = (routes) => [DELEGATED_COMMAND_ROUTES, SIGNATURE_COMMAND_ROUTES].find((list) => canonicalText(routes) === canonicalize(list));
 // A capability is a bearer of 32 random bytes as unpadded base64url.
 const BEARER_BYTES = 32;
 const BEARER = /^[A-Za-z0-9_-]{43}$/;
@@ -40,11 +54,11 @@ function presentationNonce(bytes) {
     return isPlainObject(value) && canonicalize(value) === text ? value.sessionNonce : undefined;
   } catch { return undefined; }
 }
-// True unless `scope` is a mint's closed scope: two claims, a job ID, a Listing pin record, a context hash, the delegated command
-// routes and a safe-integer expiry.
+// True unless `scope` is a mint's closed scope: two claims, a job ID, a Listing pin record, a context hash, one of the two delegated
+// command route lists and a safe-integer expiry.
 const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isClaim(scope.buyer) || !isClaim(scope.seller) || !isCanonicalJobId(scope.jobId)
   || !isPlainObject(scope.listingPin) || !isHash(scope.contextScopeHash) || !Number.isSafeInteger(scope.expiresAt)
-  || canonicalText(scope.allowedRoutes) !== canonicalize(DELEGATED_COMMAND_ROUTES);
+  || admittedRoutes(scope.allowedRoutes) === undefined;
 
 /**
  * The capability side of the session routes over `internals`, the handle `openDelegatedCustody` returns, beside `sellerSessionStore`
@@ -59,7 +73,8 @@ const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isCla
  *   commit: consumes the nonce's challenge use through `store` (the session store), stores the capability with the exact presentation
  *   bytes, `verifiedEndpoint` and the bootstrap's delegation, stages the answer `{ capability, scope, generation, expiresAt, request }`
  *   sealed, and advances the job's generation by one. `scope` is `{ buyer, seller, jobId, listingPin, contextScopeHash, allowedRoutes,
- *   expiresAt }` as the begin row holding the job has them, with `DELEGATED_COMMAND_ROUTES`; `request` is the fifteen-member request
+ *   expiresAt }` as the begin row holding the job has them, with `allowedRoutes` one of the two `delegatedCommandRoutes` lists, which
+ *   the capability stores; `request` is the fifteen-member request
  *   with `generation` null and `expiresAt` the bootstrap's stored delegation expiry. The answer's expiry is the earliest of the
  *   session, nonce, delegation and scope expiries. A staged row returns its answer without minting again.
  * - `requireDelegatedCapability({ capability, delegation, requestId, route, bodyHash, now, lease })` -> `{ jobId, scope, generation }`:
@@ -147,7 +162,7 @@ export function sellerCapabilityStore(internals) {
       const stored = { ...request, expiresAt, generation };
       if (!exactKeys(request, REQUEST_KEYS) || request.generation !== null
         || projectionProblem({ ...row, nonce, capability_expires_at: expiresAt, capability_generation: generation }, ROUTES.identity, stored)) conflict();
-      const capabilityScope = { buyer: begin.buyer, seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, allowedRoutes: DELEGATED_COMMAND_ROUTES,
+      const capabilityScope = { buyer: begin.buyer, seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, allowedRoutes: admittedRoutes(scope.allowedRoutes),
         identityPresentationHash: presentationHash };
       const bodyBytes = Buffer.from(canonicalize({ capability, scope: { ...capabilityScope, jobId, agreementHash: null, expiresAt, generation,
         delegationHash: bootstrap.delegationHash }, generation, expiresAt, request: stored }), 'utf8');

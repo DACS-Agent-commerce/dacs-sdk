@@ -5,17 +5,6 @@
 // outside `withCommitmentOnSignature` is the shipped host.
 import { register } from 'node:module';
 
-let enabled = false;
+export { signatureCommitmentOptions, withCommitmentOnSignature } from './signature-commitment-options.mjs';
 
-/** The setting the hooked host reads first: `{ commitOnSignature: true }` while enabled, otherwise none, so the factory's member is read. */
-export function signatureCommitmentOptions() {
-  return enabled ? { commitOnSignature: true } : {};
-}
-
-/** Hosts started from now until the end of test `t` mount the signature route. */
-export function withCommitmentOnSignature(t) {
-  enabled = true;
-  t.after(() => { enabled = false; });
-}
-
-register('./signature-commitment-host-hook.mjs', import.meta.url, { data: { optionsUrl: import.meta.url } });
+register('./signature-commitment-host-hook.mjs', import.meta.url, { data: { optionsUrl: new URL('./signature-commitment-options.mjs', import.meta.url).href } });

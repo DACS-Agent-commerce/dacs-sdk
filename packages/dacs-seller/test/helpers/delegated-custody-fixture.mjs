@@ -142,8 +142,8 @@ const testEndpointProof = (options) => globalThis[Symbol.for('TEST-host-seams')]
 /**
  * The host module rewritten with the seams above, for any host start. Returns `{ startSellerHost, captured, routes }`: the rewritten
  * module's `startSellerHost`, each started custody's `{ internals, hostLease }` and each started host's session routes. `wrap` takes
- * the members delegatedHostWorld documents, and `wrap.sweep(run)` runs each periodic admission sweep in place of `run()`. The seam
- * global is deleted after the test.
+ * the members delegatedHostWorld documents, `wrap.sweep(run)` runs each periodic admission sweep in place of `run()`, and
+ * `wrap.hostSource(source)` rewrites the host source before the seams are applied. The seam global is deleted after the test.
  */
 export async function seamedSellerHost(t, wrap = {}) {
   const captured = [], routes = [];
@@ -163,7 +163,8 @@ export async function seamedSellerHost(t, wrap = {}) {
   const hostUrl = new URL('../../src/host.mjs', import.meta.url);
   const sessionsUrl = await privateModuleUrl(new URL(SESSIONS_MODULE, hostUrl), [], seamedSessions);
   const commandUrl = await privateModuleUrl(new URL(COMMAND_MODULE, hostUrl), [], wrap.commandSource);
-  const api = await privateModule(hostUrl, [], seamedHost(sessionsUrl, commandUrl));
+  const seams = seamedHost(sessionsUrl, commandUrl);
+  const api = await privateModule(hostUrl, [], (source) => seams(wrap.hostSource === undefined ? source : wrap.hostSource(source)));
   return { startSellerHost: api.startSellerHost, captured, routes };
 }
 

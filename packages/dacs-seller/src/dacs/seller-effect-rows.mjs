@@ -1,10 +1,11 @@
-// The command rows of a delegated seller host that reach the Base effect routes: the proposal, the commitment, the payment and the
-// two bundle routes. Each forwards the buyer's payload to its Base route as sent, and names the Agreement hash the seller's internal
+// The command rows of a delegated seller host that reach the Base effect routes: the proposal, the commitment, the payment, the
+// two bundle routes and, on a host that commits on signature, the signature commitment. Each forwards the buyer's payload to its Base route as sent, and names the Agreement hash the seller's internal
 // request carries: the Agreement the agent retains for the job, or, for a first proposal, the draft the proposal carries. A
 // commitment or payment answer of status 200 offers the buyer the seller's own signed CREATEs, as a direct answer of those routes
 // does, before the command stores and signs it.
 import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { signedProjectionOfText } from './commit-on-signature.mjs';
 import { resumeRequired } from './explicit-resume.mjs';
 import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
 import { isPendingPaymentAnswer } from './seller-agent.mjs';
@@ -30,7 +31,7 @@ function proposedDraft(payload) {
 const runBase = ({ run }) => run();
 
 /**
- * The five effect command rows of a delegated host, over the host's `agent` (its `transportAgreementOf`) and
+ * The effect command rows of a delegated host, over the host's `agent` (its `transportAgreementOf`) and
  * `publicSignedCreates`, the host's signed CREATE callback `(jobId, answer, path)` or null when the host publishes none. Returns
  * the frozen rows `{ proposal, commitment, payment, bundleRequest, countersignature }` createDelegatedCommand's `rows` takes, each
  * `{ path, rebuild, handler }`:
@@ -45,10 +46,19 @@ const runBase = ({ run }) => run();
  * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
  * cause: 'explicit_resume_required' }` and the retained resume scope, when the Base answer is not final; any other Base answer,
  * including the live-attempt refusal seller_effect_pending (503), is kept as it is.
+ * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
+ * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
+ * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
+ * `signedProjection` member or a text that does not parse to a plain object. Throws a TypeError unless `commitOnSignature` is a boolean.
  */
-export function createEffectCommandRows({ agent, publicSignedCreates }) {
+export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature = false }) {
+  if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
   const asSent = async ({ jobId, payload }) => ({ wireBody: payload, agreementHash: retainedHash(jobId) });
+  const signatureSent = async (hookCtx) => {
+    if (Object.hasOwn(hookCtx.payload, 'signedProjection') || signedProjectionOfText(hookCtx.payload.signedProjectionText) === undefined) throw new SellerTransportError('bad_request', 400);
+    return asSent(hookCtx);
+  };
   const proposed = async ({ jobId, payload }) => ({ wireBody: payload, agreementHash: retainedHash(jobId) ?? contentHash(proposedDraft(payload)) });
   // The answer of `path` with the job's signed CREATE added; it is what the command stores and signs.
   const pointAnswer = (path) => async ({ jobId }, outcome) => {
@@ -62,7 +72,7 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
     return { status: outcome.status, text: JSON.stringify(decorated) };
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
-  const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
+  const { proposals, commitments, commitmentSignature, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
   // True for the answers the Base route gives when the journal's withheld CREATE stopped the payment: its own signed 503 seller_stopped
   // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, or a 200 whose payment is not final.
   const withheldCreate = (outcome) => {
@@ -85,5 +95,6 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
     payment: row(payments, asSent, { afterEffect: paymentAnswer }),
     bundleRequest: row(bundleRequest, asSent),
     countersignature: row(bundleCountersignature, asSent),
+    ...(commitOnSignature ? { commitmentSignature: row(commitmentSignature, signatureSent) } : {}),
   });
 }
