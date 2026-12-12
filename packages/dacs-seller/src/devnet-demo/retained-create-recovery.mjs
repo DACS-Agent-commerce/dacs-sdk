@@ -1,6 +1,7 @@
 // The read-time resend of a retained CREATE: the one place an accepted CREATE is sent again, as its exact stored bytes, at
 // most once, in a kit pass under its own recovery id that also consults the operations the signed CREATE belongs to.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 
@@ -26,10 +27,16 @@ export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
  */
 export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane }) {
   // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension, except a
-  // graceful close, which the boundary records nothing for. True when stopped.
+  // graceful close (a stop check that throws with the host-closed reason), which records nothing. True when stopped.
   function stoppedBeforeRecovery(hash) {
-    const stop = readStopPredicate(stopped);
-    if (stop.stopped) runCreate.recordStoppedBeforePass({ operationId: recoveryKeyOf(hash), cause: stop.cause ?? 'seller_stopped' });
+    let hostClosed = false;
+    const stop = readStopPredicate(() => {
+      try { return stopped(); } catch (error) {
+        hostClosed = isHostClosed(error);
+        throw error;
+      }
+    });
+    if (stop.stopped && !hostClosed) runCreate.recordStoppedBeforePass({ operationId: recoveryKeyOf(hash), cause: stop.cause ?? 'seller_stopped' });
     return stop.stopped;
   }
 
@@ -54,8 +61,10 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   // qualification preflight and right before the intent is recorded, so authority that closed during that check sends and records
   // nothing. The host's stop is read again after it, with no await before runCreate. The pass's current-authorization check
   // (publish's own, or for a read the caller's resend check) is asked synchronously before each RPC-authentication signature and
-  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused, and a stop refusal
-  // from runCreate (seller_stopped or writes_stopped) ends the resend without a record: the read answers its readback.
+  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused. A stop refusal from
+  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the intent
+  // is recorded leaves no record and the one resend unused; a stop that appears after it keeps the intent row, so the one resend
+  // counts as used.
   async function recoverExactRetainedCreate({ hash, signedTransaction, authorizeResend, currentAuthorization }) {
     const recoveryKey = recoveryKeyOf(hash);
     await journal.withWalletLock(recoveryKey, async () => {

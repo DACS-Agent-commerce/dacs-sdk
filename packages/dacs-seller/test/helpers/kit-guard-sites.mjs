@@ -21,7 +21,7 @@ const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignatur
 const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability'];
 const EVIDENCE_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const WALLET_ADAPTER_ENTRIES = EVIDENCE_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`);
-const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
+const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'];
 // The issued seller Node wallet's own approveAhead, apart from the two qualified payment-evidence approveAhead entries.
 const WALLET_APPROVE_AHEAD = 'approveAhead';
 // The issued wallet's new approval of a recorded request, and its release of what that request's earlier decision left unsent.
@@ -32,6 +32,7 @@ export const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
   'src/cli/main.mjs': ['runListingPublish'],
+  'src/cli/directory-hint.mjs': ['postDirectoryHint'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
   'src/cli/start.mjs': ['runStart'],
@@ -39,6 +40,7 @@ export const GUARD_SITES = {
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
+  'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
   'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],
   'src/dacs/seller-transport-auth.mjs': ['terminalSession'],
   'src/dacs/seller-reservation-accounting.mjs': ['reserveAccounted', 'reserveCoordinated'],

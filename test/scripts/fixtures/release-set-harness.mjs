@@ -22,7 +22,8 @@ export const RELEASE_SET_CHILD_TIMEOUT_MS = 300_000;
 export const RELEASE_SET_TEST_TIMEOUT_MS = 360_000;
 
 const COMPILED = [CORE, HOST, GENERATOR];
-const DIRECTORIES = {
+/** Each policy package's directory under a fixture root, keyed by its package name. */
+export const DIRECTORIES = {
   [CORE]: ".", [HOST]: "packages/dacs-node", [CLIENT]: "packages/dacs-client",
   [SELLER]: "packages/dacs-seller", [GENERATOR]: "packages/create-dacs-agent",
 };

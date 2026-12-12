@@ -155,8 +155,8 @@ async function makeAdapter(rpc: string) {
     chainIdentity: "test-chain",
     writeJournal,
   });
-  const raw = adapter.raw as any;
   await adapter.connect();
+  const raw = adapter.raw as any;
   raw.crypto = {
     ed25519KeyPair: { publicKey: new Uint8Array(32) },
     sign: vi.fn(async () => ({ signature: new Uint8Array(64) })),

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDeliverableWalletJournal } from '../src/index.mjs';
 import { WRITE_FEE_CEILING_OS } from '../src/dacs/effect-boundary.mjs';
+import { withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { policyRefusal } from '../src/devnet-demo/operator-approval.mjs';
 import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuthority, JOBS, PAYMENT_TX_REF, deliveredHashFor, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { deliverableInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
@@ -36,7 +37,8 @@ for (const [label, rpcDem, change] of [
     readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }),
     readNetworkInfo: readInactiveForkNetworkInfo });
   t.after(() => journal.close());
-  const submitted = journal.submitAuthorized({ ...deliverableInput(node.claim), expectedJournalId: journal.journalId }, () => true);
+  const input = deliverableInput(node.claim);
+  const submitted = withDirectPaymentCreate({ jobId: input.jobId }, () => journal.submitAuthorized({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, () => true));
   if (refusedByPolicy) await assert.rejects(submitted, { code: 'wallet_sign_invalid' });
   else await submitted;
   assert.equal(broadcast.length, refusedByPolicy ? 0 : 1);

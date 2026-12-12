@@ -47,6 +47,7 @@ import { createOperationSuspensions } from '../../src/dacs/operation-suspension.
 import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payment-evidence-consumer.mjs';
+import { createPaymentCreateMarkers } from '../../src/dacs/payment-create-markers.mjs';
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
@@ -70,6 +71,14 @@ import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agre
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
+import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
+import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
+import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
+import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
+import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
+import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
+import { createEffectCommandRows } from '../../src/dacs/seller-effect-rows.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -132,6 +141,10 @@ export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
   const onClose = (value) => { t.after(() => value.close?.()); return value; };
+  const delegatedStore = () => onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
+  const delegatedCustody = (store = delegatedStore()) => openDelegatedCustody({
+    store, lockHeld: () => true, stopped: () => false,
+    closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
   return [
     ['src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider', (w) => w.provider],
     ['src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession', (w) => w.session.port],
@@ -211,6 +224,44 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate', (w) => createLiveAttemptGate({ accounting: w.context.store.reservationAccounting, now: () => 0 })],
     ['src/dacs/seller-transport-auth.mjs#createSellerTransportStore', (w) => w.context.store],
     ['src/dacs/seller-transport-auth.mjs#sellerStoreInternals', (w) => sellerStoreInternals(w.context.store)],
+    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => delegatedCustody()],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => {
+      const store = delegatedStore();
+      return sellerDelegatedKeyInternals(store, delegatedCustody(store).hostLease);
+    }],
+    ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
+      const custody = delegatedCustody();
+      return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
+        sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: 'https://seller.example.invalid', now: () => 0,
+        context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), capabilityStore: sellerCapabilityStore(custody.internals) });
+    }],
+    ['src/dacs/seller-delegated-commands.mjs#createDelegatedCommands', (w) => createDelegatedCommands({ delegatedCommands: { command: null, handlers: {} }, wire: w.context.wire,
+      agent: {}, auth: {}, runBaseRoute: async () => null, assertAnswerable: () => () => {}, write: () => {}, refuseUnsigned: async () => {} })],
+    ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => createDelegatedCommand({ handle: {}, hostLease: {}, sessions: {}, sessionStore: {}, capabilities: {},
+      listing: w.context.listing, now: () => 0, endpointProof: { current: never('current'), signEnvelope: never('signEnvelope') }, rows: {} })],
+    ['src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof', (w) => {
+      const custody = delegatedCustody();
+      return createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
+        readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
+    }],
+    ['src/dacs/seller-delegated-context.mjs#createContextCommandRows', (w) => {
+      const custody = delegatedCustody();
+      return createContextCommandRows({ context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), wire: w.context.wire,
+        agent: { transportAgreementOf: () => null }, listing: w.context.listing, sessionStore: sellerSessionStore(custody.internals),
+        capabilityStore: sellerCapabilityStore(custody.internals), lease: custody.hostLease, admissionRecord: () => null, endpointProof: {} });
+    }],
+    ['src/dacs/seller-effect-rows.mjs#createEffectCommandRows', () => createEffectCommandRows({ agent: { transportAgreementOf: () => null }, publicSignedCreates: null })],
+    ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => {
+      const custody = delegatedCustody();
+      const endpointProof = createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
+        readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
+      return createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease, sessions: custody.sessions, sessionStore: sellerSessionStore(custody.internals),
+        capabilities: sellerCapabilityStore(custody.internals), listing: w.context.listing, now: () => 0, endpointProof, rows: {} });
+    }],
+    ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {
       const store = onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite') }));
       return createPurchaseCapacity({ store, now: () => 0, sessionState: sellerStoreInternals(store).sessionState });
@@ -257,6 +308,7 @@ export function capabilityBuilders(t) {
       return paymentEvidenceWalletJournalOf(journal.anchorEvidence);
     }],
     ['src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal', () => onClose(createSignedCreateJournal({ ...journalOptions(directory(), 'creates.sqlite'), table: 'inventory_creates' }))],
+    ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],

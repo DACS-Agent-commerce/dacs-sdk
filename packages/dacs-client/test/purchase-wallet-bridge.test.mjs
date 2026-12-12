@@ -247,7 +247,7 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
   const { receipt } = await operation.bridge.anchor(input);
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt)), 'valid');
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt, { artifactKind: 'SettlementEvidence' })), 'invalid', 'the authenticated CREATE binds another kind');
-  assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, { ...receipt, contentHash: 'b'.repeat(64) })), 'invalid');
+  assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, { ...receipt, contentHash: 'b'.repeat(64) })), 'indeterminate', 'a receipt that does not describe the artifact is no authenticated contradiction');
   reads.unavailable = true;
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt)), 'indeterminate');
 });
@@ -286,8 +286,10 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority, anchor: { authority, readRetained: () => assert.fail('no commitment read'), verifyReceipt: () => assert.fail('no commitment receipt') } });
   // The seller session delegation this admission would scope is never reached: the exchange above stands in for the seller.
   const admission = { binding: {}, currentLocal: () => ({}) };
-  const service = createProtocolPurchases({ db, ops, admission, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport, sellerEndpoint: () => 'https://seller.invalid' },
-    store: { transaction, isUniqueViolation }, buyerAccess: { assertWallet() {} }, now: () => T0, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => { feeReads += 1; return 1n; } } });
+  // The exchange above also stands in for the Listing reads: none is made.
+  const listingVerifier = { verify: () => assert.fail('no Listing read') };
+  const service = createProtocolPurchases({ db, ops, admission, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport },
+    listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess: { assertWallet() {} }, now: () => T0, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => { feeReads += 1; return 1n; } } });
   return { service, ops, share: { db, ops, op }, feeReads: () => feeReads, get: () => ops.get(op.accountId, op.id) };
 }
 
@@ -304,8 +306,9 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
     price: { amountOs: '1000000000' }, listing: { ...artifact.listingRef }, network: walletAgreement.network, rail: payout.railId,
     protocol: { transportBinding: walletAgreement.sourceCapability.transportBinding, jobId: artifact.jobId, profile: OFFLINE_AGREEMENT_PROFILE, wireProfile: 'TEST-wire-profile',
       sellerAgent: 'https://seller.invalid', sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: 'public-signed-create', sellerTransport: sellerTransport.declaration } };
+  // The retained Listing names the seller endpoint the seller client is built for.
   const protocol = { stage: 'agreement-signing', signatures: { agreement: 'TEST-retained-signature' }, planned: { plan: { agreementHash }, draft: artifact, anchorAddress: logicalAddress },
-    sessionDelegation: { payload: { sessionPublicKey: sessionKey }, signature: 'TEST-delegation' } };
+    sessionDelegation: { payload: { sessionPublicKey: sessionKey }, signature: 'TEST-delegation' }, listing: { seller: { publicEndpoint: 'https://seller.invalid' } } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
     state: { protocol }, expiresAt: new Date(T0 + 3600000).toISOString() }).operation;
   return { db, ops, op };
