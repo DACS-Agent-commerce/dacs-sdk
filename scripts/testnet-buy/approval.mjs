@@ -113,6 +113,20 @@ function amountRefusal(request, agreedAmountOs) {
   return signed !== undefined && isDecimalOs(agreedAmountOs) && BigInt(signed) === BigInt(agreedAmountOs) ? null : mismatch();
 }
 
+// A binding from bindTp1Profile is deep-frozen and names the digest of the connection it was bound with. Checking those
+// local properties against the owner's own connection refuses a missing, plain, copied or foreign binding before any
+// view, while the fresh authority read stays in the effect pass's refresh.
+const BINDING_KEYS = ['profile', 'recordDigest', 'local', 'localDigest', 'authorityDigest'];
+function isOwnBinding(binding, currentLocal) {
+  try {
+    return isObject(binding) && Object.isFrozen(binding) && BINDING_KEYS.every((key) => Object.hasOwn(binding, key))
+      && isObject(binding.profile) && Object.isFrozen(binding.profile)
+      && isObject(binding.local) && Object.isFrozen(binding.local)
+      && typeof binding.localDigest === 'string' && sha256Hex(canonicalize(binding.local)) === binding.localDigest
+      && canonicalize(binding.local) === canonicalize(currentLocal);
+  } catch { return false; }
+}
+
 // Runs one step of the paid path: `{ value }`, or `{ refused }` with the envelope of an error that carries a string code.
 // An error without a string code is thrown unchanged.
 async function paidStep(work) {
@@ -172,9 +186,10 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
   async function paidRequest(request, anchorJournal, agreedAmountOs) {
     const epoch = usable ? now() : undefined;
     if (!Number.isSafeInteger(epoch) || epoch <= 0) return refusedEnvelope();
-    // The wire's own check is the only proof that `binding` came from bindTp1Profile; a plain object or a copy is not one.
-    const bindingCheck = await paidStep(() => assertTp1Binding(binding, owner.currentLocal()));
-    if (bindingCheck.refused) return refusedEnvelope();
+    // The binding is checked locally, so an invalid input refuses before a view; the pass's refresh reads authority fresh.
+    let currentLocal;
+    try { currentLocal = owner.currentLocal(); } catch { return refusedEnvelope(); }
+    if (!isOwnBinding(binding, currentLocal)) return refusedEnvelope();
     const amountRefused = amountRefusal(request, agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
