@@ -1468,19 +1468,24 @@ test("validateArtifactSet, checkInstalled, consumeImports and validateManifest e
   const execute = nativeFixtureExecutor();
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { execute }), /consume requires an existing absolute sourceRoot/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /release policy refused/);
-  await assert.rejects(consume([], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /release policy refused/);
+  await assert.rejects(consume([], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /no release artifacts to install/);
+  await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, execute }), /consume requires an existing absolute sourceRoot/);
+  await assert.rejects(consume([], root, () => {}, { policy: invalid, execute }), /no release artifacts to install/);
   await assert.rejects(consume([], root, () => {}, { sourceRoot: repositoryRoot, execute }), /no release artifacts to install/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { sourceRoot: join(root, "nonexistent-root"), execute }), { code: "ENOENT" });
+  await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, sourceRoot: join(root, "nonexistent-root"), execute }), { code: "ENOENT" });
   assert.equal(execute.calls.length, 0);
   assert.deepEqual(await readdir(root), []);
 }));
 
-test("consume refuses an empty artifact list before it requires a source root, and a supplied invalid policy before either", async () => {
+test("consume refuses an empty artifact list before it requires a source root, and a required source root before a supplied invalid policy", async () => {
   const scratch = "/nonexistent-scratch", execute = nativeFixtureExecutor();
+  const invalid = { ...repositoryPolicy, preparationBlockers: [] };
   await assert.rejects(consume([], scratch, () => {}, { execute }), /no release artifacts to install/);
   await assert.rejects(consume([{ manifest: manifest() }], scratch, () => {}, { execute }), /consume requires an existing absolute sourceRoot/);
-  await assert.rejects(consume([], scratch, () => {}, { policy: { ...repositoryPolicy, preparationBlockers: [] }, execute }), /release policy refused/);
-  await assert.rejects(consume([], scratch, () => {}, { policy: repositoryPolicy, execute }), /no release artifacts to install/);
+  await assert.rejects(consume([], scratch, () => {}, { policy: invalid, execute }), /no release artifacts to install/);
+  await assert.rejects(consume([{ manifest: manifest() }], scratch, () => {}, { policy: invalid, execute }), /consume requires an existing absolute sourceRoot/);
+  await assert.rejects(consume([], scratch, () => {}, { policy: invalid, sourceRoot: scratch, execute }), /no release artifacts to install/);
   assert.equal(execute.calls.length, 0);
 });
 
@@ -1763,6 +1768,24 @@ test("a malformed checked-in policy file stops the import of the release checks 
   assert.match(child.stderr, /SyntaxError/);
   assert.equal(child.stdout, "");
   assert.equal(existsSync(join(root, "scratch")), false);
+}));
+
+test("the release checks import from a checkout before its build, so the pre-build release-set verifier can load them", () => fixture(async root => {
+  await mkdir(join(root, "scripts"));
+  for (const script of ["release-checks.mjs", "release-identity.mjs", "release-policy-rules.mjs", "publish-exact-local-registry.mjs",
+    "release-consumer-commands.mjs", "release-command.mjs", "bounded-command.mjs", "release-policy.json"]) {
+    await cp(join(repositoryRoot, "scripts", script), join(root, "scripts", script));
+  }
+  await symlink(join(repositoryRoot, "node_modules"), join(root, "node_modules"));
+  // The workspace link in node_modules points at a checkout whose dist/ exists only after a build; this fixture holds the
+  // package manifest beside no build output, as a clean checkout does.
+  const unbuilt = join(root, "scripts", "node_modules", "@kynesyslabs", "dacs");
+  await mkdir(unbuilt, { recursive: true });
+  await cp(join(repositoryRoot, "package.json"), join(unbuilt, "package.json"));
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e",
+    "await import('./scripts/release-checks.mjs'); console.log('loaded');"], { cwd: root, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), "loaded");
 }));
 
 const npmCalls = (execute, verb) => execute.calls.filter(call => call.command === "npm" && call.args[0] === verb);
