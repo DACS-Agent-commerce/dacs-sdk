@@ -9,6 +9,7 @@ import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createPaidApprovedWalletFactory, createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { agreementRequest, ok, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { buildCountingSigns, keystoreDir, keystoreWorld } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
+import { deepFreeze } from '../../packages/dacs-client/src/util/deep-freeze.mjs';
 
 const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
 const { createDemosSr2WalletBridge } = await import('../../packages/dacs-client/src/dacs/demos-sr2-wallet-bridge.mjs');
@@ -135,6 +136,8 @@ test('a missing or invalid paid factory input refuses a paid request with paid_a
   const changes = [['no stopped', { approval: { ...w.approval, stopped: undefined } }], ['a stopped value', { approval: { ...w.approval, stopped: true } }],
     ['no owner', { owner: undefined }], ['no binding', { binding: undefined }], ['an empty binding', { binding: {} }],
     ['an array binding', { binding: [] }], ['a copied binding', { binding: { ...w.session.binding } }],
+    ['a frozen shallow copy', { binding: Object.freeze({ ...w.session.binding }) }],
+    ['a frozen deep copy', { binding: deepFreeze(structuredClone(w.session.binding)) }],
     ['another session binding', { binding: foreign }], ['no ceiling', { ceilingOs: undefined }], ['a zero ceiling', { ceilingOs: '0' }],
     ['a number ceiling', { ceilingOs: 18_000_000_000 }], ['a fractional ceiling', { ceilingOs: '1.5' }], ['no clock', { now: undefined }],
     ['a zero clock', { now: () => 0 }], ['a fractional clock', { now: () => T0 + 0.5 }]];
