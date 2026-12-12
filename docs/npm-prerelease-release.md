@@ -53,7 +53,9 @@ requires a clean build tree and builds again. It creates the release set once
 with `--strict`, which refuses unless all five packages are releasable at the
 planned version and each package's internal dependencies come earlier in the
 order below. The strict run packs each package twice and compares the bytes; a
-package that does not pack to the same bytes both times fails the run. Before
+package that does not pack to the same bytes both times fails the run. It also
+refuses an archive that lacks a file the release policy requires, holds one
+whose bytes differ from the source, or holds a path the policy forbids. Before
 its publish step it uploads, as an artifact named for the commit and the run
 attempt (so a re-run of the job does not reuse a name), the
 five exact tarballs, SHA-256 receipts, combined source provenance (recording

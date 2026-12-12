@@ -111,7 +111,7 @@ async function spiedHostFixture(t) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-ownership-'));
   const { nativeArtifactAnchor, ...config } = f.config;
-  // The host owns its durable directory, Vet mode and challenge ledger and has no early commit.
+  // The host owns its durable directory, Vet mode and challenge ledger; without the early commitment setting that route is unmounted.
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [], counts = { factory: 0 };
   const optionsFor = (changes = {}) => {
@@ -485,7 +485,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
   const locksBefore = records.locks.length;
   for (const [label, options] of cases) {
     await assert.rejects(startSellerHost(options), (error) => error instanceof TypeError && error.code === 'host_capability_factory_required'
-      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), label);
+      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }'), label);
   }
   assert.deepEqual([readdirSync(empty), records.locks.length - locksBefore, f.counts.factory], [[], 0, 0], 'no file, no lock and no factory');
   const version = Object.getOwnPropertyDescriptor(process, 'version');
@@ -2236,6 +2236,9 @@ test('startSellerHost admits signal with abortDeadlineMs, and refuses either one
   const f = await spiedHostFixture(t), options = f.optionsFor(), signal = new AbortController().signal, locksBefore = records.locks.length;
   assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined });
   assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined }, 'both are optional');
+  const keyOption = { encryptionKey: new Uint8Array(32).fill(7) };
+  const admittedWithKey = admitStartOptions({ ...options, delegatedSessions: keyOption });
+  assert.deepEqual([Object.hasOwn(admittedWithKey, 'delegatedSessions'), Object.values(admittedWithKey).includes(keyOption)], [false, false], 'the admission result never carries the key option');
   const deadlineInvalid = { name: 'TypeError', message: 'abortDeadlineMs must be a positive integer number of milliseconds' };
   const refusals = [
     ['a signal alone', { signal }, deadlineInvalid],
@@ -2245,7 +2248,7 @@ test('startSellerHost admits signal with abortDeadlineMs, and refuses either one
   ];
   for (const [label, extra, refused] of refusals) await assert.rejects(startSellerHost({ ...options, ...extra }), refused, label);
   await assert.rejects(startSellerHost({ ...options, TEST_unknown: true }), (error) => error.code === 'host_capability_factory_required'
-    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), 'an unknown key');
+    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }'), 'an unknown key');
   const reason = new Error('TEST aborted before the start');
   await assert.rejects(startSellerHost({ ...options, signal: AbortSignal.abort(reason), abortDeadlineMs: 1000 }), abortedBy(reason), 'an aborted signal');
   assert.deepEqual([records.locks.length - locksBefore, f.counts.factory, readdirSync(f.dataDirectory)], [0, 0, []], 'no lock, no factory and no file');

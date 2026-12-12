@@ -1,5 +1,5 @@
 /** dacs-sdk package version. */
-export const VERSION = "0.1.0-alpha.0";
+export const VERSION = "0.1.0-alpha.1";
 
 /** SDK product-scope label. This is not a DACS-Standard revision. */
 export const DACS_MVP_TARGET = "0.1" as const;

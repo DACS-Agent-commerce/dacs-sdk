@@ -379,34 +379,44 @@ test('each independently altered receipt time, block, native address, transactio
     'another writer': (tuple) => { tuple.anchorReceipt.writer = 'TEST-other-writer'; },
     'another chain': (tuple) => { tuple.anchorReceipt.substrate = 'TEST-other-chain'; },
   };
-  // What refuses each change: the refusal code the buyer meets, and whether the production reader had already read the node (its
-  // transaction and block lookups) when it refused. The others are refused by an earlier check, before any source read.
+  // What refuses each change, where, and the complete source trace it leaves. The wire refuses a malformed continuation
+  // tuple before it calls the production reader (`continuation_commitment_invalid`); the reader refuses the others, either
+  // before its first source read or after the full offered-receipt check (`commitment_unverified`). The reader's own trace
+  // is the second entry: the reader is also driven directly with each altered offer below, so no earlier refusal stands in
+  // for the check the card names.
   const refusals = {
-    'a receipt time before the containing block': ['commitment_unverified', true],
-    'another block hash': ['commitment_unverified', true],
-    'another native address': ['commitment_unverified', false],
-    'another transaction reference': ['commitment_unverified', false],
-    'a record hash for other bytes': ['continuation_commitment_invalid', false],
-    'another writer': ['commitment_unverified', false],
-    'another chain': ['continuation_commitment_invalid', false],
+    'a receipt time before the containing block': { code: 'commitment_unverified', trace: FULL_CHECK, readerTrace: FULL_CHECK, site: 'reader-after-source-read' },
+    'another block hash': { code: 'commitment_unverified', trace: FULL_CHECK, readerTrace: FULL_CHECK, site: 'reader-after-source-read' },
+    'another native address': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'another transaction reference': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'a record hash for other bytes': { code: 'continuation_commitment_invalid', trace: [], readerTrace: [], site: 'wire' },
+    'another writer': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'another chain': { code: 'continuation_commitment_invalid', trace: [], readerTrace: [], site: 'wire' },
   };
   for (const [label, change] of Object.entries(changes)) await t.test(label, async (t) => {
     const seen = {};
     const { s } = await sellerFlow(t, 'commit', (flowWorld, state) => {
-      keepTuple(flowWorld, altered(keptTuple(flowWorld), change));
+      seen.tuple = altered(keptTuple(flowWorld), change);
+      keepTuple(flowWorld, seen.tuple);
       state.exchange = async ({ seller }) => {
         const from = flowWorld.node.trace.length;
         seen.outcome = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
-        seen.reads = flowWorld.node.trace.slice(from);
+        seen.reads = flowWorld.node.trace.slice(from).filter((name) => name !== 'binding');
         return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-altered-receipt' };
       };
     });
-    const [code, readsNode] = refusals[label];
+    const expected = refusals[label];
     const chain = [];
     for (let at = seen.outcome.error; at instanceof Error && chain.length < 8; at = at.cause) chain.push(at);
-    assert.ok(chain.some((error) => error.code === code), `${label}: refused as ${code}`);
-    assert.equal(['getTxByHash', 'getBlockByNumber'].every((site) => seen.reads.includes(site)), readsNode, `${label}: the node's transaction and block lookups ${readsNode ? 'were' : 'were not'} reached`);
+    assert.ok(chain.some((error) => error.code === expected.code), `${label}: refused as ${expected.code}`);
+    assert.deepEqual(seen.reads, expected.trace, `${label}: the complete source trace of the request`);
+    const site = expected.code === 'continuation_commitment_invalid' ? 'wire' : expected.trace.length > 0 ? 'reader-after-source-read' : 'reader-before-source-read';
+    assert.equal(site, expected.site, `${label}: the named check refused it`);
     assert.deepEqual({ keyCalls: s.w.state.signs.length, payments: sentTo(s, PATHS.payments).length, record: s.record(PATHS.payments) }, { keyCalls: 0, payments: 0, record: undefined });
+    // No earlier refusal stands in: the production reader itself refuses the altered offer on its own source trace.
+    s.node.trace.length = 0;
+    assert.equal(await storedReader(s, s.node.projection)(seen.tuple, storedChain(s)), 'indeterminate', `${label}: the receipt reader refuses the offer`);
+    assert.deepEqual(s.node.sites(), expected.readerTrace, `${label}: the receipt reader's own source trace`);
   });
 
   await t.test('an offered record whose bytes differ from the retained CREATE\'s is refused before any source read, though its receipt hash and proof describe it', async (t) => {

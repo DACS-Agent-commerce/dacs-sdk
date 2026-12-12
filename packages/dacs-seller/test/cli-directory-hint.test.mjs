@@ -3,6 +3,7 @@
 // reaches the harness. The routing hook is registered first, before any kit module loads.
 import { limitedHintUrl, wrapTlsHelper } from './helpers/directory-hint-routing.mjs';
 import { installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
+import { installedSellerFile } from './helpers/installed-consumer.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -192,7 +193,7 @@ const request = https.request;
 https.request = (...args) => { counts.requests += 1; return Reflect.apply(request, https, args); };
 const socketWrite = tls.TLSSocket.prototype.write;
 tls.TLSSocket.prototype.write = function countedWrite(...args) { counts.socketWrites += 1; return Reflect.apply(socketWrite, this, args); };
-const { postDirectoryHint } = await import('@kynesyslabs/dacs-seller/src/cli/directory-hint.mjs');
+const { postDirectoryHint } = await import(${JSON.stringify(installedSellerFile(realpathSync(preparedPath), 'src/cli/directory-hint.mjs'))});
 let refused = null;
 try {
   await postDirectoryHint({ directoryOrigin: ${JSON.stringify(DIRECTORY_ORIGIN)}, hint: ${JSON.stringify(HINT)} },

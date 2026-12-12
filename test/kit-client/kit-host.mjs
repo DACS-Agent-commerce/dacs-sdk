@@ -20,7 +20,8 @@ import { SELLER_TRANSPORT_HEADER } from '../../packages/dacs-client/test/helpers
 export async function composedKitHost(t, changes = {}) {
   const fixture = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-kit-client-host-'));
-  // The fixture's agent options that the host does not take (it owns its directory and Vet mode, builds its own challenge ledger and has no early commit) are left out.
+  // The fixture's agent options that the host does not take (it owns its directory and Vet mode and builds its own challenge ledger) are left out,
+  // and so is the fixture's early commitment setting, so the host leaves that route unmounted unless `changes` sets it.
   const config = { ...fixture.config };
   const { nativeArtifactAnchor } = config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'challengeLedger', 'vetMode']) delete config[key];

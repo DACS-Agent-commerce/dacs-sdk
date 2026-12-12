@@ -184,7 +184,8 @@ const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[
  * A seller started from the packed unit's start line on a fresh fixture world with both parties' enrollments seeded, and the buyer
  * in its own child, reaching only the node and the seller's listener: it read the held Listing back from the node, refused the
  * served discovery document with its signature changed, and verified the document as served. Every seller child runs on the loader
- * seller clock (SELLER_CLOCK_FILE in the start directory), so a test can move it forward. Resolves `{ node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator, modesBefore,
+ * seller clock (SELLER_CLOCK_FILE in the start directory), floored to whole seconds to match the fixture node's block times, so a
+ * test can move it forward. Resolves `{ node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator, modesBefore,
  * qualificationUrl }`: `launch()` readies seller.json and starts the unit's line again, `modesBefore` is the data directory's
  * files before the first start, and `qualificationUrl` is the qualification module every start child is served pinned to the
  * fixture record (checked here: the record's files, endpoint and substitutions).
@@ -200,7 +201,8 @@ async function startPurchaseWorld(t) {
   // The seller starts from the packed unit's start line.
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
-  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, sellerClockFile: join(startWork, SELLER_CLOCK_FILE) });
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, sellerClockFile: join(startWork, SELLER_CLOCK_FILE),
+    wholeSecondClock: true });
   const launch = async () => {
     await rewriteBeforeStart({ dataDirectory, loader });
     const started = await launchUnitStart({ app, work: startWork, dataDirectory, loader });
