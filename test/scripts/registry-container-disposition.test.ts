@@ -528,7 +528,8 @@ describe("registry/container workflow wiring", () => {
       "scripts/bounded-npm-http.cjs", "scripts/bounded-transport.sh",
       "scripts/acceptance-seal.mjs", "scripts/registry-container-registry.sh",
       "scripts/publish-release-set.mjs", "scripts/verify-release-set.mjs", "scripts/check-npm-advisories.mjs",
-      "scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-identity.mjs",
+      "scripts/release-checks.mjs", "scripts/release-consumer-commands.mjs", "scripts/release-policy.json", "scripts/release-policy-rules.mjs",
+      "scripts/release-identity.mjs",
       // The wrapper, installer and evidence assembly that acceptance executes,
       // and the closure their decisions are imported from.
       "scripts/acceptance-ci.sh", "scripts/acceptance-bootstrap.mjs", "scripts/acceptance-fixtures.mjs",

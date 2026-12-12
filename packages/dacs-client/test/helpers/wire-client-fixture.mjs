@@ -11,6 +11,7 @@ import { fixtureListing } from '../fixtures/listings.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 import { requestBoundary } from './request-boundary.mjs';
 import { withSeller } from './seller-stand-in.mjs';
+import { answerDiscovery } from './discovery-connector-loader.mjs';
 installPurchaseAdmissionHook();
 export const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
@@ -41,25 +42,30 @@ export const challengeSeller = (w) => async (_url, init) => {
   return new Response(text, { status: 200, headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header } });
 };
 // pin, agreementHash, ready and readCommitmentReceipt (null: a proof without a receipt reader) let a test commit a real purchase.
-// publicEndpoint is the seller origin the discovery proof and the signed requests name.
-export async function world(t, { pin: committedPin, agreementHash = sha256Hex('agreement'), ready = true, readCommitmentReceipt = validReceipt, publicEndpoint = PUBLIC_ENDPOINT } = {}) {
+// publicEndpoint is the seller origin the discovery proof and the signed requests name; effectClock, when given, is the effect boundary's clock.
+export async function world(t, { pin: committedPin, agreementHash = sha256Hex('agreement'), ready = true, readCommitmentReceipt = validReceipt, publicEndpoint = PUBLIC_ENDPOINT, effectClock } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const buyer = party(1), seller = party(2), session = party(3), other = party(4), local = { ...LOCAL };
   const state = { time: T0, gate: null, failure: null, signs: [], listingReaderFailure: null, listingExpiresAt: Number.MAX_SAFE_INTEGER };
+  const authorityAnswer = (scope, profileOf) => ({
+    local: { ...scope.local }, chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-C0', sessionId: scope.sessionId,
+    participants: scope.participants.map(claim => ({ claim, profile: profileOf(), modules: wire.TESTNET_PROFILE_TP1.tuple }))
+  });
   const binding = await wire.bindTp1Profile({
     record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => {
       if (state.gate)
         await state.gate(scope);
       if (state.failure)
         throw state.failure;
-      return {
-        local: { ...scope.local }, chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-C0', sessionId: scope.sessionId,
-        participants: scope.participants.map(claim => ({ claim, profile: binding.profile, modules: wire.TESTNET_PROFILE_TP1.tuple }))
-      };
+      return authorityAnswer(scope, () => binding.profile);
     }
   });
-  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }) });
+  // The stand-in seller's own authority reads are not the buyer's: a test's hold or failure on the buyer's reads never reaches them.
+  const sellerBinding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => authorityAnswer(scope, () => sellerBinding.profile) });
+  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }), clock: effectClock,
+    owner: (await import('../../src/wallet/node-wallet-session.mjs')).createNodeTransportOwner({ endpoint: local.endpoint, transportAuthority: local.transportAuthority, fetchImpl: globalThis.fetch }) });
+  t.after(() => requests.owner?.close());
   const admission = { binding, currentLocal: () => ({ ...local }) }, pin =committedPin ?? { listingId: 'tp1-vector-listing', version: 1, contentHash: sha256Hex('contracts-vector-listing') };
   const document = await wire.signDiscoveryDocument({
     format: 'dacs-seller-discovery/v1', profile: binding.profile, seller: seller.claim, publicEndpoint,
@@ -87,7 +93,7 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
   const { createSellerWireAuthentication } = await import('../../src/dacs/seller-wire-authentication.mjs');
   const options = { admission, sessionSigner, delegation, seller: seller.claim, publicEndpoint, endpointProof, job, now: () => state.time, effectBoundary: requests.boundary };
   const auth = createSellerWireAuthentication(options);
-  return { requests, buyer, seller, session, other, local, state, binding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
+  return { requests, buyer, seller, session, other, local, state, binding, sellerBinding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
 }
 /** A world whose endpoint proof names the fixture purchase's own Listing, so the purchase's seller requests can be signed. */
 export const sellerWorld = (t) => {
@@ -99,6 +105,19 @@ export const request = (w, path = wire.DACS_SELLER_HTTP_PATHS.state) => {
   const body = BOOTSTRAP_PATHS.has(path) ? { scope: { jobId: JOB } } : { transportIdentity: { jobId: JOB } };
   return w.auth.request(path, body, JSON.stringify(body));
 };
+/**
+ * A new purchase at its Start over the real protocol service, whose chain Listing is `fixtureListing(w.seller, listing)`: `start()`
+ * asks for the delegation message, and `accept(message)` has the buyer sign it and runs the delegation step, whose challenge
+ * request `w`'s seller answers. `posts` are the seller POSTs received (the discovery reads are `p.discovery.reads`).
+ * `effectClock`, when given, is the effect boundary's clock.
+ */
+export async function startWorld(t, { listing = {}, effectClock } = {}) {
+  const w = await world(t, { effectClock }), posts = [], answer = challengeSeller(w);
+  const p = await purchase(t, w, { signedListing: fixtureListing(w.seller, { now: T0, ...listing }), seller: async (url, init) => { posts.push(init); return answer(url, init); } });
+  return { w, p, posts,
+    start: (operation = p.get()) => p.service.identityRequest(operation, w.buyer.address),
+    accept: (message, operation = p.get()) => p.service.agreementDelegation(operation, w.buyer.sign(Buffer.from(message, 'utf8')).toString('base64url')) };
+}
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
 // delegatedCommandsFor, when given, is the transport's delegated resolver: the purchase then sends seller commands through it.
 export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, sessionSignerFor = () => w.options.sessionSigner, delegatedCommandsFor } = {}) {
@@ -117,7 +136,10 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       jobId: JOB, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', sellerAgent: w.publicEndpoint, sellerTransport: declaration ?? transport.declaration, wireProfile: w.binding.profile
     }
   };
-  const config = { sellerTransport: transport, sellerEndpoint: () => w.publicEndpoint };
+  const config = { sellerTransport: transport };
+  // The host's trusted Listing verifier answers with the purchase's chain Listing, and its seller signs the discovery reads.
+  const listingVerifier = { queries: [], async verify(query) { listingVerifier.queries.push(query); return { transactable: true, checks: [], listing }; } };
+  const factory = { listingVerifier, service: { kind: 'fixed-text' } };
   let journalReads = 0;
   if (paid) {
     const { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -171,7 +193,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     ops = createOperationStore({ db, handoffSecret: 'TEST-wire-fixture-'.repeat(3), now: () => w.state.time });
     service = withSeller(seller, () => createProtocolPurchases({
       db, ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(), coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {
-        } }, dacsProtocol: config, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS
+        } }, dacsProtocol: config, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...factory
     }));
   };
   reopen();
@@ -181,6 +203,9 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   configureTerms(terms, listing);
+  // `w.state.discoveryReady`, `discoveryAge` (how long ago each answer was issued) and `discoveryGate(request)` steer the seller's discovery answers.
+  const discovery = answerDiscovery(t, { binding: w.sellerBinding ?? w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
+    now: () => w.state.time - (w.state.discoveryAge ?? 0), ready: () => w.state.discoveryReady ?? true, gate: async (request) => w.state.discoveryGate?.(request) });
   const op = ops.createIdempotent({
     accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: new Date(T0 + 3600000).toISOString()
   }).operation;
@@ -191,6 +216,6 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       return ops;
     }, get db() {
       return db;
-    }, op, config, get: () => ops.get(op.accountId, op.id), reopen, policies: () => policies, transport, journalReads: () => journalReads
+    }, op, config, factory, discovery, get: () => ops.get(op.accountId, op.id), reopen, policies: () => policies, transport, journalReads: () => journalReads
   };
 }

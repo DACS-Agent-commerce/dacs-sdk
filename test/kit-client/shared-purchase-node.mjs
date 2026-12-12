@@ -76,9 +76,10 @@ export function agreementAnchorOver(node) {
   return { source: AGREEMENT_SOURCE, readAgreement };
 }
 
-// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes.
-async function oneSellerListing(signer, produce) {
-  const draft = fixtureListing(signer, { now: NOW });
+// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes. Its window
+// ends at `notAfter` when given, and otherwise the fixture Listing's own end.
+async function oneSellerListing(signer, produce, notAfter) {
+  const draft = fixtureListing(signer, { now: NOW, notAfter });
   delete draft.signature;
   draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
   const pin = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
@@ -131,11 +132,15 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
-  // The recorded testnet block, holding every applied transaction and stamped with the node's own clock.
+  // The recorded testnet block, holding every applied transaction. A block's timestamp is fixed the first time it is read: a
+  // block already created does not move when the world's clock advances, so a receipt taken at its creation still matches.
+  const blockStamps = new Map();
   const blockAt = (number) => {
     const answer = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
+    const timestamp = blockStamps.get(number) ?? Math.floor(clock.now() / 1000);
+    blockStamps.set(number, timestamp);
     Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor(clock.now() / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce, a balance and the
@@ -181,18 +186,18 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
 
   /**
    * Starts the seller host on a fresh production port over this node. `changes` replaces host options; its node-only keys are
-   * `journalMode` (the port's, 'create' by default) and `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
-   * capability). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
+   * `journalMode` (the port's, 'create' by default), `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
+   * capability) and `listingNotAfter` (the Listing window's end in ms; seven days after NOW by default). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
    */
   async function startSellerHost(t, changes = {}) {
     if (closed) throw new TypeError('the shared node is closed');
-    const { journalMode = 'create', endpointSigner, ...hostChanges } = changes;
+    const { journalMode = 'create', endpointSigner, listingNotAfter, ...hostChanges } = changes;
     setPurchaseAdmission('testnet-tp1');
     t.after(() => setPurchaseAdmission('held'));
     const seller = await mnemonicSigner();
     Object.assign(seller, { integritySigner: integrityRoleOf(seller), readOnlyAnswerSigner: readOnlyRoleOf(seller) });
     const deliverableProducer = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => REPORT_TEXT });
-    const listing = await oneSellerListing(seller, deliverableProducer);
+    const listing = await oneSellerListing(seller, deliverableProducer, listingNotAfter);
     const buyerAccess = hostChanges.buyerAccess ?? createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => buyerJobs.get(jobId) ?? null });
     const sellerPort = createSellerWalletSession({ endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: seller, loadKeyRecord: async () => keyRecordBytes(),
       approve: sellerApproval(), approvalMode: 'policy', journalMode, publications: publicationsOf(sellerAuthority), clock,
@@ -207,7 +212,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     const { host, dataDirectory } = await composedKitHost(t, { walletSession: sellerPort, artifactAnchor: sellerPort.artifactAnchor, nativePaymentEvidence: undefined,
       reconcilePaymentEvidence: undefined, readCommitmentReceipt: sellerPort.readCommitmentReceipt, publishSignedCreates: true, deliverySchemaVerifier, listing, signer: seller,
       nativeDemDelivery, deliverableProducer, buyerAccess, demDeliveryContext: producer.capability, sessionAdmission: producer.sessionAdmission, agreementAnchor: agreementAnchorOver(node),
-      participantImplementations: buyerEnrollment, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, ...hostChanges, delegatedSessions: hostChanges.delegatedSessions ?? true });
+      participantImplementations: buyerEnrollment, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, ...hostChanges });
     producer.useListing(listing);
     endpointProof = endpointSigner === null ? null : proofCapability(t, endpointSigner ?? seller);
     const started = host.url.startsWith('http://127.0.0.1:') ? Object.freeze({ url: host.url, publicOrigin: host.publicOrigin }) : null;

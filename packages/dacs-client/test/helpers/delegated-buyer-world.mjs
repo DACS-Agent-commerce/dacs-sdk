@@ -9,6 +9,7 @@ import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToSt
 import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { withSeller } from './seller-stand-in.mjs';
+import { answerDiscovery } from './discovery-connector-loader.mjs';
 
 // Everything that loads client or seller source comes after the admission hook and the stored-flow loader above.
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
@@ -345,6 +346,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   let answeredReads = null;
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION },
     readAuthority: (scope) => (answeredReads !== null && answeredReads-- <= 0 ? new Promise(() => {}) : readAuthority(scope)) });
+  const support = purchaseSupport(listing), listingPinOf = listingPin(listing);
+  // The Listing verifier the purchase factory reads before a new purchase's first signature is the world's chain Listing.
+  const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing }) };
+  // Start reads the seller's signed discovery document at the Listing's endpoint; this world's host serves it.
+  answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, signer: { claim: seller, sign: native.sellerKey.signBytes }, listingPin: listingPinOf, publicEndpoint: endpoint, now: () => native.clock() });
   let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
@@ -406,7 +412,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
   const context = operatorContext ? { agreementContext: operatorContext } : { demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: 'TEST-delegated-buyer-context' }) };
   const dacsProtocol = configure({ ...(paidSide?.dacsProtocol ?? { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal,
-    bridgeFor: () => agreementWallet } }), sellerTransport: transport, sellerEndpoint: () => endpoint, ...context });
+    bridgeFor: () => agreementWallet } }), sellerTransport: transport, ...context });
   const isStopped = () => stopped;
 
   // The store: one file, opened again by each restart; the operation store's reads and writes are counted.
@@ -430,7 +436,8 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     const db = openDatabase(file), store = createSqlitePurchaseStore(), raw = createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now }), ops = counted(raw);
     connections.push(db);
     const coordinates = createCoordinateStore({ db, now });
-    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
+    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol,
+      listingVerifier, service: { kind: 'fixed-text' }, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
     const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
     if (fixtureReceipts) for (const built of [protocol, internalProtocol]) useFixtureReceiptReadProfile(built.chainReadback);
     // A paid purchase is approved through real challenges over the purchase's own Listing terms.
@@ -449,7 +456,6 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   });
   current.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(now()).toISOString());
 
-  const support = purchaseSupport(listing);
   const purchase = ({ agreementContext } = {}) => {
     const jobId = jobOf(jobs++);
     const transportBinding = (paidSide?.source ?? source.source).transportBinding;

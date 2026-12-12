@@ -206,13 +206,13 @@ test("stored request byte and metadata bounds fail closed before signing", async
   assert.equal(s.fetches.length, 0); assert.equal(s.w.state.signs.length, 0);
 });
 
-// Budgets passed to AbortSignal.timeout while `work` runs. The transport's clock is held still, so a send's budget is
-// the whole route deadline.
+// Budgets the seller client passed to AbortSignal.timeout while `work` runs; a committed request's chain source reads keep their own.
+// The transport's clock is held still, so a send's budget is the whole route deadline.
 const budgetsDuring = async (t, work) => {
   const now = t.mock.method(performance, 'now', () => 0);
   const spy = t.mock.method(AbortSignal, 'timeout');
   await work();
-  const budgets = spy.mock.calls.map(call => call.arguments[0]);
+  const budgets = spy.mock.calls.filter(call => call.stack.stack.includes('/src/dacs/seller-http.mjs')).map(call => call.arguments[0]);
   spy.mock.restore();
   now.mock.restore();
   return budgets;

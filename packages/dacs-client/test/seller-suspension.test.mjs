@@ -280,7 +280,7 @@ test('resumption validates retained buyer access before clearing the suspension'
   const failure = Object.assign(new Error('TEST-buyer-access-closed'), { code: 'buyer_access_closed', details: { buyerAccessMissing: true } });
   const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: {}, dacsProtocol: s.p.config, admission: s.w.admission,
     feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n },
-    store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() { throw failure; } }, ...FIXTURE_RECEIPT_LIMITS });
+    store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() { throw failure; } }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory });
   await assert.rejects(protocol.recheck(s.p.get(), null, { resumeSuspensionId: held.id }), error => error === failure);
   assert.deepEqual(suspension(s), held);
 });
@@ -294,11 +294,11 @@ const events = (s, type) => s.p.ops.history(s.p.op.id).filter(event => event.typ
 async function stoppedReader(s, stopped, { publicService = false } = {}) {
   const { createProtocolPurchases, createPurchaseService: createPublicService } = await import('../src/index.mjs');
   const createService = publicService ? options => createPublicService({ ...options, admission: s.w.admission }) : createPurchaseService;
-  const counters = { sellerLookups: 0 };
-  const dacsProtocol = { ...s.p.config, sellerEndpoint: (...args) => { counters.sellerLookups++; return s.p.config.sellerEndpoint(...args); } };
+  // The seller is reached only at the retained Listing's endpoint, through its discovery read: counted apart from seller POSTs.
+  const counters = { get discoveryReads() { return s.p.discovery.reads.length; } };
   const feeCeilingOs = '50000000000', getTransactionFees = async () => 1n;
-  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol, admission: s.w.admission,
-    store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() {} }, stopped, feeCeilingOs, chain: { getTransactionFees }, ...FIXTURE_RECEIPT_LIMITS });
+  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: s.p.config, admission: s.w.admission,
+    store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() {} }, stopped, feeCeilingOs, chain: { getTransactionFees }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory });
   s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
   const service = createService({ db: s.p.db, ops: s.p.ops, coordinates: { get: () => null }, protocol, chain: { getTransactionFees, broadcastTransaction() { counters.broadcasts = (counters.broadcasts ?? 0) + 1; } },
     config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, stopped, feeCeilingOs });
@@ -332,7 +332,7 @@ test('restart under a host stop with the client admitted: verifyDeal returns its
   const { service, request, counters } = await stoppedReader(s, () => true);
   const result = await service.verifyDeal(request);
   assert.equal(result.operation.id, s.p.op.id);
-  assert.equal(counters.sellerLookups, 0); assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
+  assert.equal(counters.discoveryReads, 0); assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
   assert.equal(suspension(s).cause, 'writes_stopped'); assert.deepEqual(result.operation.state.protocol.sellerSuspension, suspension(s));
 });
 
