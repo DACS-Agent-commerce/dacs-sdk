@@ -16,15 +16,18 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDeliverableWalletJournal, createPaymentEvidenceWalletJournal } from '../src/index.mjs';
 import { deliverableJournalFor } from '../src/dacs/deliverable-wallet-journal.mjs';
 import { createNativeDemDeliveryCapability, submitNativeDemDelivery } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { deliverableInput, keepUncheckedCreate, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
 // The journal's two operations as the agent calls them: for the journal it
-// recorded for the order, with an authorization (by default, one that holds).
+// recorded for the order, under its direct payment admission of the job, with an
+// authorization (by default, one that holds).
 const allow = () => true;
-const submit = (journal, input, authorize = allow) => journal.submitAuthorized({ ...input, expectedJournalId: journal.journalId }, authorize);
-const resume = (journal, input, authorize = allow) => journal.resume({ ...input, expectedJournalId: journal.journalId }, authorize);
+const admitted = (input, call) => withDirectPaymentCreate({ jobId: input.jobId }, call);
+const submit = (journal, input, authorize = allow) => admitted(input, () => journal.submitAuthorized({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize));
+const resume = (journal, input, authorize = allow) => admitted(input, () => journal.resume({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize));
 
 // A wallet over one account on a chain with the node's nonce rule. `calls.sign`
 // counts signatures, `calls.broadcast` lists the bytes of each broadcast. The
@@ -404,7 +407,8 @@ test('the journal\'s capability called with an authorization that answers false 
   t.after(() => journal.close());
   const capability = createNativeDemDeliveryCapability({ authority: 'TEST-journal', submitAuthorized: journal.submitAuthorized, reconcile: async () => ({}), read: async () => ({}), verifyReceipt: async () => 'valid' });
   for (const [label, authorize] of [['false', () => false], ['a throw', () => { throw new Error('TEST credit withdrawn'); }], ['a promise of true', async () => true], ['a promise that rejects', async () => { throw new Error('TEST credit withdrawn'); }], ['a truthy value', () => 1]]) {
-    await assert.rejects(submitNativeDemDelivery(capability, { ...w.input(), expectedJournalId: journal.journalId }, authorize), { code: 'wallet_not_authorized' }, label);
+    await assert.rejects(admitted(w.input(), () => submitNativeDemDelivery(capability, { ...w.input(), paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize)),
+      { code: 'wallet_not_authorized' }, label);
     // A rejection nobody handles surfaces on the next turn of the event loop.
     await new Promise((resolve) => setImmediate(resolve));
   }

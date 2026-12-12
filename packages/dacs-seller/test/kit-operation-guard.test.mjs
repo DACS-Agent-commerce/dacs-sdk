@@ -88,7 +88,7 @@ test('while the guard is off, startSellerHost refuses kit_operation_guard_off be
   assert.deepEqual(fsCalls, [], 'no file was opened, created or inspected');
 });
 
-test('while the guard is off, every directly reachable effect entry under ./src/* refuses before it reads, signs or sends', () => {
+test('while the guard is off, every directly reachable effect entry of the packed source refuses before it reads, signs or sends', () => {
   const answer = runProbe('effectEntries', { guard: 'held' });
   assert.deepEqual(Object.keys(answer.refused).sort(), [...new Set(Object.values(GUARD_SITES).flat())].filter((entry) => !SEPARATELY_PROBED_GUARD_ENTRIES.includes(entry)).sort(), 'every guarded entry was reached');
   for (const [entry, refusal] of Object.entries(answer.refused)) assert.deepEqual({ name: refusal?.name, code: refusal?.code, entry: refusal?.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, entry);
@@ -100,6 +100,7 @@ test('while the guard is off, every directly reachable effect entry under ./src/
   assert.ok(answer.storeSignaturesAtOpen.length >= 1 && answer.storeSignaturesAfterWrite.length > answer.storeSignaturesAtOpen.length, 'the store keeps signing its own local records while off: when it creates a new store and when it updates an authenticated record');
   assert.ok(answer.storeSignaturesAfterWrite.every(Boolean), 'every store signature carries the local-record domain prefix');
   assert.equal(answer.keySignatures, 0, 'the refused seller key sign made no cryptographic signer call');
+  assert.equal(answer.delegatedKeySignatures, 0, 'the refused delegated key sign made no cryptographic signer call');
   assert.equal(answer.readable.readyFalseSigned, 1, 'a read-only role still signs ready:false discovery while off');
   assert.equal(answer.walletRequests, 0);
   assert.equal(answer.anchorJournalRows, 0, 'the refused publish stored no intent');

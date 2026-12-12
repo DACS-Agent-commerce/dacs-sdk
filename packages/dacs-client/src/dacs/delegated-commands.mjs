@@ -1,0 +1,176 @@
+// The buyer's commands to a delegated seller (protocol-purchases.mjs, the delegated command adapter): the command body sent
+// under the seller's scoped capability, what the buyer expects of the seller's derived request, and the handoff entry the
+// purchase row keeps per request ID. An entry is saved 'pending' with the exact body before the body is sent, and becomes
+// 'answered' when the seller's authenticated answer, or its authenticated refusal, is saved on it.
+import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { OperationError } from '../client-errors.mjs';
+import { isRecord } from './chain.mjs';
+import { EXPLICIT_RESUME_REQUIRED, sellerFailureCause } from './seller-http.mjs';
+import { admitNewSessionRequest } from './seller-session-records.mjs';
+
+/** The most UTF-16 code units of stored strings one purchase row keeps in its handoff entries: 64 MiB. */
+const HANDOFF_STRINGS_MAX = 64 * 1024 * 1024;
+/** What an entry without an answer counts for it: the longest seller response, which the saved answer text never exceeds. */
+const ANSWER_RESERVE = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
+/** What a resume entry's own members (its scope, links, mark and readback) count for it at most. */
+const RESUME_MEMBERS_RESERVE = 4096;
+
+const entryLength = (entry) => entry.bodyB64.length + (entry.answer === undefined ? ANSWER_RESERVE : canonicalize(entry.answer).length);
+const handoffLimit = () => new OperationError('seller_request_limit', 'the purchase has used up the space kept for seller command records; nothing was sent');
+
+/**
+ * The command for `route` with `payload` under request ID `requestId`, from the purchase protocol state `p`: the saved
+ * capability token, the begin scope with `route` and `agreementHash` (its expiry unchanged), the saved wallet delegation, and
+ * `bodyHash`, the SHA-256 of the canonical command without `bodyHash`. `agreementHash` defaults to the saved Agreement binding's
+ * hash, or null before the seller bound one.
+ */
+export function delegatedCommandBody(p, requestId, route, payload, agreementHash = p.agreementBinding?.agreementHash ?? null) {
+  const { payload: delegationPayload, signature } = p.sessionDelegation, scope = { ...p.sessionBegin.scope, route, agreementHash };
+  const unhashed = { capability: p.sessionCommandCapability.token, requestId, scope, delegation: { payload: delegationPayload, signature }, body: { route, jobId: scope.jobId, payload } };
+  return { ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) };
+}
+
+/** The routes on which the seller signs the planned Agreement's hash before it bound one: the proposal and the state read. */
+const PLANNED_HASH_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.state]);
+
+/**
+ * What the buyer expects of the seller's answer to command `body` on protocol state `p`: the saved wallet delegation and the
+ * fifteen members of the derived request, the seller-derived ones null. On the context route it also names the Agreement hash the
+ * seller signs there: the hash of the begin challenge scope with the buyer's identity bundle hash added. A proposal or state read
+ * sent before the seller bound an Agreement names the planned Agreement's hash `h` as `[null, h]`: the answer may have bound `h` or
+ * nothing, and the seller signs `h`.
+ */
+export function commandExpectation(p, body) {
+  const { scope, body: { route } } = body;
+  const contextAgreementHash = route === DACS_SELLER_HTTP_PATHS.context ? sha256Hex(canonicalize({ ...p.challengeScope, buyerBundleHash: identityBundleHash(p.buyerBundle) })) : undefined;
+  const agreementHash = PLANNED_HASH_ROUTES.has(route) && scope.agreementHash === null && p.planned ? [null, p.planned.plan.agreementHash] : scope.agreementHash;
+  return { delegation: body.delegation, ...(contextAgreementHash ? { contextAgreementHash } : {}),
+    request: { requestId: body.requestId, method: 'POST', path: route, route, bodyHash: body.bodyHash, wireBodyHash: null, jobId: scope.jobId, buyer: scope.buyer, seller: scope.seller,
+      listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, agreementHash, nonce: null, expiresAt: null, generation: p.sessionCommandCapability.generation } };
+}
+
+/**
+ * The 'pending' handoff entry of command `body`, admitted on protocol state `p`: the stored strings of every entry, each
+ * unanswered one counting the answer reserve, stay within 64 MiB with this one added. `capabilityRef` names the token by its
+ * hash. Throws seller_request_limit when the total would pass the bound.
+ */
+export function pendingHandoffEntry(p, body) {
+  const bodyB64 = Buffer.from(canonicalize(body)).toString('base64url');
+  const total = Object.values(p.delegatedCommandHandoffs ?? {}).reduce((sum, entry) => sum + entryLength(entry), entryLength({ bodyB64 }));
+  if (total > HANDOFF_STRINGS_MAX) throw handoffLimit();
+  const { scope: { jobId, buyer, seller }, body: { route } } = body;
+  return { jobId, buyer, seller, route, bodyHash: body.bodyHash, wireBodyHash: null, bodyB64, capabilityRef: sha256Hex(body.capability), stage: 'pending' };
+}
+
+/**
+ * Checks, before a buyer's explicit resume saves or sends anything on protocol state `p`, that both its commands fit: the state
+ * read `stateBody` (null when its entry is already saved) and the payment resume `resumeBody`, each a new session request record
+ * and a new handoff entry, the resume entry counting its own members at their most. Throws seller_request_limit when either the
+ * request records' bounds or the 64 MiB handoff bound would be passed.
+ */
+export function assertResumeRoom(p, stateBody, resumeBody) {
+  const added = [stateBody, resumeBody].filter(Boolean).map((body) => Buffer.from(canonicalize(body)).toString('base64url'));
+  admitNewSessionRequest(p, ...added);
+  const saved = Object.values(p.delegatedCommandHandoffs ?? {}).reduce((sum, entry) => sum + entryLength(entry), RESUME_MEMBERS_RESERVE);
+  if (added.reduce((sum, bodyB64) => sum + entryLength({ bodyB64 }), saved) > HANDOFF_STRINGS_MAX) throw handoffLimit();
+}
+
+/** The command saved on handoff entry `entry`, as sent. */
+export const savedCommandBody = (entry) => JSON.parse(Buffer.from(entry.bodyB64, 'base64url').toString('utf8'));
+
+/** The handoff entries `[requestId, entry]` on `route` of protocol state `p`'s job, buyer and seller, the latest saved first. */
+export function routeEntries(p, route) {
+  const { jobId, buyer, seller } = p.sessionBegin.scope;
+  return Object.entries(p.delegatedCommandHandoffs ?? {}).filter(([, entry]) => entry.route === route && entry.jobId === jobId && entry.buyer === buyer && entry.seller === seller)
+    .sort(([, a], [, b]) => b.revision - a.revision);
+}
+
+/**
+ * The request ID an effect command on `route` with `payload` takes on protocol state `p` before any ID is allocated: the latest
+ * entry on the route whose saved payload is canonically equal, in any stage, or null when a new ID is needed. A resume the
+ * seller refused before broadcast is never taken: it stays only as the record of that refusal. Throws stored_request_mismatch,
+ * with nothing sent, while an entry with another payload is still pending on the route.
+ */
+export function selectedEffectEntry(p, route, payload) {
+  const entries = routeEntries(p, route), text = canonicalize(payload);
+  const same = entries.find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
+  if (same) return same[0];
+  if (entries.some(([, entry]) => entry.stage === 'pending')) throw new OperationError('stored_request_mismatch', 'the seller request differs from the stored body for this route');
+  return null;
+}
+
+const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
+// The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
+function signedCreateOf(text) {
+  let create = null;
+  try { create = typeof text === 'string' ? JSON.parse(text) : null; } catch { /* refused below */ }
+  return isRecord(create) ? create : answerInvalid();
+}
+// `answer` with its signed CREATEs read from their text: each `publicSignedCreates` value and a `signedProjection` that is not null.
+// Throws seller_command_answer_invalid when one of them is not the JSON text of an object.
+function withSignedCreates(answer) {
+  if (!isRecord(answer)) return answer;
+  const creates = answer.publicSignedCreates;
+  if (creates !== undefined && !isRecord(creates)) answerInvalid();
+  return { ...answer,
+    ...(creates === undefined ? {} : { publicSignedCreates: Object.fromEntries(Object.entries(creates).map(([address, text]) => [address, signedCreateOf(text)])) }),
+    ...(answer.signedProjection === undefined || answer.signedProjection === null ? {} : { signedProjection: signedCreateOf(answer.signedProjection) }) };
+}
+
+/**
+ * `entry` answered: the verified derived `request` and the seller's authenticated `bodyBytes`, kept as `{request, result: {answer}}`.
+ * A refusal (any `status` outside 2xx) is kept as well, with `refusal: {status, error, message}`, and must answer exactly a nonempty
+ * public code and message. The one other refusal kept is the seller's withheld payment: a 503 on the payment route answering
+ * `seller_stopped`, a nonempty message and the cause `explicit_resume_required`, kept with `refusal.cause`. The seller sends
+ * each signed CREATE of an answer as its signed JSON text, which is kept as sent.
+ * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not one
+ * of those closed shapes, or a signed CREATE is not the JSON text of an object.
+ */
+export function answeredHandoffEntry(entry, request, bodyBytes, status) {
+  let outer = null;
+  try { outer = JSON.parse(Buffer.from(bodyBytes).toString('utf8')); } catch { /* refused below */ }
+  const answer = isRecord(outer?.result) && Object.hasOwn(outer.result, 'answer') ? outer.result.answer : undefined, refused = status < 200 || status > 299;
+  const members = isRecord(answer) ? Object.keys(answer).sort().join() : '', named = [answer?.error, answer?.message].every((text) => typeof text === 'string' && text.length > 0);
+  const withheld = members === 'cause,error,message' && named && entry.route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer.error === 'seller_stopped'
+    && answer.cause === EXPLICIT_RESUME_REQUIRED;
+  if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
+  withSignedCreates(answer);
+  const kept = { ...request, listingPin: { ...request.listingPin } };
+  return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
+    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), stage: 'answered' };
+}
+
+/**
+ * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
+ * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
+ * seller_command_answer_invalid.
+ */
+export function savedAnswer(entry) {
+  if (entry.refusal) throw new OperationError(entry.refusal.error, entry.refusal.message, { status: entry.refusal.status });
+  return withSignedCreates(entry.answer.result.answer);
+}
+
+/**
+ * The failure record of one command adapter, as the seller client keeps it for the Agreement exchange: `cause`, the bounded cause
+ * of the last failed send, and `dispatched`, false only when the last call failed before its first byte and the adapter sent nothing
+ * before, else undefined. `unsent(admit)` runs a step that sends nothing; `send(command)` awaits the session client's call. Both
+ * return what they ran and throw its error unchanged. A client error that does not say it sent nothing counts as sent.
+ */
+export function commandFailures() {
+  let lastCause, lastDispatched, hasDispatched = false;
+  const failed = (error, dispatched) => { lastCause = sellerFailureCause(error?.causeCode); lastDispatched = dispatched; throw error; };
+  return {
+    get cause() { return lastCause; },
+    get dispatched() { return lastDispatched === false && !hasDispatched ? false : undefined; },
+    unsent(admit) { try { return admit(); } catch (error) { return failed(error, false); } },
+    async send(command) {
+      lastCause = undefined;
+      lastDispatched = undefined;
+      let sent;
+      try { sent = await command(); } catch (error) { return failed(error, error?.dispatched !== false); }
+      if (!sent.replayed) hasDispatched = true;
+      return sent;
+    },
+  };
+}
