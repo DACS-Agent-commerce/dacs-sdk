@@ -910,10 +910,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // a proposal's Agreement binding after it) before the request records store the answer; a saved refusal is thrown as OperationError
   // with the seller's code, message and status. The seller's withheld payment suspends the purchase and is thrown as that
   // suspension, also when it is answered from the entry.
-  async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
+  async function runCommand({ holder, client, requestRecords, failures, readback = false }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer && !(retryableCommandAnswer(entry) && readbackReplayScope.getStore() === true)) return savedAnswer(entry);
+    if (entry.answer && !(retryableCommandAnswer(entry) && readback)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
@@ -1511,11 +1511,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // The seller's context, accepted with the saved capability once its challenge is saved: the context command is sent and the
-  // seller's authenticated answer is checked and saved with its result, which the plan step reads. No provider is asked.
-  async function sessionContextAccept(operation) {
+  // seller's authenticated answer is checked and saved with its result, which the plan step reads. No provider is asked. A readback
+  // call may send an outcome the seller did not establish again under the same bytes.
+  async function sessionContextAccept(operation, readback = false) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
-    return fromStoredOnStale(operation, (current) => sessionContextAcceptOnce(current));
+    return fromStoredOnStale(operation, (current) => sessionContextAcceptOnce(current, readback));
   }
 
   async function sessionContextAcceptOnce(operation, readback = false) {
@@ -1738,7 +1739,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const refused = contextCommandRefusal(entry);
     if (refused) return { operation, resolved: refused };
     if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    const accepted = await asReadbackReplay(() => sessionContextAccept(operation)), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
+    const accepted = await sessionContextAccept(operation, true), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     return { operation: accepted.operation, resolved };
   }
