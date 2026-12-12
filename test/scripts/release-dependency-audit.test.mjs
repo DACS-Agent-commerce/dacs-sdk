@@ -636,6 +636,21 @@ for (const [label, name] of [["client", CLIENT], ["seller", SELLER]]) {
     assert.ok(command, `missing audit for ${name}`);
     assert.ok(!command.args.includes("--omit=optional"));
   });
+
+  test(`a ${label} SBOM graph's installed optional dependency is affected and direct in the strict decision`, () => {
+    const graph = `sbom:${name}`;
+    const set = releaseSet({ [name]: { optionalDependencies: { "opt-dep": "^1.0.0" } } });
+    const location = `node_modules/${name}/node_modules/opt-dep`;
+    const lock = lockOf(set, { root: { dependencies: { [name]: `file:${basename(name)}.tgz` } }, releases: [name],
+      entries: { [location]: { version: "1.0.0", optional: true } } });
+    const affected = [tuple(graph, name, location, "1.0.0")];
+    const decision = evaluateReleaseGraph(graphInput({ set, graph, lock, releases: [name], assessments: assessed(affected),
+      audit: auditOf([{ name: "opt-dep", id: ADVISORY, severity: "high", range: "<2.0.0" }]) }));
+    assert.deepEqual(decision.affected, affected, label);
+    assert.deepEqual(decision.uncovered, [], label);
+    assert.deepEqual(decision.directAdvisories, [{ releasePackage: name, id: ADVISORY }], label);
+    assert.equal(decision.passed, false, label);
+  });
 }
 
 test("an audited lock whose graph identity differs from the manifest's refuses before classification, and a lock whose bytes change during the audit refuses", async () => {
