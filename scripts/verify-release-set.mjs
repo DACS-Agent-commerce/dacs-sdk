@@ -12,12 +12,17 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RELEASE_PACKAGE_LABELS, externalPeers, packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
+import {
+  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, externalPeers, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+} from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
+import { validatePackedContent } from "./release-policy-rules.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-// Policy allow-list validation runs on every packed package; compiled packages
-// also verify that their required output files are present.
+// One validated policy, read from this checkout, serves the whole run.
+const policy = await loadPolicy(repoRoot);
+// Compiled-package file checks per policy package. Client and kit have
+// no compiled output; their packed files are checked against the policy's allow-list.
 const packageDetails = Object.freeze({
   "@kynesyslabs/dacs": { requiredFiles: ["dist/index.js", "dist/index.d.ts", "LICENSE"] },
   "@kynesyslabs/dacs-node": {
@@ -34,13 +39,10 @@ const packageDetails = Object.freeze({
     requiredFiles: ["dist/index.js", "dist/index.d.ts", "dist/bin.js", "LICENSE"],
   },
 });
-const packageDefinitions = Object.freeze(policyPackages.map((policy) => {
-  if (!Object.hasOwn(RELEASE_PACKAGE_LABELS, policy.name)) throw new Error(`release policy names unknown package ${policy.name}`);
-  return Object.freeze({
-    ...packageDetails[policy.name], label: RELEASE_PACKAGE_LABELS[policy.name], name: policy.name, policy,
-    directory: resolve(repoRoot, policy.directory),
-  });
-}));
+const packageDefinitions = Object.freeze(policy.packages.map((definition) => Object.freeze({
+  ...packageDetails[definition.name], label: RELEASE_PACKAGE_LABELS[definition.name], name: definition.name, policy: definition,
+  directory: resolve(repoRoot, definition.directory),
+})));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
 // The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
 // every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
@@ -130,6 +132,15 @@ async function inspectPackedManifest(definition, artifact, scratch) {
       throw new Error(`${definition.label} packed artifact is missing ${file}`);
     }
   }
+  if (strict) {
+    const files = artifact.metadata.files.map((file) => file.path);
+    try {
+      await validatePackedContent(definition.policy, files, (path) => readBoundedFile(packageRoot, path),
+        createBoundedSourceReader(repoRoot, definition.policy));
+    } catch (error) {
+      throw new Error(`${definition.label} packed content refused: ${error.message}`, { cause: error });
+    }
+  }
   return Object.freeze({ manifest, packageRoot });
 }
 
@@ -179,7 +190,7 @@ async function createSbom(definition, artifacts, scratch) {
   ]));
   const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
   if (omitOptional) {
-    for (const [name, version] of externalPeers(internal.map((item) => item.manifest))) dependencies[name] = version;
+    for (const [name, version] of externalPeers(internal.map((item) => item.manifest), policy)) dependencies[name] = version;
   }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
@@ -256,7 +267,7 @@ try {
     throw new Error("release package versions, compatibility metadata or host peer diverge");
   }
   if (strict) {
-    validateArtifactSet(Object.values(artifacts).map(({ manifest }) => ({ manifest, releasable: true })), true);
+    validateArtifactSet(Object.values(artifacts).map(({ manifest }) => ({ manifest, releasable: true })), true, policy);
     assertInternalDependenciesPrecede(artifacts);
   }
   const sboms = {};

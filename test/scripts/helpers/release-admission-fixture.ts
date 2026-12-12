@@ -28,6 +28,7 @@ const qualification: QualificationModule = await import(qualificationPath);
 const { packages, plannedVersion, RELEASE_PACKAGE_LABELS }: ReleaseChecksModule = await import(releaseChecksPath);
 
 const REPOSITORY_URL = "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git";
+const ENGINES = "^20.19.0 || >=22.12.0";
 const PLUGINS = ["http-mcp", "stdio"];
 const TEST_RUN_KINDS = ["r1", "r2", ...PLUGINS.map((plugin) => `plugin-regression:${plugin}`)];
 const CONSUME_PHASES = ["without-native", "with-native"];
@@ -72,7 +73,7 @@ function exportTarget(definition: PolicyPackage, key: string) {
 function packageArchive(definition: PolicyPackage, editPackage: ReleaseSetOptions["editPackage"]) {
   const targets = Object.fromEntries(definition.requiredExports.map((key) => [key, `./${exportTarget(definition, key)}`]));
   const manifest: PackageManifest = { name: definition.name, version: plannedVersion, license: "MIT", type: "module",
-    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, exports: targets };
+    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, engines: { node: ENGINES }, exports: targets };
   if (definition.name === "@kynesyslabs/dacs-node") manifest.peerDependencies = { "@kynesyslabs/dacs": plannedVersion };
   const files = Object.fromEntries(Object.values(targets).map((target) => [target.slice(2), "export {};\n"]));
   editPackage?.(definition.name, manifest, files);

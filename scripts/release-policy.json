@@ -1,5 +1,6 @@
 {
   "plannedVersion": "0.1.0-alpha.1",
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
   "packages": [
     {
       "name": "@kynesyslabs/dacs", "directory": ".",
@@ -17,29 +18,32 @@
         "docs/pay-dem-execution.md", "docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "docs/dacs-seller-http-v1.md",
         "vectors/dacs-seller-http-v1.json",
         "conformance/tp1-register.json", "conformance/tp1-provenance-ids.json"
-      ]
+      ],
+      "packedContent": {
+        "required": ["docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "conformance/tp1-register.json"]
+      }
     },
     {
       "name": "@kynesyslabs/dacs-node", "directory": "packages/dacs-node",
-      "preparationBlockers": ["non-registry dependency in devDependencies: file:../.. (@kynesyslabs/dacs)"],
       "requiredExports": [".", "./transport", "./sqlite", "./public-fetch", "./public-json", "./secrets", "./demos-loader", "./vectors/dacs-http-envelope-v1.json"],
       "allow": ["package.json", "README.md", "LICENSE", "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map", "vectors/dacs-http-envelope-v1.json"]
     },
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
-      "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "c2bedcf0024e2b9a0f048202d2fc6e135931a2809fbd4e39ff40c962c2838452",
-      "preparationSnapshotBlockers": ["@kynesyslabs/dacs-client: release identity or publish policy is invalid"],
-      "requiredExports": [".", "./wallet/durable-journal", "./substrate/demos", "./rpc-endpoint", "./purchase/wallet-bridge", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only", "./effect-sources"],
+      "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
+        "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
+        "./effect-sources"],
+      "exactExports": true,
       "node20ImportRejections": ["./wallet/durable-journal"],
       "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]
     },
     {
       "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
-      "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "0836444c79717c3f0b47176079f844bbb81812c840608f3ce000f7352b40fbe6",
-      "preparationSnapshotBlockers": ["@kynesyslabs/dacs-seller: release identity or publish policy is invalid"],
-      "requiredExports": ["."],
+      "requiredExports": [".", "./package.json", "./PROFILE.json"],
+      "exactExports": true,
+      "packedContent": {
+        "forbidden": ["src/devnet-demo/operator-custody.mjs", "src/devnet-demo/seller-issuance.mjs", "test/**/*"]
+      },
       "allow": ["package.json", "README.md", "LICENSE", "bin/**/*.mjs", "src/**/*.mjs", "PROFILE.json", "ADMISSION.md", "SOURCES.md",
         "templates/Caddyfile", "templates/dacs-seller.service",
         "vectors/testnet-records/deployment-record.json", "vectors/testnet-records/deployment.sha256", "vectors/testnet-records/deployer-public-key.json",

@@ -1212,7 +1212,8 @@ identical compatibility metadata, for every package of the five-package policy
 that is ready; a private or absent package is reported "not ready" and skipped.
 With `--strict`, which only the gated publish workflow passes, it refuses unless
 all five are releasable at the planned version and every package's internal
-dependencies come earlier in the policy order. It emits exact
+dependencies come earlier in the policy order, and each archive must hold the
+files the policy requires, byte-equal to their source, and none it forbids. It emits exact
 checksums, one CycloneDX SBOM per package and combined release provenance. These
 are qualified package candidates, not evidence that the packages were published
 to npm.

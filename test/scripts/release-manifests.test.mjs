@@ -6,10 +6,12 @@ import { test } from "node:test";
 import npa from "npm-package-arg";
 import semver from "semver";
 import { parse } from "yaml";
-import { packages, plannedVersion, validateManifest } from "../../scripts/release-checks.mjs";
+import { fileURLToPath } from "node:url";
+import { loadPolicy, packages, plannedVersion, validateManifest } from "../../scripts/release-checks.mjs";
 import { validateReleaseIdentity } from "../../scripts/release-identity.mjs";
 
 const repository = new URL("../../", import.meta.url);
+const policy = await loadPolicy(fileURLToPath(repository));
 const readText = path => readFileSync(new URL(path, repository), "utf8");
 const readJson = path => JSON.parse(readText(path));
 const manifestPath = directory => directory === "." ? "package.json" : `${directory}/package.json`;
@@ -121,7 +123,7 @@ test("workflow archive names and expected generated-project pins come from packa
 
 test("the release manifest validator and identity check accept all five source manifests", () => {
   for (const { definition, manifest } of manifests) {
-    assert.doesNotThrow(() => validateManifest(manifest, definition), definition.name);
+    assert.doesNotThrow(() => validateManifest(manifest, definition, policy), definition.name);
     assert.doesNotThrow(() => validateReleaseIdentity(manifest, definition.name), definition.name);
   }
 });
