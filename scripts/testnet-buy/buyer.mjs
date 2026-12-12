@@ -1,15 +1,26 @@
-// The testnet buy driver's buyer helpers: the durable buyer state and its handoff secret, the owner's seller enrollment
-// file, the selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session
-// asks, and the bounded read and check of the seller's signed discovery document. They read and write only the run's
-// state directory and the enrollment file, and make one network read: the discovery document.
+// The testnet buy driver's buyer: the durable state and its handoff secret, the owner's seller enrollment file, the
+// selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
+// bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
+// package entries. `composeTestnetBuyer` builds the active purchase; `openBuyerReadback` opens the retained purchase
+// through a passive-only service. The helpers read and write only the run's state directory and the enrollment file;
+// the composition makes the network reads its SDK constructors make.
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
-import { PURCHASE_STATE_SCHEMA, createPurchaseOperations, createSqlitePurchaseStore } from '@kynesyslabs/dacs-client';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
+  createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer,
+  createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore }
+  from '@kynesyslabs/dacs-client';
+import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
+import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
+import { TP1_DELIVERY_SOURCE_OPTIONS, createDevnetDeliveryTransport } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
+import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, admitTp1Authority, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
+import { createPaidApprovedWalletFactory } from './approval.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -288,4 +299,253 @@ export function verifyDiscovery({ bytes, verified, binding, local, now, readList
   const listing = { seller: verified.seller, publicEndpoint: verified.listing?.seller?.publicEndpoint,
     listingPin: { listingId: verified.listingId, version: verified.version, contentHash: verified.contentHash } };
   return verifyEndpointProof(bytes, { listing, binding, local, now, readListingEligibility, ...(readCommitmentReceipt ? { readCommitmentReceipt } : {}) });
+}
+
+// The two independent windows of a live buy: the 14-minute token-bearing purchase window and the
+// 840-second seller delegation it renews. Both are fixed here; no option, file or environment changes them.
+const TOKEN_WINDOW_MS = 840_000;
+const DELEGATION_WINDOW_MS = 840_000;
+// The composer reads the held chain's fee answer within five seconds of the injected monotonic clock.
+const FEE_READ_DEADLINE_MS = 5_000;
+// The testnet buyer mandate cap ruled for this driver; mainnet values stay the owner's decision.
+const BUYER_MANDATE_CAP_OS = '200000000000';
+const SOURCE_OPTION_KEYS = ['fallback', 'blockZeroErrorEnvelope', 'blockOneLayout', 'reviewedBlockTwoHash'];
+const EPOCH_MESSAGE = 'the epoch clock must give a positive whole number of milliseconds';
+const WINDOW_MESSAGE = 'the retained purchase has no valid prepare time to bound its token window';
+const JOURNAL_FILE = 'wallet-journal.sqlite';
+
+const isEpoch = (value) => Number.isSafeInteger(value) && value >= 1;
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isCanonicalIso = (value) => typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(Date.parse(value)).toISOString() === value;
+const freezeAnswer = (value) => { if (value !== null && typeof value === 'object') Object.values(value).forEach(freezeAnswer); return Object.freeze(value); };
+
+/**
+ * deliverySourceOptions(options) copies the four approved Node2 source settings out of a frozen plain object:
+ * `fallback`, `blockZeroErrorEnvelope`, `blockOneLayout` and `reviewedBlockTwoHash`. Returns a new frozen object with
+ * those four members and no others, their values copied unchanged. Throws TypeError `buyer_source_options_invalid` for an
+ * argument that is not a frozen plain object, lacks one of the four members or has any other member. It reads nothing.
+ */
+export function deliverySourceOptions(options) {
+  const plain = isPlainObject(options) && Object.isFrozen(options) && [Object.prototype, null].includes(Object.getPrototypeOf(options));
+  const keys = plain ? Object.keys(options) : [];
+  if (!plain || keys.length !== SOURCE_OPTION_KEYS.length || !SOURCE_OPTION_KEYS.every((key) => Object.hasOwn(options, key))) {
+    throw Object.assign(new TypeError('the delivery source options are not the four approved Node2 settings'), { code: 'buyer_source_options_invalid' });
+  }
+  return Object.freeze({ fallback: options.fallback, blockZeroErrorEnvelope: options.blockZeroErrorEnvelope,
+    blockOneLayout: options.blockOneLayout, reviewedBlockTwoHash: options.reviewedBlockTwoHash });
+}
+
+/**
+ * sellerCommandsResolver(binder) returns the seller transport's `delegatedCommandsFor` resolver: for an operation whose
+ * `terms.seller.claim` the binder registered, `{ endpoint }` is that Listing's public HTTPS endpoint; the binder's own
+ * refusal propagates unchanged for any other seller, so no endpoint is returned and nothing is signed or sent.
+ */
+export function sellerCommandsResolver(binder) {
+  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim) });
+}
+
+// The fee answer of the held chain, read once within FEE_READ_DEADLINE_MS of the monotonic clock and frozen.
+// `getTransactionFees` takes no signal, so the read cannot be aborted: a late answer is discarded and its rejection absorbed.
+function readFeeAnswer({ chain, clock }) {
+  let timer;
+  const deadline = new Promise((_resolve, reject) => {
+    timer = clock.setTimer(() => reject(Object.assign(new Error('the fee read did not arrive in time'), { code: 'buyer_fee_read_unavailable' })), FEE_READ_DEADLINE_MS);
+  });
+  const read = Promise.resolve().then(() => chain.getTransactionFees());
+  read.catch(() => {});
+  return Promise.race([read, deadline]).then(freezeAnswer).catch((error) => {
+    throw error?.code === 'buyer_fee_read_unavailable' ? error
+      : Object.assign(new Error('the fee read failed', { cause: error }), { code: 'buyer_fee_read_unavailable' });
+  }).finally(() => clock.clearTimer(timer));
+}
+
+// The one passive construction both `openPassiveService()` and `openBuyerReadback` use: a passive-only protocol and
+// service over the caller's held source, the existing state and buyer access, with no dacsProtocol and no receipt options.
+function buildPassiveService({ held, db, ops, coordinates, store, buyerAccess, admission, stopped, now, purposes, config }) {
+  const chain = held.chainReader();
+  const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+  const protocol = createProtocolPurchases({ db, ops, coordinates, store, buyerAccess, admission, stopped, chain, feeCeilingOs, now, passiveOnly: true });
+  return createPurchaseService({ db, ops, coordinates, store, admission, stopped, chain, now, purposes, config, protocol, passiveOnly: true });
+}
+
+/**
+ * composeTestnetBuyer(options) builds the live-testnet buyer from the client's package entries: the durable state, the
+ * selection binder and keystore readers, the real keystore session, the Listing verifier, the one delivery source, the
+ * active protocol and service, and the paid wallet the caller transfers with. Returns `{ service, protocol, verifier,
+ * wallet, binding, accountId, walletAddress, registerVerifiedSeller, soleRetainedPurchase, readTransactionFees,
+ * openPassiveService, close }`. `clock` is the monotonic run timer; `now` is the separate positive epoch clock. Refuses
+ * Error `invalid_clock` before anything opens when `now` is not a positive safe integer. Construction makes no purchase
+ * effect; a failure closes what it opened in reverse order and rethrows the error unchanged.
+ */
+export async function composeTestnetBuyer(options) {
+  const { stateDir, mode = 'buy', rpcUrl, transportAuthority, keystorePath, passphrase, buyerAddress, feeCeilingOs,
+    latch, approval, clock, now, fetchImpl = globalThis.fetch, fsOps = nodeFs, directoryOrigin, purchasePolicy,
+    sellerEnrollmentFile, selection } = options;
+  if (typeof now !== 'function' || !isEpoch(now())) throw refusal('invalid_clock', EPOCH_MESSAGE);
+  const closers = [];
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    let first;
+    for (const closer of closers.reverse()) { try { await closer(); } catch (error) { first ??= error; } }
+    if (first) throw first;
+  };
+  try {
+    const state = await openBuyerState({ stateDir, mode, validatedPolicy: purchasePolicy, fsOps, now });
+    closers.push(() => state.close());
+    const { db, store, ops } = state;
+    const coordinates = createCoordinateStore({ db, now });
+    const binder = createSelectionBinder({ selection });
+    const sellerEnrollment = await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
+    const readers = createKeystoreReaders({ selection: binder, purchaseDb: db, sellerEnrollment });
+    const challenges = mode === 'buy' ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
+    const localAccounts = mode === 'buy' ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
+    const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, fetchImpl });
+    const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
+    closers.push(() => owner.close());
+    const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: mode === 'buy' ? 'create' : 'open' });
+    closers.push(() => journal.close());
+    const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
+      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: readers.listings, purchases: readers.purchases,
+      participantImplementations: readers.participantImplementations, approve: approval.approve, stopped: latch.stopped, feeCeilingOs, clock: { now } });
+    closers.push(() => composition.close());
+    const { binding } = composition;
+    const walletAddress = composition.wallet.getPublicAccount().address;
+    const accountId = localAccounts?.accountId ?? `local:${walletAddress}`;
+    const admission = { binding, currentLocal: owner.currentLocal };
+    const directory = createDirectoryClient({ origin: directoryOrigin, fetchImpl });
+    const verifier = createListingVerifier({ admission, directory, chain: listingChain, now });
+    const token = await admitTp1Authority({ binding, currentLocal: owner.currentLocal });
+    const local = owner.currentLocal();
+    const expected = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
+      endpoint: local.endpoint, transportAuthority: local.transportAuthority };
+    const sourceCapability = createDevnetDeliveryTransport({ admission, expected, transportOwner: owner, journal, boundary: composition.effectBoundary,
+      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
+      settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM', authority: token },
+      deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: token } });
+    closers.push(() => sourceCapability.close());
+    const receipts = createAuthenticatedReceiptReader({ rpcUrl, fetchImpl, now, sourceCapability });
+    const readDelivery = async (input) => {
+      if (typeof input?.logicalAddress !== 'string' || typeof input?.deliveryBinding !== 'object') return { status: 'rejected', reason: 'the delivery read scope differs' };
+      const answer = await receipts.read(input.logicalAddress, { expectedArtifactKind: 'Deliverable', expectedDeliveryBinding: input.deliveryBinding });
+      return answer?.status === 'present' ? { status: 'present', artifact: answer.artifact, receipt: answer.receipt } : { status: answer?.status ?? 'indeterminate', reason: answer?.reason };
+    };
+    const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority: token, binding,
+      anchor: { authority: token.label, readRetained: (request) => receipts.read(request.logicalAddress, { expectedArtifactKind: request.artifactKind }),
+        verifyReceipt: (input) => receipts.verifyReceipt(input) } });
+    const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability, fetchImpl, now });
+    const nativeDemDelivery = createNativeDemDeliveryCapability({ authority: token, binding,
+      submit: async () => ({ status: 'rejected', reason: 'the buyer publishes no seller delivery' }), reconcile: readDelivery, read: readDelivery,
+      verifyReceipt: (input) => receipts.verifyReceipt(input) });
+    const demDeliveryContext = createDemDeliveryContextRouteCaller({ authority: token, binding });
+    const retainedRow = db.prepare("SELECT id FROM operations WHERE kind = 'purchase' AND id = ?");
+    const sessionPolicyFor = (operation) => {
+      const preparedAt = Date.parse(operation?.terms?.preparedAt ?? '');
+      const issuedAt = now(), expiresAt = issuedAt + DELEGATION_WINDOW_MS;
+      if (!retainedRow.get(operation?.id) || !isCanonicalIso(operation?.terms?.preparedAt) || !isEpoch(issuedAt) || !Number.isSafeInteger(expiresAt)
+        || expiresAt <= issuedAt || expiresAt - preparedAt > DACS_SELLER_HTTP_LIMITS.maxDelegationLifetimeMs) {
+        throw refusal('seller_session_window_invalid', 'the seller delegation window is not valid for this retained purchase');
+      }
+      return { expiresAt };
+    };
+    const sellerTransport = createSourceDemoSellerTransport({ authority: token, binding, sessionPolicyFor, endpointProofFor: binder.endpointProofFor,
+      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder) });
+    const buyerAccess = Object.freeze({ assertWallet(wallet) {
+      if (wallet !== walletAddress || (localAccounts && localAccounts.accountId !== `local:${wallet}`)) {
+        throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
+      }
+    } });
+    const paidFactory = createPaidApprovedWalletFactory({ approval, session: composition, owner, binding, ceilingOs: feeCeilingOs, now });
+    const receiptFeeCeilings = Object.freeze({ payFeeCeilingOs: feeCeilingOs, anchorFeeCeilingOs: feeCeilingOs });
+    const purposes = { APPROVE_PURCHASE: purchasePolicy.purpose };
+    const config = { demAmountEncoding: 'os-string', publicOrigin: purchasePolicy.origin };
+    const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped: latch.stopped, fetchImpl, now, feeCeilingOs,
+      receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sourceCapability.chainReader(), listingVerifier: verifier,
+      service: { kind: 'fixed-text' }, buyerAccess,
+      dacsProtocol: { walletAgreement: { rpcUrl, network: 'testnet', sourceCapability, journal, walletFactory: paidFactory },
+        nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
+      chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
+    return Object.freeze({
+      service, protocol, verifier, wallet: paidFactory(), binding, accountId, walletAddress,
+      registerVerifiedSeller: binder.registerVerifiedSeller,
+      soleRetainedPurchase: () => soleRetainedPurchase({ db, ops }),
+      readTransactionFees: () => {
+        if (closed) return Promise.reject(refusal('buyer_fee_read_unavailable', 'the buyer composition is closed'));
+        return readFeeAnswer({ chain: sourceCapability.chainReader(), clock });
+      },
+      openPassiveService: () => {
+        if (closed) throw refusal('buyer_passive_closed', 'the buyer composition is closed');
+        return buildPassiveService({ held: sourceCapability, db, ops, coordinates, store, buyerAccess, admission, stopped: () => closed, now, purposes, config });
+      },
+      close,
+    });
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
+}
+
+/**
+ * openBuyerReadback(options) opens the retained purchase for a readback after a crash or an interrupted run, without any
+ * purchase effect. It reads the sole retained operation, refuses Error `buyer_readback_window_invalid` for an invalid epoch
+ * `now()` or a missing, malformed, non-canonical or future `terms.preparedAt`, derives `tokenWindowEnd` on the new process's
+ * monotonic `clock` (equal to `clock.now()` once the 14-minute window has ended), opens the keystore session and builds the
+ * passive-only service over the session's own held transport. Returns `{ service, accountId, operationId, token,
+ * tokenWindowEnd, close }`; `service` exposes only `status` and `verifyDeal`, whose post-read epoch recheck rejects an
+ * `AbortError` after the window. `close()` is idempotent and closes in reverse opening order.
+ */
+export async function openBuyerReadback(options) {
+  const { stateDir, validatedPolicy, keystorePath, passphrase, buyerAddress, rpcUrl, transportAuthority, sellerEnrollmentFile,
+    fetchImpl = globalThis.fetch, clock, now, fsOps = nodeFs } = options;
+  const closers = [];
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    let first;
+    for (const closer of closers.reverse()) { try { await closer(); } catch (error) { first ??= error; } }
+    if (first) throw first;
+  };
+  try {
+    const state = await openBuyerState({ stateDir, mode: 'readback', validatedPolicy, fsOps, now });
+    closers.push(() => state.close());
+    const { accountId, operationId, token } = soleRetainedPurchase({ db: state.db, ops: state.ops });
+    const preparedAt = state.ops.get(accountId, operationId)?.terms?.preparedAt;
+    const epoch = now();
+    if (!isEpoch(epoch) || !isCanonicalIso(preparedAt) || Date.parse(preparedAt) > epoch) throw refusal('buyer_readback_window_invalid', WINDOW_MESSAGE);
+    const remainingMs = TOKEN_WINDOW_MS - (epoch - Date.parse(preparedAt));
+    const tokenWindowEnd = remainingMs <= 0 ? clock.now() : clock.now() + remainingMs;
+    const sellerEnrollment = await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
+    const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
+    closers.push(() => owner.close());
+    const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: 'open' });
+    closers.push(() => journal.close());
+    const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
+      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: Object.freeze({ isRegistered: () => false }),
+      purchases: Object.freeze({ findByJobId: () => null }), participantImplementations: sellerEnrollment,
+      approve: async () => false, stopped: () => closed, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, clock: { now } });
+    closers.push(() => composition.close());
+    const { binding } = composition;
+    const admission = { binding, currentLocal: owner.currentLocal };
+    const coordinates = createCoordinateStore({ db: state.db, now });
+    const purposes = { APPROVE_PURCHASE: validatedPolicy.purpose };
+    const config = { demAmountEncoding: 'os-string', publicOrigin: validatedPolicy.origin };
+    const passive = buildPassiveService({ held: composition.transport, db: state.db, ops: state.ops, coordinates, store: state.store,
+      buyerAccess: Object.freeze({ assertWallet() {} }), admission, stopped: () => closed, now, purposes, config });
+    const service = Object.freeze({
+      status: (id, operation, handoffToken) => passive.status(id, operation, handoffToken),
+      verifyDeal: async (request) => {
+        const answer = await passive.verifyDeal(request);
+        const after = now();
+        if (!isEpoch(after) || after - Date.parse(preparedAt) >= TOKEN_WINDOW_MS) throw new DOMException('the 14-minute token window ended during the read', 'AbortError');
+        return answer;
+      },
+    });
+    return Object.freeze({ service, accountId, operationId, token, tokenWindowEnd, close });
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
 }
