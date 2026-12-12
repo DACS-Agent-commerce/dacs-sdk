@@ -534,12 +534,11 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
  */
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const { sourceRoot, outputDirectory } = options;
-  const supplied = options.policy ?? undefined;
+  const supplied = options.policy;
   if (!artifacts.length) fail("no release artifacts to install");
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
-  if (supplied !== undefined) requirePolicy(supplied);
-  const policy = supplied ?? await loadPolicy(root);
+  const policy = supplied === undefined ? await loadPolicy(root) : supplied;
   requirePolicy(policy);
   validateArtifactSet(artifacts, true, policy);
   for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);

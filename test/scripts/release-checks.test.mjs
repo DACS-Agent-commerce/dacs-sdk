@@ -1469,6 +1469,9 @@ test("validateArtifactSet, checkInstalled, consumeImports and validateManifest e
   const execute = nativeFixtureExecutor();
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { execute }), /consume requires an existing absolute sourceRoot/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /release policy refused/);
+  // A supplied policy is validated even when it is null: only an absent policy lets the source root's own policy load.
+  await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: null, sourceRoot: repositoryRoot, execute }),
+    /release policy refused: invalid: policy must be an object/);
   await assert.rejects(consume([], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /no release artifacts to install/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, execute }), /consume requires an existing absolute sourceRoot/);
   await assert.rejects(consume([], root, () => {}, { policy: invalid, execute }), /no release artifacts to install/);
