@@ -99,7 +99,7 @@ export async function loadPolicy(root) {
 
 /**
  * The release label of each policy package, in policy order. A package's SBOM is written as `<label>.cdx.json` and made in
- * a directory named `sbom-<label>`, which npm names as the SBOM's root component.
+ * a consumer directory named `sbom-<label>`; the written SBOM is rooted at the package's own archive, not that consumer.
  */
 export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "@kynesyslabs/dacs": "core",
