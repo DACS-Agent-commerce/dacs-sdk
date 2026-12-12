@@ -3,7 +3,7 @@
 // Changed here: checkNativePaymentEvidence checks the shape of the seller-signed
 // artifact before it reads any field.
 import { contentHash, paymentEvidenceAddress, verifySettlementEvidence } from '@kynesyslabs/dacs';
-import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { agreementTerms, ed25519Deps } from './purchase-protocol.mjs';
 import { isDevnetSettlementTransport } from '../wallet/devnet-native-transport.mjs';
 
@@ -88,9 +88,13 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
     // Chain readback: the buyer never asks
     // the seller's wallet journal. Only the bytes it was given (its own retained
     // ones or the seller answer's) are authenticated; with none it is unknown.
-    async readEvidence({ agreement, writer, txHash, blockNumber, committedAt, signedProjection }) {
+    // `projectionAttribution` names where the caller got those bytes; it and a
+    // failed source read's error (`cause`) are diagnostics on a result that is
+    // not present, and never change its disposition.
+    async readEvidence({ agreement, writer, txHash, blockNumber, committedAt, signedProjection, projectionAttribution }) {
       const terms = agreementTerms(agreement);
       const address = paymentEvidenceAddress(agreement.jobId, terms.rail, terms.paymentPhaseIndex);
+      const diagnosed = (result, cause) => ({ ...result, ...(projectionAttribution === undefined ? {} : { projectionAttribution }), ...(cause === undefined ? {} : { cause }) });
       try {
         // Only public signed CREATE bytes are recovered. A retained wallet
         // status is not evidence and this callback cannot grant another send.
@@ -106,8 +110,8 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         // Receipt and artifact contradictions concern authenticated bytes.
         // A separate fresh transfer response still has one-node authority only.
         const decided = (result) => result.disposition === 'rejected' ? { ...result, authenticated: true } : result;
-        const validity = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
-        if (validity !== 'valid') return decided({ disposition: validity === 'invalid' ? 'rejected' : 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` });
+        const { verdict: validity, cause } = await verifyReceiptWithCause(adapter, { receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
+        if (validity !== 'valid') return decided(diagnosed({ disposition: validity === 'invalid' ? 'rejected' : 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` }, cause));
         const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, writer, txHash, blockNumber });
         if (check.decision !== 'pass') return decided({ disposition: 'rejected', reason: check.reasons.join('; ') });
         const observed = await observer.observeDemosTransfer(txHash);
@@ -124,9 +128,9 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
       } catch (error) {
         // Only the adapter's own authenticated contradiction is terminal.
         const authenticated = isDemosSr2Contradiction(error);
-        return { disposition: authenticated ? 'rejected' : 'indeterminate', nativeReadStatus: error?.code ?? 'error',
+        return diagnosed({ disposition: authenticated ? 'rejected' : 'indeterminate', nativeReadStatus: error?.code ?? 'error',
           ...(authenticated ? { authenticated: true } : {}),
-          ...(error?.code ? { code:error.code } : {}), reason: String(error?.message ?? error).slice(0,240) }; }
+          ...(error?.code ? { code:error.code } : {}), reason: String(error?.message ?? error).slice(0,240) }, demosSr2LookupCause(error)); }
     } });
   capabilities.add(capability);
   return capability;

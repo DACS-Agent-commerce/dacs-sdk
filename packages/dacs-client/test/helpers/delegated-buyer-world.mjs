@@ -2,7 +2,7 @@
 // transport whose delegated resolver names the Listing's endpoint, and the real pinned HTTPS connector, which reaches the host
 // through a loopback TLS front. The buyer and the seller share one clock. The front counts each request by path and can lose a
 // request or its answer, or answer in place of the host.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
@@ -39,6 +39,13 @@ const { useFixtureReceiptReadProfile } = await import('../../src/dacs/receipt-la
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { RECEIPT_FEE_CEILINGS } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
+const { recordingApproval } = await import('./payment-evidence-approval-double.mjs');
+const { createDeliverableWalletJournal } = await import('../../../dacs-seller/src/index.mjs');
+const { createNativeDemDeliveryCapability: createSellerDemDeliveryCapability } = await import('../../../dacs-seller/src/dacs/native-dem-delivery-consumer.mjs');
+const { commandRows } = await import('../../../dacs-seller/test/helpers/delegated-command-world.mjs');
+const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
+const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
+const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -178,6 +185,59 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
 }
 
 /**
+ * The paid host's Deliverable wallet under the world's send control: the seller's guarded Deliverable journal over the node of the
+ * native world `holder.native` names once it exists, signing with the seller key and binding `sourceBinding` as the host's own
+ * Deliverable signer does. Each send approval is one manual decision of `approval`: a `'refuse'` script entry refuses it
+ * (approval_required, nothing broadcast), a pending script function holds it, and otherwise it is given. Returns `withJournal(built)`,
+ * which gives a host start the journal's delivery capability and resume, and `withheldScope(jobId)`, the journal's resume scope of
+ * the job's withheld Deliverable CREATE, or null.
+ */
+function sendWallet(t, holder, approval, sourceBinding) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-send-control-')));
+  let journal = null;
+  t.after(() => { journal?.close(); rmSync(dir, { recursive: true, force: true }); });
+  const node = () => holder.native.node, key = () => holder.native.sellerKey;
+  const signedDeliverable = ({ logicalAddress, artifact, artifactKind, deliveryBinding }) => {
+    const { content } = node().create(key(), { logicalAddress, artifact, artifactKind }, sourceBinding);
+    content.data[1].metadata.deliveryBinding = structuredClone(deliveryBinding);
+    content.gcr_edits[1].context.data = { variables: structuredClone(content.data[1]), metadata: structuredClone(content.data[1].metadata) };
+    const hash = sha256Hex(JSON.stringify(content));
+    return { signedTransaction: JSON.stringify({ hash, content, signature: { type: 'ed25519', data: key().signWallet(hash) } }), txHash: hash, nonce: content.nonce };
+  };
+  const approveSend = async ({ txHash }) => {
+    const grant = await approval.prepare({ txHash });
+    if (grant === null) throw Object.assign(new Error('TEST the operator refused the send'), { code: 'approval_required' });
+    await approval.settle(grant, 'approved');
+    return { approval: { release: async () => {} } };
+  };
+  const open = () => createDeliverableWalletJournal({ path: join(dir, 'deliverable.sqlite'), readTimeoutMs: 5000, readNetworkInfo: async () => INACTIVE_FORK_NETWORK_INFO,
+    approveAhead: async () => ({ approval: { release: async () => {} } }),
+    signCreate: async (input, { authorize }) => { if (authorize() !== true) throw new Error('TEST the signature was not authorized'); return signedDeliverable(input); },
+    approveSendAhead: (retained) => approveSend(retained),
+    broadcast: async ({ signedTransaction }) => { node().receive(signedTransaction); },
+    readAccountNonce: async () => ({ nonce: node().accountNonce(key().address), blockHeight: node().blockHeight() }),
+    readTransactionState: async ({ txHash }) => ({ state: node().transactionState(txHash), checkedThroughBlock: node().blockHeight() }) });
+  // The Deliverable as the node reads it back, authenticated against the exact signed CREATE the journal kept.
+  const readBack = async ({ logicalAddress, deliveryBinding }) => {
+    const signedProjection = await journal.readSignedProjection({ logicalAddress });
+    if (signedProjection === null) return { status: 'absent', reason: 'TEST the journal keeps no Deliverable CREATE' };
+    const read = await node().reader.read(logicalAddress, { expectedWriter: key().claim, expectedArtifactKind: 'Deliverable', signedProjection, expectedDeliveryBinding: deliveryBinding });
+    return read.status === 'present' ? { status: 'present', artifact: read.artifact, receipt: read.receipt, signedProjection, demosEvidence: read.demosEvidence }
+      : { status: 'absent', reason: 'TEST the Deliverable did not read back' };
+  };
+  const withJournal = (built) => {
+    journal ??= open();
+    const nativeDemDelivery = createSellerDemDeliveryCapability({ authority: 'TEST-send-control', submitAuthorized: journal.submitAuthorized, read: readBack,
+      reconcile: async (input) => { const read = await readBack(input); return read.status === 'present' ? { status: 'complete', reconciliationId: read.receipt.transactionRef.value, observedAt: read.receipt.observedAt } : read; },
+      verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) => node().reader.verifyReceipt({ receipt, logicalAddress, artifact: report,
+        expectedWriter: key().claim, artifactKind: 'Deliverable', deliveryBinding, receiptContentHash, signedProjection: signedProjection ?? await journal.readSignedProjection({ logicalAddress }) }) });
+    return { ...built, deliveryEvidenceEnabled: false, nativeDemDelivery, resumeDeliverableCreate: journal.resume };
+  };
+  const withheldScope = (jobId) => journal.readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${jobId}`, jobId, expectedJournalId: journal.journalId });
+  return { withJournal, withheldScope };
+}
+
+/**
  * The world. `resolvers` is `'both'` (delegated resolver and a counting session signer double), `'delegated-only'` or `'none'`.
  * `operatorContext`, when given, is the operator context provider the buyer is composed with in place of the DEM delivery route caller.
  * The seller answers a context request with the full Agreement input, its own Vet record signed as that buyer's reader requires.
@@ -202,7 +262,9 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
  * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
- * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route.
+ * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
+ * - `connector`: the buyer's pinned connector, through the front.
+ * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
@@ -210,12 +272,18 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
  * `anchorCalls` and `deliveryCalls` (the refused calls of the commitment capability's anchor and of the delivery capability, which
  * the buyer never needs because it reads both from the chain) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
  * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
- * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired.
+ * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired, and `sellerCommandRows()`, the
+ * host's delegated command rows, read only.
+ * `sendControl` (paid worlds only: `true` or `{ capabilities(built) }`) signs and sends the host's Deliverable through a send wallet
+ * whose send approvals the test decides: `approval` is a manual `recordingApproval` (push `'refuse'` on `approval.script` to refuse the
+ * next send, or a pending function to hold it; an empty script gives it) and `withheldScope(jobId)` is the wallet journal's resume scope
+ * of the job's withheld Deliverable CREATE, or null. `capabilities(built)` changes the host's capabilities after the send wallet's.
  * `fixtureReceipts` (default `paid`) marks both protocols' buyer chain readers with the fixture receipt read profile, again at each
  * `restart()`: the host writes its Deliverable through the seller's fixture adapter, whose receipts carry fixture labels where the
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid } = {}) {
+export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl } = {}) {
+  if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
@@ -223,7 +291,12 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   let native = null;
   const now = () => native.clock();
   const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length }) : null;
-  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', sourceBinding: paidSide?.sourceBinding ?? null });
+  // The send control: the host's Deliverable goes through the send wallet, whose send approvals the test decides through `approval`.
+  const approval = sendControl ? recordingApproval({ manual: true }) : null;
+  const wallet = sendControl ? sendWallet(t, { get native() { return native; } }, approval, paidSide.sourceBinding) : null;
+  const transform = sendControl?.capabilities ?? ((built) => built);
+  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', sourceBinding: paidSide?.sourceBinding ?? null,
+    ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
   const { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
@@ -238,8 +311,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
   const forward = fetchAsHost({ authority: new URL(endpoint).host }), gates = new Map(), changes = new Map(), holds = new Map(), relayed = [];
+  // The host receives `content-type` and, when the buyer sent one, its explicit resume scope pointer byte for byte; no other header.
   const hostAnswer = async (record) => {
-    const reply = await forward(`${native.host().url}${record.path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: record.body });
+    const scope = record.headers[EXPLICIT_RESUME_SCOPE_HEADER];
+    const headers = { 'content-type': 'application/json', ...(scope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scope }) };
+    const reply = await forward(`${native.host().url}${record.path}`, { method: 'POST', headers, body: record.body });
     return { status: reply.status, headers: Object.fromEntries(ANSWER_HEADERS.filter((name) => reply.headers.has(name)).map((name) => [name, reply.headers.get(name)])),
       body: Buffer.from(await reply.arrayBuffer()) };
   };
@@ -373,7 +449,10 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     ...(paid ? { native, handOff, anchorCalls: paidSide.anchorCalls, deliveryCalls: paidSide.deliveryCalls, editBindingAfterAnchor: paidSide.editBindingAfterAnchor,
       coordinates: (id) => current.coordinates.get(id),
       // The buyer's wallet makes the handoff's transfer on the node and returns its hash, which the purchase learns only when it is reported.
-      buyerPays: (p) => { const { from, target, amountOs } = current.coordinates.get(p.id); return native.node.pay({ from, to: target, amountOs }); } } : {}),
+      buyerPays: (p) => { const { from, target, amountOs } = current.coordinates.get(p.id); return native.node.pay({ from, to: target, amountOs }); },
+      sellerCommandRows: () => commandRows({ path: transportPath(native.dataDirectory) }) } : {}),
+    ...(sendControl ? { approval, withheldScope: wallet.withheldScope } : {}),
+    connector,
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),

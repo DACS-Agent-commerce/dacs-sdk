@@ -247,7 +247,7 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
   const { receipt } = await operation.bridge.anchor(input);
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt)), 'valid');
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt, { artifactKind: 'SettlementEvidence' })), 'invalid', 'the authenticated CREATE binds another kind');
-  assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, { ...receipt, contentHash: 'b'.repeat(64) })), 'invalid');
+  assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, { ...receipt, contentHash: 'b'.repeat(64) })), 'indeterminate', 'a receipt that does not describe the artifact is no authenticated contradiction');
   reads.unavailable = true;
   assert.equal(await operation.bridge.verifyReceipt(receiptCheck(input, receipt)), 'indeterminate');
 });
