@@ -63,7 +63,9 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
   });
   // The stand-in seller's own authority reads are not the buyer's: a test's hold or failure on the buyer's reads never reaches them.
   const sellerBinding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => authorityAnswer(scope, () => sellerBinding.profile) });
-  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }) });
+  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }),
+    owner: (await import('../../src/wallet/node-wallet-session.mjs')).createNodeTransportOwner({ endpoint: local.endpoint, transportAuthority: local.transportAuthority, fetchImpl: globalThis.fetch }) });
+  t.after(() => requests.owner?.close());
   const admission = { binding, currentLocal: () => ({ ...local }) }, pin =committedPin ?? { listingId: 'tp1-vector-listing', version: 1, contentHash: sha256Hex('contracts-vector-listing') };
   const document = await wire.signDiscoveryDocument({
     format: 'dacs-seller-discovery/v1', profile: binding.profile, seller: seller.claim, publicEndpoint,
