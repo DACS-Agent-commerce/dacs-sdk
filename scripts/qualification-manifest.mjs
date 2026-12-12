@@ -400,9 +400,11 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 
 /**
  * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:without-native`. Both
- * installs omit optional dependencies and add nothing else, so their locks agree entry for entry, optional flags included.
- * The with-native receipt differs: its added root dependency clears `optional` on the native subtree. Returns the observed
- * identity. Throws
+ * installs omit optional dependencies and add nothing else. Their locks need not agree entry for entry (each admitted
+ * archive resolves to a different URL in each), but their normalized graph identities agree, optional flags included,
+ * because dependencyGraphIdentity replaces an admitted archive's resolution with `admitted:<name>@<version>`. The
+ * with-native receipt can differ only where its added root dependency changes an entry, for example by clearing
+ * `optional` on a native subtree that no policy package already depends on directly. Returns the observed identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
  */
