@@ -208,6 +208,7 @@ context requires the SDK journal before readiness.
 | Clock difference tolerated (`maxClockSkewMs`) | **new:** 30 s. A signer's 30 s lifetime inside a receiver's 60 s window passes with the signer's clock up to 30 s ahead of or behind the receiver's (less transit time); a buyer backdates a delegation's `notBefore` by 30 s; the request journal never drops a reservation, so no journal clock can release one a worker still accepts. The plugin signed 60 s answers into a 60 s window, so any seller clock lead refused every answer after the seller had acted |
 | Envelope header | at most 4,096 base64url characters |
 | Explicit-resume header (`x-dacs-seller-resume`) | at most 4,096 base64url characters, checked before decoding; its `expiresAt` is after the verifier's clock and at most 60 s ahead of it, and at most 30 s ahead of the signer's clock |
+| Explicit-resume scope pointer (`x-dacs-explicit-resume-scope`, command path only) | at most 4,096 base64url characters, one copy; see "Resuming a delegated payment" |
 | Seller session delegation | at most 24 h (`expiresAt - notBefore`) |
 | Discovery document | at most 16 KiB, valid at most 10 minutes (new) |
 
@@ -589,6 +590,61 @@ live ones. It does not survive a restart, so a proof can verify again after one 
 its `expiresAt` (at most 60 s). A host that must keep one-use across a restart
 supplies a durable ledger. The proof never starts an effect by itself: the
 request that carries it still passes `checkWireRequest` and the journal.
+
+### Resuming a delegated payment
+
+A buyer of a delegated seller host holds no session key, so it cannot sign
+this proof. Two carriers serve the two paths:
+
+- The ordinary signed effect routes take only the signed
+  `x-dacs-seller-resume` proof above.
+- `POST /dacs/v1/sessions/commands` takes only the unsigned
+  `x-dacs-explicit-resume-scope` pointer. A signed proof there is refused
+  before the command runs: `explicit_resume_mismatch` (409), or
+  `explicit_resume_invalid` (401) when it is malformed. The ordinary routes
+  ignore the pointer.
+
+When the seller's wallet withholds a delegated payment's Deliverable CREATE
+before any broadcast, the payment command answers the signed 503
+`seller_stopped` with cause `explicit_resume_required`, and its attempt ends
+with no outcome. The signed Agreement state answer then carries
+`resumeHint: {path: "/dacs/v1/payments", operationId, lane, hash}`. A job
+holding more than one withheld CREATE (on either path) gets no hint.
+
+The pointer is the base64url (no padding) of the canonical JSON
+`{operationId, lane, hash}` the hint named, at most 4,096 characters. Any
+other value is refused 400 `bad_request`, and a repeated header 400
+`duplicate_header`, before the command runs. The pointer grants nothing by
+itself: every check of the command runs again, and the seller compares it
+with the CREATE it kept before the one broadcast of those kept bytes.
+
+The resume is a new payment command with its own request ID, nonce and
+expiry, and the suspended command's payment body:
+
+- Sent before the suspension is saved, or naming another CREATE, route or
+  body, or while another resume runs, it is refused `session_scope_refused`
+  (403) with nothing dispatched. An unscoped payment command sent while the
+  first one still runs is refused `seller_effect_pending` (503) as any
+  request is while an earlier attempt is open; it is a plain answer, never a
+  suspension, and no later resume can name it.
+- It can be sent while the delegated capability is live (at most 10 minutes
+  after bootstrap). After that the capability gate refuses it
+  (`seller_session_capability_expired`) and the CREATE stays withheld.
+- A resume refused again before its broadcast (send approval, its own
+  expiry, credit or job hold) answers the same signed 503 and sends nothing.
+  A new request ID may resume again.
+- A call under a stored request ID whose pointer is absent, different or
+  newly added is refused `explicit_resume_mismatch` (409). The suspended
+  command's own ID replays its signed 503 with or without a pointer.
+- A resume whose host stopped before it answered is sent again under the same
+  request ID as the same signed request: the wire refuses it as a replay
+  (`peer_request_replayed`, 409) once the CREATE may have been sent, and as
+  expired (`peer_expired`, 408) after its request expired. When the journal
+  proves the CREATE was never sent, that replay answer is kept as the route
+  wrote it too. Once that attempt's 5-minute lease has ended, a new payment
+  command answers the signed 503 `explicit_resume_required` again and holds
+  the CREATE for a further explicit resume. Nothing is signed or sent a
+  second time.
 
 ## Discovery document and endpoint proof (new)
 
@@ -1092,7 +1148,7 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `peer_envelope_too_large`, `peer_response_too_large`, `body_too_large` (500) | a signer given a header, response body or request body over the limits: its own input, never the peer's fault; nothing is signed |
 | `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer or a header over the limit |
 | `explicit_resume_signature_invalid` (401; 500 when signing) | the resume proof's signature is malformed, under another domain, or not the request's buyer's or delegation's key; when signing, the signer returned a malformed signature |
-| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it |
+| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it; a resume proof on `/dacs/v1/sessions/commands`, which takes the unsigned scope pointer instead; or a command under a stored request ID whose pointer is absent, different or newly added (the suspended command's own ID replays its signed 503) |
 | `explicit_resume_expired` (408) | a resume proof whose `expiresAt` is not after the verifier's clock, or not after the latest clock any caller has given the in-memory ledger |
 | `explicit_resume_used` (409) | the ledger already holds this proof |
 | `explicit_resume_ledger_full` (503) | the in-memory ledger holds 4,096 live claims; the verifier throws it unchanged |

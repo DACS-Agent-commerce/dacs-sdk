@@ -13,16 +13,20 @@
 // here writes, signs or broadcasts. Evidence mode is an explicit source-pinned
 // single-node observation; independent finality is not established.
 import { contentHash } from '@kynesyslabs/dacs';
-import { demosSr2TxRef, DEMOS_SR2_EVIDENCE_MODE, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { demosSr2LookupCause, demosSr2TxRef, DEMOS_SR2_EVIDENCE_MODE, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 
 export const SELLER_SR2_AGREEMENT_SOURCE = 'demos-sr2-storage-create';
 export const SELLER_SR2_PUBLIC_PROJECTION = 'public-signed-create';
 const ARTIFACT_KIND = 'Agreement';
 const held = (disposition, reason) => ({ disposition, reason: String(reason).slice(0, 240) });
 const contradicted = reason => ({ ...held('rejected', reason), authenticated: true });
-const readError = (error, step) => {
+// Diagnostics on an indeterminate result: the error a failed source read threw, and that the CREATE read back is
+// the one the caller supplied (whether it kept it or received it in a request is not known here).
+const unestablished = (reason, cause, signedProjection) => ({ ...held('indeterminate', reason),
+  ...(signedProjection === undefined ? {} : { projectionAttribution: 'supplied-agreement-projection' }), ...(cause === undefined ? {} : { cause }) });
+const readError = (error, step, signedProjection) => {
   const reason = `SR-2 Agreement ${step}: ${error?.code ?? 'error'}: ${error?.message ?? error}`;
-  return isDemosSr2Contradiction(error) ? contradicted(reason) : held('indeterminate', reason);
+  return isDemosSr2Contradiction(error) ? contradicted(reason) : unestablished(reason, demosSr2LookupCause(error), signedProjection);
 };
 
 // The caller supplies the existing native read-only adapter.
@@ -35,7 +39,7 @@ export function createSellerSr2AgreementAnchor({ reader } = {}) {
     try {
       record = await adapter.read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: ARTIFACT_KIND, ...(signedProjection === undefined ? {} : { signedProjection }) });
     } catch (error) {
-      return readError(error, 'read');
+      return readError(error, 'read', signedProjection);
     }
     if (record?.status === 'absent') return held('absent', 'no native Agreement at the canonical address for this buyer');
     if (record?.status !== 'present' || !record.receipt || !record.artifact) return held('indeterminate', 'SR-2 Agreement read returned no exact native record');
@@ -44,10 +48,11 @@ export function createSellerSr2AgreementAnchor({ reader } = {}) {
     if (record.artifactKind !== ARTIFACT_KIND || record.receipt.contentHash !== hash || (agreementHash !== undefined && hash !== agreementHash)) {
       return contradicted('native Agreement kind or content hash differs from the contributed Agreement');
     }
-    let verdict;
-    try { verdict = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress, artifact, expectedWriter: writer, artifactKind: ARTIFACT_KIND, receiptContentHash: hash, ...(signedProjection === undefined ? {} : { signedProjection }) }); }
-    catch (error) { return readError(error, 'receipt verification'); }
-    if (verdict !== 'valid') return verdict === 'invalid' ? contradicted(`SR-2 Agreement receipt is ${verdict}`) : held('indeterminate', `SR-2 Agreement receipt is ${verdict}`);
+    let checked;
+    try { checked = await verifyReceiptWithCause(adapter, { receipt: record.receipt, logicalAddress, artifact, expectedWriter: writer, artifactKind: ARTIFACT_KIND, receiptContentHash: hash, ...(signedProjection === undefined ? {} : { signedProjection }) }); }
+    catch (error) { return readError(error, 'receipt verification', signedProjection); }
+    const { verdict, cause } = checked;
+    if (verdict !== 'valid') return verdict === 'invalid' ? contradicted(`SR-2 Agreement receipt is ${verdict}`) : unestablished(`SR-2 Agreement receipt is ${verdict}`, cause, signedProjection);
     return {
       disposition: 'present',
       artifact,
@@ -67,7 +72,7 @@ export function createSellerSr2AgreementAnchor({ reader } = {}) {
     try {
       record = await adapter.recheck(receipt, { expectedWriter: writer, ...(signedProjection === undefined ? {} : { signedProjection }) });
     } catch (error) {
-      return readError(error, 'recheck');
+      return readError(error, 'recheck', signedProjection);
     }
     if (record?.status === 'absent') return held('absent', 'no native Agreement at the canonical address for this buyer');
     return record?.status === 'present' ? { disposition: 'present' } : held('indeterminate', 'SR-2 Agreement recheck returned no exact native record');

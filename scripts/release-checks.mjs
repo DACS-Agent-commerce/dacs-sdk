@@ -397,6 +397,13 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   for (const definition of policy.packages) {
     const dir = resolve(root, definition.directory);
     log(`${definition.name}: planned ${policy.plannedVersion}`);
+    const recordProblems = problems => {
+      for (const message of new Set(problems)) {
+        const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
+        if (!notReady.includes(reason)) notReady.push(reason);
+        if (!errors.includes(reason)) errors.push(reason);
+      }
+    };
     try {
       let source;
       try { source = JSON.parse(await readFile(join(dir, "package.json"), "utf8")); }
@@ -411,13 +418,6 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
         if (policy.packages.some(d => d.name === name)) log(`  ${section}: ${source.name} -> ${name} (${spec})`);
       }
       version ??= source.version;
-      const recordProblems = problems => {
-        for (const message of new Set(problems)) {
-          const reason = message.startsWith(`${definition.name}: `) ? message : `${definition.name}: ${message}`;
-          if (!notReady.includes(reason)) notReady.push(reason);
-          if (!errors.includes(reason)) errors.push(reason);
-        }
-      };
       const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
@@ -455,7 +455,7 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       if (errors.some(error => error.startsWith(`${definition.name}:`))) continue;
       artifacts.push({ definition, manifest, tarball, files, releasable });
       log(`  packed ${pack[0].filename}: ${files.length} allowed files`);
-    } catch (error) { errors.push(`${definition.name}: ${error.message}`); }
+    } catch (error) { recordProblems([error.message]); }
   }
   return { artifacts, errors, notReady, policy };
 }
