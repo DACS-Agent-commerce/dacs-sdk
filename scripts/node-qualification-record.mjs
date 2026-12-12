@@ -110,26 +110,44 @@ const sameFile = (one, other) => one.dev === other.dev && one.ino === other.ino 
  * Reads the node record at `path` through one handle opened without following a link: the leaf must be a regular file whose
  * device, inode, size and modification time stay the same from the first `lstat` through the read to a second `lstat`, and at
  * most 4097 bytes are read. Resolves as parseNodeQualificationRecord. Throws QualificationEvidenceError: node_record_invalid for
- * a link, another file type, a changed or replaced file or refused bytes; node_record_unavailable for a missing or unreadable file.
+ * a link, another file type, a changed or replaced file or refused bytes; node_record_unavailable for a missing or unreadable file,
+ * or for a handle that fails to close, unless another refusal is already being thrown, which is kept.
  */
 export async function readNodeQualificationRecord(path, { fs = nodeEvidenceFs } = {}) {
-  let handle;
+  let handle, result;
   try {
     const leaf = await fs.lstat(path);
     if (!leaf.isFile()) throw invalidRecord(`${path} is not a regular file`);
     handle = await fs.open(path, READ_FLAGS);
     const opened = await handle.stat();
     const buffer = Buffer.alloc(NODE_QUALIFICATION_RECORD_MAX_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const expected = Math.min(leaf.size, buffer.length);
+    // A read may return fewer bytes than asked for: read on until the expected bytes are in or the file ends.
+    let bytesRead = 0;
+    while (bytesRead < expected) {
+      const { bytesRead: count } = await handle.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (count === 0) break;
+      bytesRead += count;
+    }
     const read = await handle.stat(), after = await fs.lstat(path);
-    if (!opened.isFile() || !after.isFile() || ![opened, read, after].every((stats) => sameFile(leaf, stats)) || bytesRead !== Math.min(leaf.size, buffer.length)) {
+    if (!opened.isFile() || !after.isFile() || ![opened, read, after].every((stats) => sameFile(leaf, stats)) || bytesRead !== expected) {
       throw invalidRecord(`${path} changed while it was read`);
     }
-    return parseNodeQualificationRecord(buffer.subarray(0, bytesRead));
+    result = parseNodeQualificationRecord(buffer.subarray(0, bytesRead));
   } catch (error) {
-    if (error instanceof QualificationEvidenceError) throw error;
-    throw new QualificationEvidenceError(error?.code === "ELOOP" ? INVALID : UNAVAILABLE, `${path} cannot be read`, { cause: error });
-  } finally { await handle?.close(); }
+    const refusal = error instanceof QualificationEvidenceError ? error
+      : new QualificationEvidenceError(error?.code === "ELOOP" ? INVALID : UNAVAILABLE, `${path} cannot be read`, { cause: error });
+    // The refusal already being thrown is kept over a failed close.
+    await closeRecordHandle(handle, path).catch(() => {});
+    throw refusal;
+  }
+  await closeRecordHandle(handle, path);
+  return result;
+}
+
+// Closes `handle`, if one was opened; a failed close is refused as node_record_unavailable with the close error as its cause.
+async function closeRecordHandle(handle, path) {
+  try { await handle?.close(); } catch (cause) { throw new QualificationEvidenceError(UNAVAILABLE, `${path} cannot be closed`, { cause }); }
 }
 
 // The `node_record_*` refusal for `error`, keeping it as the cause; a node record refusal is returned as it is.
