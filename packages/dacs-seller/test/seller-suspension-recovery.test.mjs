@@ -12,7 +12,7 @@ import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 const { createStopCheck } = await import('../src/kill-switch.mjs');
 const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
-const { ebWorld, flush, gate } = await import('./helpers/effect-boundary-fixture.mjs');
+const { ebWorld, gate } = await import('./helpers/effect-boundary-fixture.mjs');
 const { testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { suspensionLines } = await import('./helpers/suspension-world.mjs');
 const { signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
@@ -24,14 +24,15 @@ const OTHER_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
 // The suspension items of `directory` as [operationId, state, cause, boundary, acknowledged], in operation id order.
 const suspensionRows = async (directory) => (await suspensionState(directory))
   .map(({ operationId, state, cause, boundary, acknowledged }) => [operationId, state, cause, boundary, acknowledged]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
-// Lets the detached write of a queued stop run until `directory` reports `count` suspensions, at most `turns` event-loop turns; not a sleep.
-async function suspensionsWritten(directory, count, turns = 500) {
-  for (let turn = 0; turn < turns; turn += 1) {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The suspension rows of `directory` once `count` are written, at most `ms` of real time (the write is file I/O, so event-loop turns do not bound it).
+async function rowsWithin(directory, count, ms = 5000) {
+  const end = Date.now() + ms;
+  for (;;) {
     const rows = await suspensionRows(directory);
-    if (rows.length >= count) return rows;
-    await flush();
+    if (rows.length >= count || Date.now() > end) return rows;
+    await sleep(20);
   }
-  return suspensionRows(directory);
 }
 
 /**
@@ -149,7 +150,7 @@ test('a stop observed before a recovery pass records its recovery id and keeps i
   first.createKill();
   assert.equal(typeof (await p.read(authorizeResend)).status, 'string', 'the read under KILL answers its readback');
   assert.deepEqual([asked, p.counts.runCreates], [0, 0], 'no caller check and no kit pass');
-  assert.deepEqual(await suspensionsWritten(first.directory, 1), [[`demo/recovery/${p.signed.hash}`, 'suspended', 'seller_stopped', 'EB1', true]]);
+  assert.deepEqual(await rowsWithin(first.directory, 1), [[`demo/recovery/${p.signed.hash}`, 'suspended', 'seller_stopped', 'EB1', true]]);
   first.removeKill();
   await first.restart();
   assert.equal(typeof (await p.read(authorizeResend)).status, 'string', 'after KILL is removed and a restart the read answers its readback');
@@ -159,7 +160,7 @@ test('a stop observed before a recovery pass records its recovery id and keeps i
   const q = await retainedOver(t, second);
   assert.equal(typeof (await q.read(async () => { second.createKill(); return true; })).status, 'string');
   assert.equal(q.counts.runCreates, 0, 'KILL was seen before the pass');
-  assert.deepEqual(await suspensionsWritten(second.directory, 1), [[`demo/recovery/${q.signed.hash}`, 'suspended', 'seller_stopped', 'EB1', true]]);
+  assert.deepEqual(await rowsWithin(second.directory, 1), [[`demo/recovery/${q.signed.hash}`, 'suspended', 'seller_stopped', 'EB1', true]]);
   second.removeKill();
   await second.restart();
   await q.read();
@@ -172,7 +173,7 @@ test('a stop observed before a recovery pass records its recovery id and keeps i
   assert.equal(typeof (await g.read()).status, 'string', 'with the guard off the read answers its readback');
   guard.setKitOperationGuardForTest('testnet-tp1');
   assert.equal(g.counts.runCreates, 0);
-  assert.deepEqual(await suspensionsWritten(third.directory, 1), [[`demo/recovery/${g.signed.hash}`, 'suspended', 'kit_operation_guard_off', 'EB1', true]]);
+  assert.deepEqual(await rowsWithin(third.directory, 1), [[`demo/recovery/${g.signed.hash}`, 'suspended', 'kit_operation_guard_off', 'EB1', true]]);
   await third.restart();
   await g.read();
   assert.deepEqual([g.counts.recoveries, g.resends.length, g.recoveryRow()], [0, 0, null], 'the guard\'s record holds the resend');
@@ -192,17 +193,6 @@ test('a stop observed before a recovery pass records its recovery id and keeps i
   await controls.restart();
   assert.deepEqual([await suspensionState(controls.directory), lines.length], [[], 1], 'the controls recorded and logged nothing');
 });
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// The suspension rows of `directory` once `count` are written, at most `ms` of real time (the write is file I/O, so event-loop turns do not bound it).
-async function rowsWithin(directory, count, ms = 5000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const rows = await suspensionRows(directory);
-    if (rows.length >= count || Date.now() > end) return rows;
-    await sleep(20);
-  }
-}
 
 test('a graceful close before a recovery pass records nothing and its resend is made after one clean restart, while KILL, a failed check and the guard switched off are still recorded', async (t) => {
   t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
