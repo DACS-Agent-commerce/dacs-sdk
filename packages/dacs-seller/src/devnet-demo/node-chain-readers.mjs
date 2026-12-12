@@ -87,6 +87,37 @@ function nodeAnswer(reply) {
   return answer !== null && typeof answer === 'object' && !Array.isArray(answer) ? answer : null;
 }
 
+// Asks `transport` for the storage proof of `storageAddress`, then for the finalized head, each reply at most
+// PROOF_READ_MAX_BYTES and both within PROOF_READS_TIMEOUT_MS or until `ends` aborts. Returns the node's two answers
+// `{ proof, head }`, or null when a read failed, was late or was not a successful node envelope; a refused proof read ends
+// the pair before the head read. Nothing read is kept.
+async function readProofAndHead(transport, storageAddress, ends) {
+  const pair = expiringSignal(PROOF_READS_TIMEOUT_MS, 'the storage proof reads');
+  const signal = AbortSignal.any([ends, pair.signal]);
+  const nodeRead = async (call) => nodeAnswer(await transport.readRpc('/', { method: 'nodeCall', params: [call] }, { signal, maxBytes: PROOF_READ_MAX_BYTES }));
+  try {
+    return await untilAborted(async () => {
+      const proof = await nodeRead({ message: 'getStorageProof', data: { storageAddresses: [storageAddress] } });
+      const head = proof === null ? null : await nodeRead({ message: 'getFinalizedHead' });
+      return head === null ? null : { proof, head };
+    }, signal);
+  } catch {
+    return null;
+  } finally { pair.clear(); }
+}
+
+/**
+ * The node's storage proof and finalized head for a revocation marker's native `storageAddress`, read through `transport` within
+ * what is left of `ends`: `{ proof, head }`, or null when a proof read failed, was late or was refused, or the window ran out.
+ * Rejects with the reason of the caller's `signal` once it has aborted, so a caller abort during these optional reads is never
+ * answered as a surface.
+ */
+export async function revocationProofAnswers(transport, storageAddress, { ends, signal }) {
+  const answers = await readProofAndHead(transport, storageAddress, ends);
+  signal?.throwIfAborted();
+  return answers;
+}
+
 /**
  * Builds the seller's chain readers. `claim()` reads the seller's claim; `chain()` returns the finalized session
  * `{ anchor, transport, binding, observeIdentity, clock }` or throws the port's wallet_session_not_finalized or wallet_session_closed;
@@ -169,25 +200,6 @@ export function createNodeChainReaders(inputs) {
   }
   const failureReason = (error) => [error?.observation, error?.code].find((reason) => typeof reason === 'string' && reason !== '') ?? 'marker-read-failed';
 
-  // Asks the bound transport for the storage proof of `storageAddress`, then for the finalized head, each reply at most
-  // PROOF_READ_MAX_BYTES and both within PROOF_READS_TIMEOUT_MS or until `ends` aborts. Returns the node's two answers
-  // `{ proof, head }`, or null when a read failed, was late or was not a successful node envelope; a refused proof read ends
-  // the pair before the head read. Nothing read is kept.
-  async function readProofAndHead(transport, storageAddress, ends) {
-    const pair = expiringSignal(PROOF_READS_TIMEOUT_MS, 'the storage proof reads');
-    const signal = AbortSignal.any([ends, pair.signal]);
-    const nodeRead = async (call) => nodeAnswer(await transport.readRpc('/', { method: 'nodeCall', params: [call] }, { signal, maxBytes: PROOF_READ_MAX_BYTES }));
-    try {
-      return await untilAborted(async () => {
-        const proof = await nodeRead({ message: 'getStorageProof', data: { storageAddresses: [storageAddress] } });
-        const head = proof === null ? null : await nodeRead({ message: 'getFinalizedHead' });
-        return head === null ? null : { proof, head };
-      }, signal);
-    } catch {
-      return null;
-    } finally { pair.clear(); }
-  }
-
   // Verifies the node's proof and head for the seller's marker at `logicalAddress` against the pinned finality and reports the
   // verdict to `diagnostics`. The verdict changes no surface; a verifier or sink that throws reaches no caller.
   function reportProofVerdict({ proof, head }, chainIdentity, seller, logicalAddress) {
@@ -200,8 +212,9 @@ export function createNodeChainReaders(inputs) {
   }
 
   // The one revocation surface for `listingPin`: revoked when the SR-2 adapter authenticates the seller's marker, else unavailable.
-  // Rejects with the reason of `ends` when it aborts during the marker read; the optional proof reads use what is left of it.
-  async function revocationSurfaces({ listingPin }, session, ends) {
+  // Rejects with the reason of `ends` when it aborts during the marker read, and with the reason of the caller's `signal` when it
+  // aborts during the optional proof reads, which use what is left of `ends`.
+  async function revocationSurfaces({ listingPin }, session, ends, signal) {
     const seller = claim(), logicalAddress = revocationAddress(seller, listingPin);
     let read;
     try { read = await untilAborted(() => readMarker(session, logicalAddress), ends); } catch (error) {
@@ -209,7 +222,7 @@ export function createNodeChainReaders(inputs) {
       return [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: failureReason(error) }];
     }
     if (trustedFinality !== undefined) {
-      const answers = await readProofAndHead(session.transport, read.demosEvidence.nativeAddress, ends);
+      const answers = await revocationProofAnswers(session.transport, read.demosEvidence.nativeAddress, { ends, signal });
       if (answers !== null) reportProofVerdict(answers, session.binding.profile.chainIdentity, seller, logicalAddress);
     }
     return [{ kind: 'catalog', status: 'revoked', readStatus: 'ok', catalogObservedAt: session.clock.now(), binding: { sellerPrimaryClaim: seller, listingId: listingPin.listingId,
@@ -245,7 +258,7 @@ export function createNodeChainReaders(inputs) {
       const surface = expiringSignal(deadlineMs(timeoutMs, SURFACE_TIMEOUT_MS), 'the revocation surface read');
       try {
         const ends = signal ? AbortSignal.any([signal, surface.signal]) : surface.signal;
-        return withinBytes(await revocationSurfaces(query, session, ends), maxBytes, admissionTooLarge);
+        return withinBytes(await revocationSurfaces(query, session, ends, signal), maxBytes, admissionTooLarge);
       } finally { surface.clear(); }
     },
     readRevocationMarker: admissionMethod(null, async (markerAnchor, session) => {
