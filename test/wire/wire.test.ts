@@ -14,6 +14,7 @@ import * as wireExports from "../../src/wire/index.js";
 import * as approvalModule from "../../src/wire/approval.js";
 import * as profileModule from "../../src/wire/profile.js";
 import { faultCategory } from "../../src/errors.js";
+import { nodeWording, profileComposition, readResults, registerComposition } from "./tp1-wording.mjs";
 
 it("a wire refusal blames the counterparty, with its stable code and status", () => {
   const refusal = new WireError("peer_expired", 408, "detail");
@@ -178,7 +179,8 @@ describe("TESTNET_PROFILE_TP1", () => {
     expect(TESTNET_PROFILE_TP1.network.approvedIdentityRecordDigests).toEqual(["4118a9181f5d6e475c446d44eebeb9fde703eba3fe4fde37ddfee40369f48066"]);
     expect(TESTNET_PROFILE_TP1.network.refusedChainIdentities).toEqual([]);
     expect(TESTNET_PROFILE_TP1.network.status).toMatch(/record approved on 2026-10-20 pinned/);
-    expect(TESTNET_PROFILE_TP1.network.composition).toContain("broadcast refusal is not checked");
+    const { seller, client } = nodeWording(readResults());
+    expect(TESTNET_PROFILE_TP1.network.composition).toBe(profileComposition(seller, client));
     expect(JSON.stringify(TESTNET_PROFILE_TP1)).not.toContain("834375ad6381d9eedbaea18bfe841416fe680e00fa74b09ab711fde45d08e8e2");
   });
 
@@ -223,7 +225,8 @@ describe("conformance/tp1-register.json", () => {
     }
     expect(register.network.record).toEqual(TP1_APPROVED_IDENTITY_RECORD);
     expect(register.network.canonicalDigest).toBe(TESTNET_PROFILE_TP1.network.approvedIdentityRecordDigests[0]);
-    expect(register.network.composition).toContain("broadcast refusal is not checked");
+    const { seller, client } = nodeWording(readResults());
+    expect(register.network.composition).toEqual(registerComposition(seller, client));
     expect(register.base).toEqual({ repo: "DACS-Standard", commit: TESTNET_PROFILE_TP1.base.commit, status: "proposed reference revision; composition qualification pending" });
     expect(register.rows.map((row: { id: string }) => row.id)).toEqual(["L1", "L2", "L3", "L4", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12"]);
     // Evidence is public ({repo, commit, path, lines} in a public repository) or

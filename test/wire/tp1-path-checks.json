@@ -1,0 +1,20 @@
+{
+  "seller-node:signature-refusal": [
+    { "file": "packages/dacs-seller/test/seller-effect-paths.test.mjs", "title": "zero signatures and transmissions on every seller inventory path, returned methods and Vet component signatures included, for a mainnet-labelled, self-approved or approved-but-refused record; the same inventory table, Listing publication included, with the in-process stop flag set before the call makes zero cryptographic signer calls and zero wallet requests, counted on the signer, not on anchor.publish; repeat with a re-hold; the closed read-only and integrity roles are tested separately" },
+    { "file": "packages/dacs-seller/test/seller-payment-evidence-host.test.mjs", "title": "a payment-evidence approval withdrawn at the ledger while the signature pass awaits its final authority read or its final stop makes no inner signature, and neither does a release of another binding started at its final stop: the gate's last synchronous run refuses it, nothing is kept, and the next authorized call asks the ledger once more and signs once" }
+  ],
+  "seller-node:broadcast-refusal": [
+    { "file": "packages/dacs-seller/test/seller-payment-evidence-authority.test.mjs", "title": "withdrawn authority prevents the next wallet signature or broadcast" },
+    { "file": "packages/dacs-seller/test/seller-payment-evidence-authority.test.mjs", "title": "a closed payment authority cannot authorize a later wallet effect" },
+    { "file": "packages/dacs-seller/test/seller-payment-evidence-final-checks.test.mjs", "title": "the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state" },
+    { "file": "packages/dacs-seller/test/seller-effect-paths.test.mjs", "title": "run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included" }
+  ],
+  "client-node:signature-refusal": [
+    { "file": "packages/dacs-client/test/native-effect-paths.test.mjs", "title": "native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record" },
+    { "file": "packages/dacs-client/test/signature-effect-paths.test.mjs", "title": "the session-key request, the wallet message signature and the RPC authentication signature each sign zero times for a mainnet-labelled, self-approved or refused record" }
+  ],
+  "client-node:broadcast-refusal": [
+    { "file": "packages/dacs-client/test/native-effect-paths.test.mjs", "title": "native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record" },
+    { "file": "packages/dacs-client/test/native-effect-paths.test.mjs", "title": "the explicit withheld reopen refuses a changed live connection after restart with retained bytes and zero transmissions" }
+  ]
+}

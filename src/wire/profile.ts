@@ -92,7 +92,7 @@ export const TESTNET_PROFILE_TP1 = deepFreeze({
   tuple: { CORE: "0.3", "DACS-1": "0.7", "DACS-2": "0.6", "DACS-3": "0.5", "DACS-4": "0.8", "DACS-5": "0.5" },
   network: {
     scope: "Demos testnet only; the wire refuses unapproved identities before signing",
-    composition: "Intended TP-1 composition: refuse unapproved identities before broadcasts; retained seller, browser and stdio effect paths are not connected to this gate and broadcast refusal is not checked",
+    composition: "TP-1 composition: the wire refuses unapproved identities before signing; seller Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio paths: checked outside this package by each plugin's own tests; composition qualification remains pending.",
     identityRecord: TP1_APPROVED_IDENTITY_RECORD,
     identityRecordFormat: TP1_IDENTITY_RECORD_FORMAT,
     approvedIdentityRecordDigests: TP1_APPROVED_IDENTITY_RECORD_DIGESTS,

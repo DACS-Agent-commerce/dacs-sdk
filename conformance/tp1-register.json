@@ -47,7 +47,12 @@
       }
     ],
     "representation": "SDK format and recordId identify the approved record by its pin version; provenance includes the approval time, source kind and exact documented fallback. endpoint and transportAuthority are actor-local and excluded.",
-    "composition": "Intended TP-1 composition: refuse unapproved identities before broadcasts. Retained seller, browser and stdio effect paths do not yet consume the wire gate; broadcast refusal is not checked.",
+    "composition": {
+      "sellerNode": { "state": "Blocked: repository package tests have not proved both signature and broadcast refusal", "checks": ["seller-node:signature-refusal", "seller-node:broadcast-refusal"] },
+      "clientNode": { "state": "Blocked: repository package tests have not proved both signature and broadcast refusal", "checks": ["client-node:signature-refusal", "client-node:broadcast-refusal"] },
+      "chatgptBrowser": { "state": "checked outside this package by each plugin's own tests; see the release's qualification manifest" },
+      "stdio": { "state": "checked outside this package by each plugin's own tests; see the release's qualification manifest" }
+    },
     "neverUsedAsPin": "the buyer plugins' simulated-fixture chain identity constant DACS_STORAGE_ANCHOR_CHAIN_IDENTITY (the SHA-256 of a fixture string, which src/wire/profile.ts derives and refuses as a live pin) and any value observed from an RPC",
     "neverUsedAsPinEvidence": {
       "pinnedBy": ["src/wire/profile.ts", "test/wire/networkIdentity.test.ts"],
@@ -56,6 +61,7 @@
   },
   "nodeObservationEvidence": {"manifest": "conformance/tp1-node-observations/manifest-2026-10-20.json", "sourceCommit": "11e7c8207732e25035de5a04cab25c5346046493", "deploymentQualified": false, "reason": "Reported dirty deployment; the source commit is an inspection baseline only, and the artifact digest and overlay are unavailable. Execution-failure wording is source inference, not a captured failed transaction.", "history": [{"manifest": "conformance/tp1-node-observations/manifest.json", "sourceCommit": "61b8e75aa8db5e408c49e1c3a89db4d673f45578", "chainIdentity": "83082fbb733d76475a33a9f52fe3700d667a976c2d46bef33a149f47057f7dd4", "note": "2026-10-18 reads of the previous chain, kept unchanged as history"}]},
   "wireReaderRestrictions": [{"rule": "DACS-1 DID reader spelling at d45c0a2:170-177", "behavior": "Request, response, delegation and discovery readers resolve the leading did scheme in any letter case and canonicalise it to lowercase did: before signature verification, hashing and comparison (CORE CF-2 (a)); the demos:agent identifier and its key stay case-sensitive and an uppercase key is refused.", "pinnedBy": ["src/wire/validate.ts", "src/wire/envelope.ts", "src/wire/delegation.ts", "src/wire/discovery.ts", "test/wire/admission.test.ts"]}, {"rule": "CORE CF-1 values-only NFC at d45c0a2:409", "behavior": "Admission preserves received string values, including decomposed Unicode; CF-1 canonicalization normalizes values when computing signed or hashed bytes.", "pinnedBy": ["src/wire/validate.ts", "test/wire/validation.test.ts"]}],
+  "pluginBrowserChecks": {"check": "W-6 (ChatGPT browser checks)", "status": "not met until N1", "label": "ChatGPT's in-browser checks are the plugin's own copy, moved to the TP-1 wire bytes and the testnet lock; they move into the SDK's browser entry in N1."},
   "sources": [
     { "repo": "dacs-sdk", "commit": "3904d704fb540e6e1d7dd502a0be29f20569c92d" },
     { "source": "plugin implementation (not public)", "provenance": "prov-01" },
@@ -150,20 +156,20 @@
       ],
       "tp1": "Seller-as-orchestrator Vets in this release. The base lets the orchestrator act as verifier for the counterparty; whether this seller does so with the counterparty's authority, verifier-issued challenges and independently authenticated identities is not yet qualified.",
       "classification": null,
-      "label": "declaration only",
+      "label": "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1.",
       "closedBy": "A composition review showing each Vet's verifier is the counterparty, or the orchestrator acting on its behalf (CORE §B.8, DACS-2 §7.8), with verifier-issued session challenges in both directions (SN-1) and an independently authenticated expected verifier; a buyer-written Vet is one way to meet it, not a requirement",
       "blocksPublication": false,
       "status": "open"
     },
     {
       "id": "G4", "kind": "gap",
-      "summary": "The wire requires independent authenticated connection and participant/session module evidence; retained effect-adapter integration remains unqualified.",
+      "summary": "The wire requires independent authenticated connection and participant/session module evidence. Seller Node: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio: checked outside this package by each plugin's own tests.",
       "evidence": [ { "source": "plugin implementation (not public)", "provenance": "prov-03" } ],
       "pinnedBy": ["src/wire/profile.ts", "test/wire/authority.test.ts", "test/wire/validation.test.ts"],
-      "tp1": "Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse. Wire bytes are unchanged. The retained seller/client effect paths still require integration and composition qualification.",
+      "tp1": "Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse. Wire bytes are unchanged. Seller Node: Blocked: repository package tests have not proved both signature and broadcast refusal. Client Node: Blocked: repository package tests have not proved both signature and broadcast refusal. ChatGPT browser and stdio: checked outside this package by each plugin's own tests.",
       "classification": null,
       "label": "declaration only",
-      "closedBy": "install the authenticated authority reader in retained effect adapters and qualify the composition",
+      "closedBy": "qualify the composition; any path marked Blocked also needs the evidence its state names",
       "blocksPublication": false,
       "status": "open"
     },
