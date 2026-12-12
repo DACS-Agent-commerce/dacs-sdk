@@ -704,7 +704,7 @@ test('a node on another chain refuses the composed buyer before any signature or
   assert.deepEqual(signedOrSent(node), { executes: 0, broadcasts: 0, confirms: 0 });
 });
 
-test('the real seller transport, commitment, payment-evidence and delivery constructors refuse a missing required capability or boundary before any effect', async (t) => {
+test('the real seller transport, commitment, payment-evidence and delivery constructors refuse a missing required capability or boundary before any effect', async () => {
   const { binding } = await bindWireProfile();
   const policy = () => ({ expiresAt: T0 + 60_000 }), proof = () => ({});
   const base = { authority: 'TEST-LABEL-abcdefgh', binding, sessionPolicyFor: policy, endpointProofFor: proof };
@@ -760,7 +760,7 @@ test('a fractional run clock stays out of the epoch stamps while a fractional ep
   }
 });
 
-test('the buyer holds no seller session key and resolves the seller only through the registered delegated endpoint', async (t) => {
+test('the buyer holds no seller session key and resolves the seller only through the registered delegated endpoint', async () => {
   const source = await fs.readFile(new URL('../../scripts/testnet-buy/buyer.mjs', import.meta.url), 'utf8');
   assert.equal(source.includes('createSellerSessionKeys'), false);
   assert.equal(source.includes('sessionSignerFor'), false);
