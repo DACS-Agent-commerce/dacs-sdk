@@ -140,10 +140,13 @@ function paymentLines(text, paymentHash) {
 // request is a native transaction with neither, at the top of the request or nested.
 function assertPaymentLinesFindInserted(ledger, paymentHash) {
   const first = JSON.parse(ledger.split('\n')[0]);
+  // A seller's own SettlementEvidence or Deliverable CREATE may name the payment (its receipt carries the native transfer); the check
+  // counts only the other lines, exactly as the assertion above does.
+  const evidence = (line) => ['SettlementEvidence', 'Deliverable'].includes(JSON.parse(JSON.parse(line).requestBytes ?? 'null')?.content?.artifactKind);
   for (const request of [{ content: { action: 'native DEM transfer' } }, { content: { txHash: paymentHash } }, { content: { type: 'native', amount: 1 } },
     { transaction: { content: { type: 'native' } } }]) {
     const inserted = JSON.stringify({ ...first, requestBytes: JSON.stringify(request) });
-    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).length, 1, JSON.stringify(request));
+    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).filter((line) => !evidence(line)).length, 1, JSON.stringify(request));
   }
 }
 
@@ -208,7 +211,8 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.equal(requests.find((entry) => entry.response.header !== null).verified, true, 'the first signed command answer verifies');
 
   // The commit answer carried the seller's signed commitment CREATE, which the buyer authenticated: it passed agreement_pending.
-  const commitAnswer = requests.map((entry) => JSON.parse(Buffer.from(entry.response.body, 'base64').toString('utf8'))).map((body) => body.result?.answer).find((body) => body?.publicSignedCreates);
+  const commitAnswer = requests.map((entry) => JSON.parse(Buffer.from(entry.response.body, 'base64').toString('utf8'))).map((body) => body.result?.answer ?? body)
+    .find((body) => body?.publicSignedCreates);
   const commitment = run.afterAnswer.creates.find((create) => create.artifactKind === 'FinalityCommitmentRecord');
   const signedCommitment = commitAnswer.publicSignedCreates[finalityCommitmentAddress(ids.jobId)];
   assert.equal((typeof signedCommitment === 'string' ? JSON.parse(signedCommitment) : signedCommitment).hash, commitment.hash);
@@ -537,9 +541,17 @@ test('Policy mode: a fresh buyer process resumes without another payment, sendTr
   const status = await nodeRead(world.node, 'getTransactionStatus', { hash: crashTx.hash });
   assert.deepEqual([resumed.status.protocol.payment?.txHash, resumed.status.protocol.payment?.blockNumber, status.state], [crashTx.hash, status.blockNumber, 'included']);
 
-  // Seller approvals are the unique reservation-linked sign decisions, as they were at the crash.
-  const reservations = signDecisions(ledgerRows()).map((row) => row.reservationId);
-  assert.deepEqual([reservations, counted.sellerApprovals], [signDecisions(atCrash.rows).map((row) => row.reservationId), atCrash.counts.sellerApprovals]);
+  // Seller approvals are unique reservation-linked sign decisions. A recovered payment lets the seller's own SettlementEvidence and
+  // Deliverable CREATEs follow, so every decision the resumed process adds pairs with one of those CREATEs; nothing else is added.
+  const rows = ledgerRows(), reservations = signDecisions(rows).map((row) => row.reservationId);
+  assert.equal(counted.sellerApprovals, reservations.length);
+  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId));
+  const added = signDecisions(rows).filter((row) => !atCrashReservations.has(row.reservationId)), sellerAddress = addressForClaim(world.sellerClaim);
+  const resumedCreates = createsSince(atCrash.snapshot, world.node.snapshot());
+  assert.ok(resumedCreates.every((create) => create.from === sellerAddress && ['SettlementEvidence', 'Deliverable'].includes(create.artifactKind)),
+    JSON.stringify(resumedCreates));
+  const pairing = pairCreatesWithApprovals(resumedCreates, rows);
+  assert.deepEqual([added.map((row) => row.reservationId).sort(), pairing.pairs.length], [pairing.pairs.map(({ approval }) => approval.reservationId).sort(), resumedCreates.length]);
   assert.equal(new Set(reservations).size, reservations.length);
 
   // The resumed report's recheck is the observation of that hash and carries no send result.
@@ -559,9 +571,9 @@ test('Policy mode: resumed seller CREATEs pair one for one with SettlementEviden
   assert.deepEqual([pairing.pairs.length, pairing.unpairedCreates, pairing.unpairedApprovals], [sellerCreates.length, [], []]);
 
   // The sign decisions made since the crash are exactly those of the resumed CREATEs.
-  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId));
+  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId)), resumedHashes = new Set(resumedCreates.map((create) => create.hash));
   assert.deepEqual(signDecisions(rows).filter((row) => !atCrashReservations.has(row.reservationId)).map((row) => row.reservationId).sort(),
-    pairing.pairs.filter(({ create }) => resumedCreates.includes(create)).map(({ approval }) => approval.reservationId).sort());
+    pairing.pairs.filter(({ create }) => resumedHashes.has(create.hash)).map(({ approval }) => approval.reservationId).sort());
 });
 
 test('Policy mode: resumed operation keeps job, Agreement and original payment hash', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -580,7 +592,8 @@ test('Policy mode: resumed operation keeps job, Agreement and original payment h
   assert.deepEqual(resumed.status.protocol.payment, { txHash: crashTx.hash, nonce: crashTx.content.nonce, payer: buyerIdentity.address, payee: addressForClaim(sellerClaim),
     amount: String(credit.priceOs), blockNumber });
   assert.deepEqual(resumed.status.protocol.paymentRecovery, { txHash: crashTx.hash, nonce: crashTx.content.nonce, source: 'retained-native-journal' });
-  assert.deepEqual([resumed.status.status, resumed.status.protocol.stage], ['settled_verified', 'payment-observed']);
+  // A recovered payment's seller delivery follows the recovered transfer, so the resumed operation reaches delivery-ready.
+  assert.deepEqual([resumed.status.status, resumed.status.protocol.stage], ['settled_verified', 'delivery-ready']);
 });
 
 test('Policy mode: resumed public statuses and private ledger disclose no seller cause or payment approval', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -607,9 +620,10 @@ test('Policy mode: resumed public statuses and private ledger disclose no seller
   assert.deepEqual(counts(), counted);
   assert.deepEqual(signDecisions(ledgerRows()), decisions);
 
-  // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
+  // No ledger line asks for a native transfer. The seller's own evidence CREATEs may name the recovered payment; nothing else may.
   const ledger = readFileSync(ledgerPath, 'utf8');
-  assert.deepEqual(paymentLines(ledger, crashTx.hash), []);
+  const naming = paymentLines(ledger, crashTx.hash).map((line) => JSON.parse(JSON.parse(line).requestBytes ?? 'null'));
+  assert.deepEqual(naming.filter((request) => !['SettlementEvidence', 'Deliverable'].includes(request?.content?.artifactKind) || isNativeTransfer(request)), []);
   assertPaymentLinesFindInserted(ledger, crashTx.hash);
 
   // Without the commitment's sign decision, or without that decision's confirmation link, its CREATE pairs with nothing.

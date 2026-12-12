@@ -89,7 +89,7 @@ export function sellerRoutesOf(seen) {
 }
 
 /** The purchase world: the public service, the stores it writes and a count of everything it sends or does. */
-export async function purchaseWorld(t, { host, listing, delegatedSessions = false }) {
+export async function purchaseWorld(t, { host, listing, delegatedSessions = true }) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile.
   const authority = createAuthorityFixture();
@@ -117,7 +117,7 @@ export async function purchaseWorld(t, { host, listing, delegatedSessions = fals
     text: await response.clone().text() });
   const sellerClient = signedBuyerClient({ url: host.url, authentication: clientAuthFor(host),
     fetchImpl: async (url, init) => {
-      sellerRequests.push(new URL(url).pathname);
+      sellerRequests.push({ path: new URL(url).pathname, init });
       const response = await fetchAsHost()(url, init);
       if (new URL(url).pathname === DACS_SELLER_HTTP_PATHS.context) contextAnswers.push(await rawAnswer(response));
       return response;
@@ -141,7 +141,7 @@ export async function purchaseWorld(t, { host, listing, delegatedSessions = fals
   // The service's own seller requests, answered by the host.
   const reachHost = async (url, init) => {
     const path = new URL(url).pathname;
-    sellerRequests.push(path);
+    sellerRequests.push({ path, init });
     const response = await fetchAsHost()(url.replace(FIXTURE_ENDPOINT, host.url), init);
     const [route] = sellerRoutesOf([{ path, init }]);
     if (route === 'bootstrap' || path === DACS_SELLER_HTTP_PATHS.contextChallenge) challengeAnswers.push(await rawAnswer(response));
@@ -594,15 +594,15 @@ function recordingSeller({ reach, node, address, requests }) {
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
  * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
- * first world's key so the purchases it saved still name the session key it holds. `delegatedSessions` sends the seller commands
- * over the purchase's session capability; without it the older session signer is used.
+ * first world's key so the purchases it saved still name the session key it holds. `delegatedSessions` (true by default) sends the
+ * seller commands over the purchase's session capability; set false for the older session signer.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    delegatedSessions = false, sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    delegatedSessions = true, sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
