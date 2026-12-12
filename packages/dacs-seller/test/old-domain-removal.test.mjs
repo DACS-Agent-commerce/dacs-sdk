@@ -58,7 +58,7 @@ test('an old-domain-signed request to the composed host is refused at envelope o
   assert.deepEqual(counters(), before, 'no row, journal file, policy read or agent call');
 });
 
-test('no removed name is exported, and every ./src/* file of the packed archive imports', async () => {
+test('no removed name is exported, and every packed src file of the archive imports by file URL', async () => {
   const modules = [await import('../src/index.mjs')];
   for (const file of packedModules()) modules.push(await import(pathToFileURL(join(packageDirectory, file)).href));
   assert.ok(modules.length > 10);

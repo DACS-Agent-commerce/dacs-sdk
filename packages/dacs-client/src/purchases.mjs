@@ -445,11 +445,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     if (verification.payee === wallet) throw new OperationError('self_purchase', 'the buyer wallet is the seller wallet');
     const domain = await currentDomain();
-    const dacs = mode ? await protocol.prepareTerms({ verification, domain, sellerClaim: seller, mode }) : null;
+    const dacs = mode ? await protocol.prepareTerms({ verification, domain, mode }) : null;
     await assertBuyerFunds(wallet, verification.price, mode);
     const nonceFence = dacs ? await readAnchorNonceFence(wallet) : null;
-    // Recheck only TLS admission after the asynchronous balance and nonce reads.
-    if (mode) await protocol.assertSellerAdmission(seller);
     const preparedAt = new Date(now()).toISOString();
     const approvalExpiresAt = new Date(now() + approvalTtlMs).toISOString();
     const terms = {
