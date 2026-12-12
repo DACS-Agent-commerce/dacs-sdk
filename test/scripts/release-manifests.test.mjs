@@ -7,7 +7,7 @@ import npa from "npm-package-arg";
 import semver from "semver";
 import { parse } from "yaml";
 import { fileURLToPath } from "node:url";
-import { loadPolicy, packages, plannedVersion, validateManifest } from "../../scripts/release-checks.mjs";
+import { loadPolicy, manifestSha256, packages, plannedVersion, validateManifest } from "../../scripts/release-checks.mjs";
 import { validateReleaseIdentity } from "../../scripts/release-identity.mjs";
 
 const repository = new URL("../../", import.meta.url);
@@ -126,4 +126,11 @@ test("the release manifest validator and identity check accept all five source m
     assert.doesNotThrow(() => validateManifest(manifest, definition, policy), definition.name);
     assert.doesNotThrow(() => validateReleaseIdentity(manifest, definition.name), definition.name);
   }
+});
+
+test("the client policy pin matches the checked-in client manifest", () => {
+  const client = packages.find(definition => definition.name === "@kynesyslabs/dacs-client");
+  const { manifest } = manifests.find(entry => entry.definition === client);
+  assert.match(client.preparationManifestSha256, /^[0-9a-f]{64}$/);
+  assert.equal(client.preparationManifestSha256, manifestSha256(manifest));
 });

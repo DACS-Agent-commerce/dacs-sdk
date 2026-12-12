@@ -23,7 +23,8 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * per-write fee ceiling (50 DEM) and fee-reading chain (a 1 OS fee) it is given by default. `termsPatch` adds members to the
  * purchase's saved terms, such as the `network` a prepared purchase saves.
  * `route` keeps the purchase uncommitted (no retained commitment) and submits its Agreement, whose exchange `beforeRun` sets on the
- * state: it receives the service's own seller client. `rebuild()` builds the same service again, as after a clean restart.
+ * state: it receives the service's own seller client. `rebuild(configPatch)` builds the same service again, as after a clean
+ * restart, with `configPatch` added to the protocol config.
  * Every other kind is committed: its purchase keeps the commitment a fixture node (`s.node`, also returned as `node`) serves with the
  * stored world's pins, and the service reads that node through its own buyer chain readback; `state.readCommitment` answers that
  * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window, and
@@ -97,7 +98,7 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
       return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'TEST-retained' };
     };
   }
-  const rebuild = () => createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission,
+  const rebuild = (configPatch = {}) => createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: { ...config, ...configPatch }, admission: w.admission,
     coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, store: createSqlitePurchaseStore(), now: () => w.state.time,
     feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...p.factory, ...factoryOptions });
   const service = rebuild();

@@ -29,7 +29,9 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
-import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
+import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, RETAINED_ROUTES, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
+import { appendDispatchRow, readSellerWireDispatch, registerDispatchAttempt } from './seller-wire-dispatch-history.mjs';
+import { purchaseListingPin, retainedSellerContinuation } from './retained-seller-continuation.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createCommitmentReceiptReader } from './commitment-receipt-reader.mjs';
@@ -52,12 +54,14 @@ import {
   plainJson,
   PROTOCOL_LIMITS,
   protocolSupport,
+  revalidateProposalResult,
+  verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
-import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
+import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { NATIVE_AGREEMENT_PAYMENT, usesNativeAgreementPayment, nativeAgreementPaymentConfig } from './native-agreement-payment-consumer.mjs';
 import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, usesNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
@@ -68,7 +72,7 @@ import { sessionDelegationRev } from './session-delegation-revision.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, isPublicEndpoint, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { createSellerSessionCommandClient } from './seller-session-command-client.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
-import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
+import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionRequestKey, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
 import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';
 import { anchoredTupleMembers, createContinuationEvidence, keepCommitmentTuple, matchesCommitmentSummary } from './continuation-evidence.mjs';
 import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
@@ -435,6 +439,18 @@ function requestBody(text) {
   return { text, canonical };
 }
 
+// The checked stored bytes of the purchase's proposals request, or null when there is none or they fail their checks.
+// A delegated purchase sends its proposal as a seller session command; the latest one is the proposal the exchange published.
+function storedProposalTextOf(row) {
+  const p = row.state.protocol, record = p.sellerRequests?.[DACS_SELLER_HTTP_PATHS.proposals];
+  if (record !== undefined) {
+    try { return storedRequestBody(record, DACS_SELLER_HTTP_PATHS.proposals).text; } catch { return null; }
+  }
+  if (!p.sessionBegin?.scope) return null;
+  const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals), session = latest && p.sellerRequests?.[sessionRequestKey(latest[0])];
+  try { return session ? storedRequestBody(session, DACS_SELLER_SESSION_PATHS.commands).text : null; } catch { return null; }
+}
+
 // The body bytes of a stored record, or stored_request_corrupt. Nothing is re-derived from the caller's body.
 function storedRequestBody(record, path) {
   const corrupt = (reason) => new OperationError('stored_request_corrupt', `the stored seller request ${reason}`);
@@ -493,7 +509,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     const protocol = row.state.protocol;
     return ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, ...patch, revision: (protocol.revision ?? 0) + 1, progressGeneration: progressGenerationOf(row) } }, event, data });
   }
-  const write = (row, path, record) => writeProtocol(row, { sellerRequests: { ...row.state.protocol.sellerRequests, [path]: record } },
+  const write = (row, path, record, patch = {}) => writeProtocol(row, { ...patch, sellerRequests: { ...row.state.protocol.sellerRequests, [path]: record } },
     'seller_request_recorded', { path, attemptId: record.attemptId, lastClass: record.lastClass });
   // Queued work: a request whose outcome is still unknown (answered unknown or suspended), or buyer contributions waiting to be sent.
   const UNRESOLVED_CLASSES = new Set([SELLER_ANSWER_CLASS.UNKNOWN, SELLER_ANSWER_CLASS.SUSPENDED]);
@@ -572,17 +588,26 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     if (prior && !readbackReplay) assertResolved(path, prior);
     return { policy, prior, text };
   }
+  // A reservation's dispatch log registration on a retained route (`signedWith` set), written with its request; a full log refuses a capability.
+  function registration(protocol, path, bodyHash, signedWith) {
+    if (signedWith === undefined || !RETAINED_ROUTES.has(path)) return { registered: false };
+    const log = registerDispatchAttempt(protocol.sellerDispatchHistory?.[path], bodyHash);
+    if (log === null && signedWith !== null) throw new OperationError('seller_dispatch_history_full', 'this seller route has registered its last attempt; nothing was sent');
+    return log === null ? { registered: false } : { registered: true, patch: { sellerDispatchHistory: { ...protocol.sellerDispatchHistory, [path]: log } } };
+  }
   // Writes the attempt `draft` described against the same row; a route that is not durable writes nothing.
-  function record(row, path, { policy, prior, text }) {
+  function record(row, path, { policy, prior, text }, signedWith) {
     if (!policy.durable) return { row, attempt: attemptFor(path, text, false, () => {}) };
     const protocol = row.state.protocol;
-    const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
+    const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID(), bodyHash = sha256Hex(text);
     // Read from the row this attempt is written against, so of two concurrent first requests only the winner is new.
     const newPurchase = policy.bootstrap && protocol.planned === undefined && attempts === clearAttempts;
-    const saved = write(row, path, { path, stage: prior?.stage ?? protocol.stage, bodyB64: Buffer.from(text).toString('base64url'), bodyHash: sha256Hex(text),
-      attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
+    const { registered, patch } = registration(protocol, path, bodyHash, signedWith);
+    const saved = write(row, path, { path, stage: prior?.stage ?? protocol.stage, bodyB64: Buffer.from(text).toString('base64url'), bodyHash,
+      attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN }, patch);
     const finish = (answerClass, cause) => (answerClass === SELLER_ANSWER_CLASS.SUSPENDED ? recordSuspension(cause ?? answerClass, path, { attemptId }) : finishAttempt(path, attemptId, answerClass));
-    return { row: saved, attempt: attemptFor(path, text, newPurchase, finish) };
+    const attempt = attemptFor(path, text, newPurchase, finish);
+    return { row: saved, attempt: signedWith === undefined ? attempt : { ...attempt, continuation: signedWith !== null, attemptId, registered } };
   }
   // Stores an authenticated answer for the attempt that is still the record's unresolved one; a snapshot over the
   // session byte bound is not stored and leaves the request unanswered.
@@ -667,15 +692,23 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
      * Writes the attempt for a `preview` taken earlier, as `start` would, only while the row is still at the preview's revision
      * with the same bytes; a route that is not durable writes nothing. Returns the attempt, or `{conflict: true, winner}` with
      * nothing written when the row moved on, where `winner` is a new preview of that row. Throws as `start` does.
+     * `signedWith` is the continuation kind the signature carried, or null. On a retained route the same write registers the attempt
+     * (`attemptId`, `registered`); a full log registers nothing, or refuses a capability with seller_dispatch_history_full.
      */
-    reserve(path, body, preview) {
+    reserve(path, body, preview, { signedWith = null } = {}) {
       const result = onRow(path, (row) => {
         const drafted = draft(row, path, body);
         if (drafted.policy.durable && ((row.state.protocol.revision ?? 0) !== preview.revision || drafted.text !== preview.text)) return { row, conflict: true, winner: previewOf(row, path, body) };
-        return record(row, path, drafted);
+        return record(row, path, drafted, signedWith);
       });
       holder.set(result.row);
       return result.conflict ? { conflict: true, winner: result.winner } : result.attempt;
+    },
+    /** Appends a `state` row for `passId` of the registered `attemptId` to the log of `path` and returns the saved row; throws as `start` does, or seller_dispatch_history_unavailable. */
+    recordDispatch({ path, attemptId, passId, state }) {
+      holder.set(onRow(path, (row) => writeProtocol(row, { sellerDispatchHistory: { ...row.state.protocol.sellerDispatchHistory,
+        [path]: appendDispatchRow(row.state.protocol.sellerDispatchHistory?.[path], { attemptId, passId, state }) } }, 'seller_dispatch_recorded', { path, attemptId, state })));
+      return holder.get();
     },
     failure(error) { ops.record(holder.get().id, 'seller_request_failed', { code: error instanceof OperationError ? error.code : 'seller_unavailable', ...(Object.values(SELLER_ANSWER_CLASS).includes(error?.answerClass) ? { answerClass: error.answerClass } : {}), ...(sellerFailureCause(error?.causeCode) ? { causeCode: error.causeCode } : {}) }); },
   };
@@ -761,6 +794,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Optional operator configuration only (agreement-context-consumer.mjs).
   const agreementContext = agreementContextConfig(dacsProtocol?.agreementContext);
   const demDeliveryContext = demDeliveryContextConfig(dacsProtocol?.demDeliveryContext);
+  if (demDeliveryContext && !demDeliveryContextReadBackSupplied(demDeliveryContext)) throw new TypeError('demDeliveryContext requires readBack');
   const nativeDemDelivery = nativeDemDeliveryConfig(dacsProtocol?.nativeDemDelivery);
   if (agreementContext && demDeliveryContext) throw new TypeError('configure one Agreement context capability');
   // The fixture seller commitment is refused; the native seller commitment below replaces it.
@@ -1042,7 +1076,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const saveHandoffEntry = (operation, requestId, entry, patch, event) => save(operation, { ...patch,
     delegatedCommandHandoffs: { ...operation.state.protocol.delegatedCommandHandoffs, [requestId]: { ...entry, revision: revisionOf(operation) + 1 } } },
   { event, data: { requestId, route: entry.route } });
-  const listingPinFor = operation => Object.fromEntries(['listingId', 'version', 'contentHash'].map(key => [key, operation.terms.listing[key]]));
+  const listingPinFor = purchaseListingPin;
   const delegationScope = operation => ({ binding: admission.binding, local: admission.currentLocal(), buyer: buyerClaim(operation), seller: operation.terms.seller.claim,
     listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, time: now() });
   // The route and retained-CREATE scope a buyer's explicit resume of a withheld CREATE selected belong to that one call: the call runs
@@ -1167,7 +1201,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       assertNotStopped: requestRecords.assertNotStopped,
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
-    const client = createSellerHttpsClient({ publicEndpoint: url, connector: sellerConnector, commitOnSignature, requestRecords, authentication, timeoutMs: sellerRequestTimeoutMs, explicitResume: explicitResumeTaker() });
+    // A retained route's pass over `preview`: the capability the stored row grants, and a fresh preview right before the key call.
+    const retainedRequest = (path, body, preview) => ({
+      decide: ({ binding, endpoint }) => {
+        const row = holder.get();
+        return retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
+          readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
+          savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
+      },
+      authorizeCurrent: () => {
+        const current = requestRecords.preview(path, body);
+        if (current.revision !== preview.revision || current.text !== preview.text) throw new StaleProtocolCheck(holder.get());
+      },
+    });
+    const client = createSellerHttpsClient({ publicEndpoint: url, connector: sellerConnector, commitOnSignature, requestRecords, authentication, timeoutMs: sellerRequestTimeoutMs, explicitResume: explicitResumeTaker(), retainedRequest });
     if (client.origin !== operation.terms.protocol.sellerAgent) throw new OperationError('seller_agent_changed', 'the seller agent endpoint changed since this purchase was prepared; nothing was signed or paid');
     return client;
   }
@@ -2080,6 +2127,28 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Native receipt contract for the bounded offline mode. Retain the exact
   // SDK-produced artifact before wallet approval. An intent with no surviving
   // handoff stays indeterminate; re-entry never substitutes a new send.
+  // Saves `result` by compare-and-set: only while the stored row keeps `operation`'s status, `expectedRevision` and the saved
+  // result `expectedPrior` (null for none), so a result is replaced only by naming it. `{saved}` (also set on `holder`) or `{refusal}`.
+  async function saveProposalResult({ holder, operation, result, expectedRevision, expectedPrior }) {
+    try {
+      holder.set(transaction(db, () => {
+        const row = ops.get(operation.accountId, operation.id), p = row?.state.protocol;
+        if (row?.status !== operation.status || (p.revision ?? 0) !== expectedRevision || canonicalize(p.proposalResult ?? null) !== canonicalize(expectedPrior)) throw new StaleProtocolCheck(operation);
+        return ops.transition(row.id, row.status, row.status, { state: { protocol: { ...p, proposalResult: result, revision: (p.revision ?? 0) + 1, progressGeneration: progressGenerationOf(row) + 1 } },
+          event: 'protocol_proposal_result_saved', data: { acceptedRequestHash: result.acceptedRequestHash } });
+      }));
+      return { saved: holder.get() };
+    } catch (error) { return { refusal: `the proposal result was not saved: ${cutText(String(error?.message ?? error), 160)}` }; }
+  }
+  // One Agreement exchange's proposal result gate: each member reads the flow holder's current row.
+  function proposalResultGateFor(holder) {
+    const read = () => { const row = holder.get(); return { row, p: row.state.protocol, storedProposalText: storedProposalTextOf(row) }; };
+    return {
+      verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
+      save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
+      revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
+    };
+  }
   async function continueWalletAgreement(operation) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
@@ -2149,9 +2218,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         return walletBridgeForOperation.verifyReceipt({ receipt, logicalAddress, artifact: retained.artifact, expectedWriter: writer, artifactKind: 'Agreement' });
       },
     };
-    const seller = sellerFor({ get: () => current, set: (next) => { current = next; } });
+    const holder = { get: () => current, set: (next) => { current = next; } };
+    const seller = sellerFor(holder);
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
-      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature,
+      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate: proposalResultGateFor(holder),
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
     if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     if (progress.disposition !== 'anchored') return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });

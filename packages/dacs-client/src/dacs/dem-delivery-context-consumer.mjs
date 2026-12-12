@@ -65,18 +65,23 @@ export function createDemDeliveryContext({ authority, binding, resolveBuyer, res
   return capability;
 }
 
+// A route capability's Vet records are the seller's, so nothing can read them back as present; it reads, signs and sends nothing.
+const routeReadBack = async () => held('indeterminate', 'DEM delivery context has no readback');
 /**
  * Creates the buyer's route capability: the same opaque capability as createDemDeliveryContext, whose buyer context is the
  * seller's signed answer on its context route, sent through the purchase's own authenticated seller session. It has no seller
- * resolver, readback, release or usage hook. Throws as createDemDeliveryContext does for the authority; reads, sends and signs
- * nothing at construction.
+ * resolver, release or usage hook, and its readback always answers indeterminate. Throws as createDemDeliveryContext does for
+ * the authority; reads, sends and signs nothing at construction.
  */
 export function createDemDeliveryContextRouteCaller({ authority, binding }) {
   const label = authorityLabel(authority, binding, isFixtureLabel, 'DEM delivery context requires a TEST authority or an authority token');
   const capability = Object.freeze({ source: DEM_DELIVERY_CONTEXT_SOURCE, authority: label });
-  capabilities.set(capability, { authority: label, kind: 'seller-route', release: null, usage: null, readBack: null });
+  capabilities.set(capability, { authority: label, kind: 'seller-route', release: null, usage: null, readBack: routeReadBack });
   return capability;
 }
+
+/** Returns true when `capability` is a DEM delivery capability made with a readback function, and false otherwise. Never throws. */
+export const demDeliveryContextReadBackSupplied = (capability) => typeof capabilityFor(capability)?.readBack === 'function';
 
 // The provider's readback-only pass over a job's retained seller Vet record
 // writes. Answers {disposition: 'present', reason} only when the provider

@@ -11,6 +11,7 @@ const { SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
 const { buildUnsignedIdentityBundle, attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
 const { planAgreement, exchangeAgreement } = await import('../src/dacs/purchase-protocol.mjs');
+const { acceptingProposalResultGate } = await import('./helpers/accepting-proposal-result-gate.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const P = PATHS.proposals;
 const recordOf = (row) => row.state.protocol.sellerRequests?.[P];
@@ -112,8 +113,9 @@ test('a stop that turns on inside the agreement exchange signs nothing, fetches 
       const unsigned = buildUnsignedIdentityBundle({ address: wallet.address, presentedAt: T0, sessionNonce: 'e'.repeat(64) });
       const buyerBundle = attachIdentityPresentation(unsigned, wallet.signHex(unsigned.message));
       const planned = planAgreement({ jobId: JOB, listing, buyerBundle, generatedAt: T0 });
+      const agreementSignature = wallet.signHex(planned.agreementMessage);
       return exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: wallet.claim, buyerBundle,
-        agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter, retainTransportIdentity });
+        agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }) });
     };
   };
   const { s, result } = await sellerFlow(t, 'agreement', beforeRun, {}, { stopped: () => stop.on });
