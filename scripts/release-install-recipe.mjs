@@ -1,5 +1,6 @@
 // The publisher's final registry install: the five packages and their external peers with optional dependencies omitted,
-// the composition of strict consume's install without the native dependency (in archive form, from the five archives).
+// the composition of strict consume's with-native install (in archive form, from the five archives). The seller's
+// mandatory native driver is installed by both without a root dependency.
 // Also the check that the final install's lock holds exactly the five published registry releases. Nothing here runs npm
 // or reads a file.
 import { admitRawJson } from "@kynesyslabs/dacs/canonical";

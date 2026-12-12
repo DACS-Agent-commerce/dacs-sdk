@@ -4,15 +4,21 @@ import { constants as fsConstants, readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import npa from "npm-package-arg";
 import semver from "semver";
-import { MAX_ARCHIVE_BYTES } from "./publish-exact-local-registry.mjs";
+import { MAX_ARCHIVE_BYTES, readArchive, readPackedArchive } from "./publish-exact-local-registry.mjs";
+import { withoutCredentials } from "./release-command.mjs";
+import { admittedNativeDriver, consumerPackages, externalPeers, runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { isRecord as record, pathPattern, validateExactExports, validatePackedContent, validatePolicy } from "./release-policy-rules.mjs";
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const POLICY_PATH = "scripts/release-policy.json";
 const READ_CHUNK_BYTES = 64 * 1024;
+// The largest consumer lock read; the qualification checks read the kept receipt locks under the same bound.
+const RECEIPT_LOCK_MAX_BYTES = 8 * 1024 * 1024;
+const REBUILD_LOG_CHARACTERS = 65_536;
 // The checked-in policy, for the readers that are not yet handed one; every release check takes a validated policy.
 const checkedInPolicy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url)));
 export const { packages, plannedVersion } = checkedInPolicy;
@@ -144,13 +150,12 @@ function exportTargets(value) {
 }
 
 function run(command, args, cwd, extraEnv = {}) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/token|auth|password/i.test(key)));
-  Object.assign(env, { NO_COLOR: "1", NODE_PATH: "", npm_config_userconfig: "/dev/null",
-    npm_config_fetch_timeout: "20000", npm_config_fetch_retries: "2", npm_config_fetch_retry_mintimeout: "1000", npm_config_fetch_retry_maxtimeout: "5000", ...extraEnv });
+  const env = withoutCredentials({ ...process.env, npm_config_fetch_timeout: "20000", npm_config_fetch_retries: "2",
+    npm_config_fetch_retry_mintimeout: "1000", npm_config_fetch_retry_maxtimeout: "5000", ...extraEnv });
   const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
   if (result.error) throw result.error;
   if (result.status !== 0) fail(`${command === process.execPath ? "node public-entry import" : `${command} ${args.join(" ")}`} failed (${result.status})\n${result.stdout}${result.stderr}`);
-  return result.stdout + (command === "npm" && args[0] === "publish" ? result.stderr : "");
+  return result.stdout;
 }
 
 function exportMap(value) {
@@ -455,66 +460,124 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady, policy };
 }
 
-// The external peer requirements of the given release manifests, by name. A consumer install names them beside the
-// archives, so the peer graph comes from the manifests rather than from an optional dependency of another package.
-export function externalPeers(manifests, policy) {
-  const peers = new Map();
-  for (const p of manifests) for (const [name, version] of Object.entries(p.peerDependencies ?? {})) {
-    if (!policy.packages.some(d => d.name === name)) peers.set(name, version);
-  }
-  return peers;
+// The canonical SHA-256 digest of a packed manifest: equal manifests share it even when one carries a property, such as
+// an undefined value, that JSON cannot represent. The helpers live in the built package, and a checkout imports this
+// module before its build, so they are loaded at the first comparison.
+async function packedManifestDigest(manifest) {
+  const { canonicalize, sha256Hex } = await import("@kynesyslabs/dacs/canonical");
+  try { return sha256Hex(canonicalize(manifest)); }
+  catch (cause) { throw new Error(`packed manifest has no canonical form: ${manifest.name}`, { cause }); }
 }
 
-// Installs and checks the artifacts in a clean consumer under `options.policy`, else the policy of `options.sourceRoot`,
-// else the repository's own checked-in policy.
-export async function consume(artifacts, scratch, log = console.log, options = {}) {
-  const policy = options.policy ?? await loadPolicy(options.sourceRoot ?? repositoryRoot);
-  const execute = options.execute ?? run;
-  validateArtifactSet(artifacts, false, policy);
-  if (!artifacts.length) fail("no release artifacts to install");
-  const peers = externalPeers(artifacts.map(({ manifest }) => manifest), policy);
-  const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
-  if (nativeVersion && semver.valid(nativeVersion) !== nativeVersion) fail("native dependency must use an exact version: better-sqlite3");
-  for (const { manifest: p } of artifacts) for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
-    for (const name of Object.keys(p[section] ?? {})) {
-      if (packages.some(d => d.name === name) && !artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
-    }
+// Re-reads one archive and checks it against its artifact and the source under `root`: the same members, the same
+// manifest, and the policy's packed-content rule against the source bytes.
+async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
+  const definition = policy.packages.find(d => d.name === manifest.name);
+  const packed = readPackedArchive(readArchive(tarball));
+  const members = [...packed.files.keys()].map(path => path.slice("package/".length)).sort();
+  if (!isDeepStrictEqual(members, [...files].sort())) fail(`packed members differ from the artifact: ${manifest.name}`);
+  const packedDigest = await packedManifestDigest(packed.manifest);
+  const artifactDigest = await packedManifestDigest(manifest);
+  if (packedDigest !== artifactDigest) fail(`packed manifest differs from the artifact: ${manifest.name}`);
+  const readPacked = async path => packed.files.get(`package/${path}`);
+  await validatePackedContent(definition, files, readPacked, createBoundedSourceReader(root, definition));
+}
+
+// Parses a consumer's lock, which must be a regular file of at most RECEIPT_LOCK_MAX_BYTES.
+async function readPhaseLock(consumer, phase) {
+  const path = join(consumer, "package-lock.json");
+  const refuse = () => fail(`${phase} lock is not a regular file within ${RECEIPT_LOCK_MAX_BYTES} bytes`);
+  let stats;
+  try { stats = await lstat(path); } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") refuse();
+    throw error;
   }
-  const directory = join(scratch, "consumer"); await mkdir(directory);
+  if (!stats.isFile()) refuse();
+  const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const bytes = await readAtMost(handle, RECEIPT_LOCK_MAX_BYTES);
+    if (bytes.length > RECEIPT_LOCK_MAX_BYTES) refuse();
+    return JSON.parse(bytes.toString("utf8"));
+  } finally { await handle.close(); }
+}
+
+// Makes the new consumer directory `<scratch>/consumer-<phase>` with its own private manifest; an existing one refuses.
+async function openConsumer(scratch, phase) {
+  const directory = join(scratch, `consumer-${phase}`);
+  await mkdir(directory);
   const consumer = await realpath(directory);
-  const tarballs = await Promise.all(artifacts.map(a => realpath(a.tarball)));
-  const artifactResolutions = artifacts.map((a, i) => ({ name: a.manifest.name, tarball: tarballs[i] }));
   await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "dacs-release-consumer", version: "1.0.0", private: true, type: "module" }));
-  execute("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", ...tarballs, ...[...peers].map(([name, version]) => `${name}@${version}`)], consumer);
-  await retainConsumerReceipt(consumer, artifacts, options.outputDirectory, "without-native");
-  validateLock(JSON.parse(await readFile(join(consumer, "package-lock.json"))), artifactResolutions, consumer, true);
-  await checkInstalled(consumer, artifacts, policy);
-  if (nativeVersion) {
-    try { await lstat(join(consumer, "node_modules/better-sqlite3")); fail("optional native dependency unexpectedly installed"); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    await consumeImports(consumer, artifacts, log, (artifact, entry) => !(artifact.manifest.name === "@kynesyslabs/dacs-node" && entry.subpath === "./sqlite"), policy);
-    execute("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", "--save-exact", `better-sqlite3@${nativeVersion}`], consumer);
-    await retainConsumerReceipt(consumer, artifacts, options.outputDirectory, "with-native");
-    validateLock(JSON.parse(await readFile(join(consumer, "package-lock.json"))), artifactResolutions, consumer, true);
-    await checkInstalled(consumer, artifacts, policy);
-    const installed = JSON.parse(await readFile(join(consumer, "node_modules/better-sqlite3/package.json"), "utf8"));
-    if (installed.name !== "better-sqlite3" || installed.version !== nativeVersion) fail("native dependency identity mismatch: better-sqlite3");
-    // The initial install disables every lifecycle hook. Only this exact native
-    // package may build; dependency and release-package hooks remain disabled.
-    log(execute("npm", ["rebuild", `better-sqlite3@${nativeVersion}`, "--ignore-scripts=false", "--foreground-scripts", "--no-audit", "--no-fund"], consumer,
-      { npm_config_devdir: join(scratch, "node-gyp"), npm_config_jobs: "2" }));
-    const nativeReady = `native sqlite ready: better-sqlite3@${nativeVersion}`;
-    log(requireCompletion(execute(process.execPath, ["--input-type=module", "-e", `
-      import Database from 'better-sqlite3';
-      ${CHILD_EXIT_GUARD}
-      const db = new Database(':memory:');
-      try { if (db.prepare('SELECT 1 AS ready').get().ready !== 1) throw Error('native sqlite smoke failed'); }
-      finally { db.close(); }
-      finished = true;
-      console.log(${JSON.stringify(nativeReady)});`], consumer), [nativeReady], "native sqlite smoke"));
-  }
-  await consumeImports(consumer, artifacts, log, undefined, policy);
-  await checkGenerator(consumer, artifacts, log);
+  return consumer;
+}
+
+// Installs one phase's archives with `args`, then checks its lock against their resolved paths and its installed packages.
+async function installPhase(consumer, phase, phaseArtifacts, resolved, args, network, policy) {
+  await network("npm", args, consumer);
+  validateLock(await readPhaseLock(consumer, phase), phaseArtifacts.map(a => ({ name: a.manifest.name, tarball: resolved.get(a) })), consumer, true);
+  await checkInstalled(consumer, phaseArtifacts, policy);
+}
+
+/**
+ * Installs the strict release set `artifacts` in two new consumers under `scratch` and checks each. `without-native` holds
+ * core, dacs-node and the client and proves the native driver absent; `with-native` holds all five through one install
+ * from the final install recipe, then rebuilds the seller's exact driver and smoke-tests it before the remaining imports
+ * and the generator check. `options.sourceRoot` (required: an existing absolute directory) is the checkout each archive is
+ * checked against; `options.policy` is its validated policy, loaded from it when absent. With `options.outputDirectory`,
+ * each phase's lock, manifest and receipt are kept in `<outputDirectory>/<phase>` once that phase passes.
+ * `options.execute(command, args, cwd, extraEnv)` replaces the registry commands and the native smoke. Every refusal
+ * before the first install leaves nothing behind. Rejects on the first refusal.
+ */
+export async function consume(artifacts, scratch, log = console.log, options = {}) {
+  const { sourceRoot, outputDirectory } = options;
+  const supplied = options.policy;
+  if (!artifacts.length) fail("no release artifacts to install");
+  if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
+  const root = await realpath(sourceRoot);
+  const policy = supplied === undefined ? await loadPolicy(root) : supplied;
+  requirePolicy(policy);
+  validateArtifactSet(artifacts, true, policy);
+  for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);
+  const driver = admittedNativeDriver(artifacts);
+  const plainArtifacts = consumerPackages(artifacts, "without-native");
+  const peers = externalPeers(plainArtifacts, policy.packages.map(d => d.name));
+  const base = await realpath(scratch);
+  const resolved = new Map(await Promise.all(artifacts.map(async a => [a, await realpath(a.tarball)])));
+  const ordered = policy.packages.map(d => artifacts.find(a => a.manifest.name === d.name));
+  const { finalInstallRecipe } = await import("./release-install-recipe.mjs");
+  const recipe = finalInstallRecipe(ordered.map(a => a.manifest), ordered.map(a => resolved.get(a)), { cache: join(base, "npm-cache-with-native"), source: "archive" });
+  const network = options.execute ?? runConsumerCommand;
+  const local = options.execute ?? run;
+  // A receipt from an earlier run in the same directory is never left beside this run's outcome.
+  if (outputDirectory) for (const phase of ["without-native", "with-native"]) await rm(join(outputDirectory, phase), { recursive: true, force: true });
+
+  const plain = await openConsumer(base, "without-native");
+  await installPhase(plain, "without-native", plainArtifacts, resolved, ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional",
+    "--cache", join(base, "npm-cache-without-native"), ...plainArtifacts.map(a => resolved.get(a)), ...peers], network, policy);
+  try { await lstat(join(plain, "node_modules", driver.name)); fail(`native dependency installed without the seller: ${driver.name}`); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  await consumeImports(plain, plainArtifacts, log, (artifact, entry) => !(artifact.manifest.name === "@kynesyslabs/dacs-node" && entry.subpath === "./sqlite"), policy);
+  await retainConsumerReceipt(plain, plainArtifacts, outputDirectory, "without-native");
+
+  const native = await openConsumer(base, "with-native");
+  await installPhase(native, "with-native", artifacts, resolved, recipe.args, network, policy);
+  const installed = JSON.parse(await readFile(join(native, "node_modules", driver.name, "package.json"), "utf8"));
+  if (installed.name !== driver.name || installed.version !== driver.version) fail(`native dependency identity mismatch: ${driver.name}`);
+  // Both installs disable every lifecycle hook. Only the admitted driver may build; every other hook stays disabled.
+  const rebuilt = await network("npm", ["rebuild", `${driver.name}@${driver.version}`, "--ignore-scripts=false", "--foreground-scripts", "--no-audit", "--no-fund"], native,
+    { npm_config_devdir: join(base, "node-gyp"), npm_config_jobs: "2", npm_config_cache: join(base, "npm-cache-with-native") });
+  log(rebuilt.slice(-REBUILD_LOG_CHARACTERS));
+  const nativeReady = `native sqlite ready: ${driver.name}@${driver.version}`;
+  log(requireCompletion(await local(process.execPath, ["--input-type=module", "-e", `
+    import Database from 'better-sqlite3';
+    ${CHILD_EXIT_GUARD}
+    const db = new Database(':memory:');
+    try { if (db.prepare('SELECT 1 AS ready').get().ready !== 1) throw Error('native sqlite smoke failed'); }
+    finally { db.close(); }
+    finished = true;
+    console.log(${JSON.stringify(nativeReady)});`], native), [nativeReady], "native sqlite smoke"));
+  await consumeImports(native, artifacts, log, undefined, policy);
+  await checkGenerator(native, artifacts, log, driver);
+  await retainConsumerReceipt(native, artifacts, outputDirectory, "with-native");
 }
 
 /**
@@ -591,7 +654,12 @@ export async function retainConsumerReceipt(consumer, artifacts, outputDirectory
     resolved: JSON.parse(lock).packages }, null, 2) + "\n");
 }
 
-export async function checkGenerator(consumer, artifacts, log = console.log) {
+/**
+ * Runs the installed generator in `consumer` for its offline and live modes and checks each generated manifest: registry
+ * specs only in every dependency section, every internal pin (nested override leaves included) at its artifact's version,
+ * and the live project's `better-sqlite3` at `driver.version`, the driver the set admits. Rejects on the first defect.
+ */
+export async function checkGenerator(consumer, artifacts, log = console.log, driver = admittedNativeDriver(artifacts)) {
   const generator = artifacts.find(a => a.manifest.name === "create-dacs-agent");
   if (!generator) return;
   for (const name of ["@kynesyslabs/dacs", "@kynesyslabs/dacs-node"]) {
@@ -617,28 +685,30 @@ export async function checkGenerator(consumer, artifacts, log = console.log) {
     }
     finished = true;
     console.log(${JSON.stringify(created)});`], consumer), [created], "generator project check"));
-  const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
   for (const mode of ["offline", "live-demos"]) {
     const p = JSON.parse(await readFile(join(consumer, `generated-${mode}`, "package.json"), "utf8"));
     try { validateDependencies(p); }
     catch (error) { fail(`generated ${mode}: ${error.message}`); }
-    for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) for (const [name, spec] of Object.entries(p[section] ?? {})) {
-      if (packages.some(d => d.name === name) && spec !== versions[name]) fail(`generated dependency mismatch: ${mode} ${name}`);
-      if (name === "better-sqlite3" && spec !== nativeVersion) fail(`generated native dependency mismatch: ${mode} ${name}`);
+    for (const section of sections.filter(section => Object.hasOwn(p, section))) {
+      // An override key may carry a version range (`name@range`) or hold a nested "." leaf for the package itself.
+      const names = (path, name) => new RegExp(`/${escapePattern(name)}(@[^/]*)?(/\\.)?$`).test(path);
+      for (const [path, spec] of dependencyTargets(p[section], ["overrides", "resolutions"].includes(section), section)) {
+        for (const { name } of packages) if (names(path, name) && spec !== versions[name]) fail(`generated dependency mismatch: ${mode} ${name}`);
+        if (names(path, driver.name) && spec !== driver.version) fail(`generated native dependency mismatch: ${mode} ${driver.name}`);
+      }
     }
-    if (mode === "live-demos" && (typeof nativeVersion !== "string" || semver.valid(nativeVersion) !== nativeVersion ||
-        p.dependencies?.["better-sqlite3"] !== nativeVersion))
-      fail(`generated native dependency mismatch: ${mode} better-sqlite3`);
+    if (mode === "live-demos" && p.dependencies?.[driver.name] !== driver.version) fail(`generated native dependency mismatch: ${mode} ${driver.name}`);
     log(`generator pins verified: ${mode}`);
   }
 }
 
-export async function dryRun(artifacts, log = console.log, execute = run) {
+// npm contacts the registry even in an offline dry run (its update check), so the default runs under the bounded transport.
+export async function dryRun(artifacts, log = console.log, execute = runConsumerCommand) {
   const errors = [];
   for (const artifact of artifacts) {
     log(`${artifact.manifest.name}: npm publish --dry-run (source ${artifact.manifest.version}; planned ${plannedVersion}, not applied)`);
     try {
-      log(execute("npm", ["publish", artifact.tarball, "--dry-run", "--ignore-scripts", "--provenance=false", "--access=public", "--tag=next"],
+      log(await execute("npm", ["publish", artifact.tarball, "--dry-run", "--ignore-scripts", "--provenance=false", "--access=public", "--tag=next"],
         // Run outside the source package so its .npmrc and lifecycle hooks cannot participate.
         resolve(artifact.tarball, ".."), { npm_config_offline: "true" }));
     } catch (error) { errors.push(`${artifact.manifest.name}: ${error.message}`); }

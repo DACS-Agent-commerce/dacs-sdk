@@ -15,6 +15,8 @@ import {
 } from "../../scripts/qualification-manifest.mjs";
 import { runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
+import { consumerPackages, externalPeers } from "../../scripts/release-consumer-commands.mjs";
+import { finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { registryClosureOf, startLoopbackNpmRegistry } from "./fixtures/loopback-npm-registry.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../../", import.meta.url));
@@ -165,16 +167,23 @@ async function generateLocks() {
     const archiveForm = await install(join(work, "archive", "consumer"), files, "cache-archive");
     const registryForm = await install(join(work, "registry", "consumer"), registrySpecs, "cache-registry");
     const otherParent = await install(join(work, "elsewhere", "nested", "consumer"), files, "cache-elsewhere");
-    // The two installs of strict consume (scripts/release-checks.mjs consume) and the publisher's final registry install
-    // (scripts/release-install-recipe.mjs finalInstallRecipe), with the external peers the five declare.
-    const peers = [...new Set(archives.flatMap(({ manifest }) => Object.entries(manifest.peerDependencies ?? {})
-      .filter(([name]) => !SDK_NAMES.includes(name)).map(([name, range]) => `${name}@${range}`)))].sort();
-    const native = `better-sqlite3@${archives.find(({ manifest }) => manifest.name === "@kynesyslabs/dacs-node").manifest.optionalDependencies["better-sqlite3"]}`;
-    const strictConsumer = join(work, "strict", "consumer");
-    const strictWithoutNative = await install(strictConsumer, ["--omit=optional", ...files, ...peers], "cache-strict");
-    await npmInstall(strictConsumer, ["--omit=optional", "--save-exact", native], "cache-strict");
-    const strictWithNative = await lockOf(strictConsumer);
-    const finalInstall = await install(join(work, "final", "consumer"), ["--omit=optional", ...registrySpecs, ...peers], "cache-final");
+    // Strict consume's two installs (scripts/release-checks.mjs consume): core, dacs-node and the client with their
+    // peers, and all five from the archive form of the final install recipe; and the publisher's final registry install,
+    // the registry form of the same recipe.
+    const artifacts = archives.map(({ manifest }) => ({ manifest }));
+    const plain = consumerPackages(artifacts, "without-native").map(({ manifest }) => manifest.name);
+    const plainPeers = externalPeers(consumerPackages(artifacts, "without-native"), SDK_NAMES);
+    const recipeInstall = async (consumer, targets, source, cache) => {
+      const { args } = finalInstallRecipe(archives.map(({ manifest }) => manifest), targets, { cache: join(work, cache), source });
+      await mkdir(consumer, { recursive: true });
+      await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "qualification-consumer", version: "1.0.0", private: true }));
+      await run("npm", [...args, "--registry", registry.url], consumer, join(work, cache));
+      return lockOf(consumer);
+    };
+    const strictWithoutNative = await install(join(work, "strict-without-native", "consumer"),
+      ["--omit=optional", ...archives.filter(({ manifest }) => plain.includes(manifest.name)).map(({ path }) => path), ...plainPeers], "cache-strict-without");
+    const strictWithNative = await recipeInstall(join(work, "strict-with-native", "consumer"), files, "archive", "cache-strict-with");
+    const finalInstall = await recipeInstall(join(work, "final", "consumer"), registrySpecs, "registry", "cache-final");
     return {
       registryUrl: registry.url,
       admitted: archives.map(({ manifest, bytes }) => ({ name: manifest.name, version: manifest.version, integrity: sha512Integrity(bytes) })),
@@ -304,27 +313,27 @@ test("two matching regular strict-consume receipt locks are admitted", async () 
   });
 });
 
-test("a real final registry install of the five, with optional dependencies omitted, has the graph of the real strict-consume receipt without the native dependency, and the final-install check admits it", async () => {
+test("a real final registry install of the five, with optional dependencies omitted, has the graph of the real five-package strict-consume install, and the final-install check admits it", async () => {
   const { admitted, strictWithoutNative, strictWithNative, finalInstall } = await npmGeneratedLocks();
   const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative: strictWithNative });
   const receiptsDirectory = await writeReceipts({ "without-native": strictWithoutNative, "with-native": strictWithNative });
   await admitConsumedGraphs({ manifest, receiptsDirectory });
-  assert.equal(dependencyGraphIdentity(finalInstall, admitted), dependencyGraphIdentity(strictWithoutNative, admitted));
-  assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), manifest.dependencyGraphs["consume:without-native"]);
+  assert.equal(dependencyGraphIdentity(finalInstall, admitted), dependencyGraphIdentity(strictWithNative, admitted));
+  assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), manifest.dependencyGraphs["consume:with-native"]);
 });
 
-test("when the native step gives consume:with-native another graph, the final-install check admits the real final install and refuses a lock with the with-native graph", async () => {
-  const { strictWithoutNative, finalInstall } = await npmGeneratedLocks();
-  // npm clears `optional` on a package the native step makes a root dependency.
-  const withNative = clone(strictWithoutNative);
-  delete withNative.packages[externalLocation(withNative, (entry) => entry.optional === true)].optional;
-  const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative });
-  const expected = manifest.dependencyGraphs["consume:without-native"];
-  assert.notEqual(manifest.dependencyGraphs["consume:with-native"], expected);
+test("the final-install check refuses a lock with the graph of the three-package install, where the driver is only an omitted optional entry", async () => {
+  const { strictWithoutNative, strictWithNative, finalInstall } = await npmGeneratedLocks();
+  const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative: strictWithNative });
+  const expected = manifest.dependencyGraphs["consume:with-native"];
+  assert.notEqual(manifest.dependencyGraphs["consume:without-native"], expected);
+  assert.equal(strictWithoutNative.packages["node_modules/better-sqlite3"].optional, true);
+  assert.equal(strictWithoutNative.packages["node_modules/@kynesyslabs/dacs-seller"], undefined);
+  assert.equal(strictWithNative.packages["node_modules/better-sqlite3"].optional, undefined, "the seller's driver is installed");
   assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), expected);
-  assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(withNative)) }), (error) => {
+  assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(strictWithoutNative)) }), (error) => {
     assert.equal(error.code, "qualification_dependency_graph_changed");
-    assert.deepEqual(error.detail, { graph: "consume:without-native", expected, observed: manifest.dependencyGraphs["consume:with-native"] });
+    assert.deepEqual(error.detail, { graph: "consume:with-native", expected, observed: manifest.dependencyGraphs["consume:without-native"] });
     return true;
   });
 });
@@ -397,7 +406,7 @@ test("table-driven identity mutations change one retained field at a time: locat
   const base = dependencyGraphIdentity(archiveForm, admitted);
   const manifest = await manifestForLocks({ withoutNative: archiveForm, withNative: registryForm });
   const finalGraph = (lock) => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(lock)) });
-  assert.equal(finalGraph(archiveForm), base, "the unchanged archive-form graph is the qualified without-native graph");
+  assert.equal(finalGraph(archiveForm), base, "the unchanged archive-form graph is the qualified with-native graph, which the registry form gave");
   const external = externalLocation(archiveForm);
   const mutations = {
     location: (lock) => {
@@ -429,7 +438,7 @@ test("table-driven identity mutations change one retained field at a time: locat
     assert.notEqual(observed, base, name);
     assert.throws(() => finalGraph(lock), (error) => {
       assert.ok(error instanceof QualificationManifestError && error.code === "qualification_dependency_graph_changed", `${name}: ${error}`);
-      assert.deepEqual(error.detail, { graph: "consume:without-native", expected: base, observed }, name);
+      assert.deepEqual(error.detail, { graph: "consume:with-native", expected: base, observed }, name);
       return error.message.includes(base) && error.message.includes(observed);
     }, name);
     const receiptsDirectory = await writeReceipts({ "without-native": lock, "with-native": registryForm });

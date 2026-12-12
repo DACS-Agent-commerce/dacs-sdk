@@ -172,9 +172,11 @@ serving node once more, right before its first `npm publish`, and nothing else
 is read in between. Once publication has started the run completes the set. After
 the last readback it installs the five versions from the registry once, without
 credentials and into an empty directory and cache. The whole graph of that
-install's lock must equal the manifest's `consume:without-native` graph. That is
-the graph of strict consume's first install, which has the same composition:
-the five packages and their peers, with optional dependencies left out. A run that
+install's lock must equal the manifest's `consume:with-native` graph. That is
+the graph of strict consume's five-package install, which has the same
+composition: the five packages and their peers, with optional dependencies left
+out. The seller's required native driver is in both. Strict consume's first
+install holds only core, dacs-node and the client. A run that
 finds every version already published skips the node read but still repeats the
 install and the comparison. The success line is printed only after both pass.
 Errors:

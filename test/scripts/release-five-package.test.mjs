@@ -109,7 +109,8 @@ const DIRECTORIES = {
 const DIST_FILES = ["index.js", "index.d.ts", "sqlite.js", "demosLoader.js", "demosLoaderHook.js", "bin.js"];
 const REPOSITORY_URL = "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git";
 const ENGINES = "^20.19.0 || >=22.12.0";
-const RELEASE_SCRIPTS = ["verify-release-set.mjs", "release-checks.mjs", "release-identity.mjs", "release-policy-rules.mjs", "publish-exact-local-registry.mjs"];
+const RELEASE_SCRIPTS = ["verify-release-set.mjs", "release-checks.mjs", "release-identity.mjs", "release-policy-rules.mjs", "publish-exact-local-registry.mjs",
+  "release-command.mjs", "release-consumer-commands.mjs", "bounded-command.mjs", "bounded-npm-http.cjs", "bounded-undici-fetch.cjs"];
 
 function fixtureManifest(name, version) {
   const compiled = COMPILED.includes(name);
