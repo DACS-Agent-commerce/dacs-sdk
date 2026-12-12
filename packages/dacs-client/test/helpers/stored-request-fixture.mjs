@@ -38,10 +38,10 @@ export function reader(s, protocol = s.p.service) {
  * A purchase row with a retained Agreement plan, the real wire authentication and an in-process seller that
  * signs with the wire's `signWireResponse`. `clock` is injected, and `advance(ms)` moves it and the purchase clock.
  * `records(holder, transaction, hostStop, readbackReplay)` and `client({ readbackReplay: true })` make the request records of a
- * readback replay, which may send a held route's stored bytes again.
+ * readback replay, which may send a held route's stored bytes again. `listingValidity`, when given, is the signed Listing's window.
  */
-export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, sessionSignerFor } = {}) {
-  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
+export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, sessionSignerFor, listingValidity } = {}) {
+  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, ...(listingValidity ? { validity: listingValidity } : {}) });
   const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt });
   const p = await purchase(t, w, { status, paid, configureTerms, ...(sessionSignerFor ? { sessionSignerFor } : {}), signedListing: paid ? made.listing : undefined, protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true } } });
   const bytes = value => Buffer.from(canonicalize(value));

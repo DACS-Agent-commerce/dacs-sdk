@@ -41,6 +41,7 @@ import { readOnlyBoundary } from '../../packages/dacs-client/test/helpers/read-o
 import { requestBoundary } from '../../packages/dacs-client/test/helpers/request-boundary.mjs';
 import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-endpoint-proof.mjs';
 import { withSeller } from '../../packages/dacs-client/test/helpers/seller-stand-in.mjs';
+import { forwardDiscovery } from '../../packages/dacs-client/test/helpers/discovery-connector-loader.mjs';
 import { bindFixture, createAuthorityFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { NOW, buyer, seller, RECEIPT_FEE_CEILINGS } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
@@ -120,19 +121,22 @@ export async function purchaseWorld(t, { host, listing }) {
     settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: COMMITMENT_AUTHORITY },
     expected: { network: 'testnet', chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: native.source.pins.endpoint, transportAuthority: 'TEST-owner' },
     transportOwner: { getContext: unused('evidence context'), acquireConnectionFence: unused('evidence fence') } });
+  // The service's discovery reads at the Listing's endpoint, answered by the host's own signed discovery route.
+  const discovery = forwardDiscovery(t, (url, init) => fetchAsHost()(url.replace(FIXTURE_ENDPOINT, host.url), init));
   // The testnet host's per-write fee ceiling, passed explicitly to both factories.
   const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+  // Prepare and the protocol's eligibility reads use the same trusted Listing verifier.
   const protocol = withSeller(reachHost, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
-    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS,
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
       nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerTransport,
       nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }),
-      agreementContext, sellerEndpoint: () => FIXTURE_ENDPOINT } }));
+      agreementContext } }));
   const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyer.address }] }, verifier, chain, protocol,
     challenges: {}, config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.example.invalid' }, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, feeCeilingOs, admission });
   const prepare = () => service.prepare({ accountId: ACCOUNT_ID, listingId: listing.listingId, version: listing.listingVersion, seller: seller.claim,
     idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.address, protocol: OFFLINE_AGREEMENT_MODE });
-  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain };
+  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain, discovery };
 }
 
 /**
@@ -175,9 +179,12 @@ const TEST_RUN_LABEL = /^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
 const FIXTURE_MEMBERS = Object.freeze(['listing', 'listingPin', 'sellerClaim', 'sellerPublicEndpoint', 'buyerClaim', 'buyerFixtureIdentity', 'profileBinding', 'currentLocal', 'fetchAsHost']);
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const SELLER_ACCESS_MEMBERS = ['sellerEndpointProof', 'sellerRoute'], SELLER_ROUTE_MEMBERS = ['url', 'publicOrigin'];
+const NO_SELLER_SIGNER = 'the buyer world has no seller signer';
 // The world's private record: its buyer signer, approver expectations, seller requests, seller authority and wire context, dropped by close().
 const worlds = new WeakMap();
 const refuse = (message) => () => { throw new TypeError(message); };
+// The global the stored-flow loader reads: when set, it is handed each seller client the client's protocol service builds.
+const SELLER_CLIENT_TAP = Symbol.for('TEST-seller-client-tap');
 
 function privateOf(world) {
   const own = worlds.get(world);
@@ -390,6 +397,15 @@ export function fetchThroughNode(t, node) {
 /** Every seller request the world sent, in order: `{ path, url, init }`, with `status`, `signed` and `text` once answered. */
 export const sellerRequestsOf = (world) => privateOf(world).sellerRequests;
 
+/**
+ * How the world's seller requests got their proofs: `discoveryReads`, the discovery GETs the client sent to the seller host, and
+ * `endpointProofCalls`, the times the seller transport's `endpointProofFor` was asked. Throws `TypeError('the world is closed')` after close.
+ */
+export function proofReadsOf(world) {
+  const { discovery, endpointProofCalls } = privateOf(world);
+  return { discoveryReads: discovery.reads.length, endpointProofCalls: endpointProofCalls.count };
+}
+
 /** The world's saved purchase row `operationId`, as its own account reads it. */
 export const savedOperation = (world, operationId) => world.ops.get(privateOf(world).accountId, operationId);
 
@@ -524,13 +540,15 @@ function recordingSeller({ reach, node, address, requests }) {
  * `node` is a `sharedPurchaseNode()`; `sellerAuthority` is its seller's TEST-RUN- or approved TP-1 label; `onClose` (an array) receives
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
+ * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
+ * first world's key so the purchases it saved still name the session key it holds.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
@@ -567,13 +585,12 @@ export async function openCompletedBuyerWorld(options) {
     const endpointProof = sellerAccess ? sellerAccess.sellerEndpointProof : node?.sellerEndpointProof;
     const proof = typeof endpointProof === 'function' ? await endpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
-    const session = createEphemeralWallet();
+    // A node whose seller has no endpoint signer can sign no discovery document, so no seller request of this world could be proved.
+    if (node && proof === null) throw new TypeError(NO_SELLER_SIGNER);
+    const session = sessionWallet, endpointProofCalls = { count: 0 };
+    // The client signs each request with a proof it reads from the seller's discovery document; the transport still takes this option.
     const seller = { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }), sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
-      endpointProofFor: (operation) => {
-        if (proof === null) throw new TypeError('the buyer world has no seller signer');
-        receipts.keep(operation);
-        return proof;
-      }, effectBoundary: composition.effectBoundary };
+      endpointProofFor: () => { endpointProofCalls.count++; return proof; }, effectBoundary: composition.effectBoundary };
     const anchorLabel = typeof authority === 'string' ? authority : authority.label;
     const parts = { binding, owner, journal, now, anchor: sellerAnchor(node, anchorLabel), seller };
     const built = sellerCapabilities({ settlement: authority, transport: authority, commitment: authority }, parts);
@@ -584,16 +601,20 @@ export async function openCompletedBuyerWorld(options) {
       bridgeFor: () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: owner.local.endpoint, network: composition.transport.pins.network, journal,
         sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
     const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, sellerAccess, fixture }), node, address: () => address, requests: sellerRequests });
-    const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+    // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route. The stand-in is taken
+    // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it. A world with no seller
+    // signer refuses the read with that world's own error, as its first seller request would.
+    const discovery = forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, proof === null ? refuse(NO_SELLER_SIGNER) : reachSellerHost({ node, sellerAccess, fixture }));
+    const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
     const protocol = withSeller(fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
-      receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS,
+      receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
       dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: composition.transport, sellerTransport: built.transport, nativePaymentEvidence,
         demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: ROUTE_CONTEXT_AUTHORITY, binding }),
         nativeDemDelivery: createNativeDemDeliveryCapability({ authority: ROUTE_CONTEXT_AUTHORITY, binding, submit: noSellerJournal, reconcile: noSellerJournal, read: noSellerJournal, verifyReceipt: noSellerJournal }),
-        sellerEndpoint: () => fixture.sellerPublicEndpoint, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
+        ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
     const account = createLocalPurchaseAccount({ db, store, wallet: address, now });
     const challenges = createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: account, verifier: completedWorldVerifier(fixture), chain, protocol, challenges,
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts: account, verifier, chain, protocol, challenges,
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN }, now, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, feeCeilingOs, admission });
     node?.buyerEnrollment.entries.set(walletClaim, [enrolled(walletClaim)]);
     if (scanEvents(buyerEventsPath).corrupt) throw new TypeError(CORRUPT_EVENTS);
@@ -601,9 +622,10 @@ export async function openCompletedBuyerWorld(options) {
     world.close = async () => {
       worlds.delete(world);
       receipts.clear();
+      delete globalThis[SELLER_CLIENT_TAP];
       await disposeInReverse(opened);
     };
-    worlds.set(world, { signer, address, accountId: account.accountId, fixture, expect, sellerRequests, authority, binding, parts, built, wireContext,
+    worlds.set(world, { signer, address, accountId: account.accountId, fixture, expect, sellerRequests, discovery, endpointProofCalls, authority, binding, parts, built, wireContext,
       lane: walletLane({ network: composition.transport.pins.network, chainIdentity: composition.transport.pins.chainIdentity, address }) });
     return world;
   } catch (error) {
@@ -729,6 +751,43 @@ export async function driveCompletedPurchase(world, options = {}) {
   return { operationId, token, jobId, agreementHash, ...paymentFacts(world, accountId, operationId), preIssueStatus, preIssueStage, checkpoint: 'delivery-ready' };
 }
 
+const READ_PATHS = new Set([DACS_SELLER_HTTP_PATHS.state, DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]);
+
+/**
+ * Sends the committed purchase's two read routes on the seller client its own committed payment request uses, right before that
+ * request is sent: `agreements/state` with the purchase's full transport identity, then `bundles/buyer-copy`. `onPrepared` is the
+ * drive's option that names the purchase, and `beforeReads()` is awaited first. `beforePayment()`, when given, is awaited after
+ * both reads settled and before the payment request is sent, so a test may move the clock back to its purchase time for delivery.
+ * `settled` resolves `{ at, state, buyerCopy, requests, discoveryReads }` once both reads settled: `at` is the world clock when
+ * they were sent, each read is `{ answer }` or `{ error }`, and `requests` (the world's recorded requests on the two read routes)
+ * and `discoveryReads` (the discovery GETs) are those sent while the two reads ran. Only the first payment request sends them;
+ * the world's close clears the tap.
+ */
+export function committedKitReads(world, { beforeReads, beforePayment }) {
+  const own = privateOf(world), settle = (pending) => pending.then((answer) => ({ answer }), (error) => ({ error }));
+  let operationId, fired = false, resolve;
+  const settled = new Promise((done) => { resolve = done; });
+  globalThis[SELLER_CLIENT_TAP] = (client) => {
+    const { submitPayment } = client;
+    client.submitPayment = async (body) => {
+      if (!fired) {
+        fired = true;
+        await beforeReads();
+        const row = world.ops.get(own.accountId, operationId), jobId = row.terms.protocol.jobId, at = own.parts.now();
+        const readsBefore = own.discovery.reads.length, requestsBefore = own.sellerRequests.length;
+        const state = await settle(client.agreementState({ jobId, buyer: own.fixture.buyerClaim, seller: row.terms.seller.claim, agreementHash: row.state.protocol.agreement.hash }));
+        const buyerCopy = await settle(client.confirmBuyerCopy(jobId));
+        await beforePayment?.();
+        delete globalThis[SELLER_CLIENT_TAP];
+        resolve({ at, state, buyerCopy, requests: own.sellerRequests.slice(requestsBefore).filter((entry) => READ_PATHS.has(entry.path)), discoveryReads: own.discovery.reads.length - readsBefore });
+      }
+      return submitPayment(body);
+    };
+    return client;
+  };
+  return { onPrepared: ({ operationId: id }) => { operationId = id; }, settled };
+}
+
 /** A fresh private directory, removed when the test ends, and the three world paths in it. */
 export function worldPaths(t) {
   const directory = mkdtempSync(join(tmpdir(), 'TEST-completed-world-'));
@@ -737,18 +796,19 @@ export function worldPaths(t) {
 }
 
 /**
- * A completed world over `node` (a fresh `sharedPurchaseNode()` by default, closed when the test ends) and the seller host it starts
- * with `changes`, on the kit's clock: Date.now is pinned to NOW for the test, since the client's portal capability reads the real
- * clock. With `created` (what `captureServers(t)` returned before), `seen` records the host's requests. `options` go to the world.
- * Resolves `{ node, started, buyer, fixture, paths, world, seen }`; the world closes when the test ends.
+ * A completed world over `node` (a fresh `sharedPurchaseNode({ clock })` by default, closed when the test ends) and the seller host it
+ * starts with `changes`, on `clock` (`{ now() }`, the kit's NOW by default), which is also the world's clock and Date.now for the test,
+ * since the client's portal capability reads the real clock. With `created` (what `captureServers(t)` returned before), `seen` records
+ * the host's requests. `options` go to the world. Resolves `{ node, started, buyer, fixture, paths, world, seen }`; the world closes
+ * when the test ends.
  */
-export async function completedWorld(t, { node = sharedPurchaseNode(), changes, created, ...options } = {}) {
-  t.mock.method(Date, 'now', () => NOW);
+export async function completedWorld(t, { clock = { now: () => NOW }, node = sharedPurchaseNode({ clock }), changes, created, ...options } = {}) {
+  t.mock.method(Date, 'now', () => clock.now());
   t.after(() => node.close());
   const started = await node.startSellerHost(t, changes);
   const seen = created ? recordHostRequests(created, started) : null;
   const buyer = await completedWorldBuyer(), fixture = completedWorldFixture(started, buyer), paths = worldPaths(t);
-  const world = await openCompletedBuyerWorld({ ...paths, fixture, now: () => NOW, node, ...options });
+  const world = await openCompletedBuyerWorld({ ...paths, fixture, now: () => clock.now(), node, ...options });
   t.after(() => world.close());
   return { node, started, buyer, fixture, paths, world, seen };
 }

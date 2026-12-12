@@ -133,7 +133,8 @@ test('the public source reader matches the private adapter on authenticated read
 test('the public receipt verifier preserves valid invalid and indeterminate verdicts', async () => {
   const cases = [
     ['a valid receipt', 'valid', () => {}],
-    ['a changed caller receipt', 'invalid', (w, input) => { input.receipt = { ...input.receipt, contentHash: 'b'.repeat(64) }; }],
+    // A receipt that does not describe the artifact is not authenticated, so it contradicts nothing.
+    ['a changed caller receipt', 'indeterminate', (w, input) => { input.receipt = { ...input.receipt, contentHash: 'b'.repeat(64) }; }],
     ['an authenticated CREATE contradiction', 'invalid', (w, input) => { input.artifactKind = 'Listing'; }],
     ['an unconfirmed inclusion', 'indeterminate', w => { w.state.tx.status = 'pending'; }],
     ['a missing inclusion', 'indeterminate', w => { w.state.block.content.ordered_transactions = []; }],

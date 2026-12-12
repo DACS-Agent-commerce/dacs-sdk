@@ -40,6 +40,13 @@ const DIAGNOSTIC_CODES = new Set([
   'revocation_proof_present', 'revocation_proof_unproven',
   // A backup's refused output, a failure before its manifest was published, and one after (cli/backup.mjs).
   'backup_output_invalid', 'backup_failed', 'backup_durability_uncertain',
+  // Why a TLS connection to a public origin was refused, timed out or cancelled (cli/public-tls.mjs).
+  'public-tls-origin-invalid', 'public-tls-dns-unavailable', 'public-tls-dns-empty', 'public-tls-dns-oversized', 'public-tls-address-unsafe',
+  'public-tls-dns-timeout', 'public-tls-handshake-timeout', 'public-tls-timeout', 'public-tls-cancelled',
+  // Why doctor's Listing check and its running checks failed (cli/doctor-listing-check.mjs, cli/doctor-running.mjs).
+  'listing_publication_incomplete', 'listing_terms_differ', 'listing_records_unavailable', 'certificate_unavailable', 'certificate_wrong_host',
+  'certificate_near_expiry', 'certificate_connection_failed', 'discovery_timeout', 'discovery_body_too_large', 'discovery_body_unreadable',
+  'discovery_http_refused', 'discovery_unreachable', 'seller_not_ready',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
@@ -48,7 +55,9 @@ const CONTEXT_VALUES = Object.freeze({
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
-    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'],
+    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
+    // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
+    'retained-signature'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],

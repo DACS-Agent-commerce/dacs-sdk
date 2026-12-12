@@ -83,18 +83,20 @@ function readmeLoaderOptions(app, work, loaderOptions) {
   return `${loaderOptions} --import=${pathToFileURL(registerCapture).href}`;
 }
 
-test('the seller test registry has two entries: every test/*.test.mjs is in seller:test, every test/templates/*.test.mjs is in seller:templates-test, CI runs each exactly once, and the template entry runs only in the seller-templates job',()=>{
+test('the seller test registry has three entries: every test/*.test.mjs except the Node 20 file is in seller:test, the Node 20 file is in seller:node20-root-import, every test/templates/*.test.mjs is in seller:templates-test, and CI runs each once',()=>{
  const testFiles=dir=>readdirSync(join(packageDirectory,dir)).filter(name=>name.endsWith('.test.mjs')).sort();
  const list=script=>JSON.parse(execFileSync(process.execPath,[script,'--list'],{cwd:root,encoding:'utf8'}));
  const actual=testFiles('test').filter(name=>name!==SEPARATE_RUN),listed=list('scripts/run-seller-tests.mjs');
- assert.deepEqual(listed,actual);assert.ok(testFiles('test').includes(SEPARATE_RUN));assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
+ assert.deepEqual(listed,actual);assert.ok(testFiles('test').includes(SEPARATE_RUN));assert.equal(listed.includes(SEPARATE_RUN),false);assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
  const templateTests=testFiles('test/templates'),templateListed=list('scripts/run-seller-template-tests.mjs');
  assert.ok(templateTests.length>0);assert.deepEqual(templateListed,templateTests);assert.deepEqual(listed.filter(name=>templateTests.includes(name)),[]);
  const scripts=JSON.parse(readFileSync(join(root,'package.json'),'utf8')).scripts;
  assert.equal(scripts['seller:test'],'node scripts/run-seller-tests.mjs');assert.equal(scripts['seller:templates-test'],'node scripts/run-seller-template-tests.mjs');
+ assert.equal(scripts['seller:node20-root-import'],'node --test packages/dacs-seller/test/node20-root-import.test.mjs');
  const ci=readFileSync(join(root,'.github/workflows/ci.yml'),'utf8');assert.equal((ci.match(/run: npm run seller:test/g)??[]).length,1);assert.doesNotMatch(ci,/run: node[^\n]+packages\/dacs-seller\/test\/\*/);
  const jobs=parse(ci).jobs,stepsRunning=command=>Object.entries(jobs).flatMap(([id,job])=>(job.steps??[]).filter(step=>(step.run??'').includes(command)).map(step=>({id,job,step})));
  const [seller,...moreSeller]=stepsRunning('npm run seller:test');assert.deepEqual(moreSeller,[]);assert.equal(seller.id,'build-test');
+ const [node20,...moreNode20]=stepsRunning('npm run seller:node20-root-import');assert.deepEqual(moreNode20,[]);assert.equal(node20.id,'seller-node20-import');
  const [templates,...moreTemplates]=stepsRunning('npm run seller:templates-test');assert.deepEqual(moreTemplates,[]);assert.equal(templates.id,'seller-templates');
  assert.match(templates.step.run,/ --caddy /);assert.doesNotMatch(templates.step.run,/--test-name-pattern/);
  for(const field of['if','continue-on-error'])assert.equal(Object.hasOwn(templates.step,field)||Object.hasOwn(templates.job,field),false,field);
@@ -297,6 +299,37 @@ test('the packed bin runs init on the running Node, and the identity entry it im
   assert.equal(loaded.stdout, '[]');
 });
 
+test('packed bin/main and identity/runtime imports avoid SQLite before doctor; on Node 20.19 and below check 6 fails with runtime_unsupported and exit one, while doctor reaches a bounded report without wallet or writable store; above the floor check 6 passes', t => {
+  const app = preparedConsumer();
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-doctor-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const probe = `import { createRequire } from 'node:module';
+    await import(${JSON.stringify(installedSellerFile(app, 'src/cli/main.mjs'))});
+    await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
+    const { runtimeSupported } = await import(${JSON.stringify(installedSellerFile(app, 'src/seller-runtime.mjs'))});
+    const sqlite = [...Object.keys(createRequire(import.meta.url).cache), ...process.moduleLoadList].filter((name) => /sqlite/i.test(name));
+    process.stdout.write(JSON.stringify({ sqlite, versions: ['v20.19.0', 'v20.18.0', 'v22.22.2'].map(runtimeSupported) }));`;
+  const loaded = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
+  assert.equal(loaded.status, 0, loaded.stderr);
+  assert.deepEqual(JSON.parse(loaded.stdout), { sqlite: [], versions: [false, false, true] });
+
+  const dataDirectory = join(work, 'seller');
+  const runDoctor = (nodeOptions) => spawnSync(process.execPath, [join(app, 'node_modules', '.bin', 'dacs-seller'), 'doctor', '--data-dir', dataDirectory], {
+    cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, NODE_OPTIONS: nodeOptions } });
+  const oldNode = join(work, 'node-20-19.mjs');
+  writeFileSync(oldNode, "Object.defineProperty(process, 'version', { value: 'v20.19.0' });\n");
+  for (const [nodeOptions, runtimeLine] of [[`--import=${pathToFileURL(oldNode).href}`, 'runtime: FAIL runtime_unsupported start=false listingPublish=false'],
+    ['', 'runtime: PASS start=true listingPublish=true']]) {
+    const child = runDoctor(nodeOptions);
+    assert.equal(child.status, 1, child.stderr);
+    const lines = child.stdout.split('\n');
+    assert.equal(lines.length, 16, 'fourteen checks, the verdict and the final newline');
+    assert.equal(lines[5], runtimeLine);
+    assert.equal(lines[14], 'doctor: failed');
+    assert.deepEqual(readdirSync(work).sort(), ['node-20-19.mjs'], 'no data directory, store or lock was created');
+  }
+});
+
 test('P10-T15 the packed archive contains no authority fixture', () => {
   const packed = sellerPackFiles().sort();
   assert.deepEqual(packed.filter((path) => /authority-fixture/.test(path)), []);
@@ -479,6 +512,17 @@ test('packed and installed outside the checkout, the kit contains src/dacs/autho
   assert.equal(out.hostError, undefined, JSON.stringify(out.hostError));
   assert.deepEqual(out.authority, { readBuyer: true, withdrawn: { status: 500, body: { error: 'tp1_participant_profile_mismatch', message: 'tp1_participant_profile_mismatch' } } },
     'the installed host read the buyer\'s enrollment, and refuses its signed request once that enrollment is withdrawn');
+});
+
+test('the installed seller entry owns delegated keys without exposing seed bytes', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
+  const { refused, out } = packedHostRun();
+  assert.deepEqual(refused.guardOff.start, { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' }, 'with the guard off the installed entry still refuses');
+  assert.equal(out.hostError, undefined, JSON.stringify(out.hostError));
+  assert.deepEqual(out.delegated, {
+    resultKeys: ['close', 'drain', 'idle', 'listingPin', 'phase', 'publicOrigin', 'seller', 'sessions', 'timeouts', 'url'],
+    sessionKeys: ['begin', 'reports', 'state', 'sweep'],
+    claim: true, sameClaim: true, sweep: { scanned: 1, reported: 1 }, codes: ['seller_session_retirement_proof_unavailable'], keyPrinted: false,
+  });
 });
 
 test('the packed seller ships capability-authority.mjs, connection-authority.mjs, doctor-node.mjs, createNodeAuthorityReader, openDoctorNode, readSellerBalance and SELLER_TRANSPORT_AUTHORITY; its installed consumer gets the frozen node authority reader and the real held composition with TP1 publication declarations through the documented test seam, and the archive holds no seam', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {

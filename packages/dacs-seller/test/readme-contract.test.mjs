@@ -27,6 +27,7 @@ test('the README and ADMISSION.md warn operators that a buyer with several enrol
 
 test('the required-capability bullet does not claim the host cannot start against a real node', () => {
   assert.doesNotMatch(readme, /so the host does not start against a real node/);
+  assert.doesNotMatch(readme, /keep them on the fixture too/);
   const bullet = readme.match(/It starts only with the whole chain to delivery:[\s\S]*?\n- It signs no completed DACS-5 bundle/)?.[0] ?? '';
   assert.match(bullet, /accept a `TEST-` authority or a bound TP-1 token, and native payment\s+evidence a loopback fixture node or the\s+Node wallet's own source capability\./);
   assert.match(bullet, /`agreementAnchor` and `artifactAnchor` only by shape/);
