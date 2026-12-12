@@ -296,6 +296,19 @@ test('a send whose cause chain holds a refusal marked not sent records the stage
   assert.deepEqual(await states(other, otherArtifact), ['signed', 'dispatch-started', 'dispatch-unknown']);
 });
 
+test('a final check that throws undefined records the stage withheld, not unknown, and transmits nothing', async t => {
+  const w = await boundaryWorld(t), artifact = await w.sign();
+  const nothing = undefined;
+  let effects = 0;
+  const outcome = await outcomeOf(w.boundary.dispatchPass(artifact, (bytes, final) => final(() => { throw nothing; }, () => { effects += 1; w.sent.push(Buffer.from(bytes)); return 'TEST-sent'; })));
+  assert.equal(outcome.resolved, false, 'the refused send does not resolve');
+  assert.ok(Object.is(outcome.error, undefined), 'the check\'s undefined rejection is kept');
+  assert.equal(effects, 0);
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.held, false);
+  assert.deepEqual(await states(w, artifact), ['signed', 'dispatch-started', 'dispatch-withheld']);
+});
+
 test("a failed persistence write transmits nothing and refuses eb_persist_failed with EIO as its cause", async t => {
   const w = await boundaryWorld(t), failure = Object.assign(new Error('TEST-disk-failed'), { code: 'EIO' });
   cutAppend(w, 'signed', { error: failure });
