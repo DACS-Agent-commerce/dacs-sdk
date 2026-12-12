@@ -143,6 +143,7 @@ test('walletFactory stays synchronous, shares the identity and hold, and uses th
 });
 
 test('a failed SDK load zeroes key before any wallet or journal is constructed', async t => {
+ const key=mnemonicBytes(),phrase=new TextDecoder().decode(key),serialized=JSON.stringify([...key]);
  const child=runFreshChild(t,`
   import {writeFileSync} from 'node:fs';
   import {registerHooks} from 'node:module';
@@ -153,8 +154,11 @@ test('a failed SDK load zeroes key before any wallet or journal is constructed',
   const journal={get(){opens++;},put(){opens++;},withWalletLock(){opens++;},entries(){opens++;}};
   try{await api.createNodeWalletSession({admission:{binding:{},currentLocal:()=>({})},journal,key});}
   catch(error){writeFileSync('result.json',JSON.stringify({same:error===failure,zero:key.every(v=>v===0),opens}));}
- `,[JSON.stringify([...mnemonicBytes()])]);
- assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');assert.equal(child.stderr,'');assert.deepEqual(child.result,{same:true,zero:true,opens:0});
+ `,[serialized]);
+ assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');
+ // Node may print its own warnings on stderr; only key material or the load error must never appear there.
+ for(const secret of [phrase,serialized,serialized.slice(1,-1),'TEST-load-refused'])assert.equal(child.stderr.includes(secret),false,'the child stderr carries key material or the load error');
+ assert.deepEqual(child.result,{same:true,zero:true,opens:0});
 });
 
 test('construction snapshots admission and the consumed key before its first await and for later wallet views', async t => {
