@@ -73,7 +73,7 @@ const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(resolve, 
  * sending the public origin's authority (port included) as `Host`. A 3xx answer, a body over 1 KiB, its own 2 s timer or an
  * aborted supplied signal rejects with code `seller_not_ready`; it never resolves or connects to the public origin.
  */
-export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = {}, redirect = 'error', signal } = {}) {
+export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = {}, signal } = {}) {
   return new Promise((resolve, reject) => {
     let url;
     try { url = new URL(listeningReadyUrl); } catch (cause) { reject(refusal('seller_not_ready', 'the readiness URL is malformed', cause)); return; }
@@ -139,7 +139,7 @@ async function terminate(state) {
 }
 
 // Reads the startup lines, resolving once both are seen and then draining later output silently.
-function watchStartup(stream, state) {
+function watchStartup(stream) {
   return new Promise((resolve, reject) => {
     let settled = false, total = 0, pending = '', listening, publicOrigin;
     const decoding = new TextDecoder();
@@ -226,7 +226,7 @@ export async function startSellerProcess({ sellerDataDir, stateDir, spawnImpl = 
     for (const waiter of [...state.exitWaiters]) waiter();
   });
   try {
-    const reported = await watchStartup(child.stdout, state);
+    const reported = await watchStartup(child.stdout);
     const { listener, origin } = checkReportedUrls(reported.listening, reported.publicOrigin);
     await waitReady(state, { fetchImpl, listener, origin });
     return Object.freeze({
