@@ -5,6 +5,7 @@
 // file is left behind by a crash. Both link outcomes synchronize the target directory, and every
 // directory's parent is synchronized after the directory is ensured.
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -12,6 +13,8 @@ const STAGING_PREFIX = ".staging-";
 const INDEX_DIRECTORY = "index";
 const MANIFESTS_DIRECTORY = "manifests";
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+// An existing entry is read without following a link at its name, as the node record reader does.
+const READ_EXISTING_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW;
 
 /** A refused publication. `code` is `result_content_changed`, `evidence_sync_failed` or
  * `evidence_write_failed`; `cause` holds the file operation's own error when there is one. */
@@ -25,7 +28,7 @@ export class QualificationEvidenceError extends Error {
 
 /** The file operations the publisher and the node record reader use, bound to `node:fs/promises`.
  * `open` returns a handle with `close()`; `lstat` does not follow a link at the leaf; `readFile(path,
- * maxBytes)` returns at most `maxBytes` bytes of a regular file. */
+ * maxBytes)` returns at most `maxBytes` bytes of a regular file and refuses a link at the leaf. */
 export const nodeEvidenceFs = {
   open: (path, flags) => fsPromises.open(path, flags),
   lstat: (path) => fsPromises.lstat(path),
@@ -35,7 +38,7 @@ export const nodeEvidenceFs = {
   unlink: (path) => fsPromises.unlink(path),
   mkdir: (path) => fsPromises.mkdir(path),
   async readFile(path, maxBytes) {
-    const handle = await fsPromises.open(path, "r");
+    const handle = await fsPromises.open(path, READ_EXISTING_FLAGS);
     try {
       if (!(await handle.stat()).isFile()) throw new Error(`${path} is not a regular file`);
       const buffer = Buffer.alloc(maxBytes);

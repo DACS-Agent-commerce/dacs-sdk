@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -352,4 +352,23 @@ test("the production file operations publish, refuse an existing name and read a
   assert.equal((await nodeEvidenceFs.readFile(join(evidence, "large.bin"), 10)).length, 10);
   mkdirSync(join(evidence, "folder"));
   await assert.rejects(nodeEvidenceFs.readFile(join(evidence, "folder"), 10));
+});
+
+test("a link at the final name is refused, not read through as identical, and is left as it was", async () => {
+  const evidence = realEvidenceDirectory();
+  const publisher = createEvidencePublisher(nodeEvidenceFs, "linked");
+  await publisher.ensureDirectories(evidence);
+  const directory = join(evidence, "manifests");
+  const target = join(evidence, "target.bin");
+  const finalPath = join(directory, "entry.json");
+  writeFileSync(target, "same bytes");
+  symlinkSync(target, finalPath);
+
+  const error = await refusal(publisher.publishExclusive(directory, "entry.json", Buffer.from("same bytes")));
+  assertRefusal(error, "evidence_write_failed");
+  assert.equal(error.cause?.code, "ELOOP");
+  assert.ok(lstatSync(finalPath).isSymbolicLink());
+  assert.equal(readFileSync(target, "utf8"), "same bytes");
+  assert.deepEqual(readdirSync(directory), ["entry.json"]);
+  await assert.rejects(nodeEvidenceFs.readFile(finalPath, 20), { code: "ELOOP" });
 });
