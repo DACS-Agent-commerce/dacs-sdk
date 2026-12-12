@@ -188,6 +188,7 @@ test('a malformed overlong wrong-chain wrong-writer stale or unsynced head or mi
     ['malformed pin chain identity', (call) => { pinOf(call).chainIdentity = CHAIN_IDENTITY.toUpperCase(); }, 'trust_pin_invalid'],
     ['missing trusted', (call) => { delete pinOf(call).trusted; }, 'trust_pin_invalid'],
     ['validators not an array', (call) => { pinOf(call).trusted.validators = {}; }, 'trust_pin_invalid'],
+    ['trusted without validators', (call) => { delete pinOf(call).trusted.validators; }, 'trust_pin_invalid'],
     ['missing rules', (call) => { delete pinOf(call).rules; }, 'trust_pin_invalid'],
     ['rules with an unknown member', (call) => { pinOf(call).rules.trustedBlockHash = 'parent'; }, 'trust_pin_invalid'],
     ['missing source', (call) => { delete pinOf(call).source; }, 'trust_pin_invalid'],
@@ -231,6 +232,11 @@ test('a malformed overlong wrong-chain wrong-writer stale or unsynced head or mi
     ['65-byte signature', (call) => setFirstSignature(call, `${anchorOf(call).signatures[firstSignatureKey(call)]}00`), 'proof_malformed'],
     ['no proof entry', (call) => { call.reply.proofs = []; }, 'proof_malformed'],
     ['two proof entries', (call) => { call.reply.proofs = [call.reply.proofs[0], structuredClone(call.reply.proofs[0])]; }, 'proof_malformed'],
+    ['two different proof entries', (call) => {
+      const other = loadVector('membership-acl').reply.proofs[0];
+      assert.notDeepEqual(other, call.reply.proofs[0], 'the second entry differs from the first');
+      call.reply.proofs = [call.reply.proofs[0], other];
+    }, 'proof_malformed'],
     ['missing proofs', (call) => { delete call.reply.proofs; }, 'proof_malformed'],
     ['reply that is not an object', (call) => { call.reply = 'reply'; }, 'proof_malformed'],
     ['anchor content that is not JSON', (call) => {
@@ -246,6 +252,11 @@ test('a malformed overlong wrong-chain wrong-writer stale or unsynced head or mi
     ['negative round', (call) => { anchorOf(call).round = -1; }, 'proof_malformed'],
     ['upper-case anchor hash', (call) => { anchorOf(call).hash = anchorOf(call).hash.toUpperCase(); }, 'proof_malformed'],
     ['upper-case sibling', (call) => { call.reply.proofs[0].siblings[0] = call.reply.proofs[0].siblings[0].toUpperCase(); }, 'proof_invalid'],
+    ['proof record at another storage address', (call) => {
+      const [entry] = call.reply.proofs;
+      const last = entry.storageAddress.at(-1);
+      entry.storageAddress = `${entry.storageAddress.slice(0, -1)}${last === '0' ? '1' : '0'}`;
+    }, 'proof_invalid'],
     ['absent head', (call) => { call.options.currentHead = undefined; }, 'head_mismatch'],
     ['null head', (call) => { call.options.currentHead = null; }, 'head_mismatch'],
     ['unsynced head', (call) => { call.options.currentHead.nodeSynced = false; }, 'head_mismatch'],
