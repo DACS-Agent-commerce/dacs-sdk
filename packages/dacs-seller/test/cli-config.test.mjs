@@ -63,6 +63,19 @@ test('seller.json refuses relative paths and a keyPath other than <dataDirectory
   assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: './TEST.mjs' }))), fieldError('service.modulePath'));
 });
 
+test('seller.json takes an optional delegatedSessions member naming the session key file in its data directory and refuses any other form', async () => {
+  const { parseSellerConfig } = await load();
+  const path = '/TEST-seller/seller-session-key.json';
+  assert.equal(parseSellerConfig(bytes(config())).delegatedSessions, undefined);
+  assert.deepEqual(parseSellerConfig(bytes(set(config(), 'delegatedSessions', { encryptionKeyPath: path }))).delegatedSessions, { encryptionKeyPath: path });
+  for (const [field, value] of [['delegatedSessions', null], ['delegatedSessions', true], ['delegatedSessions', []], ['delegatedSessions.encryptionKeyPath', {}],
+    ['delegatedSessions.extra', { encryptionKeyPath: path, extra: true }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: 'seller-session-key.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: `${path}/` }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-seller/other.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-other/seller-session-key.json' }]]) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'delegatedSessions', value))), fieldError(field), JSON.stringify(value));
+  }
+});
+
 test('publicOrigin must be the canonical https origin the wire accepts', async () => {
   const { parseSellerConfig } = await load();
   const origin = config().publicOrigin;

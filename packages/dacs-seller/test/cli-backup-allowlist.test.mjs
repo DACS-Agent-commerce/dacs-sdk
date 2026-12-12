@@ -98,6 +98,11 @@ test('backup classifier excludes every named non-store family and counts unknown
   classifies(['notes.txt', 'seller/notes.sqlite', 'transport/other.sqlite', 'wire-journal/notes'], UNCLASSIFIED);
 });
 
+test('the backup never copies the delegated session key file or a temporary of it', () => {
+  classifies(['seller-session-key.json', 'seller-session-key.json.123.abcdef.tmp', 'seller-session-key.json.bak'], EXCLUDED);
+  classifies(['seller-session-key.JSON', 'other-seller-session-key.json', 'seller-session-key.json/x'], UNCLASSIFIED);
+});
+
 test('backup classifier excludes the resume proof ledger a start creates: its directory and every entry in it', () => {
   assert.deepEqual(START_SOURCE_STORE_INVENTORY.filter((row) => isResumeProofLedger(row.path)).map((row) => row.path), ['resume-proofs/', 'resume-proofs/<key>'],
     'a start creates the ledger');
