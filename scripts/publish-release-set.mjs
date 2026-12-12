@@ -198,8 +198,8 @@ for (const plan of plans) {
 }
 
 // One fresh install of the five published releases, without credentials, whose whole lock must be the graph of strict
-// consume's install without the native dependency, the same composition. The versions are already published and cannot be replaced, so a refusal here moves no tag: the run is
-// incomplete until the affected qualification is repeated.
+// consume's with-native install, the same composition. The versions are already published and cannot be replaced, so a
+// refusal here moves no tag: the run is incomplete until the affected qualification is repeated.
 async function checkFinalRegistryInstall(directory) {
   const consumer = join(directory, "consumer");
   await mkdir(consumer);
