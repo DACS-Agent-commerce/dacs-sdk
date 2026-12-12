@@ -17,9 +17,9 @@ import { DELEGATION_MS, T0, nativePaymentWorld } from './helpers/native-payment-
 import { killAndReopen } from './helpers/payment-restart-process.mjs';
 import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
 
-// The deadline of one bounded source read, and how many turns of the event loop a test waits for a read to start.
+// The deadline of one bounded source read, and the bound on a test that waits for a product step to reach a hook.
 const SOURCE_READ_TIMEOUT_MS = 10000;
-const EVENT_LOOP_TURNS = 100000;
+const TEST_TIMEOUT_MS = 300_000;
 // The native world's node stamps its blocks a few seconds apart, so its clock may sit a little past the start time.
 const CLOCK_START_SLACK_MS = 60_000;
 const CLOCK_STEP_MS = 1000;
@@ -197,23 +197,21 @@ test('a final payment answer completes only after transfer, evidence, permit and
   }
 });
 
-test('a first completion source check that times out during recovery leaves the attempt open', async (t) => {
+test('a first completion source check that times out during recovery leaves the attempt open', { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const w = await fixturePaymentWorld(t);
   await cutAtEvidenceSignature(w);
   w.lapse();
   // The check's timer is the real setTimeout of the bounded read: advancing the world's clock alone would not fire it.
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let reads = 0, hung = false;
+  let reads = 0, reachedHung;
+  const hungRead = new Promise((resolve) => { reachedHung = resolve; });
   w.script.observe = (txHash) => {
     if (++reads === 1) return includedTransfer(txHash);
-    hung = true;
+    reachedHung();
     return new Promise(() => {});
   };
   const answering = w.pay();
-  for (let turns = 0; !hung; turns++) {
-    assert.ok(turns < EVENT_LOOP_TURNS, 'the source check never read the transfer again');
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await hungRead;
   t.mock.timers.tick(SOURCE_READ_TIMEOUT_MS);
   const answer = await answering;
   assert.deepEqual([answer.status, answer.body.error, causeOf(answer.body), answer.signed], [503, 'seller_source_unavailable', 'timeout', true]);
@@ -816,13 +814,11 @@ async function checkFixturePassiveSources(t) {
   }
   // A read that never answers ends at its deadline, and the check is still only a read.
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let hung = false;
-  const undo = arrangeRecord(w, deliverableAddress(w.jobId), () => { hung = true; return never(); });
+  let reachedHung;
+  const hungRead = new Promise((resolve) => { reachedHung = resolve; });
+  const undo = arrangeRecord(w, deliverableAddress(w.jobId), () => { reachedHung(); return never(); });
   const answering = w.pay();
-  for (let turns = 0; !hung; turns++) {
-    assert.ok(turns < EVENT_LOOP_TURNS, 'the Deliverable is read');
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await hungRead;
   t.mock.timers.tick(SOURCE_READ_TIMEOUT_MS);
   const refused = await answering;
   assert.deepEqual([refused.status, refused.body.error, causeOf(refused.body)], [503, 'seller_source_unavailable', 'timeout']);
@@ -866,7 +862,7 @@ async function checkNativePassiveSources(t) {
   }
 }
 
-test('completed payment source checks stay passive across pending reads and repeated retrieval', async (t) => {
+test('completed payment source checks stay passive across pending reads and repeated retrieval', { timeout: TEST_TIMEOUT_MS }, async (t) => {
   await checkFixturePassiveSources(t);
   await checkNativePassiveSources(t);
 });
@@ -893,13 +889,19 @@ function pausableResponseSigner() {
   return { signer, stop };
 }
 
-test('a settlement collision during response signing withholds the completed answer', async (t) => {
+test('a settlement collision during response signing withholds the completed answer', { timeout: TEST_TIMEOUT_MS }, async (t) => {
   for (const replay of [false, true]) {
     const w = await fixturePaymentWorld(t), label = replay ? 'replay of a completed payment' : 'first completion';
     const { signer, stop } = pausableResponseSigner();
     // The wire's answer passes run over a boundary whose stop check counts its calls: each answer's pass checks it before the fence.
+    // `reachStopCheck` resolves when the next answer's pass makes that check, so the wait is on the product step, not a turn count.
     const stopChecks = { count: 0 };
-    const { effectBoundary } = testEffectBoundary({ binding: w.buyerWire.binding, currentLocal: () => ({ ...w.state.connection }), stopped: () => { stopChecks.count++; return false; } });
+    let stopCheckTarget = null, reachStopCheck = null;
+    const { effectBoundary } = testEffectBoundary({ binding: w.buyerWire.binding, currentLocal: () => ({ ...w.state.connection }), stopped: () => {
+      stopChecks.count += 1;
+      if (stopCheckTarget === stopChecks.count) { stopCheckTarget = null; reachStopCheck(); }
+      return false;
+    } });
     await w.withWire({ signer, effectBoundary }, async () => {
       let stored = null;
       if (replay) {
@@ -913,8 +915,10 @@ test('a settlement collision during response signing withholds the completed ans
       // Effect-route answers are signed one at a time in passes of the host's boundary, so the competing job's answer is signed
       // once the held signature is released; its claim is made before its answer's pass checks the stop and waits for the fence.
       const checked = stopChecks.count;
+      const nextCheck = new Promise((resolve) => { reachStopCheck = resolve; });
+      stopCheckTarget = checked + 1;
       const competingAnswer = w.pay({ id: w.otherJobId });
-      for (let turn = 0; turn < 20000 && stopChecks.count === checked; turn++) await new Promise((resolve) => setImmediate(resolve));
+      await nextCheck;
       assert.equal(stopChecks.count, checked + 1, `${label}: the competing answer's pass waits for the fence while the answer is being signed`);
       signing.release();
       const competing = await competingAnswer;

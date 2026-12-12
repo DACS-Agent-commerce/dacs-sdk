@@ -27,6 +27,17 @@ const chainOf = (error) => { const links = []; for (let link = error; link insta
 const settled = (promise) => promise.then((value) => ({ value }),
   (error) => ({ error, codes: chainOf(error).map(({ code }) => code), text: chainOf(error).map(({ code, message }) => `${code}: ${message}`).join(' <- ') }));
 const NOTHING = Object.freeze({ signatures: 0, confirmTx: 0, broadcastTx: 0 });
+// The bound on a test that waits for a product step to reach a hook; a genuine hang fails with the test's name.
+const JOB_CALLER_TEST_TIMEOUT_MS = 300_000;
+
+// Re-reads `check` after each turn of the event loop until it holds. There is no turn limit, so a loaded machine cannot
+// decide the test; the test's own timeout aborts the wait.
+async function waitUntil(check, signal) {
+  while (!check()) {
+    if (signal?.aborted) throw new Error('TEST-the-wait-was-aborted');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
 
 // The job caller with the transaction signatures counted; `effects()` counts signatures and execute stages, `intent()` reads the
 // commitment's stored intent from the anchor journal.
@@ -134,7 +145,7 @@ test('a job hold lost or a seller wallet nonce taken while the operator decides 
   assert.deepEqual(lane.ledgerLines().filter((line) => line.reservationId === sign.reservationId && line.outcome).map(({ outcome }) => outcome), ['released']);
 });
 
-test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', async (t) => {
+test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', { timeout: JOB_CALLER_TEST_TIMEOUT_MS }, async (t) => {
   const job = await jobWorld(t);
   const evidence = job.paidEvidence(JOBS[1]), journal = job.session.paymentEvidence;
   const openSignLines = () => job.ledgerLines().filter((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
@@ -148,7 +159,7 @@ test('payment evidence taking the released nonce lane during an anchor policy de
     const call = row.body?.params[0], name = call?.message || call?.extra;
     if (name === 'getNetworkParameters' && writing === null) {
       writing = settled(journal.ensureEvidence({ ...evidence, expectedJournalId: journal.journalId, authorize: () => true }));
-      for (let spins = 0; spins < 1000 && openSignLines().length === 0; spins += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      await waitUntil(() => openSignLines().length > 0, t.signal);
     } else if (name === 'confirmTx') await parked;
     return undefined;
   };
