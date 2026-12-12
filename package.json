@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "TypeScript SDK for building DACS (Demos Agent Commerce Standards) agents — the reusable runtime for the Identify → Vet → Negotiate → Settle → Verify lifecycle.",
   "keywords": [
     "dacs",
@@ -22,7 +22,7 @@
   },
   "type": "module",
   "engines": {
-    "node": "^22.22.2 || ^24.15.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "workspaces": [
     "packages/*"
@@ -163,6 +163,7 @@
     "acceptance:registry-container": "bash scripts/verify-registry-container-consumer.sh",
     "seller:test": "node scripts/run-seller-tests.mjs",
     "seller:templates-test": "node scripts/run-seller-template-tests.mjs",
+    "seller:node20-root-import": "node --test packages/dacs-seller/test/node20-root-import.test.mjs",
     "kit-client:test": "node scripts/run-kit-client-tests.mjs test/kit-client/*.test.mjs",
     "client-keys:test": "node --test test/client-key-validation.test.mjs",
     "seller:prepare": "node scripts/prepare-seller-consumer.mjs"

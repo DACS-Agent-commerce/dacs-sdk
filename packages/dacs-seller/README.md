@@ -33,10 +33,11 @@ host's own reading of abandoned purchases (described below) supplies.
 Native writes refuse unless the serving node's build qualifies (see
 `createSellerNodeWallet` below).
 
-The repository's `engines` require Node.js `^22.22.2 || ^24.15.0`; the
+The package `engines` admit Node.js `^20.19.0 || >=22.12.0` for installation;
+the seller key and wallet operations need Node `^22.22.2 || ^24.15.0`. The
 durable stores use the native `better-sqlite3` module. Use the same version of
 `@kynesyslabs/dacs` as this kit.
-The private package uses a core tarball built from the same checkout.
+Install the kit and the core from the same revision.
 This build's `start`, `listing publish` and every other entry that signs for a
 send or sends run for DACS TP-1 testnet operation only. A
 durable store still signs its own local records, with the key's integrity role
@@ -61,7 +62,7 @@ angle brackets before the line runs. While the operation guard is off (see above
 1. The package is published under the `next` tag at release. Until then,
 install it from a checkout of this repository, as step 3 does.
 
-2. Install Node.js `^22.22.2 || ^24.15.0` (the repository's `engines`) so that
+2. Install Node.js `^22.22.2 || ^24.15.0` (the seller key and wallet range) so that
 `node` is on the PATH of root and of the `dacs-seller` user. The same absolute
 Node binary must prepare the package, run `init` and `listing publish`, and be
 `<node-path>` in the unit (step 9): a binary of another version can fail to load
@@ -87,7 +88,7 @@ sudo node scripts/prepare-seller-consumer.mjs /opt/dacs-seller
 The command is then `/opt/dacs-seller/node_modules/.bin/dacs-seller`, and the
 templates are in `/opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/templates/`.
 Once the package is published, this line replaces the checkout steps; it is not
-available yet, because the package is still private:
+available until then:
 
 ```sh
 sudo npm install --prefix /opt/dacs-seller @kynesyslabs/dacs-seller@next
@@ -291,11 +292,17 @@ built on a store before any reader runs. These observation writes are counted ap
 from the challenge, admission and reservation writes, which a refusal still leaves
 untouched.
 
+This composition uses kit constructors (`createNativePaymentEvidenceConsumer`,
+`createDemDeliveryContext`, `createNativeDemDeliveryCapability`) that an
+installed copy of this package cannot import. This composition runs only from a
+repository checkout.
+
 ```js
 import { join } from 'node:path';
 import { startSellerHost, createOperatorBuyerAccess, createPaymentEvidenceWalletJournal, createDeliverableWalletJournal } from '@kynesyslabs/dacs-seller';
-import { createNativePaymentEvidenceConsumer } from '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs';
-import { createNativeDemDeliveryCapability } from '@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs';
+// createNativePaymentEvidenceConsumer and createNativeDemDeliveryCapability are internal to the kit: in a repository
+// checkout they come from packages/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs and
+// native-dem-delivery-consumer.mjs.
 
 // Runs after the host holds the state lock: opens each journal the host writes through and registers it with the
 // lease, so the host closes it after its own state and before it releases the lock.
@@ -610,8 +617,7 @@ as the `context` option of `createSellerHttpHandler(agent, { wire, context })`;
 `wire` is a `createWireContext` context made for the same agent, and the handler
 refuses the removed `authentication` option. Without `handleContext` from
 `createWireSellerContextRoute`, the context path is not found. The handler's
-`agent` comes only from `createSellerAgent`
-(`@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs`), the incomplete
+`agent` comes only from `createSellerAgent`, the incomplete
 constructor that stays outside the root API, as required by
 [PROFILE.json](PROFILE.json), and is not a stable API.
 
@@ -623,8 +629,8 @@ The package root exports `startSellerHost`, `createOperatorBuyerAccess`,
 `createDeliverableWalletJournal`,
 `createSellerHttpHandler`, `createSellerAgentClient`,
 `createSellerContextRoute`, `createWireSellerContextRoute`,
-`createSellerTransportStore`, `createSellerAuthorityReader`, `createSellerWalletSession` and `openVerifiedEnrollmentReader`. The kit's other modules are reachable by
-path (`@kynesyslabs/dacs-seller/src/...`); they are not a stable API.
+`createSellerTransportStore`, `createSellerAuthorityReader`, `createSellerWalletSession` and `openVerifiedEnrollmentReader`. The kit's other modules
+are internal to the package and cannot be imported from an installed copy.
 
 `deliverableProducer` is called repeatedly during preparation, verification and
 recovery. It must synchronously return identical JSON for the same Agreement,
@@ -716,8 +722,9 @@ throws, the commit or payments answer is refused with
 `503 signed_create_unavailable` and nothing is stored; the buyer sends the
 request again after the attempt's lease ends.
 After that, a plain `absent` or `indeterminate` read holds the commitment. Only
-the actual object returned by `provenUnsignedAbsence(reason)` (from
-`src/dacs/native-dem-delivery-consumer.mjs`) authorizes another call to publish:
+the actual object returned by `provenUnsignedAbsence(reason)` authorizes another call to publish.
+`provenUnsignedAbsence` is internal to the kit, and a custom capability has no
+supported way to produce it from an installed copy. Before such a call,
 the operator must first prove from its complete durable publication and wallet
 journals that no signed CREATE for this address can land. A missing name-index
 entry, an RPC failure, or a copied/serialized proof is insufficient. A retained
@@ -1048,8 +1055,8 @@ must send the public `Host`, or it is answered 421.
   fails before anything is signed, or a host that dies between the record and
   the call, leaves a record with no CREATE, and only the capability can tell
   that from a CREATE it signed and lost. Its `read` returns
-  `provenUnsignedAbsence(reason)` (from
-  `@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs`)
+  `provenUnsignedAbsence(reason)` (internal to the kit, with no supported way to
+  produce it from an installed copy)
   exactly when it can prove no signed CREATE for the address was sent or
   remains available to send; the agent then asks again, and the paid order is
   delivered with one CREATE. Any other answer (a miss, a lagging name index,
@@ -1547,9 +1554,9 @@ must send the public `Host`, or it is answered 421.
   mode (or of any mode, for a session saved before the mode was kept, which is
   `counterparty`) refuses to continue it at every entry with `vet_mode_mismatch`
   and changes nothing. The mode is composed in code; no request, Listing or
-  environment variable selects it. `startSellerHost` fixes it to
-  `KIT_TP1_VET_MODE` (`"tp1-g3-orchestrator"`, exported by
-  `@kynesyslabs/dacs-seller/src/host.mjs`), takes no `vetMode` option, and refuses
+  environment variable selects it. `startSellerHost` runs only in the mode
+  `"tp1-g3-orchestrator"` (the constant `KIT_TP1_VET_MODE`, internal to the
+  package), takes no `vetMode` option, and refuses
   a `demDeliveryContext` made in another mode with `vet_mode_mismatch` after the
   state lock and the factory, before it opens any state of its own. Label:
   "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1."
@@ -1750,9 +1757,9 @@ must send the public `Host`, or it is answered 421.
 - The signed challenge route is composed directly, not by the host:
   `createSellerHttpHandler(agent, { wire, context })` serves
   `POST /dacs/v1/agreements/context/challenge` through the SDK's `./wire` when the
-  `wire` context (`createWireContext`, from
-  `@kynesyslabs/dacs-seller/src/dacs/seller-wire-requests.mjs`) carries the host's
-  `stopped` predicate. Every handler needs it, with or without a context route:
+  `wire` context (`createWireContext`) carries the host's `stopped` predicate.
+  That wire context is internal to the package: a handler composed outside a
+  repository checkout has no supported way to make one from an installed copy. Every handler needs it, with or without a context route:
   without it the handler refuses construction. No Agreement exists yet and the wire journal is never
   written. The seller refuses in this order: the body (64 KiB, one JSON value, no duplicate
   members or lossy numbers: `body_too_large`, `bad_json`; unsigned, like the envelope's
@@ -2138,8 +2145,8 @@ pinned by integrity) and runs `npm ci`, whose `better-sqlite3` install script
 fetches or builds the native binding. It writes `prepared.json` last. It
 refuses a path that already exists and leaves it untouched; a failed setup
 removes only the directory it created. Without a directory it creates a fresh
-temporary one and prints its path. Tests run every executable seller file once
-and use the prepared consumer offline; they fail with "prepare a fresh
+temporary one and prints its path. Tests run every executable seller file in
+`test/` once, except the Node 20 test below, and use the prepared consumer offline; they fail with "prepare a fresh
 directory" when `prepared.json` does not match this checkout's packed files,
 lock or Node runtime. Root `npm test` runs the separate TypeScript suite.
 
@@ -2155,3 +2162,15 @@ It needs the Caddy binary whose SHA-256 `scripts/seller-template-caddy.json` pin
 `DACS_SELLER_SMOKE_DIR`. It checks each of them first and exits 1, running no test,
 when one is missing or differs; it downloads nothing. The default seller suite
 reports those cases as skipped (`delegated to seller-templates`), never as passed.
+
+`test/node20-root-import.test.mjs` imports the packed package root and runs the
+release import check on Node 20.19.0, the oldest Node the release range admits,
+so it has its own entry too, which `npm run seller:test` does not run:
+
+```sh
+DACS_NODE20_BIN=/absolute/path/to/node-20.19.0/bin/node npm run seller:node20-root-import
+```
+
+It starts every child with that binary and needs the prepared consumer named by
+`DACS_SELLER_SMOKE_DIR`. It fails, never skips, when `DACS_NODE20_BIN` does not
+name a Node 20.19.0 binary.

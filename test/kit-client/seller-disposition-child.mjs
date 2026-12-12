@@ -6,7 +6,7 @@
 import http from 'node:http';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, openWireEnvelope,
   verifyEndpointProof, verifyWireResponse, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { agreementTerms } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
@@ -114,15 +114,15 @@ function recordingFetchAsHost(recorded, control) {
  * Drives one purchase of `world` (opened by this module) through the public entries to the seller's first payments answer:
  * `beginCompletedPurchase`, then `beforeFirstCreate({ operationId, jobId, railId, phaseIndex, terms })` (the planned Agreement's
  * job, rail, payment phase and terms) before the Agreement is signed, `submitCompletedAgreement`, `payCompletedPurchase` (one
- * `sendNativePayment`) and one `reportWalletResult`. Resolves `{ operationId, token, jobId, agreementHash, paymentHash, httpStatus,
- * answer, outer, wire: { payload, request: { headers, header, body }, header, derived, status, body }, verified, receipt, paymentsRequests }`
- * for the first payments command the report sent; `answer` is the seller's inner answer inside the command answer, `outer` the whole
- * command answer, and `payload` the request the seller derived from the command. `verified` is true only when the derived request and
- * the signed answer check; `paymentsRequests` counts the payments commands the report sent. Throws `driver-agreement-mismatch` before
- * `beforeFirstCreate` when the planned Agreement is not the purchase's, and `TEST-no-payments-request:<the saved protocol state as
- * JSON>` when the report sent none.
+ * `sendNativePayment`), `beforeReport({ operationId, jobId })` once the payment is issued, and one `reportWalletResult`. Resolves
+ * `{ operationId, token, jobId, agreementHash, paymentHash, httpStatus, answer, outer, wire: { payload, request: { headers, header, body },
+ * header, derived, status, body }, verified, receipt, paymentsRequests }` for the first payments command the report sent; `answer` is
+ * the seller's inner answer inside the command answer, `outer` the whole command answer, and `payload` the request the seller derived
+ * from the command. `verified` is true only when the derived request and the signed answer check; `paymentsRequests` counts the
+ * payments commands the report sent. Throws `driver-agreement-mismatch` before `beforeFirstCreate` when the planned Agreement is not
+ * the purchase's, and `TEST-no-payments-request:<the saved protocol state as JSON>` when the report sent none.
  */
-export async function driveRejectedPurchase(world, { beforeFirstCreate }) {
+export async function driveRejectedPurchase(world, { beforeFirstCreate, beforeReport }) {
   const recorded = recorders.get(world);
   const purchase = await beginCompletedPurchase(world), { operationId, token } = purchase, operation = purchase.planned.operation;
   const agreement = operation.state.protocol.planned.draft, terms = agreementTerms(agreement);
@@ -132,6 +132,7 @@ export async function driveRejectedPurchase(world, { beforeFirstCreate }) {
   await submitCompletedAgreement(world, purchase);
   const { sent } = await payCompletedPurchase(world, purchase, { hooks: {} });
   const from = recorded.length;
+  await beforeReport?.({ operationId, jobId: agreement.jobId });
   const report = await world.service.reportWalletResult({ operationId, token, txHash: sent.data.hash });
   const payments = recorded.slice(from).filter((entry) => entry.route === PAYMENTS_PATH);
   if (payments.length === 0) throw new Error(`TEST-no-payments-request:${JSON.stringify(report.operation.state.protocol)}`);
@@ -161,6 +162,17 @@ function resignedHeader(header) {
 const answerVariants = (genuine) => ({ unsigned: { ...genuine, header: null }, resigned: { ...genuine, header: resignedHeader(genuine.header) },
   altered: { ...genuine, body: alteredBody(genuine.body) } });
 
+// Drops the purchase's retained commitment CREATE from its saved row, so its own receipt reader answers indeterminate before any
+// source read: the state of a purchase with no usable kept commitment bytes.
+function dropRetainedCommitment(world, operationId, address) {
+  const saved = savedOperation(world, operationId), retained = saved.state.protocol.chainReadback ?? {};
+  if (!Object.hasOwn(retained, address)) throw new Error('TEST-no-reader:no-retained-commitment-create');
+  const kept = { ...retained };
+  delete kept[address];
+  world.ops.transition(operationId, saved.status, saved.status, { state: { protocol: { ...saved.state.protocol, chainReadback: kept } },
+    event: 'protocol_chain_readback_cleared' });
+}
+
 // The purchase state a passive read leaves: the public status's protocol part and the saved row's status and stage.
 function purchaseState(world, { operationId, token }) {
   const protocol = protocolStatus(world, { operationId, token }), saved = savedOperation(world, operationId);
@@ -178,7 +190,9 @@ async function outcomeOf(call) {
  * The child's program. `input` gives the `init` line `{ dbPath, journalPath, buyerEventsPath, buyerRpcEndpoint, sellerAuthority,
  * route, fixture: { listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim }, mnemonic }` (the buyer phrase as base64
  * UTF-8), then one command per line; each gets one JSON answer line on `output`, `{ type: <command>, ... }` or `{ type: 'failed',
- * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader');
+ * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader';
+ * 'no-reader' drops the purchase's retained commitment CREATE before its payments report, so its own receipt reader cannot
+ * authenticate the offered commitment);
  * `drive` (driveRejectedPurchase, reporting `{ type: 'identifiers', ... }` at its seed point and waiting for `seeded` or `stop`);
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
  * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
@@ -195,7 +209,9 @@ export async function runDispositionChild(input, output) {
   const next = async () => { const { value, done } = await lines.next(); return done ? null : JSON.parse(value); };
   const init = await next(), mnemonic = new Uint8Array(Buffer.from(init.mnemonic, 'base64'));
   const recorded = [], changes = [];
-  let world = null, drive = null, releaseHeld = () => {};
+  // One seller session key for every open: the purchase's saved session approval names it, so a reopened world must hold the same key.
+  const sessionWallet = createEphemeralWallet();
+  let world = null, drive = null, releaseHeld = () => {}, noReader = false;
   const control = { next: (route) => (route === PAYMENTS_PATH ? changes.shift() ?? null : null),
     verified: async (entry) => (await verifyCommandAnswer(world, { derived: entry.response.derived, ...entry.response })).verified };
   // A recorded exchange with whether its answer verified when it arrived (null for an unsigned request or no answer).
@@ -212,14 +228,18 @@ export async function runDispositionChild(input, output) {
         'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
-        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
+        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, delegatedSessions: true, sessionWallet,
+        ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
       recorders.set(world, recorded);
+      noReader = access === 'no-reader';
       return { buyerAddress: world.wallet.getPublicAccount().address, sentAtOpen: recorded.length - sent };
     },
     async drive() {
       drive = await driveRejectedPurchase(world, { beforeFirstCreate: async (identifiers) => {
         say({ type: 'identifiers', ...identifiers });
         if ((await next())?.type !== 'seeded') throw new Error('TEST-drive-stopped');
+      }, beforeReport: async ({ operationId, jobId }) => {
+        if (noReader) dropRetainedCommitment(world, operationId, finalityCommitmentAddress(jobId));
       } });
       return { ...drive, wire: { ...drive.wire, body: b64(drive.wire.body) } };
     },
@@ -258,7 +278,7 @@ export async function runDispositionChild(input, output) {
     async complete({ stopAfterFirstClaim }) {
       const from = recorded.length, onPrepared = (ids) => say({ type: 'prepared', ...ids });
       const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim }));
-      const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH).map(checked));
+      const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.route === PAYMENTS_PATH).map(checked));
       return { mode: 'completed', payments, outcome: outcome.result ?? outcome.error };
     },
     async resume({ operationId, token }) {
