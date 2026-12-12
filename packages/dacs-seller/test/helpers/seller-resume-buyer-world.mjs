@@ -14,6 +14,7 @@ const { createProtocolPurchases } = await import('../../../dacs-client/src/dacs/
 const { party, purchase, FIXTURE_RECEIPT_LIMITS } = await import('../../../dacs-client/test/helpers/wire-client-fixture.mjs');
 const { requestBoundary } = await import('../../../dacs-client/test/helpers/request-boundary.mjs');
 const { createSqlitePurchaseStore } = await import('../../../dacs-client/src/seams/purchase-store-not-wired.mjs');
+const { forwardDiscovery } = await import('../../../dacs-client/test/helpers/discovery-connector-loader.mjs');
 const { agreementTerms } = await import('../../../dacs-client/src/dacs/purchase-protocol.mjs');
 
 const CLAIM_PREFIX = 'did:demos:agent:';
@@ -58,6 +59,8 @@ export async function resumeBuyer(t, r, jobId) {
     agreement: { artifact: agreement, hash: agreementHash, ref, anchorReceipt: { logicalAddress: address }, terms: agreementTerms(agreement) }, sessionDelegation: delegation,
     stage: 'agreement-signing', paymentEvidence: null });
   const sent = [], hostFetch = fetchAsHost({ authority: new URL(publicEndpoint).host });
+  // The coordinator reads the seller's discovery document from the kit host, as its new-purchase requests are signed with that proof.
+  forwardDiscovery(t, (url, init) => hostFetch(r.world.url + new URL(url).pathname, init));
   globalThis[FLOW_STATE] = {
     signature: null,
     payment: { unresolved() {}, withWorkflow: (_operation, work) => work(), verifyAgreement: async () => {} },
@@ -83,7 +86,7 @@ export async function resumeBuyer(t, r, jobId) {
   let service;
   const open = () => {
     service = createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: p.config, admission, coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} },
-      store: createSqlitePurchaseStore(), now: r.clock.now, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS });
+      store: createSqlitePurchaseStore(), now: r.clock.now, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...p.factory });
   };
   open();
   return { get service() { return service; }, get: p.get, reload() { p.reopen(); open(); }, sent, identity };

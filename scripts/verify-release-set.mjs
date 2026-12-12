@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
+import { RELEASE_PACKAGE_LABELS, externalPeers, packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,6 +42,10 @@ const packageDefinitions = Object.freeze(policyPackages.map((policy) => {
   });
 }));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
+// The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
+// every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
+// optional tree of the demos stack.
+const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 
 const args = process.argv.slice(2);
 const strict = args.includes("--strict");
@@ -173,6 +177,10 @@ async function createSbom(definition, artifacts, scratch) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const [name, version] of externalPeers(internal.map((item) => item.manifest))) dependencies[name] = version;
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;
@@ -184,11 +192,11 @@ async function createSbom(definition, artifacts, scratch) {
   }, null, 2)}\n`);
   run("npm", [
     "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
-    ...(definition.label === "core" ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const raw = run("npm", [
     "sbom", "--package-lock-only", "--sbom-format", "cyclonedx", "--omit=dev",
-    ...(definition.label === "core" ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const sbom = JSON.parse(raw);
   if (sbom.bomFormat !== "CycloneDX" || typeof sbom.specVersion !== "string" ||

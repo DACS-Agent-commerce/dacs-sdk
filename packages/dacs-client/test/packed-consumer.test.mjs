@@ -2,9 +2,9 @@
 // empty directory; nothing here is committed, published or pinned.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { installPackedPair, packageDir } from './helpers/packed-install.mjs';
+import { cpSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { copyCompositionFiles, installPackedPair, packageDir } from './helpers/packed-install.mjs';
 
 // The node RPC endpoint tests share one app with the packed client as it ships, plus the URL cases they judge.
 const rpcEndpointCleanups = [];
@@ -18,20 +18,11 @@ function installedRpcEndpointApp() {
   return rpcEndpointApp;
 }
 
-// What the composition test needs besides the installed package, copied into the empty app.
-const COMPOSITION_FILES = ['test/public-composition.test.mjs', 'test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
-  'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs', 'test/fixtures/tp1-authority-reader.mjs'];
-
 test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory', t => {
   const { app, run } = installPackedPair(t);
-  for (const path of COMPOSITION_FILES) {
-    mkdirSync(dirname(join(app, path)), { recursive: true });
-    cpSync(join(packageDir, path), join(app, path));
-  }
-  // The helpers reach the package as ../../src; here that is the installed copy.
-  symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
+  copyCompositionFiles(app, ['test/public-composition.test.mjs']);
   const output = run(process.execPath, ['--test', '--test-concurrency=1', 'test/public-composition.test.mjs'], app, { DACS_PACKED_COMPOSITION: '1' });
-  assert.match(output, /^# pass 6$/m, 'all six composition tests ran from the installed package');
+  assert.match(output, /^# pass 7$/m, 'all seven composition tests ran from the installed package');
   assert.match(output, /^# fail 0$/m);
 });
 

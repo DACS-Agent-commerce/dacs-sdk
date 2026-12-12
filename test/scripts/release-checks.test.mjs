@@ -5,11 +5,13 @@ import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, cp, symlink } from "n
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   packages, plannedVersion, validateManifest, validateFiles, publicEntries,
   validateLock, checkInstalled, prepare, consume, dryRun, release, checkGenerator, validateArtifactSet,
+  expectedNode20Rejection, consumeImports as runImportCheck, externalPeers,
 } from "../../scripts/release-checks.mjs";
+import { IMPORT_CHECK_PACKAGE, writeImportCheckFixture } from "./helpers/import-check-fixture.mjs";
 
 const core = packages[0];
 const manifest = (definition = core) => ({
@@ -24,6 +26,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const client = packages.find(p => p.name === "@kynesyslabs/dacs-client");
+  const peers = externalPeers([
+    { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": "0.1.0-alpha.1", viem: "^2.55.19" } },
+    { name: client.name, peerDependencies: { "@kynesyslabs/dacs": "0.1.0-alpha.1", "@x402/core": "^2.15.0" } },
+  ]);
+  assert.deepEqual([...peers], [["viem", "^2.55.19"], ["@x402/core", "^2.15.0"]]);
+  assert.deepEqual([...externalPeers([{ name: core.name, dependencies: { viem: "^2.55.19" } }])], []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
@@ -142,7 +154,6 @@ async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
       await writeFile(join(dir, "vectors/dacs-http-envelope-v1.json"), "{}");
     }
     if (definition.name === "@kynesyslabs/dacs-seller") {
-      p.exports["./src/*"] = "./src/*";
       p.exports["./package.json"] = "./package.json";
       delete p.scripts;
       await mkdir(join(dir, "src"), { recursive: true });
@@ -152,7 +163,7 @@ async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
   }
 }
 
-test("compiled builds, direct-source packs, wildcard/JSON imports and five dry-runs work without a registry", { timeout: 120_000 }, () => fixture(async root => {
+test("compiled builds, direct-source packs, JSON imports and five dry-runs work without a registry", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root, "0.1.0-alpha.0", true); const logs = [];
   const buildPath = join(root, "build.mjs");
   await writeFile(buildPath, (await readFile(buildPath, "utf8")) +
@@ -170,7 +181,9 @@ test("compiled builds, direct-source packs, wildcard/JSON imports and five dry-r
   assert.ok(logs.some(line => line.includes("0.1.0-alpha.1") && line.includes("0.1.0-alpha.0")));
   const installed = JSON.parse(await readFile(join(root, "scratch", "consumer", "node_modules", core.name, "package.json")));
   assert.equal(installed.version, "0.1.0-alpha.0");
-  assert.ok(logs.some(line => line.includes("imported @kynesyslabs/dacs-seller/src/entry0.mjs")));
+  assert.ok(logs.includes("imported @kynesyslabs/dacs-seller"));
+  assert.deepEqual([...new Set(logs.filter(line => line.startsWith("imported @kynesyslabs/dacs-seller")))],
+    ["imported @kynesyslabs/dacs-seller", "imported @kynesyslabs/dacs-seller/package.json"], "the seller's source files are not imported by package specifier");
   assert.ok(logs.some(line => line.includes("imported @kynesyslabs/dacs-node/vectors/dacs-http-envelope-v1.json")));
 }));
 
@@ -380,6 +393,74 @@ test("the allowed native dependency must have an exact version pin", async () =>
 async function consumeImports(...args) {
   return (await import("../../scripts/release-checks.mjs")).consumeImports(...args, () => {});
 }
+
+const node20SqliteRefusal = () => Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+
+test("on Node 20 only the exact node:sqlite refusal of a listed subpath is accepted, and any other Node version, subpath, error code, message or thrown value is refused", () => {
+  const listed = ["./wallet/durable-journal"], subpath = "./wallet/durable-journal";
+  const refusedError = (overrides) => Object.assign(node20SqliteRefusal(), overrides);
+  const cases = [
+    [listed, subpath, node20SqliteRefusal(), "20.19.0", true],
+    [listed, subpath, node20SqliteRefusal(), "20.0.0", true],
+    ...["21.7.0", "22.22.2", "24.15.0", "19.9.0", "2.0.0", "200.1.0", "", undefined].map(node => [listed, subpath, node20SqliteRefusal(), node, false]),
+    [listed, "./other-sqlite", node20SqliteRefusal(), "20.19.0", false],
+    [subpath, subpath, node20SqliteRefusal(), "20.19.0", false],
+    [undefined, subpath, node20SqliteRefusal(), "20.19.0", false],
+    [listed, subpath, refusedError({ code: "ERR_MODULE_NOT_FOUND" }), "20.19.0", false],
+    [listed, subpath, refusedError({ message: "No such built-in module: node:fs" }), "20.19.0", false],
+    [listed, subpath, new Error("No such built-in module: node:sqlite"), "20.19.0", false],
+    [listed, subpath, Object.defineProperty({}, "code", { get() { throw new Error("TEST-getter"); } }), "20.19.0", false],
+    ...[undefined, null, "No such built-in module: node:sqlite", {}].map(error => [listed, subpath, error, "20.19.0", false]),
+  ];
+  // The source text alone, evaluated where no module variable exists, gives the same answers: the import child runs it.
+  const bare = new Function(`return (${expectedNode20Rejection.toString()});`)();
+  for (const predicate of [expectedNode20Rejection, bare]) {
+    for (const [index, [rejections, entry, error, node, accepted]] of cases.entries()) {
+      assert.equal(predicate(rejections, entry, error, node), accepted, `case ${index}: ${JSON.stringify(rejections)} ${entry} ${node}`);
+    }
+  }
+});
+
+test("the import child applies the rejection list: a listed subpath that throws the node:sqlite refusal is accepted on Node 20 and fails the import check on every newer Node, and an unlisted subpath that throws it always fails", { timeout: 120_000 }, () => fixture(async root => {
+  const { consumer, artifacts } = await writeImportCheckFixture(root, { sqliteMode: "thrown" });
+  const logged = [];
+  const error = await runImportCheck(consumer, artifacts, line => logged.push(line)).then(() => "", failure => failure.message);
+  const journal = `${IMPORT_CHECK_PACKAGE}/wallet/durable-journal`;
+  assert.ok(logged.includes(`imported ${IMPORT_CHECK_PACKAGE}`), logged.join("\n"));
+  for (const refused of ["other-sqlite", "exits-early"]) {
+    assert.ok(error.includes(`${IMPORT_CHECK_PACKAGE}/${refused}: `), error);
+    assert.ok(!logged.some(line => line.endsWith(`/${refused}`) || line.includes(`/${refused}:`)), logged.join("\n"));
+  }
+  if (process.versions.node.split(".")[0] === "20") {
+    assert.ok(logged.includes(`rejected ${journal}: node:sqlite is not available on Node 20`), logged.join("\n"));
+    assert.ok(!error.includes(`${journal}: `), error);
+  } else {
+    assert.ok(error.includes(`${journal}: `), error);
+    assert.deepEqual(logged.filter(line => line.includes(journal)), []);
+  }
+}));
+
+test("a malformed rejection list, or a listed subpath the package does not export, fails the import check before any child runs", () => fixture(async root => {
+  const malformed = [
+    ["not-an-array", "./wallet/durable-journal", /node20ImportRejections must be an array/],
+    ["null", null, /node20ImportRejections must be an array/],
+    ["false", false, /node20ImportRejections must be an array/],
+    ["empty-object", {}, /node20ImportRejections must be an array/],
+    ["not-a-string", [7], /node20ImportRejections item 7 is not a \.\/ subpath/],
+    ["no-dot-slash", ["wallet/durable-journal"], /node20ImportRejections item "wallet\/durable-journal" is not a \.\/ subpath/],
+    ["not-exported", ["./wallet/missing"], /node20ImportRejections item "\.\/wallet\/missing" is not a public export/],
+  ];
+  for (const [label, list, message] of malformed) {
+    const { consumer, artifacts, manifest, files, marker } = await writeImportCheckFixture(join(root, label), { sqliteMode: "thrown", rejections: ["./wallet/durable-journal"] });
+    const second = { definition: { node20ImportRejections: list }, manifest, files };
+    await assert.rejects(runImportCheck(consumer, [...artifacts, second], () => {}), error => {
+      assert.match(error.message, message);
+      assert.ok(error.message.startsWith(`${IMPORT_CHECK_PACKAGE}: `), error.message);
+      return true;
+    });
+    assert.equal(existsSync(marker), false, `${label}: no child imported the root`);
+  }
+}));
 
 test("public imports accept a symlinked scratch root and reject exports escaping node_modules", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root);
@@ -615,23 +696,24 @@ test("public packages cannot import the optional driver at module load", { timeo
 const client = packages[2];
 const clientNotReady = [`${client.name}: private package is not releasable`, `${client.name}: release identity or publish policy is invalid`];
 
-// The other packages come from the fixture tree; the named one is the real private package.
+// The other packages come from the fixture tree, at the real package's version; the named one is the real package.
 async function treeWithRealPackage(root, definition) {
-  await sourceTree(root);
+  const real = new URL(`../../${definition.directory}/`, import.meta.url);
+  await sourceTree(root, JSON.parse(readFileSync(new URL("package.json", real), "utf8")).version);
   const dir = join(root, definition.directory);
   await rm(dir, { recursive: true });
-  await cp(new URL(`../../${definition.directory}/`, import.meta.url), dir, { recursive: true });
+  await cp(real, dir, { recursive: true });
   return dir;
 }
 const treeWithRealClient = root => treeWithRealPackage(root, client);
 
-test("the private client package prepares as not ready with exact blockers", { timeout: 120_000 }, () => fixture(async root => {
+test("the real client package prepares as releasable with no blockers", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealClient(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
   assert.equal(result.artifacts.length, 5);
-  assert.deepEqual(result.notReady, clientNotReady);
-  assert.equal(result.artifacts.find(a => a.manifest.name === client.name).releasable, false);
+  assert.deepEqual(result.notReady, []);
+  assert.equal(result.artifacts.find(a => a.manifest.name === client.name).releasable, true);
 }));
 
 test("a changed client manifest is refused, even for a harmless field", { timeout: 120_000 }, () => fixture(async root => {
@@ -668,14 +750,14 @@ const seller = packages[3];
 const sellerNotReady = [`${seller.name}: private package is not releasable`, `${seller.name}: release identity or publish policy is invalid`];
 const treeWithRealSeller = root => treeWithRealPackage(root, seller);
 
-test("the private seller package prepares as not ready with exact blockers and its real files", { timeout: 120_000 }, () => fixture(async root => {
+test("the real seller package prepares as releasable with no blockers and its real files", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealSeller(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
   assert.equal(result.artifacts.length, 5);
-  assert.deepEqual(result.notReady, sellerNotReady);
+  assert.deepEqual(result.notReady, []);
   const packed = result.artifacts.find(a => a.manifest.name === seller.name);
-  assert.equal(packed.releasable, false);
+  assert.equal(packed.releasable, true);
   for (const file of ["PROFILE.json", "ADMISSION.md", "SOURCES.md", "src/index.mjs"]) assert.ok(packed.files.includes(file), `${file} is packed`);
   assert.ok(!packed.files.includes("src/devnet-demo/operator-custody.mjs"), "excluded demo custody module stays out");
 }));
