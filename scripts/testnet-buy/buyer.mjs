@@ -532,8 +532,11 @@ export async function openBuyerReadback(options) {
     const coordinates = createCoordinateStore({ db: state.db, now });
     const purposes = { APPROVE_PURCHASE: validatedPolicy.purpose };
     const config = { demAmountEncoding: 'os-string', publicOrigin: validatedPolicy.origin };
+    const buyerAccess = Object.freeze({ assertWallet(wallet) {
+      if (wallet !== buyerAddress) throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
+    } });
     const passive = buildPassiveService({ held: composition.transport, db: state.db, ops: state.ops, coordinates, store: state.store,
-      buyerAccess: Object.freeze({ assertWallet() {} }), admission, stopped: () => closed, now, purposes, config });
+      buyerAccess, admission, stopped: () => closed, now, purposes, config });
     const service = Object.freeze({
       status: (id, operation, handoffToken) => passive.status(id, operation, handoffToken),
       verifyDeal: async (request) => {
