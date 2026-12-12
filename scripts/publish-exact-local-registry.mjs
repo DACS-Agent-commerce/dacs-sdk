@@ -104,7 +104,8 @@ export function readPackedArchive(tarball) {
 // Reads the sole object manifest, throwing for unsupported or ambiguous archives.
 export function readPackedManifest(tarball) { return readPackedArchive(tarball).manifest; }
 
-function readArchive(archivePath) {
+/** Reads the archive file at `archivePath`, at most MAX_ARCHIVE_BYTES. Returns its bytes; throws `packed archive exceeded byte limit` past that. */
+export function readArchive(archivePath) {
   const descriptor = openSync(archivePath, "r");
   try {
     if (fstatSync(descriptor).size > MAX_ARCHIVE_BYTES) throw new Error("packed archive exceeded byte limit");

@@ -112,7 +112,8 @@ export async function admitDispatchedRelease({ env, artifactDir, source, toolcha
   // A receipts directory from an earlier attempt must never be read as this run's receipt.
   const receiptsDirectory = join(artifactDir, "consumer-receipts");
   try { await mkdir(receiptsDirectory); } catch (cause) { return refusal(INPUT_INVALID, cause); }
-  try { await consume(artifacts, scratch, log, { outputDirectory: receiptsDirectory }); } catch (cause) { return refusal(CONSUME_FAILED, cause); }
+  try { await consume(artifacts, scratch, log, { policy, sourceRoot, outputDirectory: receiptsDirectory }); }
+  catch (cause) { return refusal(CONSUME_FAILED, cause); }
   let graphs;
   try { graphs = await admitGraphs({ manifest, receiptsDirectory }); } catch (error) { return refusalOf(error); }
   return { ok: true, manifestSha256, graphs };
