@@ -116,7 +116,7 @@ async function doctor(): Promise<Readonly<DacsLiveDoctorReportV1>> {
   return runDacsLiveDoctorV1({
     phase: "post-start",
     scope: "start",
-    sdkVersion: "0.1.0-alpha.0",
+    sdkVersion: "0.1.0-alpha.1",
     standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
     profile: DACS_NODE_LIVE_PROFILE,
     now: () => NOW,
@@ -258,7 +258,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
    * map, the name index lists the addresses in `indexed`, and the write method
    * stores the exact artifact under the wallet's own address.
    */
-  function fixture() {
+  async function fixture() {
     const journal = createInMemoryDemosWriteJournal();
     const programs = new Map<string, NativeProgram>();
     const state = { indexed: [] as string[], searchStatus: 200 };
@@ -277,6 +277,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       chainIdentity: "genesis-test",
       writeJournal: journal,
     });
+    await adapter.initialize();
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue(WALLET);
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
       chainId: null,
@@ -367,7 +368,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
   });
 
   it("recovers a landed smoke with the real owner lookup and retains completion", async () => {
-    const { adapter, write, receiptLookup } = fixture();
+    const { adapter, write, receiptLookup } = await fixture();
     receiptLookup.mockReset();
     receiptLookup.mockResolvedValueOnce(null);
     receiptLookup.mockResolvedValue(receipt());
@@ -407,7 +408,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
   });
 
   it("reconciles a native-visible write while the name index is empty", async () => {
-    const { adapter, journal, programs, search, write } = fixture();
+    const { adapter, journal, programs, search, write } = await fixture();
     programs.set(ADDRESS, {
       owner: WALLET,
       programName: PROGRAM_NAME,
@@ -439,7 +440,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
 
   it.each([
     ["genuine absence", () => undefined, "reconciled-absent"],
-    ["another wallet's candidate", (value: ReturnType<typeof fixture>) => {
+    ["another wallet's candidate", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: FOREIGN_OWNER,
         programName: PROGRAM_NAME,
@@ -447,7 +448,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       });
       value.state.indexed.push(ADDRESS);
     }, "reconciled-absent"],
-    ["an unreadable candidate", (value: ReturnType<typeof fixture>) => {
+    ["an unreadable candidate", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: WALLET,
         programName: PROGRAM_NAME,
@@ -456,10 +457,10 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       });
       value.state.indexed.push(ADDRESS);
     }, "reconciled-indeterminate"],
-    ["a failed search", (value: ReturnType<typeof fixture>) => {
+    ["a failed search", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.state.searchStatus = 500;
     }, "reconciled-indeterminate"],
-    ["a conflicting own artifact", (value: ReturnType<typeof fixture>) => {
+    ["a conflicting own artifact", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: WALLET,
         programName: PROGRAM_NAME,
@@ -468,7 +469,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       value.state.indexed.push(ADDRESS);
     }, "operator-action"],
   ])("maps %s without calling the write method", async (_name, arrange, status) => {
-    const value = fixture();
+    const value = await fixture();
     arrange(value);
     await expect(reconcile(value.adapter)).resolves.toMatchObject({ status });
     expect(value.write).not.toHaveBeenCalled();
@@ -524,6 +525,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
       chainIdentity: "genesis-test",
       writeJournal: state.journal,
     });
+    await adapter.initialize();
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
       chainId: null,
       genesisHash: "genesis-test",

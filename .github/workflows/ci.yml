@@ -19,14 +19,20 @@ permissions:
 # run is longer than the gap between merges, and cancelling the running run would leave no finished run at all.
 # GitHub keeps at most one pending run in the group; a run admitted later replaces it (shown as cancelled). Runs are
 # usually admitted in push order, so the pending run is usually the newest head, but GitHub does not promise that
-# order. Every other event gets its own group (run_id), so pull request, merge queue and main runs are never cancelled
-# or replaced.
-# A re-run joins the same group and also replaces the pending run. A re-run of a run created before this setting may
-# keep that run's old workflow file, including cancel-in-progress: true. Re-run only the newest head; if its run
-# shows cancelled, re-run it to get the base signal back.
+# order.
+# Pull request runs share one group per pull request, and the run admitted to the group last cancels the one already
+# there, running or pending: only the newest head of a pull request can merge, and a superseded run would otherwise
+# hold runners that the newest runs wait for. Runs are usually admitted in push order, so the run left is usually the
+# newest head's, but GitHub does not promise that order. A cancelled pull request run still runs its build-test
+# (node N) result jobs (if: always()), and they finish as failed by design; the next run of the group starts after
+# they finish. Merge queue, main and manual runs get their own group (run_id), so they are never cancelled or
+# replaced.
+# A re-run joins its run's group. Re-running an older pull request run therefore cancels the newest run of that pull
+# request, and a re-run of a phase0-completion push run replaces the pending run. Re-run only the newest head; if its
+# run shows cancelled, re-run it to get its signal back.
 concurrency:
-  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || format('ci-{0}', github.run_id) }}
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)) || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-test-plan:
@@ -36,7 +42,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: List the shard jobs for this event
         id: plan
@@ -49,7 +55,7 @@ jobs:
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
-    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 12 on a pull request),
+    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 13 on a pull request),
     # when ALL of these hold:
     #   - the repository variable SDK_SELF_HOSTED is 'on';
     #   - the event is pull_request and the head branch is in this repository;
@@ -95,11 +101,11 @@ jobs:
       matrix: ${{ fromJSON(needs.build-test-plan.outputs.matrix) }}
     name: build-test shard (node ${{ matrix.node-version }}, ${{ matrix.part }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -149,9 +155,18 @@ jobs:
           DACS_UNIT_TEST_SHARD: ${{ matrix.shard }}
         run: node scripts/run-unit-tests.mjs
 
+      # The harness's installed-seller tests start the seller from this prepared consumer.
+      - name: Prepare locked seller consumer for the kit-client harness
+        if: matrix.suite == 'kit-client'
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
+
       # One job on node 22, every harness file; it is not split.
       - name: Test the kit-client contract harness
         if: matrix.suite == 'kit-client'
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run kit-client:test
 
   # build-test is split into jobs that run side by side; the required checks "build-test (node 22)" and
@@ -168,15 +183,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both supported lines (engines ^22.22.2 || ^24.15.0). The jobs pinned to 22.22.2 below cover the floor.
+        # Both lines of the purchase runtime range (^22.22.2 || ^24.15.0). The jobs pinned to 22.22.2 below cover the purchase runtime floor.
         node-version: ["22", "24"]
     name: build-test main (node ${{ matrix.node-version }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -228,14 +243,15 @@ jobs:
 
       - name: Package smoke (core install without live peers)
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           smoke_root="$RUNNER_TEMP/dacs-package-smoke"
           mkdir -p "$smoke_root/app"
           cp test/package-consumer/package.json test/package-consumer/tsconfig.json test/package-consumer/tsconfig.live.json test/package-consumer/index.ts test/package-consumer/live.ts "$smoke_root/app/"
           node -e "require('node:fs').rmSync('dist', { recursive: true, force: true })"
           npm pack --pack-destination "$smoke_root"
           test -f dist/index.js
-          tar -tf "$smoke_root"/kynesyslabs-dacs-0.1.0-alpha.0.tgz | grep -Fx package/dist/index.js
-          tar -tf "$smoke_root"/kynesyslabs-dacs-0.1.0-alpha.0.tgz | grep -Fx package/dist/commerce/index.js
+          tar -tf "$smoke_root"/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/index.js
+          tar -tf "$smoke_root"/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/commerce/index.js
           npm install --prefix "$smoke_root/app" --no-audit --save-dev typescript@^5 @types/node@^20
           npm install --prefix "$smoke_root/app" --no-audit --omit=optional --ignore-scripts "$smoke_root"/*.tgz
           test ! -d "$smoke_root/app/node_modules/@kynesyslabs/demosdk"
@@ -267,11 +283,11 @@ jobs:
       - name: Package smoke (every entry point imports with the lowest allowed demosdk)
         run: node scripts/verify-packed-entry-imports.mjs
 
-      # The packed buyer must refuse Node below the engines floor. The node 22 leg installs Node 20.19.0 and then
+      # The packed buyer must refuse purchases on Node below the purchase runtime floor. The node 22 leg installs Node 20.19.0 and then
       # 22.13.0 for these checks only, and sets up its own Node again after them.
       - name: Use Node 20.19.0 for the buyer refusal check
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "20.19.0"
 
@@ -313,7 +329,7 @@ jobs:
 
       - name: Use Node 22.13.0 for the buyer refusal check
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.13.0"
 
@@ -326,24 +342,25 @@ jobs:
 
       - name: Use this leg's Node again after the refusal checks
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Package smoke (Node host kit boundary)
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           mkdir -p host-package-smoke/app
           npm pack --pack-destination host-package-smoke
           node -e "require('node:fs').rmSync('packages/dacs-node/dist', { recursive: true, force: true })"
           npm pack --workspace @kynesyslabs/dacs-node --pack-destination host-package-smoke
           test -f packages/dacs-node/dist/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/transport/index.js
-          tar -tf host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz | grep -Fx package/dist/sqlite.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/index.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/transport/index.js
+          tar -tf host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz | grep -Fx package/dist/sqlite.js
           node -e "const core=require('./package.json'); const host=require('./packages/dacs-node/package.json'); if (host.peerDependencies?.['@kynesyslabs/dacs'] !== core.version || host.peerDependenciesMeta?.['@kynesyslabs/dacs']?.optional === true) process.exit(1)"
           npm install --prefix host-package-smoke/app --no-audit --ignore-scripts --strict-peer-deps \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz
           (cd host-package-smoke/app && node --input-type=module -e "Promise.all([import('@kynesyslabs/dacs'), import('@kynesyslabs/dacs-node'), import('@kynesyslabs/dacs-node/transport'), import('@kynesyslabs/dacs-node/sqlite')]).then(([core, host, transport, sqlite]) => { if (typeof core.createFixedPriceOfflineBuyerCoordinator !== 'function' || typeof host.validateDacsAgentConfig !== 'function' || typeof host.runOfflineVerifierSimulation !== 'function' || typeof host.createDacsBuyerServiceV1 !== 'function' || typeof host.createDacsSellerServiceV1 !== 'function' || typeof host.createDacsBuyerLiveCommerceGraphV1 !== 'function' || typeof host.createDacsSellerLiveCommerceGraphV1 !== 'function' || typeof host.createDacsUnavailableLiveCommerceGraphV1 !== 'function' || typeof host.createDacsBuyerLiveCommerceAssemblyV1 !== 'function' || typeof host.createDacsSellerLiveCommerceAssemblyV1 !== 'function' || typeof host.createDacsFixedPriceX402RoleOrderV1 !== 'function' || typeof host.createDacsFixedPriceX402OrderPairV1 !== 'function' || typeof host.loadDacsSecretV1 !== 'function' || typeof host.installDacsRoleServiceProcessHooksV1 !== 'function' || typeof host.runDacsLiveDoctorV1 !== 'function' || typeof host.createDacsNodeLocalDoctorProbesV1 !== 'function' || typeof host.inspectDacsNodePackageIntegrityV1 !== 'function' || typeof host.createDacsRoleServiceDoctorProbesV1 !== 'function' || typeof host.readDacsRoleServiceStatusesV1 !== 'function' || typeof host.createDacsGuardedSetupPlanV1 !== 'function' || typeof host.createDacsGuardedPurchasePlanV1 !== 'function' || typeof host.createDacsFundedDoctorPlanV1 !== 'function' || typeof host.prepareDacsFundedDoctorV1 !== 'function' || typeof host.createDacsFundedDoctorExecutorV1 !== 'function' || typeof host.runDacsGuardedCommandV1 !== 'function' || typeof transport.createDacsHttpEnvelopeV1 !== 'function' || typeof transport.createDacsHttpMessageClientV1 !== 'function' || typeof transport.startDacsHttpMessageServerV1 !== 'function' || typeof sqlite.inspectExistingDacsNodeSqliteDatabaseV1 !== 'function' || typeof sqlite.inspectDacsNodeSqliteUpgradeSafetyV1 !== 'function') process.exit(1) })")
           node -e "const p=require('./package.json'); if ((p.dependencies && p.dependencies['@kynesyslabs/dacs-node']) || (p.optionalDependencies && p.optionalDependencies['@kynesyslabs/dacs-node']) || (p.peerDependencies && p.peerDependencies['@kynesyslabs/dacs-node'])) process.exit(1)"
 
@@ -366,10 +383,11 @@ jobs:
 
       - name: Packed SQLite host smoke
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
           mkdir -p host-sqlite-smoke/app
           npm install --prefix host-sqlite-smoke/app --no-audit \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/host-package-smoke/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz
           (cd host-sqlite-smoke/app && node --input-type=module - <<'NODE'
           import { mkdtempSync, rmSync } from "node:fs";
           import { tmpdir } from "node:os";
@@ -445,6 +463,8 @@ jobs:
 
       - name: Packed generator clean-project acceptance
         run: |
+          PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
+          export PACKAGE_VERSION
           mkdir -p generator-smoke/packs generator-smoke/runner
           npm pack --pack-destination generator-smoke/packs
           npm pack --workspace @kynesyslabs/dacs-node --pack-destination generator-smoke/packs
@@ -452,17 +472,17 @@ jobs:
           npm pack --workspace create-dacs-agent --pack-destination generator-smoke/packs
           test -f packages/create-dacs-agent/dist/bin.js
           npm install --prefix generator-smoke/runner --no-audit --ignore-scripts \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/create-dacs-agent-0.1.0-alpha.0.tgz
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/create-dacs-agent-"$PACKAGE_VERSION".tgz
           node generator-smoke/runner/node_modules/create-dacs-agent/dist/bin.js \
             generator-smoke/generated-agent --yes --no-install
           test ! -e generator-smoke/generated-agent/package-lock.json
-          node -e 'const p=require("./generator-smoke/generated-agent/package.json"); const exact={"@kynesyslabs/dacs":"0.1.0-alpha.0","@kynesyslabs/dacs-node":"0.1.0-alpha.0"}; if(JSON.stringify(p.dependencies)!==JSON.stringify(exact)) process.exit(1)'
+          node -e 'const p=require("./generator-smoke/generated-agent/package.json"); const v=process.env.PACKAGE_VERSION; const exact={"@kynesyslabs/dacs":v,"@kynesyslabs/dacs-node":v}; if(JSON.stringify(p.dependencies)!==JSON.stringify(exact)) process.exit(1)'
           # The prerelease packages are intentionally installed from the local
           # tarballs. --no-save preserves the generator's registry-ready exact
           # manifest; npm ci cannot validate it until those versions publish.
           (cd generator-smoke/generated-agent && npm install --no-audit --no-save --ignore-scripts --omit=optional \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz \
             typescript@5.9.2 @types/node@20.19.1)
           (cd generator-smoke/generated-agent && npm run typecheck && npm test && npm run dacs:smoke:offline)
           node - <<'NODE'
@@ -471,8 +491,8 @@ jobs:
           const root = path.resolve("generator-smoke/generated-agent");
           const packageJson = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
           const exact = {
-            "@kynesyslabs/dacs": "0.1.0-alpha.0",
-            "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+            "@kynesyslabs/dacs": process.env.PACKAGE_VERSION,
+            "@kynesyslabs/dacs-node": process.env.PACKAGE_VERSION,
           };
           if (JSON.stringify(packageJson.dependencies) !== JSON.stringify(exact)) process.exit(1);
           if (fs.existsSync(path.join(root, "node_modules", "better-sqlite3"))) process.exit(1);
@@ -531,8 +551,8 @@ jobs:
             --profile dacs-sdk:fixed-price-x402:v1 --rails both \
             --deploy docker --no-install
           (cd generator-smoke/generated-live && npm install --no-save --ignore-scripts --omit=optional \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-0.1.0-alpha.0.tgz \
-            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-"$PACKAGE_VERSION".tgz \
+            "$GITHUB_WORKSPACE"/generator-smoke/packs/kynesyslabs-dacs-node-"$PACKAGE_VERSION".tgz \
             typescript@5.9.2 @types/node@20.19.1)
           (cd generator-smoke/generated-live && npm rebuild better-sqlite3)
           test -d generator-smoke/generated-live/node_modules/better-sqlite3
@@ -629,7 +649,7 @@ jobs:
         node-version: ["22", "24"]
     name: build-test (node ${{ matrix.node-version }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Check this leg's build-test jobs
         env:
@@ -671,9 +691,9 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -694,9 +714,9 @@ jobs:
         rail: [x402, pay-dem]
     name: packed live consumer (${{ matrix.rail }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -774,13 +794,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
-      # One failing Node leg must not cancel the other: each leg is its own engine-floor result.
+      # One failing Node leg must not cancel the other: each leg is its own purchase runtime floor result.
       fail-fast: false
       matrix:
         node-version: ["22.22.2", "24"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci --no-audit
@@ -808,7 +828,7 @@ jobs:
           c.createListingVerifier({ directory: {}, chain: {}, admission });
           NODE
       # The public API, the SQLite write lease, transaction nesting and the SQLite iterator tests run here on each leg,
-      # so the engine floor itself runs them. The rest of the client suite (the crash and transaction coverage)
+      # so the purchase runtime floor itself runs them. The rest of the client suite (the crash and transaction coverage)
       # runs in the build-test shards on current Node 22.
       - run: >-
           node --test --test-concurrency=1 --test-reporter=tap
@@ -820,6 +840,49 @@ jobs:
           packages/dacs-client/test/sqlite-iterator-own-methods.test.mjs
           packages/dacs-client/test/sqlite-iterator-own-next-refusal.test.mjs
 
+  # The packed seller root, the seller wallet's Node floor and the release import check on Node 20.19.0, the oldest Node
+  # the release range admits. The runner stays on Node 22.22.2; the test starts every child with the Node 20 binary that
+  # DACS_NODE20_BIN names. seller:test never lists this file. This is its own check, outside build-test-result.
+  seller-node20-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: seller-node20-import
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20.19.0"
+
+      - name: Record the Node 20 binary
+        run: echo "DACS_NODE20_BIN=$(command -v node)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.22.2"
+
+      - name: Install dependencies
+        run: npm ci --no-audit
+
+      - name: Sync DACS-Standard conformance vectors
+        run: npm run conformance:sync
+
+      - name: Build
+        run: npm run build
+
+      - name: Build Node host kit
+        run: npm run host:build
+
+      - name: Prepare locked seller consumer
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
+
+      - name: Import the packed seller root and run the import check on Node 20.19.0
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:node20-root-import
+
   # The seller's Caddy and systemd templates, checked with the programs that run them. The Caddy release pinned in
   # scripts/seller-template-caddy.json is this job's only download besides npm's, checked by SHA-256 before and after
   # extraction. The template test entry runs packages/dacs-seller/test/templates/ with that binary; seller:test never
@@ -829,9 +892,9 @@ jobs:
     timeout-minutes: 30
     name: seller-templates
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 

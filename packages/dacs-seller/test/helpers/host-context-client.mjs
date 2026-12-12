@@ -45,7 +45,8 @@ export const contextCapability = (overrides = {}) => createDemDeliveryContext({ 
 export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT, startHost = startSellerHost } = {}) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-context-'));
-  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger and has no early commit.
+  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger. Without the early commitment
+  // setting the host leaves that route unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [];
