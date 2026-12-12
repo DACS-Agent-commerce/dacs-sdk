@@ -1330,7 +1330,7 @@ function nativeTransferBodyMatches(
  * (2 DEM) while its edits remove the amount and a 1 DEM gas burn
  * (test/fixtures/demos-node2-records.json). An edit other than a balance or
  * nonce edit, a rollback, a credit to the payer, a malformed account or
- * amount, or edits without one removal of exactly the amount from the payer
+ * amount, or edits without at least one removal of exactly the amount from the payer
  * and one credit of exactly the amount to the payee give null.
  */
 function confirmedEditDebitOs(
