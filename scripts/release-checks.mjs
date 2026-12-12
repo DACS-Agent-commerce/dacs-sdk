@@ -243,7 +243,7 @@ export function validateArtifactSet(artifacts, planned = false, policy) {
 
 /**
  * The SHA-256 of a package manifest's canonical JSON, with every object's keys sorted, so a formatting change alone does not
- * move it. A policy definition's `manifestSha256` records this value; preparation refuses a manifest that differs from it.
+ * move it. A policy definition's `preparationManifestSha256` records this value; preparation refuses a manifest that differs from it.
  */
 export function manifestSha256(manifest) {
   const json = JSON.stringify(manifest, (_, value) => value && typeof value === "object" && !Array.isArray(value) ?
@@ -427,7 +427,7 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
         () => {
-          if (definition.manifestSha256 !== undefined && manifestSha256(source) !== definition.manifestSha256)
+          if (definition.preparationManifestSha256 !== undefined && manifestSha256(source) !== definition.preparationManifestSha256)
             fail("manifest hash differs from its release policy pin");
         },
       ])];

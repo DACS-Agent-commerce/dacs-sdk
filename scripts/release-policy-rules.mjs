@@ -16,7 +16,7 @@ const RELEASE_PACKAGES = [
 const NODE20_IMPORT_REJECTIONS = { "@kynesyslabs/dacs-client": ["./wallet/durable-journal"] };
 const POLICY_KEYS = ["plannedVersion", "engines", "packages"];
 const REQUIRED_DEFINITION_KEYS = ["name", "directory", "requiredExports", "allow"];
-const DEFINITION_KEYS = [...REQUIRED_DEFINITION_KEYS, "exactExports", "node20ImportRejections", "packedContent", "manifestSha256"];
+const DEFINITION_KEYS = [...REQUIRED_DEFINITION_KEYS, "exactExports", "node20ImportRejections", "packedContent", "preparationManifestSha256"];
 const MAX_EXPORT_KEYS = 64;
 const MAX_EXPORT_KEY_LENGTH = 128;
 const MAX_PATH_ENTRIES = 256;
@@ -76,16 +76,17 @@ function packedContentDefects(label, content) {
 function definitionDefects(definition, [name, directory], index) {
   if (!isRecord(definition)) return [`packages[${index}] must be an object`];
   const label = typeof definition.name === "string" ? definition.name : `packages[${index}]`;
-  const defects = Object.keys(definition).flatMap(key => key.startsWith("preparation") ? [`${label}: preparation field is not allowed: ${key}`] :
+  const defects = Object.keys(definition).flatMap(key => key.startsWith("preparation") && !DEFINITION_KEYS.includes(key) ?
+    [`${label}: preparation field is not allowed: ${key}`] :
     DEFINITION_KEYS.includes(key) ? [] : [`${label}: unknown package key: ${key}`]);
   for (const key of REQUIRED_DEFINITION_KEYS) if (!Object.hasOwn(definition, key)) defects.push(`${label}: missing ${key}`);
   if (definition.name !== name || definition.directory !== directory) defects.push(`packages[${index}] must be ${name} in ${directory}`);
   defects.push(...listDefects(`${label}: requiredExports`, definition.requiredExports, MAX_EXPORT_KEYS, exportKeyDefect));
   defects.push(...listDefects(`${label}: allow`, definition.allow, MAX_PATH_ENTRIES, globDefect));
   if (Object.hasOwn(definition, "exactExports") && typeof definition.exactExports !== "boolean") defects.push(`${label}: exactExports must be a boolean`);
-  if (Object.hasOwn(definition, "manifestSha256") &&
-      !(typeof definition.manifestSha256 === "string" && /^[0-9a-f]{64}$/.test(definition.manifestSha256))) {
-    defects.push(`${label}: manifestSha256 must be a lowercase 64-character hex digest`);
+  if (Object.hasOwn(definition, "preparationManifestSha256") &&
+      !(typeof definition.preparationManifestSha256 === "string" && /^[0-9a-f]{64}$/.test(definition.preparationManifestSha256))) {
+    defects.push(`${label}: preparationManifestSha256 must be a lowercase 64-character hex digest`);
   }
   if (Object.hasOwn(definition, "node20ImportRejections") && !isDeepStrictEqual(definition.node20ImportRejections, NODE20_IMPORT_REJECTIONS[name])) {
     defects.push(`${label}: node20ImportRejections must be ${NODE20_IMPORT_REJECTIONS[name] ? JSON.stringify(NODE20_IMPORT_REJECTIONS[name]) : "absent"}`);
@@ -100,8 +101,8 @@ function definitionDefects(definition, [name, directory], index) {
 /**
  * Checks a parsed release policy: exactly `plannedVersion` (a semver version), `engines` (exactly a `node` semver range) and
  * `packages` (the five release packages in publish order, each with its required exports, allow-list and optional exact
- * export flag, Node 20 import rejections, packed-content rules and manifest pin). Returns nothing; throws one Error with one defect per
- * line, naming every unknown key and every `preparation` field.
+ * export flag, Node 20 import rejections, packed-content rules and an optional preparation manifest digest). Returns nothing;
+ * throws one Error with one defect per line, naming every unknown key and every other `preparation` field.
  */
 export function validatePolicy(policy) {
   if (!isRecord(policy)) throw new Error("policy must be an object");
