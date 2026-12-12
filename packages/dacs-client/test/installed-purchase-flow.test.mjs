@@ -52,11 +52,7 @@ async function dispose() {
     try { await cleanup(); } catch (error) { cleanupErrors.push(error.message); }
   }
 }
-// The protocol entry's seams, before the first helper import: the copied helpers already load the installed entry. Until step 3b
-// sets its stand-ins no seam can be used, and until step 6 no seller is reachable.
-const seams = globalThis[SEAMS] = { state: { fetch: undefined } };
-t.after(() => { delete globalThis[SEAMS]; });
-let report, failure;
+let report, failure, seams;
 try {
   const { world, purchase, JOB, PUBLIC_ENDPOINT, FIXTURE_RECEIPT_LIMITS, validReceipt } = await import('./test/helpers/wire-client-fixture.mjs');
   const { committedPurchase } = await import('./test/helpers/wire-committed-purchase.mjs');
@@ -66,7 +62,6 @@ try {
   const { anchoredTupleMembers } = await import('./src/dacs/continuation-evidence.mjs');
   const { agreementTerms } = await import('./src/dacs/purchase-protocol.mjs');
   const { createSqlitePurchaseStore } = await import('./src/seams/purchase-store-not-wired.mjs');
-  const { createProtocolPurchases } = await import('@kynesyslabs/dacs-client');
   // 1. The signed Listing, Agreement and commitment of the job, and the buyer's world over the seller that signed them.
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
   w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt });
@@ -75,9 +70,11 @@ try {
   const projection = signedCreate(made.anchored.record, { writer: { owner: w.seller.address, sign: w.seller.sign }, logicalAddress: finalityCommitmentAddress(JOB), pins });
   const node = await commitmentFixtureNode({ record: made.anchored.record, projection, settlement: true, pins });
   const anchored = await node.offer();
-  // 3b. The payment and payment-evidence stand-ins, before any service is built.
-  Object.assign(seams, { pay: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
-    evidence: { rpcOrigin: new URL(w.local.endpoint).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) } });
+  // 3b. The protocol entry's seams, set after the world is built and before any service is: the payment and payment-evidence
+  // stand-ins, and the fetch the step 6 seller answers through. Until they are set no seam can be used.
+  seams = globalThis[SEAMS] = { state: { fetch: undefined }, pay: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
+    evidence: { rpcOrigin: new URL(w.local.endpoint).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) } };
+  t.after(() => { delete globalThis[SEAMS]; });
   // 4. The paid purchase on the committed Listing's terms, naming the node's source.
   const p = await purchase(t, w, { paid: true, signedListing: made.listing, protocolPatch: { stage: 'agreement-signing', planned: { draft: made.agreement }, paymentEvidence: { retained: true } },
     configureTerms(terms, listing) {
@@ -113,6 +110,7 @@ try {
   };
   t.after(() => { seams.state.fetch = undefined; });
   // 7-8. The installed service reads the node as its source, and its payment recheck continues the committed purchase.
+  const { createProtocolPurchases } = await import('@kynesyslabs/dacs-client');
   const config = { ...p.config, walletAgreement: { ...p.config.walletAgreement, sourceCapability: node.sourceCapability } };
   const service = createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission, coordinates: { unresolvedForSender: () => [] },
     buyerAccess: { assertWallet() {} }, store: createSqlitePurchaseStore(), now: () => w.state.time, feeCeilingOs: '50000000000',
@@ -149,6 +147,9 @@ const CONTINUATION_FILES = ['wire-client-fixture.mjs', 'wire-committed-purchase.
 // The packages whose modules are product code, and the node reads of one offered-receipt check after its binding reads.
 const PRODUCT_PACKAGES = ['@kynesyslabs/dacs', '@kynesyslabs/dacs-client', '@kynesyslabs/dacs-node'];
 const RECEIPT_CHECK = ['storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+// The committed payment recheck makes three complete offered-receipt checks of the node. The exact sequence is pinned so a
+// redundant extra check fails this row.
+const COMMITTED_RECEIPT_READS = [...RECEIPT_CHECK, ...RECEIPT_CHECK, ...RECEIPT_CHECK];
 
 test('an archive installed outside the checkout runs the production new-purchase discovery path through the unshipped fixture loader and fails if a required client module is missing from files', (t) => {
   const { app, run } = installPackedPair(t);
@@ -180,10 +181,8 @@ test('an archive installed outside the checkout loads a seeded committed purchas
   const clientModule = (path) => pathToFileURL(join(installedModules, '@kynesyslabs/dacs-client', path)).href;
 
   await t.test('the installed client continues the committed purchase with every product module from the archive', () => {
-    const outcome = lastLine(run(process.execPath, ['continue.mjs'], app));    assert.ok(outcome.receiptReads.length > 0 && outcome.receiptReads.length % RECEIPT_CHECK.length === 0, JSON.stringify(outcome.receiptReads));
-    for (let at = 0; at < outcome.receiptReads.length; at += RECEIPT_CHECK.length) {
-      assert.deepEqual(outcome.receiptReads.slice(at, at + RECEIPT_CHECK.length), RECEIPT_CHECK, 'each receipt check reads the native record, its transaction, the node information and its block');
-    }
+    const outcome = lastLine(run(process.execPath, ['continue.mjs'], app));
+    assert.deepEqual(outcome.receiptReads, COMMITTED_RECEIPT_READS, 'the payment recheck makes exactly these node reads, with no repeated check');
     assert.ok(outcome.bindingReads >= 1, 'the receipt check observed the node binding');
     assert.deepEqual({ discoveryReads: outcome.discoveryReads, signatures: outcome.signatures, posts: outcome.posts.length }, { discoveryReads: 1, signatures: 1, posts: 1 });
     assert.equal(outcome.posts[0], outcome.storedBody, 'the payment request sent the body bytes the production flow stored');
@@ -208,7 +207,7 @@ test('an archive installed outside the checkout loads a seeded committed purchas
       assert.match(failed.message, /commitment-receipt-reader\.mjs/);
       assert.deepEqual({ signatures: failed.signatures, posts: failed.posts, cleanupsRun: failed.cleanupsRun, cleanupErrors: failed.cleanupErrors },
         { signatures: 0, posts: 0, cleanupsRun: failed.registered, cleanupErrors: [] });
-      assert.ok(failed.registered >= 1, 'a helper had registered its cleanup before the failing import');
+      assert.ok(failed.registered >= 3, 'the fixture world registered its cleanups before the failing import');
       return true;
     });
   });
