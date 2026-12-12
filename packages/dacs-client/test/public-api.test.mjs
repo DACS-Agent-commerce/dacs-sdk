@@ -47,7 +47,7 @@ const ROOT = {
     'demDeliveryContextUsage', 'isDemDeliveryContextAuthority',
     'rpcAuthRefusal', 'transferRefusal', 'sellerSessionTransitionState', 'createPurchaseReadbackCache',
     'canonicalize', 'contentHash', 'normalizeDemAmount', 'logicalListingAddress', 'verifyComponent', 'buildUnsignedIdentityBundle', 'normalizeDemosAddress', 'fundingHelpSentence',
-    'createDemDeliveryContext', 'createDemDeliveryContextRouteCaller', 'createNativeDemDeliveryCapability', 'createNativePaymentEvidenceConsumer', 'createSourceDemoSellerTransport', 'createSellerSessionKeys',
+    'createDemDeliveryContext', 'createDemDeliveryContextRouteCaller', 'createNativeDemDeliveryCapability', 'createNativePaymentEvidenceConsumer', 'createSourceDemoSellerTransport',
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
     'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId',
     'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport'],
@@ -76,7 +76,6 @@ const modules = {
   "dacs/dem-delivery-context-consumer.mjs": "DEM_DELIVERY_CONTEXT_SOURCE demDeliveryContextUsage isDemDeliveryContextAuthority createDemDeliveryContext createDemDeliveryContextRouteCaller",
   "dacs/native-dem-delivery-consumer.mjs": "createNativeDemDeliveryCapability",
   "dacs/source-demo-seller-transport.mjs": "createSourceDemoSellerTransport",
-  "dacs/seller-session-keys.mjs": "createSellerSessionKeys",
   "devnet-demo/commitment-consumer.mjs": "createDevnetNativeCommitmentCapability DEVNET_NATIVE_COMMITMENT_MARKER",
   "dacs/demos-sr2-wallet-bridge.mjs": "SR2_WALLET_KIND DemosSr2BridgeError",
   "wallet/devnet-native-transport.mjs": "rpcAuthRefusal transferRefusal DEVNET_AGREEMENT_KIND DEVNET_AGREEMENT_PROFILE DEVNET_NATIVE_BINDING_PATH DEVNET_NATIVE_RPC_PATH",
@@ -118,6 +117,16 @@ for (const name of [...ROOT.functions, ...ROOT.classes, ...ROOT.values]) {
 
 test('root exposes exactly the reviewed names', async () => {
   assert.deepEqual(Object.keys(await import('@kynesyslabs/dacs-client')).sort(), [...ROOT.functions, ...ROOT.classes, ...ROOT.values].sort());
+});
+
+test('the root exports no seller session key creator and no package path reaches the key module', async () => {
+  const client = await import('@kynesyslabs/dacs-client');
+  assert.equal(client.createSellerSessionKeys, undefined);
+  assert.equal(Object.keys(client).includes('createSellerSessionKeys'), false);
+  assert.deepEqual(Object.keys(client).filter(name => /SessionKeys/.test(name)), []);
+  for (const path of ['dacs/seller-session-keys', 'src/dacs/seller-session-keys.mjs']) {
+    await assert.rejects(import(`@kynesyslabs/dacs-client/${path}`), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, path);
+  }
 });
 
 test('the root exports the testnet per-write fee ceiling as the positive decimal OS amount string 18000000000', async () => {
@@ -175,10 +184,11 @@ for (const subpath of ['src/purchases.mjs', 'src/config.mjs', 'util/http', 'brow
   });
 }
 
-test('candidate manifest uses release metadata and the exact public boundary', async () => {
+test('the client manifest is public, carries the release metadata and declares the exact public boundary', async () => {
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
-  assert.equal(client.private, true);
+  assert.equal(Object.hasOwn(client, 'private'), false);
+  assert.deepEqual(client.publishConfig, { access: 'public', provenance: true });
   assert.equal(client.engines.node, core.engines.node);
   assert.equal(client.type, 'module');
   assert.equal(client.version, core.version);
@@ -187,9 +197,8 @@ test('candidate manifest uses release metadata and the exact public boundary', a
     './substrate/demos': './src/substrate/demos.mjs', './purchase/evidence-recorder': './src/passive-evidence-recorder.mjs', './rpc-endpoint': './src/rpc-endpoint.mjs',
     './purchase/wallet-bridge': './src/purchase/wallet-bridge.mjs', './wallet/effect-history': './src/wallet/effect-history-public.mjs',
     './wallet/devnet-delivery-transport': './src/wallet/devnet-delivery-transport.mjs', './dacs/sr2-receipts': './src/dacs/sr2-receipts.mjs',
-    './listing/read-only': './src/listing/read-only-verifier.mjs', './effect-boundary': './src/wallet/keyless-effect-boundary.mjs',
+    './listing/read-only': './src/listing/read-only-verifier.mjs',
     './effect-sources': './src/wallet/keyless-effect-sources.mjs' });
-  assert.equal(client.publishConfig, undefined, 'release-set admission is pending');
   assert.deepEqual(client.repository, { type: 'git', url: core.repository.url, directory: 'packages/dacs-client' });
   assert.equal(client.bugs.url, core.bugs.url);
   assert.match(client.homepage, /packages\/dacs-client#readme$/);
@@ -202,7 +211,7 @@ test('the client manifest declares exactly demosdk ^4.0.16 and dacs-node and @sc
   assert.equal(client.dependencies['@kynesyslabs/demosdk'], '^4.0.16');
   assert.equal(client.dependencies['@kynesyslabs/dacs-node'], core.version);
   assert.match(client.dependencies['@scure/bip39'], /^\d+\.\d+\.\d+$/);
-  assert.deepEqual(Object.keys(client.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-boundary', './effect-sources'], 'no export is added for the loading modules');
+  assert.deepEqual(Object.keys(client.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-sources'], 'no export is added for the loading modules');
   const script = `import * as module from 'node:module';
     const refuse = (specifier, context, next) => {
       if (/demosdk|demos-loader|demos-quiet-hooks|node-demos-loading/.test(specifier)) throw new Error('unexpected import of ' + specifier);
@@ -399,7 +408,7 @@ test('the README documents the admission option and each construction and call r
 test("node-wallet publicly exports the keyless transport and pure Agreement profile without adding a package subpath or loading demosdk", async t => {
  const manifest=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
  assert.equal(manifest.exports['./node-wallet'],'./src/wallet/node-wallet-session.mjs');
- assert.deepEqual(Object.keys(manifest.exports),['.','./wallet/durable-journal','./node-wallet','./substrate/demos','./purchase/evidence-recorder','./rpc-endpoint','./purchase/wallet-bridge','./wallet/effect-history','./wallet/devnet-delivery-transport','./dacs/sr2-receipts','./listing/read-only','./effect-boundary','./effect-sources']);
+ assert.deepEqual(Object.keys(manifest.exports),['.','./wallet/durable-journal','./node-wallet','./substrate/demos','./purchase/evidence-recorder','./rpc-endpoint','./purchase/wallet-bridge','./wallet/effect-history','./wallet/devnet-delivery-transport','./dacs/sr2-receipts','./listing/read-only','./effect-sources']);
  const api=await import('../src/wallet/node-wallet-session.mjs');
  const published=await import('@kynesyslabs/dacs-client/node-wallet');
  assert.equal(published.createKeylessAgreementTransport,api.createKeylessAgreementTransport);
@@ -424,7 +433,7 @@ test('the packed root and node-wallet subpath export one keyless signed relay fa
   assert.equal(typeof client.createKeylessSignedRelayTransport, 'function');
   assert.equal(nodeWallet.createKeylessSignedRelayTransport, client.createKeylessSignedRelayTransport);
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
-  assert.deepEqual(Object.keys(manifest.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-boundary', './effect-sources'], 'no subpath is added');
+  assert.deepEqual(Object.keys(manifest.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-sources'], 'no subpath is added');
   // Construction needs the owner's members and the journal's methods; it calls no journal method and sends nothing.
   const { binding, currentLocal } = await bindFixture();
   const refuse = () => { throw new Error('TEST-not-called'); };

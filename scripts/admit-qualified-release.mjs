@@ -6,7 +6,7 @@
 // Prints `qualification admitted: manifest <sha256>`, or one `qualification refused: <code>` line per refusal and exits 1.
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "@kynesyslabs/dacs/canonical";
@@ -15,7 +15,7 @@ import { readPackedArchive } from "./publish-exact-local-registry.mjs";
 import {
   admitConsumedGraphs, admitQualifiedRelease, createReleaseNodeReader, QualificationManifestError, readAdmittedManifestFromEnvironment,
 } from "./qualification-manifest.mjs";
-import { consume, packages, RELEASE_PACKAGE_LABELS, validateArtifactSet, validateFiles, validateManifest } from "./release-checks.mjs";
+import { consume, loadPolicy, packages, RELEASE_PACKAGE_LABELS, validateArtifactSet, validateFiles, validateManifest } from "./release-checks.mjs";
 
 // The publisher's budget (scripts/publish-release-set.mjs): at most 40 minutes, ending 2 minutes before the job's 45-minute limit.
 const BUDGET_MAX_MS = 40 * 60_000;
@@ -71,13 +71,14 @@ async function readReleaseSet(artifactDir) {
   return { provenance, archives, sbomFiles };
 }
 
-// The release checks' strict validators over the admitted archives, which are not packed again.
-function validateAdmittedArchives(artifacts) {
+// The release checks' strict validators, under the admitted checkout's policy, over the admitted archives, which are not
+// packed again.
+function validateAdmittedArchives(artifacts, policy) {
   for (const { definition, manifest, files } of artifacts) {
-    validateManifest(manifest, definition);
+    validateManifest(manifest, definition, policy);
     validateFiles(definition, manifest, files);
   }
-  validateArtifactSet(artifacts, true);
+  validateArtifactSet(artifacts, true, policy);
 }
 
 /**
@@ -101,7 +102,13 @@ export async function admitDispatchedRelease({ env, artifactDir, source, toolcha
     const { packedManifest, tarball, files } = evidence.archives[definition.name];
     return { definition, manifest: packedManifest, tarball, files, releasable: true };
   });
-  try { validateAdmittedArchives(artifacts); } catch (cause) { return refusal(CONSUME_FAILED, cause); }
+  // The policy is read only now, after admission, from the checkout this process runs in, which measureCheckout measured.
+  let sourceRoot, policy;
+  try {
+    sourceRoot = await realpath(process.cwd());
+    policy = await loadPolicy(sourceRoot);
+    validateAdmittedArchives(artifacts, policy);
+  } catch (cause) { return refusal(CONSUME_FAILED, cause); }
   // A receipts directory from an earlier attempt must never be read as this run's receipt.
   const receiptsDirectory = join(artifactDir, "consumer-receipts");
   try { await mkdir(receiptsDirectory); } catch (cause) { return refusal(INPUT_INVALID, cause); }

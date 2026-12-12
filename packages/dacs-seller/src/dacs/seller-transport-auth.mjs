@@ -71,7 +71,7 @@ function requestIdentity(p) {
  * The seller's own checks of an authenticated request's body against the request's payload (the wire leaves them to the
  * seller): the job and identity it names, and the proposal or payment it carries. Returns nothing; throws a SellerTransportError.
  */
-export function validateBody(p, body) {
+export function validateBody(p, body, { retainedCommitmentWork = false } = {}) {
   if (!record(body)) fail('peer_body_invalid', 409);
   if (p.path === PATHS.contextChallenge) {
     if (!keys(body, ['scope']) || !keys(body.scope, SELLER_CONTEXT_SCOPE_KEYS.filter(k => k !== 'buyerBundleHash')) ||
@@ -90,6 +90,15 @@ export function validateBody(p, body) {
   // A body that names its job twice names the signed one both times, whichever field a consumer reads.
   const namedJobs = [identity?.jobId, body.jobId].filter((named) => named !== undefined);
   if (namedJobs.length === 0 || namedJobs.some((named) => named !== p.jobId)) fail('peer_job_mismatch', 409);
+  // The early signature route carries exactly the job, the Agreement and the buyer's signed CREATE, as an object projection or as
+  // the JSON text a delegated command carries it in (the route parses that text before it reserves anything). A body that does not
+  // is refused here, before the transport reserves an effect, so every send of it is answered the same way, a repeat included.
+  // A job that retains early commitment work keeps it: the request reaches recovery, which reconciles that work first.
+  if (!retainedCommitmentWork && p.path === PATHS.commitmentSignature) {
+    const projection = Object.hasOwn(body, 'signedProjection'), text = Object.hasOwn(body, 'signedProjectionText');
+    if (projection && text) fail('bad_request', 400);
+    if (!keys(body, ['agreement', 'jobId', projection ? 'signedProjection' : 'signedProjectionText']) || !record(body.agreement)) fail('signature_agreement_invalid', 422);
+  }
   if (p.path === PROPOSAL || p.path === STATE) {
     if (!record(identity) || identity.buyer !== p.buyer || identity.seller !== p.seller || identity.agreementHash !== p.agreementHash) fail('peer_agreement_mismatch', 409);
   }
@@ -139,10 +148,37 @@ export const RESERVATION_LEDGER = Object.freeze({
     "SELECT jobId AS job, buyer, json_extract(record, '$.seller') AS seller, json_extract(record, '$.listingPin') AS pin FROM kit_context_admissions"]),
 });
 const NO_DELEGATION = Object.freeze({ assertStillLive: () => {} });
+// The delegated session keys a host started with `delegatedSessions` keeps (seller-delegated-keys.mjs): one sealed seed per job,
+// and the latest retirement report per job. `status` and `code` are not constrained here; that module reads an unknown status as damage.
+const DELEGATED_KEY_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_keys (jobId TEXT PRIMARY KEY, buyer TEXT NOT NULL, seller TEXT NOT NULL,
+    listingPin TEXT NOT NULL, claim TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, version INTEGER NOT NULL CHECK (version = 1),
+    generation INTEGER NOT NULL CHECK (generation >= 0), expiresAt INTEGER NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1));
+  CREATE TABLE IF NOT EXISTS seller_delegated_retirement_reports (jobId TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL);`;
 // The default unpaid-start limits: five accepted starts per buyer per rolling hour, and 12 overall, which fill the default 24 policy writes
 // an hour (operator-approval.mjs SELLER_POLICY_DEFAULTS) at two Vet CREATEs a start. They count the durable admission records, so only
 // accepted new starts count, also after a restart.
 const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 });
+/** The store's default window for a buyer's nonces, in milliseconds. */
+export const DEFAULT_NONCE_WINDOW_MS = 60_000;
+// An accounting row stops counting once its request has expired (a request admitted at `at` is expired by
+// `at` plus one transport lifetime, and the wire journal refuses its nonce key again). It is kept while it is `reserving`
+// (a crash left it) and, while its job is not retired, while it is the first settled row of its job and route, the witness of
+// that route's one effect (`terminalStartWithin`). Once the job is retired every expired row except
+// a `reserving` one stops counting, witnesses included; the rows stay in the table and keep answering that read.
+// The one parameter is the cutoff time.
+const RETIRABLE_RESERVATION = `at <= ? AND state <> 'reserving' AND (state = 'refused'
+  OR EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1)
+  OR EXISTS (SELECT 1 FROM kit_reservations w
+  WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key))`;
+
+/**
+ * The accounting rows that still count at `nowMs`, for a store whose nonce window is `nonceWindowMs`: frozen `{ where, cutoff }`, an
+ * SQL condition over `kit_reservations` (unaliased) with one `?` and the value to bind to it, `nowMs` less the longer of one transport
+ * lifetime and the nonce window. The purchase capacity's `used` is the count of these rows. Never throws.
+ */
+export function retainedReservationRead({ nonceWindowMs, nowMs }) {
+  return Object.freeze({ where: `NOT (${RETIRABLE_RESERVATION})`, cutoff: nowMs - Math.max(MAX_TRANSPORT_LIFETIME_MS, nonceWindowMs) });
+}
 /**
  * Opens the private transport journal and the one challenge ledger on its SQLite handle.
  * `generation` names this process (drawn after the seller state lock), `ready` and `stopped` are
@@ -154,16 +190,18 @@ const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxSta
  * `retainsUnfinishedWork({ jobId, path })` is synchronous and says whether the seller keeps work a retry
  * on that route must finish; an operation that ended without a stored answer lets its job retire only when
  * it answers false, so never when it throws or is not given.
+ * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
-  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = 60000, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true }) {
+  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
   if (typeof wireOperationView !== 'function' || typeof retainsUnfinishedWork !== 'function') throw new Error('wire operation and unfinished work readers must be functions');
   if (!uint(maxContextRecords) || maxContextRecords === 0) throw new Error('positive context capacity required');
+  if (typeof delegatedKeys !== 'boolean') throw new TypeError('delegatedKeys must be boolean');
   if (![maxNoncesPerBuyerPerWindow, nonceWindowMs].every(n => uint(n) && n > 0)) throw new Error('positive nonce limits required');
   if (!['maxStartsPerHour', 'maxStartsPerBuyerPerHour'].every(key => uint(contextStartLimits?.[key]) && contextStartLimits[key] > 0)) throw new TypeError('positive context start limits required');
   const parent = dirname(path);
@@ -197,6 +235,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     CREATE TABLE IF NOT EXISTS kit_terminal_closures (jobId TEXT PRIMARY KEY, state TEXT NOT NULL, observedAt INTEGER NOT NULL,
       source TEXT NOT NULL CHECK (source IN ('cleanup', 'effect-path', 'session-observer')));
     CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);`);
+  if (delegatedKeys) db.exec(DELEGATED_KEY_TABLES);
   try { dropEmptyObsoleteTables(db, STORE_VERSION); } catch (error) { db.close(); throw error; }
   // rollback: always roll back (a read-only run, such as contextHoldState). A result that is a Promise or thenable rolls back too.
   function immediate(fn, rollback = false) {
@@ -312,17 +351,6 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       ON CONFLICT(job) DO UPDATE SET agreement_hash = COALESCE(kit_job_owners.agreement_hash, excluded.agreement_hash)`,
     p.jobId, p.buyer, p.seller, canonicalize(p.listingPin), p.path === CONTEXT ? null : p.agreementHash);
   }
-  // An accounting row stops counting once its request has expired (a request admitted at `at` is expired by
-  // `at` plus one transport lifetime, and the wire journal refuses its nonce key again). It is kept while it is `reserving`
-  // (a crash left it) and, while its job is not retired, while it is the first settled row of its job and route, the witness of
-  // that route's one effect (`terminalStartWithin`). Once the job is retired every expired row except
-  // a `reserving` one stops counting, witnesses included; the rows stay in the table and keep answering that read.
-  // The one parameter is the cutoff time.
-  const reservationRetentionMs = Math.max(MAX_TRANSPORT_LIFETIME_MS, nonceWindowMs);
-  const RETIRABLE_RESERVATION = `at <= ? AND state <> 'reserving' AND (state = 'refused'
-    OR EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1)
-    OR EXISTS (SELECT 1 FROM kit_reservations w
-    WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key))`;
   const admissions = () => Boolean(get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'peer_context_admissions'"));
   if (admissions()) db.exec(CONTEXT_EFFECT_INDEX);
   // RESERVATION_LEDGER's sources in this store: the context admission table exists only once a first admission commits.
@@ -344,7 +372,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     return ![undefined, null, 'none'].includes(view?.state) && view.binding === wireOperationBinding(p);
   };
   // The accounting rows that still count at `time`; the purchase capacity's `used` is this count too.
-  const retainedReservationCount = (time) => get(`SELECT COUNT(*) AS n FROM kit_reservations WHERE NOT (${RETIRABLE_RESERVATION})`, time - reservationRetentionMs).n;
+  const retainedReservationCount = (time) => {
+    const { where, cutoff } = retainedReservationRead({ nonceWindowMs, nowMs: time });
+    return get(`SELECT COUNT(*) AS n FROM kit_reservations WHERE ${where}`, cutoff).n;
+  };
   // Every read runs in the caller's transaction.
   const reservationLedger = Object.freeze({
     recordCountWithin: (time) => retainedReservationCount(time),
@@ -501,9 +532,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     },
     limits: { maxChallenges, maxContextRecords, maxPerHour: maxStartsPerHour, maxPerBuyerPerHour: maxStartsPerBuyerPerHour, maxStartsPerHour, maxStartsPerBuyerPerHour } });
   // The routes hold a whole request; the ledger keeps its job and buyer. Without a delegation to check
-  // (this store's own callers), the final liveness check is a no-op: the context route passes its own.
+  // (this store's own callers), the final liveness check is a no-op: the context route passes its own. `onIssueWithin` goes to the
+  // ledger unchanged, to run inside its issue transaction.
   const challenges = Object.freeze({ ...ledger,
-    issue: (request, challengeScopeHash, authorization = NO_DELEGATION) => ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization) });
+    issue: (request, challengeScopeHash, authorization = NO_DELEGATION, onIssueWithin) => ledger.issue({ jobId: request?.jobId, buyer: request?.buyer },
+      challengeScopeHash, authorization, onIssueWithin) });
   // Profiles retain purchase identity without holding an execution slot.
   const retainedJobs = () => ledgerJobs('jobs');
   const reservationAccounting = createReservationAccounting({
@@ -560,13 +593,13 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     close: () => db.close(),
   };
   storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
-    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations }));
+    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }));
   return store;
 }
 
 /**
  * The one SQLite owner behind a store that `createSellerTransportStore` returned: `{ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retainedReservationCount, limits,
- * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations }`, where `limits` are the context-record and unpaid-start
+ * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }`, where `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
  * limits the ledger enforces at issue. `sessionState({ jobId }, source)` is the one observation adapter: it answers a job's closure, else the
  * port's synchronous DACS-5 name or null, and keeps a terminal name (the closure and the capacity's release) with the work that saw it or,
  * when that work is refused, fails or rolls back, in a transaction of its own before the answer leaves. `terminalSession(jobId)` is the

@@ -2,13 +2,30 @@
 // - `createSellerWireClientAuth`: the buyer's wire request signer and answer verifier for a host that answers through `./wire`;
 // - `signedBuyerClient`: a POST client with the kit client's methods that sends each request with an `authentication`
 //   adapter's header and verifies each answer over its exact bytes.
-// Every import goes through a package name, so the installed-package smoke can copy this file next to its own helpers.
+// Every import goes through a package name or the seller that package name resolves to, so the installed-package smoke can
+// copy this file next to its own helpers.
+import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { admitRawJson } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, WireError, isPublicEndpoint, signWireRequest, verifyWireResponse } from '@kynesyslabs/dacs/wire';
-import { boundedCall, isBoundedCallTimeout } from '@kynesyslabs/dacs-seller/src/dacs/bounded-call.mjs';
-import { SellerRefusedError, SellerUnavailableError } from '@kynesyslabs/dacs-seller/src/dacs/seller-http.mjs';
-import { sellerContextScopeHash } from '@kynesyslabs/dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { WIRE_ROUTE_PATHS } from '@kynesyslabs/dacs-seller/src/dacs/seller-wire-requests.mjs';
+
+const sellerRoot = realpathSync(dirname(createRequire(import.meta.url).resolve('@kynesyslabs/dacs-seller/package.json')));
+/**
+ * Imports `path` (package-relative, such as 'src/host.mjs') from the seller `@kynesyslabs/dacs-seller` resolves to here: the
+ * workspace package in the repository, the installed copy beside the installed-package smoke. This reads past the package's
+ * exports for test inspection only; it is not a supported import. Throws TypeError for an absolute path or one with `..`.
+ */
+export function sellerSource(path) {
+  if (isAbsolute(path) || path.split('/').includes('..')) throw new TypeError(`${path} is not a package-relative path`);
+  return import(pathToFileURL(join(sellerRoot, path)).href);
+}
+
+const { boundedCall, isBoundedCallTimeout } = await sellerSource('src/dacs/bounded-call.mjs');
+const { SellerRefusedError, SellerUnavailableError } = await sellerSource('src/dacs/seller-http.mjs');
+const { sellerContextScopeHash } = await sellerSource('src/dacs/seller-transport-auth.mjs');
+const { WIRE_ROUTE_PATHS } = await sellerSource('src/dacs/seller-wire-requests.mjs');
 
 // What `evidenceFor` may add to a request; any other member it returns is dropped, so it cannot replace the signer or the binding.
 const EVIDENCE_MEMBERS = Object.freeze(['commitment', 'agreement', 'signedListing', 'continuation']);

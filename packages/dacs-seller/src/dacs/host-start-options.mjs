@@ -9,13 +9,13 @@ import { isPrivateDirectory } from '../private-directory.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 
-const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs', 'beforeListen']);
+const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs', 'beforeListen', 'delegatedSessions']);
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
   'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
 const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
 const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
-  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'afterFinalize']);
+  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'commitOnSignature', 'afterFinalize']);
 // The session capabilities an `afterFinalize` hook supplies; beside the production wallet session it also supplies nativeDemDelivery,
 // which that session's anchor backs.
 const SESSION_CAPABILITIES = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
@@ -23,7 +23,7 @@ const PRODUCTION_SESSION_CAPABILITIES = Object.freeze([...SESSION_CAPABILITIES, 
 // The longest an identity observation waits for its connection read.
 const IDENTITY_READ_TIMEOUT_MS = 10000;
 
-const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }; ${detail}`),
+const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }; ${detail}`),
   { code: 'host_capability_factory_required' });
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPABILITIES : SESSION_CAPABILITIES);
@@ -31,10 +31,11 @@ const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPAB
 /**
  * Admits startSellerHost's own options before any file is touched, and returns `{ dataDirectory, buildCapabilities, signal,
  * abortDeadlineMs, beforeListen }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here (watchStartupAbort
- * checks them), and `beforeListen` undefined when absent.
+ * checks them), and `beforeListen` undefined when absent. It admits the name `delegatedSessions` but never reads or returns its value:
+ * that holds the seller's key, and startSellerHost takes it from its own options.
  * Throws OperationError `runtime_unsupported` on a Node version the seller does not support; then a TypeError with code
  * `host_capability_factory_required` when `options` is not an object holding only `dataDirectory`, a `buildCapabilities`
- * function and the optional `signal`, `abortDeadlineMs` and `beforeListen` function (a capability passed beside them, as the
+ * function and the optional `signal`, `abortDeadlineMs`, `beforeListen` function and `delegatedSessions` (a capability passed beside them, as the
  * host once took them, is refused this way); then a TypeError when `dataDirectory` is not the absolute real path of an existing
  * private directory owned by this user.
  */

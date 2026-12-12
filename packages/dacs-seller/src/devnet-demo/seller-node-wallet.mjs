@@ -8,7 +8,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createNodeSellerComposition, releaseAbandonedJournalLocks } from '@kynesyslabs/dacs-client/node-wallet';
-import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { validateMnemonic } from '../cli/node-identity.mjs';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -67,8 +66,9 @@ async function closeAll(opened) {
   if (failure) throw failure;
 }
 
-// Opens a client durable journal in the data directory; a first start creates it, every later one opens it, so a lost journal is never made anew.
-function openJournal(dataDirectory, name, journalMode, opened) {
+// Opens a client durable journal in the data directory with the client's `openDurableWalletJournal`; a first start creates
+// it, every later one opens it, so a lost journal is never made anew.
+function openJournal(openDurableWalletJournal, dataDirectory, name, journalMode, opened) {
   const journal = openDurableWalletJournal({ path: join(dataDirectory, name), mode: journalMode });
   opened.push(() => journal.close());
   return journal;
@@ -303,10 +303,12 @@ function kitGuardedAdapter(adapter) {
     broadcast: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
 }
 
-// The composition's withheld-broadcast reopen with the kit operation guard checked at `register` and `reopen`; `eligibility` is a read.
+// The composition's withheld-broadcast reopen with the kit operation guard checked at `register`, `registerListingSignedHeld` and
+// `reopen`; `eligibility` is a read.
 function kitGuardedReopen(withheldReopen) {
   return Object.freeze({ eligibility: withheldReopen.eligibility,
     register: (scope) => { assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
+    registerListingSignedHeld: (scope) => { assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
     reopen: async (request) => { assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
 }
 
@@ -321,11 +323,14 @@ function qualificationStep({ admission, readDeploymentEvidence, clock = { now: (
 }
 
 async function composeWallet(options, opened) {
+  // The journal module needs node:sqlite, so it loads here, after the guard, the Node floor and the ownership checks, and
+  // never when the package root is imported.
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
   const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped);
-  const compositionJournal = openJournal(dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
-  const artifactJournal = openJournal(dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
+  const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
+  const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
   let composition;
   const qualify = qualificationStep(options, () => composition);
@@ -383,8 +388,9 @@ async function composeWallet(options, opened) {
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
  * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
- * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, reopen, eligibility}` for the artifact
- * anchor only: `register` and `reopen` check the kit operation guard at each call, and `eligibility` is a read. The wallet-session
+ * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, registerListingSignedHeld, reopen, eligibility}`
+ * for the artifact anchor and the Listing command's retained send only: `register`, `registerListingSignedHeld` and `reopen` check the
+ * kit operation guard at each call, and `eligibility` is a read. The wallet-session
  * port keeps it off the session.
  * `readBalance` resolves `{address, balanceOs}`. `close()` closes what this opened; the host keeps `owner`.
  * Throws KitOperationGuardError (kit_operation_guard_off), OperationError (runtime_unsupported, state_ownership_required with its

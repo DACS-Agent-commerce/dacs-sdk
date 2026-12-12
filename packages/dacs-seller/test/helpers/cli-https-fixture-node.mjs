@@ -10,9 +10,9 @@
 // `TEST-unscripted-node-read:<message>`.
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { createServer } from 'node:https';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
@@ -38,8 +38,12 @@ const CLAIM_PREFIX = 'did:demos:agent:';
 const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 // Enrollment proofs are signed at block one, the block the fixture answers with BLOCK_ONE_HASH.
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
-const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+const ENROLLMENT_REQUEST_FIELDS =['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
+// The read a purchase node answers itself: each signer's nonce. Its transactions, their status and their blocks are answered here,
+// each transaction in its own block, so a reader of one transaction's block sees that transaction's time.
+const PURCHASE_LEDGER_READS = new Set(['getAddressNonce']);
 const ENROLLMENT_KEY = testOnlyNodeKey();
 const PUBLISHED_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
 if (ENROLLMENT_KEY.publicKey !== PUBLISHED_ENROLLMENT_KEY.trustedNode.publicKey) throw new Error('TEST the derived enrollment key is not the published test key');
@@ -49,13 +53,23 @@ const rpc = (response) => json({ result: 200, response, require_reply: false, ex
 const unscripted = (message) => new Response(`TEST-unscripted-node-read:${message}`, { status: 500, headers: { 'content-type': 'text/plain' } });
 const enrollmentRefused = (reason) => new Response(`TEST-enrollment-request-refused:${reason}`, { status: 400, headers: { 'content-type': 'text/plain' } });
 
-// A self-signed certificate for IP 127.0.0.1, made in `directory`: `{ key, cert, certFile }`.
+// A self-signed certificate for IP 127.0.0.1, made in `directory`: `{ key, cert, certFile, keyFile }`.
 function nodeCertificate(directory) {
   const keyFile = join(directory, 'node-key.pem'), certFile = join(directory, 'node-cert.pem');
   const made = spawnSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
     '-subj', '/CN=TEST-fixture-node', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certFile], { encoding: 'utf8', timeout: OPENSSL_TIMEOUT_MS });
   if (made.error || made.status !== 0) throw new Error('TEST certificate generation failed');
-  return { key: readFileSync(keyFile), cert: readFileSync(certFile, 'utf8'), certFile };
+  return { key: readFileSync(keyFile), cert: readFileSync(certFile, 'utf8'), certFile, keyFile };
+}
+
+// Replaces `file` with the JSON of `value`: written and fsynced under a temporary name, renamed over it, then its directory fsynced
+// so the rename itself survives a power loss.
+function writeDurably(file, value) {
+  const temporary = `${file}.tmp`, fd = openSync(temporary, 'w', 0o600);
+  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(temporary, file);
+  const directory = openSync(dirname(file), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 // True when the CREATE's `signature` is the claim key's Ed25519 signature over the UTF-8 bytes of its hash.
@@ -85,6 +99,15 @@ function heldCreateMismatch({ artifact, artifactKind, logicalAddress, writer }, 
     ['signature', createSignatureValid(signedTransaction, publicKeyHex)],
   ];
   return checks.find(([, holds]) => !holds)?.[0] ?? null;
+}
+
+// The first field in which `signedTransaction` is not a storage CREATE its own `from` signed, on the approved chain, of the artifact,
+// kind and logical address it names, or null when it is.
+function selfSignedCreateMismatch(signedTransaction) {
+  const { content } = signedTransaction, { data, metadata } = content.data[1];
+  if (typeof metadata.artifactKind !== 'string' || typeof metadata.logicalAddress !== 'string') return 'metadata';
+  return heldCreateMismatch({ artifact: data, artifactKind: metadata.artifactKind, logicalAddress: metadata.logicalAddress, writer: `${CLAIM_PREFIX}${content.from.slice(2)}` },
+    signedTransaction);
 }
 
 // The first field in which `signedTransaction` is not a native DEM send its payer signed on the approved chain, or null when it is.
@@ -149,10 +172,19 @@ async function requestText(request) {
  * A `getParticipantEnrollmentProof` request for the held Listing's seller claim and full pin is answered with the node envelope
  * of a fresh response, signed by the published test-only key at block one, over the participant's seeded snapshot (a complete
  * empty set when none was seeded). A request of another shape, seller or pin answers HTTP 400; nothing is answered unsigned.
+ * With `purchaseNode` (a `sharedPurchaseNode`), that node's one ledger replaces the scripted node: it answers each signer's nonce,
+ * confirmTx, broadcastTx and storage-program reads, the transaction, status and block reads above answer from its applied
+ * transactions, and every save writes its `exportState()` to `stateFile` (atomically, fsynced) before the write is answered. The
+ * node then also resolves the TLS `certFile` and `keyFile` paths it serves from.
+ * With `beforeReply`, the node awaits `beforeReply({ body, replied })` for each JSON request, after parsing `body` and before it
+ * computes the answer; `replied` resolves true once that answer is written and false when the client closes first. A rejection
+ * answers HTTP 500. Body-less GETs pass through.
  */
-export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN }) {
-  const { key, cert, certFile } = nodeCertificate(directory);
-  const node = replayNode(stateFile);
+export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode, beforeReply }) {
+  const { key, cert, certFile, keyFile } = nodeCertificate(directory);
+  const node = purchaseNode ?? replayNode(stateFile);
+  if (purchaseNode) node.save = () => writeDurably(stateFile, purchaseNode.exportState());
+  const ledgerRead = (message) => purchaseNode !== undefined && PURCHASE_LEDGER_READS.has(message);
   const reads = [], writeRecords = [], balances = new Map(), enrollments = new Map();
   let cut = null, rpcUrl;
 
@@ -166,7 +198,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   // The signed answer to one enrollment request, after checking it is exactly a request for the held Listing.
   const signFixtureEnrollmentAnswer = (data) => {
-    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
+    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !isNonEmptyString(data.sellerClaim) || !isNonEmptyString(data.participantClaim)
+      || typeof data.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
     const held = heldListingPin();
     if (held === null || data.sellerClaim !== held.sellerClaim || canonicalize(data.listingPin) !== canonicalize(held.listingPin)) return enrollmentRefused('not-the-held-listing');
     const { sellerClaim, participantClaim, listingPin: pin, nonce } = data;
@@ -194,8 +227,13 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       validation_data: { chainIdentity: APPROVED_CHAIN } };
   };
   const knownBlock = (number) => Number.isSafeInteger(number) && number >= 1 && number <= Math.max(1, node.applied.size);
-  // Applies a held transaction in the next block without touching the account nonce the scripted node answers.
-  const hold = (signedTransaction) => {
+  // Applies a held transaction in the next block without touching the account nonce the scripted node answers. On a purchase node
+  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held. Its block is the one the
+  // node reads it in, its place in the applied order.
+  const hold = (label, signedTransaction) => {
+    if (purchaseNode !== undefined && signedTransaction.content.nonce !== purchaseNode.nextNonce(signedTransaction.content.from)) {
+      throw new Error(`TEST-held-${label}-refused:TEST-nonce-not-next`);
+    }
     node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
     node.save();
     return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
@@ -227,18 +265,20 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     return json({ ...(await (await scripted()).json()), createdByTx: created.hash, interactionTxs: [created.hash] });
   }
 
-  async function answer(request) {
+  async function answer(request, replied) {
     const text = await requestText(request), url = new URL(request.url, rpcUrl).href;
     const init = { method: request.method, headers: { 'content-type': 'application/json' }, ...(text === '' ? {} : { body: text }) };
     const scripted = () => node.fetch(url, init);
     if (text === '') {
       const path = new URL(url).pathname;
       reads.push(`GET ${path}`);
-      return storageProgram(path, scripted);
+      return purchaseNode ? scripted() : storageProgram(path, scripted);
     }
     const body = JSON.parse(text), call = body.params?.[0];
+    if (beforeReply !== undefined) await beforeReply({ body, replied });
     if (body.method === 'nodeCall') {
       reads.push(call.message);
+      if (ledgerRead(call.message)) return scripted();
       return Object.hasOwn(scriptedReads, call.message) ? scriptedReads[call.message](call.data, scripted) : scripted();
     }
     if (call?.extra !== 'broadcastTx') return scripted();
@@ -258,7 +298,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   }
 
   const server = createServer({ key, cert }, (request, response) => {
-    answer(request).catch((error) => (error.message.startsWith('TEST-unscripted-node-read:') ? unscripted(error.message.slice('TEST-unscripted-node-read:'.length))
+    const replied = new Promise((resolve) => { response.on('close', () => resolve(response.writableFinished)); });
+    answer(request, replied).catch((error) => (error.message.startsWith('TEST-unscripted-node-read:') ? unscripted(error.message.slice('TEST-unscripted-node-read:'.length))
       : new Response(`TEST-fixture-error:${error.message}`, { status: 500 }))).then(async (reply) => {
       response.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' });
       response.end(Buffer.from(await reply.arrayBuffer()));
@@ -268,22 +309,22 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   rpcUrl = `https://127.0.0.1:${server.address().port}/`;
 
   return {
-    rpcUrl, ca: cert, caFile: certFile,
+    rpcUrl, ca: cert, caFile: certFile, ...(purchaseNode ? { certFile, keyFile } : {}),
     credit(address, dem) { balances.set(address, BigInt(dem) * OS_PER_DEM); },
     holdListing({ listing, signedTransaction }) {
       assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),
         writer: listing.seller.identity.presentedBy }, signedTransaction));
-      node.nonce = signedTransaction.content.nonce;
-      hold(signedTransaction);
+      if (purchaseNode === undefined) node.nonce = signedTransaction.content.nonce;
+      hold('listing', signedTransaction);
     },
     holdAgreement({ agreement, signedTransaction }) {
       assertHeld('agreement', () => heldCreateMismatch({ artifact: agreement, artifactKind: 'Agreement', logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId),
         writer: agreement.parties.find((party) => party.role === 'buyer').primaryClaim }, signedTransaction));
-      return hold(signedTransaction);
+      return hold('agreement', signedTransaction);
     },
     holdTransfer({ signedTransaction }) {
       assertHeld('transfer', () => heldTransferMismatch(signedTransaction));
-      return hold(signedTransaction);
+      return hold('transfer', signedTransaction);
     },
     chainWrites: () => writeRecords.length,
     writeRecords: () => structuredClone(writeRecords),
@@ -291,10 +332,48 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     cutOnBroadcast(action) { cut = action; },
     seedFixtureEnrollment({ participantClaim, entries }) {
       if (heldListingPin() === null) throw new Error('TEST-enrollment-seed:held-listing');
+      if (!isNonEmptyString(participantClaim)) throw new Error('TEST-enrollment-seed:participantClaim');
       if (!Array.isArray(entries) || !entries.every((entry) => hasExactFields(entry, ENROLLMENT_ENTRY_FIELDS))) throw new Error('TEST-enrollment-seed:entries');
       enrollments.set(participantClaim, structuredClone(entries));
       return structuredClone(entries);
     },
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
+}
+
+const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', params: [{ message: '', data: { response: { data: { transaction } } }, extra: 'broadcastTx' }] });
+
+/**
+ * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` on the real clock, each of whose
+ * transactions the node reads back in its own block, loaded from `stateFile` when it exists and saved back to it before each
+ * accepted write is answered. `beforeReply` is `startHttpsCliFixtureNode`'s. Resolves what
+ * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
+ * - `snapshot()`: the ledger's applied hashes in order, its storage CREATEs and its native payments (`sharedPurchaseNode`'s), without
+ *   the held Listing's CREATE, which is setup. `holdListing`, `holdAgreement` and `holdTransfer` hold through the ledger's lane rule
+ *   too: a transaction that is not its signer's next nonce throws `TEST-held-<kind>-refused:TEST-nonce-not-next` and holds nothing;
+ * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
+ *   and save as a broadcast, without counting as a chain write; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
+ *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;
+ * - `close()`: stops the server, then the ledger.
+ */
+export async function startSharedInstalledPurchaseNode({ directory, stateFile, genesisHash, beforeReply }) {
+  const { sharedPurchaseNode } = await import('../../../../test/kit-client/shared-purchase-node.mjs');
+  const initialState = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : undefined;
+  const purchaseNode = sharedPurchaseNode({ clock: { now: () => Date.now() }, initialState });
+  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode, beforeReply });
+  async function holdSignedCreate({ signedTransaction }) {
+    assertHeld('create', () => selfSignedCreateMismatch(signedTransaction));
+    const answer = await (await purchaseNode.fetch(purchaseNode.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: broadcastBody(signedTransaction) })).json();
+    if (answer.result !== 200) throw new Error(`TEST-held-create-refused:${answer.response}`);
+    return { hash: signedTransaction.hash };
+  }
+  const close = async () => { try { await node.close(); } finally { await purchaseNode.close(); } };
+  // The ledger's snapshot without the setup Listing the node was given: a purchase never writes a Listing, so a purchase's counts
+  // start from what the Listing's setup left.
+  const snapshot = () => {
+    const all = purchaseNode.snapshot(), setup = new Set(all.creates.filter((create) => create.artifactKind === 'Listing').map((create) => create.hash));
+    return { hashes: all.hashes.filter((hash) => !setup.has(hash)), creates: all.creates.filter((create) => !setup.has(create.hash)), payments: all.payments };
+  };
+  return { ...node, snapshot, holdSignedCreate, close };
 }

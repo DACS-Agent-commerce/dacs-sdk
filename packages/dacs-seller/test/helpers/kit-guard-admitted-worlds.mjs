@@ -136,6 +136,7 @@ async function journalGroup(context) {
   const { readInactiveForkNetworkInfo } = await import('./network-info.mjs');
   const { createPaymentEvidenceWalletJournal } = await import('../../src/dacs/payment-evidence-wallet-journal.mjs');
   const { createDeliverableWalletJournal } = await import('../../src/dacs/deliverable-wallet-journal.mjs');
+  const { withDirectPaymentCreate } = await import('../../src/dacs/seller-payment-resume.mjs');
   const directory = privateDirectory(context), node = walletChain(), counts = { signs: 0, sends: 0 };
   const options = (name) => ({ path: join(directory, name), readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo,
     signCreate: async (asked) => { counts.signs++; return node.signCreate(asked); },
@@ -153,7 +154,9 @@ async function journalGroup(context) {
     ensureEvidence: await target(context, counts, { issued: true, prepare: anchored,
       call: () => statusOf(evidence.ensureEvidence({ ...input, expectedJournalId: evidence.journalId })) }),
     guardedCreate: await target(context, counts, {
-      call: () => statusOf(deliverable.submitAuthorized({ ...deliverableInput(node.claim), expectedJournalId: deliverable.journalId }, () => true)) }),
+      call: () => { const created = deliverableInput(node.claim);
+        return statusOf(withDirectPaymentCreate({ jobId: created.jobId }, () => deliverable.submitAuthorized(
+          { ...created, paymentCreateAdmission: 'direct', expectedJournalId: deliverable.journalId }, () => true))); } }),
   };
 }
 
@@ -280,18 +283,26 @@ async function agreementGroup(context) {
 // The artifact anchor over helpers/anchor-isolated-fixture.mjs with its default wallet answer, which captures the request without
 // signing, and an issued runCreate; and the storage-write RPC signer over the fixture seller. For publish, `signs` counts signed
 // rows in the source journal and `sends` counts the wallet requests it captured; the unsigned anchor-journal row it leaves is
-// checked separately as `unsignedRows`.
-async function anchorGroup(context) {
+// checked separately as `unsignedRows`, and a publish that refuses after adding any anchor-journal row is reported as
+// `publish_left_journal_row` instead of its own refusal. `fixture` (optional) replaces the anchor fixture.
+async function anchorGroup(context, { fixture } = {}) {
   const { seller } = await import('./protocol-fixture.mjs');
-  const { anchorFixture } = await import('./anchor-isolated-fixture.mjs');
+  const anchorFixture = fixture ?? (await import('./anchor-isolated-fixture.mjs')).anchorFixture;
   const { testRunCreate } = await import('./agent-signing.mjs');
   const { storageWriteRpcSigner } = await import('../../src/devnet-demo/storage-write-recovery.mjs');
   let w = null;
   const unsignedRows = () => [...w.journal.rows.values()].filter((row) => row.stage === 'unsigned').length;
   const published = { get signs() { return w?.sourceJournal.rows.size ?? 0; }, get sends() { return w?.captured.length ?? 0; } };
   const publish = await target(context, published, { issued: true,
-    prepare: async () => { w = await anchorFixture(); w.controls.runCreate = testRunCreate().runCreate; return { anchor: w.open(), unsigned: unsignedRows() }; },
-    call: async ({ anchor, unsigned }) => ({ status: (await w.publish(anchor, ARTIFACT_JOB)).status, unsignedRows: unsignedRows() - unsigned, capturedRequests: w.captured.length }) });
+    prepare: async () => { w = await anchorFixture(); w.controls.runCreate = testRunCreate().runCreate; return { anchor: w.open(), unsigned: unsignedRows(), rows: w.journal.rows.size }; },
+    call: async ({ anchor, unsigned, rows }) => {
+      let result;
+      try { result = await w.publish(anchor, ARTIFACT_JOB); } catch (error) {
+        if (w.journal.rows.size !== rows) throw Object.assign(new Error('publish refused but left a row in the anchor journal'), { code: 'publish_left_journal_row' });
+        throw error;
+      }
+      return { status: result.status, unsignedRows: unsignedRows() - unsigned, capturedRequests: w.captured.length };
+    } });
   const signed = { signs: 0, sends: 0 };
   const rpcSigner = storageWriteRpcSigner({ claim: seller.claim, sign: (bytes) => { signed.signs++; return seller.signBytes(bytes); } }, seller.claim);
   const storageWriteRpcSignerEntry = await target(context, signed, { call: async () => ({ hexSignature: /^0x[0-9a-f]{128}$/.test(await rpcSigner('TEST exact RPC bytes')) }) });
@@ -402,6 +413,25 @@ async function keyGroup(context) {
   return { 'sellerKey.sign': sign, 'sellerKey.readOnlyAnswerSigner': readOnlyAnswerSigner };
 }
 
+// A delegated session key made for one job, signing that job's request; every node:crypto signature is counted. Making the key is not
+// an effect, so it is made the same way in both guard states.
+async function delegatedKeyGroup(context) {
+  const { cryptoCalls } = await import('./seller-key-fixture.mjs');
+  const { openDelegatedCustody } = await import('../../src/dacs/seller-delegated-keys.mjs');
+  const { createSellerTransportStore } = await import('../../src/dacs/seller-transport-auth.mjs');
+  const { LIFETIME_MS, NOW, PIN, buyer, jobOf, requestFor, seller } = await import('./delegated-custody-fixture.mjs');
+  const directory = privateDirectory(context), jobId = jobOf(1), expiresAt = NOW + LIFETIME_MS;
+  const store = createSellerTransportStore({ path: join(directory, 'delegated-keys.sqlite'), delegatedKeys: true });
+  context.after(() => store.close());
+  const custody = openDelegatedCustody({ store, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => NOW,
+    encryptionKey: new Uint8Array(32).fill(9), seller: seller.claim, listingPin: PIN });
+  custody.sessions.begin({ jobId, buyer: buyer.claim, listingPin: PIN, expiresAt });
+  const counts = { get signs() { return cryptoCalls.signs; }, sends: 0 };
+  const sign = await target(context, counts, { call: () => ({ signatureBytes: Buffer.from(custody.internals.signDelegatedRequest({ jobId, request: requestFor({ jobId }, expiresAt),
+    generation: 0, lease: custody.hostLease }).signature, 'base64url').length }) });
+  return { 'sellerDelegatedKey.sign': sign };
+}
+
 /** The guard's valid worlds by group, each `{ entries, run }`; `run(context)` resolves `{ <entry>: { refusal, outcome, signs, sends } }`. */
 export const ADMITTED_GROUPS = Object.freeze({
   host: { entries: ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient'], run: hostGroup },
@@ -415,6 +445,7 @@ export const ADMITTED_GROUPS = Object.freeze({
   anchor: { entries: ['publish', 'storageWriteRpcSigner'], run: anchorGroup },
   wallet: { entries: ['createSellerNodeWallet', 'createSellerWalletSession', 'sellerWalletSession.finalize'], run: walletGroup },
   key: { entries: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'], run: keyGroup },
+  'delegated-key': { entries: ['sellerDelegatedKey.sign'], run: delegatedKeyGroup },
   ...CAPABILITY_AND_COMMAND_GROUPS,
   ...PAYMENT_EVIDENCE_GROUPS,
   ...START_AND_RESUME_GROUPS,
