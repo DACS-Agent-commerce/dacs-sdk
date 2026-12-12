@@ -113,13 +113,14 @@ function amountRefusal(request, agreedAmountOs) {
   return signed !== undefined && isDecimalOs(agreedAmountOs) && BigInt(signed) === BigInt(agreedAmountOs) ? null : mismatch();
 }
 
-// A binding from bindTp1Profile is deep-frozen and names the digest of the connection it was bound with. Checking those
-// local properties against the owner's own connection refuses a missing, plain, copied or foreign binding before any
-// view, while the fresh authority read stays in the effect pass's refresh.
+// A binding from bindTp1Profile is deep-frozen, is the very object its session was opened with, and names the digest of
+// the connection it was bound with. Requiring that same object and checking its local properties against the owner's
+// own connection refuses a missing, plain, copied or foreign binding before any view, while the fresh authority read
+// stays in the effect pass's refresh.
 const BINDING_KEYS = ['profile', 'recordDigest', 'local', 'localDigest', 'authorityDigest'];
-function isOwnBinding(binding, currentLocal) {
+function isOwnBinding(binding, sessionBinding, currentLocal) {
   try {
-    return isObject(binding) && Object.isFrozen(binding) && BINDING_KEYS.every((key) => Object.hasOwn(binding, key))
+    return binding === sessionBinding && isObject(binding) && Object.isFrozen(binding) && BINDING_KEYS.every((key) => Object.hasOwn(binding, key))
       && isObject(binding.profile) && Object.isFrozen(binding.profile)
       && isObject(binding.local) && Object.isFrozen(binding.local)
       && typeof binding.localDigest === 'string' && sha256Hex(canonicalize(binding.local)) === binding.localDigest
@@ -189,7 +190,7 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     // The binding is checked locally, so an invalid input refuses before a view; the pass's refresh reads authority fresh.
     let currentLocal;
     try { currentLocal = owner.currentLocal(); } catch { return refusedEnvelope(); }
-    if (!isOwnBinding(binding, currentLocal)) return refusedEnvelope();
+    if (!isOwnBinding(binding, session.binding, currentLocal)) return refusedEnvelope();
     const amountRefused = amountRefusal(request, agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
