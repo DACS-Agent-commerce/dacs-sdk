@@ -5,7 +5,7 @@ import { createAuthorityFixture } from './fixtures/tp1-authority-reader.mjs';
 import { shared, native, captured, envelope, record, local, ownLocal, hash, expected, fallback, NOW, stabilisedGenesis, stabilisedReplies, stabilisedShared } from './helpers/chain-identity-fixture.mjs';
 // Loaded after the admission hook, so the effect boundary under test sees the admission double.
 const { createDemosNetworkBinder } = await import('../src/dacs/network-binding.mjs');
-const { createSourceObserver } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createSourceObserver, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, DEVNET_NODE2_BLOCK_LAYOUT, TP1_REVIEWED_BLOCK_TWO_HASH } = await import('../src/wallet/devnet-native-transport.mjs');
 const { createHeldTransportFacade } = await import('../src/wallet/node-wallet-session.mjs');
 
 const OTHER = hash('TEST-other-chain');
@@ -118,6 +118,29 @@ test('a change of connection or transport during the identity reads keeps the bi
     const h = stabilisedShared({ timeoutMs: 10, getReply: key => { elapsed += 4; return stabilisedReplies()[key]; } });
     await assert.rejects(h.binder.bind(), error => error.code === 'unavailable' && error.cause?.code === 'unavailable');
     assert.deepEqual(h.reads, [0, 'chainIdentity', 1]);
+  });
+});
+
+test('the source observer admits the alternate block layout options only with the literal-error fallback', async t => {
+  const owner = { currentLocal: () => ({ endpoint: local.endpoint, transportAuthority: local.transportAuthority }), getContext: () => ({ ...local }),
+    fetchImpl: async () => { throw new Error('TEST-no-read-expected'); } };
+  const observe = options => createSourceObserver({ record, owner, timeoutMs: 1000, now: () => NOW, ...options });
+  const layout = { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH };
+  await t.test('the full reviewed layout is admitted with the literal-error fallback', () => {
+    assert.doesNotThrow(() => observe(layout));
+  });
+  for (const [name, options] of [
+    ['a stabilised genesis with the block-zero error envelope', { stabilisedGenesis, blockZeroErrorEnvelope: layout.blockZeroErrorEnvelope }],
+    ['a stabilised genesis with the full block-one layout', { stabilisedGenesis, ...layout }],
+    ['a stabilised genesis with the reviewed block-two hash', { stabilisedGenesis, reviewedBlockTwoHash: layout.reviewedBlockTwoHash }],
+    ['an unsupported block-zero error envelope', { blockZeroErrorEnvelope: 'TEST-other-envelope' }],
+    ['an unsupported block-one layout', { ...layout, blockOneLayout: 'TEST-other-layout' }],
+    ['a block-one layout without the block-zero error envelope', { blockOneLayout: layout.blockOneLayout, reviewedBlockTwoHash: layout.reviewedBlockTwoHash }],
+    ['a block-one layout without the reviewed block-two hash', { ...layout, reviewedBlockTwoHash: null }],
+    ['a block-two hash that is not canonical', { ...layout, reviewedBlockTwoHash: layout.reviewedBlockTwoHash.toUpperCase() }],
+    ['a block-two hash without the block-one layout', { blockZeroErrorEnvelope: layout.blockZeroErrorEnvelope, reviewedBlockTwoHash: layout.reviewedBlockTwoHash }],
+  ]) await t.test(`the source observer refuses ${name}`, () => {
+    assert.throws(() => observe(options), TypeError);
   });
 });
 
