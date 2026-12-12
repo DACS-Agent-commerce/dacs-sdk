@@ -154,11 +154,15 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   // Every read verifies identity, row count/bytes and each row digest. A
   // changed, moved or removed row fails closed instead of reading as absent.
+  // The same scan totals the eb/ history namespace (historyRecords and
+  // historyBytes); the native namespace is the verified total minus those.
   function meta() {
     const m = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((r) => [r.key, r.value]));
     if (m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
-    const totals = db.prepare('SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes, coalesce(max(seq), 0) AS seq FROM records').get();
+    const totals = db.prepare("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes, coalesce(max(seq), 0) AS seq, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN 1 ELSE 0 END), 0) AS history_n, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN bytes ELSE 0 END), 0) AS history_bytes FROM records").get();
     if (String(totals.n) !== m.records || String(totals.bytes) !== m.total_bytes || totals.seq >= Number(m.next_seq)) fail('journal-integrity', 'journal record totals changed outside this journal');
+    m.historyRecords = Number(totals.history_n);
+    m.historyBytes = Number(totals.history_bytes);
     return m;
   }
   function decode(row) {
@@ -187,8 +191,10 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     const old = db.prepare('SELECT bytes FROM records WHERE key = ?').get(key);
     const records = Number(m.records) + (old ? 0 : 1);
     const total = Number(m.total_bytes) - (old?.bytes ?? 0) + bytes;
-    const budget = db.prepare("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes FROM records WHERE (substr(key, 1, 3) = 'eb/') = ?").get(key.startsWith('eb/') ? 1 : 0);
-    if (budget.n + (old ? 0 : 1) > maxRecords || budget.bytes - (old?.bytes ?? 0) + bytes > maxTotalBytes) fail('journal-capacity', 'journal record capacity is exhausted; nothing was written');
+    const history = key.startsWith('eb/');
+    const budgetRecords = history ? m.historyRecords : Number(m.records) - m.historyRecords;
+    const budgetBytes = history ? m.historyBytes : Number(m.total_bytes) - m.historyBytes;
+    if (budgetRecords + (old ? 0 : 1) > maxRecords || budgetBytes - (old?.bytes ?? 0) + bytes > maxTotalBytes) fail('journal-capacity', 'journal record capacity is exhausted; nothing was written');
     if (old) db.prepare('UPDATE records SET value = ?, digest = ?, bytes = ? WHERE key = ?').run(text, digest(key, text), bytes, key);
     else {
       db.prepare('INSERT INTO records (key, seq, value, digest, bytes) VALUES (?, ?, ?, ?, ?)').run(key, Number(m.next_seq), text, digest(key, text), bytes);
