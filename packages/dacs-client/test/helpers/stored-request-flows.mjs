@@ -51,7 +51,7 @@ async function seedCommitment(s, { retainCreate }) {
   const pins = { network: 'testnet', chainIdentity: w.binding.profile.chainIdentity, pinVersion: w.binding.profile.pinVersion, endpoint: w.local.endpoint, transportAuthority: w.local.transportAuthority };
   const seller = party(2), record = made.anchored.record;
   const projection = signedCreate(record, { writer: { owner: seller.address, sign: seller.sign }, logicalAddress: finalityCommitmentAddress(JOB), pins });
-  const node = await commitmentFixtureNode({ record, projection, settlement: true, pins });
+  const node = await commitmentFixtureNode({ record, projection, settlement: true, pins, transportOwner: s.w.requests.owner });
   if (STORED_BLOCK_SECONDS * 1000 !== made.summary.committedAt) throw new TypeError('the fixture node block is not the stored commitment time');
   if (canonicalize(node.sourceCapability.transportBinding) !== canonicalize(s.p.config.walletAgreement.sourceCapability.transportBinding)) throw new TypeError('the fixture node source is not the stored world source');
   const anchored = await node.offer();
