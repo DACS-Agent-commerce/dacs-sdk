@@ -16,7 +16,7 @@ const RELEASE_PACKAGES = [
 const NODE20_IMPORT_REJECTIONS = { "@kynesyslabs/dacs-client": ["./wallet/durable-journal"] };
 const POLICY_KEYS = ["plannedVersion", "engines", "packages"];
 const REQUIRED_DEFINITION_KEYS = ["name", "directory", "requiredExports", "allow"];
-const DEFINITION_KEYS = [...REQUIRED_DEFINITION_KEYS, "exactExports", "node20ImportRejections", "packedContent"];
+const DEFINITION_KEYS = [...REQUIRED_DEFINITION_KEYS, "exactExports", "node20ImportRejections", "packedContent", "manifestSha256"];
 const MAX_EXPORT_KEYS = 64;
 const MAX_EXPORT_KEY_LENGTH = 128;
 const MAX_PATH_ENTRIES = 256;
@@ -83,6 +83,10 @@ function definitionDefects(definition, [name, directory], index) {
   defects.push(...listDefects(`${label}: requiredExports`, definition.requiredExports, MAX_EXPORT_KEYS, exportKeyDefect));
   defects.push(...listDefects(`${label}: allow`, definition.allow, MAX_PATH_ENTRIES, globDefect));
   if (Object.hasOwn(definition, "exactExports") && typeof definition.exactExports !== "boolean") defects.push(`${label}: exactExports must be a boolean`);
+  if (Object.hasOwn(definition, "manifestSha256") &&
+      !(typeof definition.manifestSha256 === "string" && /^[0-9a-f]{64}$/.test(definition.manifestSha256))) {
+    defects.push(`${label}: manifestSha256 must be a lowercase 64-character hex digest`);
+  }
   if (Object.hasOwn(definition, "node20ImportRejections") && !isDeepStrictEqual(definition.node20ImportRejections, NODE20_IMPORT_REJECTIONS[name])) {
     defects.push(`${label}: node20ImportRejections must be ${NODE20_IMPORT_REJECTIONS[name] ? JSON.stringify(NODE20_IMPORT_REJECTIONS[name]) : "absent"}`);
   } else if (Array.isArray(definition.node20ImportRejections) && Array.isArray(definition.requiredExports) &&
@@ -96,7 +100,7 @@ function definitionDefects(definition, [name, directory], index) {
 /**
  * Checks a parsed release policy: exactly `plannedVersion` (a semver version), `engines` (exactly a `node` semver range) and
  * `packages` (the five release packages in publish order, each with its required exports, allow-list and optional exact
- * export flag, Node 20 import rejections and packed-content rules). Returns nothing; throws one Error with one defect per
+ * export flag, Node 20 import rejections, packed-content rules and manifest pin). Returns nothing; throws one Error with one defect per
  * line, naming every unknown key and every `preparation` field.
  */
 export function validatePolicy(policy) {
