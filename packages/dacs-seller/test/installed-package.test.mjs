@@ -304,6 +304,37 @@ test('the packed bin runs init on the running Node, and the identity entry it im
   assert.equal(loaded.stdout, '[]');
 });
 
+test('packed bin/main and identity/runtime imports avoid SQLite before doctor; on Node 20.19 and below check 6 fails with runtime_unsupported and exit one, while doctor reaches a bounded report without wallet or writable store; above the floor check 6 passes', t => {
+  const app = preparedConsumer();
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-doctor-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const probe = `import { createRequire } from 'node:module';
+    await import('@kynesyslabs/dacs-seller/src/cli/main.mjs');
+    await import('@kynesyslabs/dacs-seller/src/cli/node-identity.mjs');
+    const { runtimeSupported } = await import('@kynesyslabs/dacs-seller/src/seller-runtime.mjs');
+    const sqlite = [...Object.keys(createRequire(import.meta.url).cache), ...process.moduleLoadList].filter((name) => /sqlite/i.test(name));
+    process.stdout.write(JSON.stringify({ sqlite, versions: ['v20.19.0', 'v20.18.0', 'v22.22.2'].map(runtimeSupported) }));`;
+  const loaded = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
+  assert.equal(loaded.status, 0, loaded.stderr);
+  assert.deepEqual(JSON.parse(loaded.stdout), { sqlite: [], versions: [false, false, true] });
+
+  const dataDirectory = join(work, 'seller');
+  const runDoctor = (nodeOptions) => spawnSync(process.execPath, [join(app, 'node_modules', '.bin', 'dacs-seller'), 'doctor', '--data-dir', dataDirectory], {
+    cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, NODE_OPTIONS: nodeOptions } });
+  const oldNode = join(work, 'node-20-19.mjs');
+  writeFileSync(oldNode, "Object.defineProperty(process, 'version', { value: 'v20.19.0' });\n");
+  for (const [nodeOptions, runtimeLine] of [[`--import=${pathToFileURL(oldNode).href}`, 'runtime: FAIL runtime_unsupported start=false listingPublish=false'],
+    ['', 'runtime: PASS start=true listingPublish=true']]) {
+    const child = runDoctor(nodeOptions);
+    assert.equal(child.status, 1, child.stderr);
+    const lines = child.stdout.split('\n');
+    assert.equal(lines.length, 16, 'fourteen checks, the verdict and the final newline');
+    assert.equal(lines[5], runtimeLine);
+    assert.equal(lines[14], 'doctor: failed');
+    assert.deepEqual(readdirSync(work).sort(), ['node-20-19.mjs'], 'no data directory, store or lock was created');
+  }
+});
+
 test('P10-T15 the packed archive contains no authority fixture', () => {
   const packed = sellerPackFiles().sort();
   assert.deepEqual(packed.filter((path) => /authority-fixture/.test(path)), []);
