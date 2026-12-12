@@ -131,6 +131,6 @@ test("the release manifest validator and identity check accept all five source m
 test("the client policy pin matches the checked-in client manifest", () => {
   const client = packages.find(definition => definition.name === "@kynesyslabs/dacs-client");
   const { manifest } = manifests.find(entry => entry.definition === client);
-  assert.match(client.manifestSha256, /^[0-9a-f]{64}$/);
-  assert.equal(client.manifestSha256, manifestSha256(manifest));
+  assert.match(client.preparationManifestSha256, /^[0-9a-f]{64}$/);
+  assert.equal(client.preparationManifestSha256, manifestSha256(manifest));
 });
