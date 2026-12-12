@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SELLER_SESSION_KEY_FILE } from '../src/cli/config.mjs';
@@ -65,6 +66,36 @@ test('session-key creates one private key file in the seller data directory and 
     assert.ok(!result.stdout.includes(form), 'stdout carries no encoding of the key');
     assert.ok(!result.stderr.includes(form), 'stderr carries no encoding of the key');
   }
+});
+
+test('session-key clears the raw key it draws and keeps no second copy of it', async (t) => {
+  const dataDirectory = await initializedDataDirectory(t), keyPath = join(dataDirectory, SELLER_SESSION_KEY_FILE);
+  const crypto = (await import('node:crypto')).default, originalRandomBytes = crypto.randomBytes, originalFrom = Buffer.from;
+  // Snapshot the drawn key so the original can be cleared, and keep every buffer made from a 32-byte byte view during the run.
+  let drawn = null;
+  const copies = [];
+  crypto.randomBytes = (...args) => {
+    const bytes = originalRandomBytes(...args);
+    if (args[0] === 32 && drawn === null) drawn = Uint8Array.from(bytes);
+    return bytes;
+  };
+  syncBuiltinESMExports();
+  Buffer.from = function (...args) {
+    const value = originalFrom.apply(Buffer, args);
+    if (args.length === 1 && args[0] instanceof Uint8Array && args[0].length === 32) copies.push(value);
+    return value;
+  };
+  let result;
+  try {
+    result = await dispatchSessionKey(dataDirectory);
+  } finally {
+    Buffer.from = originalFrom;
+    crypto.randomBytes = originalRandomBytes;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(result, { status: 0, stdout: `session key: ${keyPath}\n`, stderr: '' });
+  assert.ok(drawn !== null, 'the command drew a 32-byte key');
+  assert.deepEqual(copies.filter((copy) => Buffer.compare(copy, drawn) === 0).length, 0, 'no buffer holds the key after the run');
 });
 
 test('a second session-key run keeps the stored key file byte for byte and creates no other file', async (t) => {

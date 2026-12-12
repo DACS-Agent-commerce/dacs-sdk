@@ -28,8 +28,9 @@ const formatInvalid = () => new SellerKeyError('seller_session_key_format_invali
 const refusal = (code, detail, cause) => Object.assign(new Error(detail === undefined ? code : `${code}{${detail}}`, { cause }), { code, detail });
 const filesystemFailure = (cause) => refusal('seller_data_directory_unavailable', undefined, cause);
 
-// The one-line record holding `key`, as `session-key` publishes it.
-const recordText = (key) => `${JSON.stringify({ format: SELLER_SESSION_KEY_FORMAT, encryptionKey: Buffer.from(key).toString('base64url') })}\n`;
+// The one-line record holding `key`, as `session-key` publishes it. `key` is a Buffer, and its own `toString` encodes it
+// without a second raw copy that would outlive the caller's zero-fill.
+const recordText = (key) => `${JSON.stringify({ format: SELLER_SESSION_KEY_FORMAT, encryptionKey: key.toString('base64url') })}\n`;
 
 // The 32-byte key of a stored record, a new array the caller zero-fills; throws seller_session_key_format_invalid for anything
 // else, keeping no cause because the text could quote the key.
