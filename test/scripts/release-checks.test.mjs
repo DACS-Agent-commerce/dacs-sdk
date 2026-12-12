@@ -602,6 +602,7 @@ test("packages with blockers still build and pack, every blocker is an error, an
   const invalid = await prepare(root, join(root, "invalid"), () => {});
   assert.ok(invalid.errors.some(e => e.includes("non-registry")));
   assert.ok(invalid.errors.some(e => e.includes("outside allow-list: tools/leak.mjs")));
+  assert.deepEqual(invalid.notReady, invalid.errors, "a packed-file refusal is also a not-ready reason");
 }));
 
 test("consumer retains locks, resolutions, artifact hashes and toolchain after scratch removal", { timeout: 120_000 }, () => fixture(async root => {

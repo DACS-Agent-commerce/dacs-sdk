@@ -206,11 +206,12 @@ export async function purchaseWorld(t) {
   const settling = (transport) => (base.settle === null || transport === undefined ? transport
     : Object.freeze({ ...transport, settle: (outcome) => transport.settle(base.settle(outcome)) }));
   const onAgent = (agent) => {
-    const { receiveProposal, commit, submitPayment, agreementState, assertSettlementCredit, transportAgreementOf, continuationEvidenceOf } = agent;
+    const { receiveProposal, commit, submitPayment, submitDelegatedPayment, agreementState, assertSettlementCredit, transportAgreementOf, continuationEvidenceOf } = agent;
     base.agent = agent;
     agent.receiveProposal = (body, options) => recorded('proposal', () => receiveProposal.call(agent, body, { ...options, transport: settling(options?.transport) }));
     agent.commit = async (...args) => { base.calls.push('commit'); const answer = await commit.apply(agent, args); base.commits.push(answer); return answer; };
     agent.submitPayment = (...args) => recorded('payment', () => submitPayment.apply(agent, args));
+    agent.submitDelegatedPayment = (...args) => recorded('payment', () => submitDelegatedPayment.apply(agent, args));
     agent.agreementState = (...args) => recorded('state', () => agreementState.apply(agent, args));
     agent.continuationEvidenceOf = (jobId) => recorded('evidence', () => continuationEvidenceOf.call(agent, jobId));
     agent.assertSettlementCredit = (jobId) => (base.credit === null ? assertSettlementCredit.call(agent, jobId) : base.credit(() => assertSettlementCredit.call(agent, jobId)));

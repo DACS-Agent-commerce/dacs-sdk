@@ -212,19 +212,22 @@ test('the command route refuses every command while its command slot is empty, w
   }
 });
 
-test('the command route forwards the exact body bytes in a frozen six-member context, and a handler gets eight members', async (t) => {
+test('the command route forwards the exact body bytes in a frozen seven-member context, and a handler gets eight members', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   const text = `{"body":{"route":"TEST"},"requestId":"TEST-command-1","unknown":[1,2]}`;
   const seen = [];
   const command = dispatching(w, s, STATE_PATH);
   w.hooks.command = async (ctx) => {
-    seen.push({ keys: Object.keys(ctx).sort(), frozen: Object.isFrozen(ctx), raw: Buffer.from(ctx.rawBody).toString('utf8'), body: structuredClone(ctx.body) });
+    seen.push({ keys: Object.keys(ctx), frozen: Object.isFrozen(ctx), raw: Buffer.from(ctx.rawBody).toString('utf8'), body: structuredClone(ctx.body),
+      explicitResumeScope: ctx.explicitResumeScope });
     return command(ctx);
   };
   const answer = await post(w, null, { text });
   assert.equal(answer.status >= 200 && answer.status < 600, true);
-  assert.deepEqual(seen, [{ keys: ['agent', 'body', 'dispatchSellerCommand', 'rawBody', 'signCommandAnswer', 'wire'], frozen: true, raw: text, body: JSON.parse(text) }]);
+  // The six members the mount always gave come first, in order; the request's resume scope pointer, null without one, is the seventh.
+  assert.deepEqual(seen, [{ keys: ['rawBody', 'body', 'wire', 'agent', 'dispatchSellerCommand', 'signCommandAnswer', 'explicitResumeScope'], frozen: true, raw: text,
+    body: JSON.parse(text), explicitResumeScope: null }]);
   assert.deepEqual(w.counts.handlers.map((call) => call.keys.sort()), [['agent', 'body', 'encode', 'header', 'path', 'rawBody', 'run', 'wire']]);
 });
 
