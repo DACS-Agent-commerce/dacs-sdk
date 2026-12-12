@@ -69,13 +69,13 @@ test('a recheck at identity reads nothing while a plan step runs', async (t) => 
 });
 
 test('`readAgreement` keeps an unauthenticated Agreement signature or hash, unrelated node transaction, missing or unconfirmed block, and foreign error indeterminate; an injected source lookup error survives by identity as cause with supplied-agreement-projection attribution, without consuming Agreement bytes', async (t) => {
-  const { AGREEMENT, BUYER, JOB_ID, FIRST_OBSERVATION_MS, PINS, offeredCommitmentNode, signedCreate } = await import('./helpers/offered-commitment-node.mjs');
+  const { AGREEMENT, BUYER, JOB_ID, FIRST_OBSERVATION_MS, PINS, commitmentFixtureNode, signedCreate } = await import('./helpers/commitment-fixture-node.mjs');
   const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
   const { createSellerSr2AgreementAnchor } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
   const { contentHash, fixedPriceAgreementLogicalAddress } = await import('@kynesyslabs/dacs');
   const logicalAddress = fixedPriceAgreementLogicalAddress(JOB_ID), agreementHash = contentHash(AGREEMENT);
   const created = signedCreate(AGREEMENT, { writer: BUYER, logicalAddress, artifactKind: 'Agreement' });
-  const node = await offeredCommitmentNode({ record: AGREEMENT, projection: created });
+  const node = await commitmentFixtureNode({ record: AGREEMENT, projection: created });
   const reader = createSellerSr2AgreementAnchor({ reader: createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability,
     journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS }) });
   const read = (signedProjection = created) => reader.readAgreement({ logicalAddress, writer: BUYER.claim, agreementHash, signedProjection });

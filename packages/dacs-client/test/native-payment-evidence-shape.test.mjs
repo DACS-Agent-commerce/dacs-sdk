@@ -13,7 +13,7 @@ import { createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
 import { deliverableAddress, fixedPriceAgreementLogicalAddress } from '../src/dacs/purchase-protocol.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from '../src/dacs/seller-sr2-agreement-consumer.mjs';
 import { createSourceDemoSellerTransport } from '../src/dacs/source-demo-seller-transport.mjs';
-import { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } from './helpers/offered-commitment-node.mjs';
+import { FIRST_OBSERVATION_MS, commitmentFixtureNode, PINS, signedCreate, writerFromSeed } from './helpers/commitment-fixture-node.mjs';
 import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
@@ -78,7 +78,7 @@ test('the native evidence check does not read the artifact fields of a writer th
 test('`readEvidence` keeps the retained payment projection and payment state on each unauthenticated signature, hash, transaction, block or foreign failure; an injected source lookup error survives by identity as cause with the retained-payment-projection or seller-answer attribution passed by the caller; it neither rejects as seller contradiction nor offers another payment', async (t) => {
   const artifact = await signedArtifact(), sellerWriter = writerFromSeed(17), evidenceAddress = paymentEvidenceAddress(JOB, 'demos-native:DEM', 2);
   const created = signedCreate(artifact, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' });
-  const node = await offeredCommitmentNode({ record: artifact, projection: created, settlement: true });
+  const node = await commitmentFixtureNode({ record: artifact, projection: created, settlement: true });
   let paymentOffers = 0;
   const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS,
     anchorEvidence: async () => { paymentOffers++; } });

@@ -1,8 +1,10 @@
 import * as moduleApi from 'node:module';
 import { sellerSessionDelegationSigningBytes } from '@kynesyslabs/dacs/wire';
-import { contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
 import { storedWorld, PATHS, bodyFor } from './stored-request-fixture.mjs';
-import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
+import { FIXTURE_RECEIPT_LIMITS, JOB, party } from './wire-client-fixture.mjs';
+import { commitmentFixtureNode, signedCreate, STORED_BLOCK_SECONDS } from './commitment-fixture-node.mjs';
+import { anchoredTupleMembers } from '../../src/dacs/continuation-evidence.mjs';
 import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
 import { agreementTerms } from '../../src/dacs/purchase-protocol.mjs';
 import { signatureCommitmentAnchor } from '../../src/dacs/commit-on-signature.mjs';
@@ -22,9 +24,13 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * purchase's saved terms, such as the `network` a prepared purchase saves.
  * `route` keeps the purchase uncommitted (no retained commitment) and submits its Agreement, whose exchange `beforeRun` sets on the
  * state: it receives the service's own seller client. `rebuild()` builds the same service again, as after a clean restart.
+ * Every other kind is committed: its purchase keeps the commitment a fixture node (`s.node`, also returned as `node`) serves with the
+ * stored world's pins, and the service reads that node through its own buyer chain readback; `state.readCommitment` answers that
+ * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
-  const s = await storedWorld(t, { paid: true, configureTerms(terms, listing) {
+  const { listingValidity, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
+  const s = await storedWorld(t, { paid: true, listingValidity, configureTerms(terms, listing) {
     Object.assign(terms, termsPatch);
     const unsigned = { ...listing };
     delete unsigned.signature;
@@ -33,11 +39,27 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
     terms.seller.payee = terms.seller.claim.slice('did:demos:agent:'.length);
     if (kind === 'commit') delete terms.protocol.sellerAgreementProjection;
   } });
-  return run(s, kind, beforeRun, configOverrides, factoryOptions);
+  return run(s, kind, beforeRun, typeof configOverrides === 'function' ? configOverrides : overrides, factoryOptions);
+}
+
+// The committed purchase's commitment as a fixture node serves it with the stored world's own source pins: the record the stored
+// world's seller signed, its CREATE at the job's commitment address, and the anchored tuple the node offers for it. `retainCreate`
+// keeps that CREATE as authenticated; the replay flow leaves it out, since retaining it is what its commit answer replay does.
+async function seedCommitment(s, { retainCreate }) {
+  const { w, made } = s;
+  const pins = { network: 'testnet', chainIdentity: w.binding.profile.chainIdentity, pinVersion: w.binding.profile.pinVersion, endpoint: w.local.endpoint, transportAuthority: w.local.transportAuthority };
+  const seller = party(2), record = made.anchored.record;
+  const projection = signedCreate(record, { writer: { owner: seller.address, sign: seller.sign }, logicalAddress: finalityCommitmentAddress(JOB), pins });
+  const node = await commitmentFixtureNode({ record, projection, settlement: true, pins, transportOwner: s.w.requests.owner });
+  if (STORED_BLOCK_SECONDS * 1000 !== made.summary.committedAt) throw new TypeError('the fixture node block is not the stored commitment time');
+  if (canonicalize(node.sourceCapability.transportBinding) !== canonicalize(s.p.config.walletAgreement.sourceCapability.transportBinding)) throw new TypeError('the fixture node source is not the stored world source');
+  const anchored = await node.offer();
+  s.node = node;
+  return { commitment: { ...made.summary, ...anchoredTupleMembers(anchored) }, ...(retainCreate ? { chainReadback: { [finalityCommitmentAddress(JOB)]: node.projection } } : {}) };
 }
 
 async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
-  const { p, w, made } = s, jobId = w.job.jobId, address = fixedPriceAgreementLogicalAddress(jobId);
+  const { p, w, made } = s, jobId = w.job.jobId, address = fixedPriceAgreementLogicalAddress(jobId), committed = kind !== 'route';
   const agreement = { artifact: made.agreement, hash: made.agreementHash,
     ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: made.agreementHash },
     anchorReceipt: { logicalAddress: address }, terms: agreementTerms(made.agreement) };
@@ -45,18 +67,21 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
-    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(kind === 'route' ? {} : { commitment: made.summaryWithBytes }),
+    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(committed ? await seedCommitment(s, { retainCreate: kind !== 'replay' }) : {}),
     paymentEvidence: null });
+  const pendingReadback = async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' });
   const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {
     signature: null,
     payment: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
     evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
-    chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
+    ...(committed ? { readCommitment: pendingReadback } : { chain: { readCommitment: pendingReadback } }),
     async fetch(_url, init) { s.fetches.push(init); return s.reply(init); },
     exchange: async ({ seller }) => { await seller.propose(bodyFor(PATHS.proposals)); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-retained' }; },
   };
   const overrides = typeof configOverrides === 'function' ? await configOverrides(s) : configOverrides;
-  const config = { ...p.config, ...overrides, walletAgreement: { ...p.config.walletAgreement, ...overrides.walletAgreement } };
+  // A committed purchase's service reads the fixture node through its own readback; a caller's own wallet members still win.
+  const source = committed ? { sourceCapability: s.node.sourceCapability } : {};
+  const config = { ...p.config, ...overrides, walletAgreement: { ...p.config.walletAgreement, ...source, ...overrides.walletAgreement } };
   if (kind === 'commit') {
     state.exchange = async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
       agreementRef: agreement.ref, anchorReceipt: agreement.anchorReceipt } });
@@ -82,9 +107,58 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
     result = await service.recheck(p.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
   } else if (kind === 'replay') {
     s.patch({ stage: 'seller-committed' }, 'awaiting_approval');
-    state.chain.readCommitment = async () => ({ status: 'verified', ...made.summary, chainSignedCreate: { version: 'TEST-verified-create' } });
+    state.readCommitment = async () => ({ status: 'verified', ...made.summary, chainSignedCreate: { version: 'TEST-verified-create' } });
     await service.recheckCommitment(p.get());
     result = p.get();
   } else result = await service.submitAgreement(p.get());
-  return { s, result, path: FLOW_PATHS[kind], service, rebuild, commitmentAddress: finalityCommitmentAddress(jobId) };
+  return { s, result, path: FLOW_PATHS[kind], service, rebuild, commitmentAddress: finalityCommitmentAddress(jobId), node: s.node };
+}
+
+/** The 'commit' flow whose Agreement exchange runs `drive(seller, s, state)` with the service's own seller client of the committed purchase. */
+export const committedRequests = (t, drive, configOverrides) => sellerFlow(t, 'commit', (s, state) => {
+  state.exchange = async ({ seller }) => { await drive(seller, s, state); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-committed-requests' }; };
+}, configOverrides);
+
+/** The payment recheck the 'payment' flow makes; a test makes it again to send the committed payment request once more. */
+export const PAYMENT_RECHECK = Object.freeze({ verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
+
+/** The four members of a signed wire request's payload that its proof request names. */
+export const requestMembers = ({ path, jobId, agreementHash, buyer }) => ({ path, jobId, agreementHash, buyer });
+
+/**
+ * From now on, each seller client the flow's service builds records the route preparations it asks for: `{ path, request,
+ * expired }`, where `expired` says whether a session was refreshed. Returns that list. The one expiry refetch runs inside
+ * the seller client, so the prepared session's own `refresh` is recorded too: both the initial selection and the refetch
+ * name their path and four request members (`expired: true` for the refresh).
+ */
+export function recordPreparations(state) {
+  const prepared = [];
+  state.authentication = (authentication) => {
+    let lastRequest;
+    return { ...authentication,
+      committedRequest(path, text) {
+        lastRequest = authentication.committedRequest(path, text);
+        return lastRequest;
+      },
+      prepareRoute(path, options = {}) {
+        const route = authentication.prepareRoute(path, options);
+        if (options.expired !== undefined) return route;
+        return Promise.resolve(route).then((resolved) => {
+          prepared.push({ path, request: options.request, expired: false });
+          const session = resolved?.session;
+          if (typeof session?.refresh !== 'function') return resolved;
+          const { refresh } = session;
+          return { ...resolved, session: Object.freeze({ ...session, refresh: () => {
+            prepared.push({ path, request: lastRequest, expired: true });
+            return refresh();
+          } }) };
+        });
+      } };
+  };
+  return prepared;
+}
+
+/** Moves the stored purchase's row on with one request-only write on another route, as a competing request does. */
+export function competingWrite(s) {
+  s.records({ get: () => s.p.get(), set() {} }).start(PATHS.bundleCountersignature, bodyFor(PATHS.bundleCountersignature));
 }

@@ -3,11 +3,15 @@
 // TEST node (no network, chain or funds). The two wire rows use the wire's own continuation check through the client.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, decodeDemosAnchorReceiptProof } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
-import { world, purchase, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
+import { world, purchase, party, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
-import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, offeredCommitmentNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/offered-commitment-node.mjs';
+// Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
+const { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+const { bodyFor, nonce } = await import('./helpers/stored-request-fixture.mjs');
+const { anchoredTupleMembers } = await import('../src/dacs/continuation-evidence.mjs');
+import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
@@ -19,7 +23,7 @@ const ONE_DAY_MS = 86_400_000;
 
 // A node, its offered tuple and a reader built from the retained purchase. `clock` drives readback and reader.
 async function readerWorld({ node: given, purchase: purchaseFor = retainedPurchase } = {}) {
-  const node = given ?? await offeredCommitmentNode();
+  const node = given ?? await commitmentFixtureNode();
   const offered = await node.offer();
   const clock = { now: FIRST_OBSERVATION_MS };
   const now = () => clock.now;
@@ -225,7 +229,7 @@ test('the configured node selects the bare or fork domain for every authenticate
     ['the domain form with the fork active', (hash) => `demos-tx:v1:7:${hash}`, domainActive(7)],
     ['the bare hash for a block before the fork activates', (hash) => hash, domainActive(7, 8)],
   ]) await t.test(label, async () => {
-    const node = await offeredCommitmentNode({ record, projection: signedCreate(record, { messageFor }) });
+    const node = await commitmentFixtureNode({ record, projection: signedCreate(record, { messageFor }) });
     node.facts.networkInfo = networkInfo;
     const r = await readerWorld({ node });
     assert.equal(await r.reader(r.offered, CHAIN), 'valid');
@@ -244,8 +248,8 @@ test('the configured node selects the bare or fork domain for every authenticate
     assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash', 'getNetworkInfo'], 'no block is read without a signature domain');
   });
   await t.test('a CREATE signed in the domain form while the fork is reported inactive', async () => {
-    const node = await offeredCommitmentNode({ record, projection: signedCreate(record, { messageFor: (hash) => `demos-tx:v1:1:${hash}` }) });
-    const offeredBy = await readerWorld({ node: await offeredCommitmentNode({ record }) });
+    const node = await commitmentFixtureNode({ record, projection: signedCreate(record, { messageFor: (hash) => `demos-tx:v1:1:${hash}` }) });
+    const offeredBy = await readerWorld({ node: await commitmentFixtureNode({ record }) });
     const reader = createCommitmentReceiptReader({ chainReadback: createBuyerChainReadback({ sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS }),
       sourceCapability: node.sourceCapability, purchase: retainedPurchase(node.projection), now: () => FIRST_OBSERVATION_MS });
     assert.equal(await reader(offeredBy.offered, CHAIN), 'indeterminate');
@@ -257,7 +261,7 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
   const adapterFor = (node) => createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS });
   const checkOf = (node, offered, projection = node.projection) => adapterFor(node).verifyReceiptDiagnostic({ receipt: offered.anchorReceipt, logicalAddress: COMMITMENT_ADDRESS,
     artifact: offered.record, expectedWriter: SELLER.claim, artifactKind: 'FinalityCommitmentRecord', signedProjection: projection });
-  const node = await offeredCommitmentNode({ record }), offered = await node.offer();
+  const node = await commitmentFixtureNode({ record }), offered = await node.offer();
   await t.test('an unrelated transaction the node returns', async () => {
     node.facts.tx = { ...signedCreate(await signedRecord({ createdAt: 9 })), status: 'confirmed', blockNumber: 7 };
     try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
@@ -294,7 +298,7 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
 });
 
 test('constructing the receipt reader over a readback whose adapter lacks the offered entry refuses before source reads; ordinary injected two-method readback still constructs', async () => {
-  const node = await offeredCommitmentNode();
+  const node = await commitmentFixtureNode();
   const adapter = createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS });
   const twoMethod = { read: (...args) => adapter.read(...args), verifyReceipt: (input) => adapter.verifyReceipt(input) };
   const chainReadback = createBuyerChainReadback({ sourceCapability: node.sourceCapability, reader: twoMethod });
@@ -302,4 +306,171 @@ test('constructing the receipt reader over a readback whose adapter lacks the of
   assert.equal(chainReadback.verifyOfferedCommitment, undefined);
   assert.throws(() => createCommitmentReceiptReader({ chainReadback, sourceCapability: node.sourceCapability, purchase: retainedPurchase(node.projection), now: () => 1 }), TypeError);
   assert.deepEqual(node.trace, []);
+});
+
+// --------------------------------------------------------------------------------- production committed requests (stored world)
+
+const settled = (pending) => pending.then((answer) => ({ answer }), (error) => ({ error }));
+const sentTo = (s, path) => s.fetches.filter((init) => nonce(init).path === path);
+const storedRequest = (s, path) => ({ path, jobId: JOB, agreementHash: s.made.agreementHash, buyer: s.w.buyer.claim });
+// The anchored tuple the stored purchase keeps, and a patch that keeps `tuple` in its place.
+const keptTuple = (s) => JSON.parse(Buffer.from(s.p.get().state.protocol.commitment.anchoredB64, 'base64').toString('utf8'));
+const keepTuple = (s, tuple) => s.patch({ commitment: { ...s.p.get().state.protocol.commitment, ...anchoredTupleMembers(tuple) } });
+// The stored purchase's five retained members a receipt reader is built from, with `signedProjection` in place of its CREATE.
+const storedPurchase = (s, signedProjection) => {
+  const p = s.p.get().state.protocol;
+  return { agreement: p.agreement.artifact, listing: p.listing, seller: s.w.seller.claim, jobId: JOB, signedProjection };
+};
+const storedReader = (s, signedProjection) => {
+  const now = () => s.w.state.time, { sourceCapability } = s.node;
+  return createCommitmentReceiptReader({ chainReadback: createBuyerChainReadback({ sourceCapability, now }), sourceCapability, purchase: storedPurchase(s, signedProjection), now });
+};
+const storedChain = (s) => ({ chainIdentity: s.w.binding.profile.chainIdentity, substrate: 'demos' });
+// The stored world's seller signature over a FinalityCommitmentRecord, as the stored world signs its own record.
+const resigned = (record) => {
+  const seller = party(2);
+  return { ...record, signature: { ...record.signature, value: seller.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(record)}`, 'utf8')).toString('base64url') } };
+};
+
+test('production committed payment and bundle requests carry the commitment, Agreement and signed Listing through the receipt reader and real signer', async (t) => {
+  let flowState, seeded, stub;
+  const { s, node } = await sellerFlow(t, 'payment', (flowWorld, state) => { flowState = state; stub = state.readCommitment; seeded = [...flowWorld.node.trace]; });
+  assert.deepEqual(seeded, [], 'nothing was read from the node after the seed');
+  for (const site of ['storage', 'binding', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber']) assert.ok(node.trace.includes(site), `the service's own readback reached the node's ${site} read`);
+  assert.equal(flowState.readCommitment, stub, 'the flow readCommitment stays the stand-in, so the node reads are the receipt reader\'s');
+  assert.equal(s.w.state.signs.length, 1, 'one key call');
+  assert.equal(sentTo(s, PATHS.payments).length, 1, 'one payment POST');
+  assert.deepEqual(requestMembers(nonce(sentTo(s, PATHS.payments)[0])), storedRequest(s, PATHS.payments), 'the payment request names its proof request');
+
+  await t.test('a bundle request is signed through the same receipt reader', async (t) => {
+    const seen = {};
+    const { s: bundle } = await committedRequests(t, async (seller, flowWorld) => {
+      const from = flowWorld.node.trace.length;
+      seen.outcome = await settled(seller.bundleRequest(JOB));
+      seen.reads = flowWorld.node.trace.slice(from);
+    });
+    assert.equal(seen.outcome.error, undefined, String(seen.outcome.error));
+    assert.ok(seen.reads.includes('getBlockByNumber'), 'the bundle request authenticated the commitment receipt on the node');
+    assert.deepEqual({ keyCalls: bundle.w.state.signs.length, posts: sentTo(bundle, PATHS.bundleRequest).length }, { keyCalls: 1, posts: 1 });
+    assert.deepEqual(requestMembers(nonce(sentTo(bundle, PATHS.bundleRequest)[0])), storedRequest(bundle, PATHS.bundleRequest));
+  });
+
+  await t.test('a competing reservation\'s winner is signed once more for its own proof request', async (t) => {
+    let winnerState;
+    const competing = await sellerFlow(t, 'payment', (_s, state) => { winnerState = state; });
+    const cs = competing.s, prepared = recordPreparations(winnerState), keyCalls = cs.w.state.signs.length;
+    let armed = true;
+    cs.w.state.gate = async (scope) => { if (armed && scope.participants.length === 2) { armed = false; competingWrite(cs); } };
+    await competing.rebuild().recheck(cs.p.get(), PAYMENT_RECHECK);
+    assert.deepEqual(prepared.map(({ request }) => request), [storedRequest(cs, PATHS.payments), storedRequest(cs, PATHS.payments)], 'the first pass and the winner each acquired a proof for the request');
+    assert.equal(cs.w.state.signs.length - keyCalls, 2);
+    assert.deepEqual(requestMembers(nonce(sentTo(cs, PATHS.payments).at(-1))), storedRequest(cs, PATHS.payments));
+  });
+});
+
+test('each independently altered receipt time, block, native address, transaction reference, record hash, writer or chain is refused in a production committed request with zero continuation signatures', async (t) => {
+  const otherAddress = `stor-${'e'.repeat(40)}`, otherHash = 'f'.repeat(64);
+  const changes = {
+    'a receipt time before the containing block': (tuple) => observedAt(tuple.anchorReceipt, tuple.anchorReceipt.blockRef.timestamp - 1),
+    'another block hash': (tuple) => { tuple.anchorReceipt.blockRef.id = 'b'.repeat(64); },
+    'another native address': (tuple) => { tuple.nativeAddress = otherAddress; tuple.anchorReceipt.nativeAddress = otherAddress; tuple.anchorTxRef.address = otherAddress; },
+    'another transaction reference': (tuple) => { tuple.anchorReceipt.transactionRef.value = otherHash; tuple.anchorTxRef.writeTxHash = otherHash; },
+    'a record hash for other bytes': (tuple) => { tuple.anchorReceipt.contentHash = otherHash; },
+    'another writer': (tuple) => { tuple.anchorReceipt.writer = 'TEST-other-writer'; },
+    'another chain': (tuple) => { tuple.anchorReceipt.substrate = 'TEST-other-chain'; },
+  };
+  // What refuses each change, where, and the complete source trace it leaves. The wire refuses a malformed continuation
+  // tuple before it calls the production reader (`continuation_commitment_invalid`); the reader refuses the others, either
+  // before its first source read or after the full offered-receipt check (`commitment_unverified`). The reader's own trace
+  // is the second entry: the reader is also driven directly with each altered offer below, so no earlier refusal stands in
+  // for the check the card names.
+  const refusals = {
+    'a receipt time before the containing block': { code: 'commitment_unverified', trace: FULL_CHECK, readerTrace: FULL_CHECK, site: 'reader-after-source-read' },
+    'another block hash': { code: 'commitment_unverified', trace: FULL_CHECK, readerTrace: FULL_CHECK, site: 'reader-after-source-read' },
+    'another native address': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'another transaction reference': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'a record hash for other bytes': { code: 'continuation_commitment_invalid', trace: [], readerTrace: [], site: 'wire' },
+    'another writer': { code: 'commitment_unverified', trace: [], readerTrace: [], site: 'reader-before-source-read' },
+    'another chain': { code: 'continuation_commitment_invalid', trace: [], readerTrace: [], site: 'wire' },
+  };
+  for (const [label, change] of Object.entries(changes)) await t.test(label, async (t) => {
+    const seen = {};
+    const { s } = await sellerFlow(t, 'commit', (flowWorld, state) => {
+      seen.tuple = altered(keptTuple(flowWorld), change);
+      keepTuple(flowWorld, seen.tuple);
+      state.exchange = async ({ seller }) => {
+        const from = flowWorld.node.trace.length;
+        seen.outcome = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
+        seen.reads = flowWorld.node.trace.slice(from).filter((name) => name !== 'binding');
+        return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-altered-receipt' };
+      };
+    });
+    const expected = refusals[label];
+    const chain = [];
+    for (let at = seen.outcome.error; at instanceof Error && chain.length < 8; at = at.cause) chain.push(at);
+    assert.ok(chain.some((error) => error.code === expected.code), `${label}: refused as ${expected.code}`);
+    assert.deepEqual(seen.reads, expected.trace, `${label}: the complete source trace of the request`);
+    const site = expected.code === 'continuation_commitment_invalid' ? 'wire' : expected.trace.length > 0 ? 'reader-after-source-read' : 'reader-before-source-read';
+    assert.equal(site, expected.site, `${label}: the named check refused it`);
+    assert.deepEqual({ keyCalls: s.w.state.signs.length, payments: sentTo(s, PATHS.payments).length, record: s.record(PATHS.payments) }, { keyCalls: 0, payments: 0, record: undefined });
+    // No earlier refusal stands in: the production reader itself refuses the altered offer on its own source trace.
+    s.node.trace.length = 0;
+    assert.equal(await storedReader(s, s.node.projection)(seen.tuple, storedChain(s)), 'indeterminate', `${label}: the receipt reader refuses the offer`);
+    assert.deepEqual(s.node.sites(), expected.readerTrace, `${label}: the receipt reader's own source trace`);
+  });
+
+  await t.test('an offered record whose bytes differ from the retained CREATE\'s is refused before any source read, though its receipt hash and proof describe it', async (t) => {
+    const seen = {};
+    // The purchase keeps the hostile tuple before the flow starts: the seller re-signed a changed record, and the receipt's content
+    // hash and its encoded proof's value hash both describe that record, so the wire's and the adapter's own receipt checks pass.
+    const { s } = await sellerFlow(t, 'commit', (flowWorld, state) => {
+      const tuple = keptTuple(flowWorld), changed = resigned({ ...tuple.record, createdAt: tuple.record.createdAt - 1000 });
+      const proof = decodeDemosAnchorReceiptProof(tuple.anchorReceipt);
+      proof.nativeRead.valueHash = sha256Hex(canonicalize(changed));
+      Object.assign(tuple.anchorReceipt, { contentHash: contentHash(changed), evidence: { ...tuple.anchorReceipt.evidence, value: Buffer.from(canonicalize(proof)).toString('base64url') } });
+      keepTuple(flowWorld, { ...tuple, record: changed });
+      seen.kept = JSON.stringify(flowWorld.p.get().state.protocol.commitment);
+      state.exchange = async ({ seller }) => {
+        const from = flowWorld.node.trace.length;
+        seen.outcome = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
+        seen.reads = flowWorld.node.trace.slice(from);
+        return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-hostile-record' };
+      };
+    });
+    assert.ok([seen.outcome.error, seen.outcome.error?.cause].some((error) => error?.code === 'commitment_unverified' && error.status === 503), String(seen.outcome.error));
+    assert.deepEqual({ reads: seen.reads, keyCalls: s.w.state.signs.length, posts: sentTo(s, PATHS.payments).length, record: s.record(PATHS.payments) }, { reads: [], keyCalls: 0, posts: 0, record: undefined });
+    assert.equal(JSON.stringify(s.p.get().state.protocol.commitment), seen.kept, 'the kept tuple is unchanged');
+  });
+
+  await t.test('a retained CREATE naming another record\'s content hash answers indeterminate before any source read', async (t) => {
+    const { s } = await sellerFlow(t, 'commit');
+    const other = resigned({ ...s.node.record, createdAt: s.node.record.createdAt - 1000 });
+    const projection = structuredClone(s.node.projection);
+    projection.content.data[1].metadata.contentHash = contentHash(other);
+    const offered = await s.node.offer();
+    assert.equal(await storedReader(s, projection)(offered, storedChain(s)), 'indeterminate');
+    assert.deepEqual(s.node.trace, []);
+  });
+
+  await t.test('regression coverage: an offered receipt whose content hash differs from the retained record\'s answers indeterminate before any source read', async (t) => {
+    const { s } = await sellerFlow(t, 'commit');
+    const offered = await s.node.offer();
+    offered.anchorReceipt.contentHash = 'e'.repeat(64);
+    assert.equal(await storedReader(s, s.node.projection)(offered, storedChain(s)), 'indeterminate');
+    assert.deepEqual(s.node.trace, []);
+  });
+});
+
+test('the same offered-receipt lookup failures in production committed signing preserve the original lookup error as cause and make zero continuation signatures', async (t) => {
+  for (const site of ['storage', 'getTxByHash', 'getBlockByNumber', 'binding']) {
+    const injected = new Error(`TEST ${site} lookup down`), seen = {};
+    const { s } = await committedRequests(t, async (seller, flowWorld) => {
+      if (site === 'binding') flowWorld.node.failBindingAfterStorage(injected); else flowWorld.node.fail(site, injected);
+      seen.outcome = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
+    });
+    const chain = [];
+    for (let at = seen.outcome.error; at instanceof Error && chain.length < 12; at = at.cause) chain.push(at);
+    assert.ok(chain.includes(injected), `${site}: the lookup error is in the refusal's cause chain`);
+    assert.deepEqual({ keyCalls: s.w.state.signs.length, posts: sentTo(s, PATHS.payments).length }, { keyCalls: 0, posts: 0 }, site);
+  }
 });

@@ -8,7 +8,7 @@ import { DemosSr2Error } from '../src/dacs/demos-sr2-adapter.mjs';
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import { deliverableAddress, deliveryEvidenceAddress, listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { AGREEMENT, FIRST_OBSERVATION_MS, JOB_ID, LISTING, offeredCommitmentNode, SELLER, signedCreate } from './helpers/offered-commitment-node.mjs';
+import { AGREEMENT, FIRST_OBSERVATION_MS, JOB_ID, LISTING, commitmentFixtureNode, SELLER, signedCreate } from './helpers/commitment-fixture-node.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 import { JOB, party, PUBLIC_ENDPOINT, T0 } from './helpers/wire-client-fixture.mjs';
 import { addressForClaim } from '../src/signatures.mjs';
@@ -49,7 +49,7 @@ async function injectedCommitment(sourceCapability, { record } = {}) {
 
 test('ordinary commitment, delivery and payment evidence reads retain verified evidence on a foreign fault and evict a receipt cache after failed reauthentication', async (t) => {
   await t.test('a foreign fault at the source leaves each read indeterminate with its cause', async () => {
-    const node = await offeredCommitmentNode(), injected = new Error('TEST foreign fault');
+    const node = await commitmentFixtureNode(), injected = new Error('TEST foreign fault');
     node.fail('searchStoragePrograms', injected);
     const chain = createBuyerChainReadback({ sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS });
     const agreementHash = 'd'.repeat(64), payloadHash = 'e'.repeat(64);
@@ -69,7 +69,7 @@ test('ordinary commitment, delivery and payment evidence reads retain verified e
     }
   });
   await t.test('a failed fresh receipt reauthentication evicts the cached commitment and keeps no verdict', async () => {
-    const node = await offeredCommitmentNode();
+    const node = await commitmentFixtureNode();
     const c = await injectedCommitment(node.sourceCapability);
     const verified = await c.read();
     assert.equal(verified.status, 'verified', JSON.stringify(verified));
@@ -86,7 +86,7 @@ test('ordinary commitment, delivery and payment evidence reads retain verified e
 });
 
 test('readCommitment with malformed local now refuses before resume; a permanent resume error rejects only after authenticated attributable resolution, while an unauthenticated record stays indeterminate', async (t) => {
-  const node = await offeredCommitmentNode();
+  const node = await commitmentFixtureNode();
   const seller = party(2);
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
   const unsigned = { ...made.anchored.record, agreementHash: 'd'.repeat(64) };

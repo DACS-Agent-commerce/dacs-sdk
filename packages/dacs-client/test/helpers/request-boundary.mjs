@@ -15,15 +15,18 @@ import { createEffectBoundary } from './effect-boundary-fixture.mjs';
 
 const digestOf = (value) => createHash('sha256').update(canonicalize(value)).digest('hex');
 
-export function requestBoundary(t, { binding, currentLocal }) {
+export function requestBoundary(t, { binding, currentLocal, owner }) {
   const directory = mkdtempSync(join(tmpdir(), 'request-boundary-'));
   const path = join(directory, 'journal.sqlite');
   const control = { stopped: false, stopCalls: 0, onStop: null, acquired: 0, clock: undefined };
   const waiters = [];
   let held = false;
   const grant = () => { if (!held && waiters.length) { held = true; waiters.shift()(); } };
-  const fence = createEffectFence({ currentLocal: () => digestOf(currentLocal()),
-    acquire: () => { control.acquired++; return new Promise((resolve) => { waiters.push(() => resolve({ release: () => { held = false; grant(); } })); grant(); }); } });
+  // With `owner`, the fence is the production owner's connection fence, which the world's source transport also takes;
+  // a signing pass and a source read then share one queue. Otherwise a test-local queuing owner is used.
+  const acquire = owner ? () => { control.acquired++; return owner.acquireConnectionFence(); }
+    : () => { control.acquired++; return new Promise((resolve) => { waiters.push(() => resolve({ release: () => { held = false; grant(); } })); grant(); }); };
+  const fence = createEffectFence({ currentLocal: () => digestOf(currentLocal()), acquire });
   const state = { journal: openDurableWalletJournal({ path, mode: 'create' }) };
   const build = () => {
     state.history = createEffectHistory({ journal: state.journal });
@@ -32,7 +35,7 @@ export function requestBoundary(t, { binding, currentLocal }) {
   };
   build();
   t.after(() => { state.journal.close(); rmSync(directory, { recursive: true, force: true }); });
-  return { control, path, get boundary() { return state.boundary; }, get history() { return state.history; }, get journal() { return state.journal; },
+  return { control, path, owner, get boundary() { return state.boundary; }, get history() { return state.history; }, get journal() { return state.journal; },
     reopen() { state.journal.close(); state.journal = openDurableWalletJournal({ path, mode: 'open' }); build(); },
     records: async () => (await state.journal.entries()).filter(([key]) => key.startsWith('eb/')).map(([, record]) => record) };
 }

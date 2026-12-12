@@ -5,8 +5,9 @@
 // retained Listing, Agreement and original signed CREATE. Nothing is cached.
 // Its chain identity comes from the source pin, never from discovery or an
 // offered receipt.
-import { isCanonicalJobId } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
+import { signedCreateBytes } from './buyer-chain-readback.mjs';
 
 // One deadline for all the source reads of one receipt check, in ms.
 const COMMITMENT_RECEIPT_READ_DEADLINE_MS = 10_000;
@@ -31,10 +32,22 @@ function withinDeadline(work, now) {
   return Promise.race([answered, expired]).finally(() => clearTimeout(timer));
 }
 
+// Whether the offered record is the retained CREATE's own: the same canonical bytes, and both the record's and the
+// receipt's content hash equal to the one the CREATE names. A record that fails to hash is not the retained one.
+function offersRetainedRecord(signedProjection, anchored) {
+  const op = signedCreateBytes(signedProjection)?.content?.data?.[1];
+  if (op?.data === undefined || typeof op.metadata?.contentHash !== 'string') return false;
+  try {
+    return canonicalize(anchored.record) === canonicalize(op.data) && contentHash(anchored.record) === op.metadata.contentHash
+      && anchored.anchorReceipt?.contentHash === op.metadata.contentHash;
+  } catch { return false; }
+}
+
 /**
  * Builds the receipt reader of one committed purchase. `purchase` is exactly `{ agreement, listing, seller, jobId,
  * signedProjection }` from the retained purchase; `signedProjection` is its original signed commitment CREATE, and
- * without it each call answers `indeterminate`. `now` measures the deadline. Returns the wire's reader function with
+ * without it each call answers `indeterminate`. An offered record whose canonical bytes, content hash or receipt content
+ * hash differ from that CREATE's stored record also answers `indeterminate`, before any source read. `now` measures the deadline. Returns the wire's reader function with
  * its own read-only `chainIdentity`, the source pin's. Each call answers `valid`, `invalid` or `indeterminate`, or
  * rejects with a failed source read's refusal (its `cause` is the read's error) or, after 10,000 ms, an error with code
  * `commitment_receipt_timeout`.
@@ -52,7 +65,7 @@ export function createCommitmentReceiptReader({ chainReadback, sourceCapability,
   const { agreement, listing, seller, jobId, signedProjection } = purchase;
   const read = async (anchored, chain) => {
     if (chain?.chainIdentity !== chainIdentity || chain.substrate !== SUBSTRATE || signedProjection === undefined
-      || agreement?.jobId !== jobId || anchored?.record?.jobId !== jobId) return 'indeterminate';
+      || agreement?.jobId !== jobId || anchored?.record?.jobId !== jobId || !offersRetainedRecord(signedProjection, anchored)) return 'indeterminate';
     return withinDeadline(() => chainReadback.verifyOfferedCommitment({ agreement, listing, seller, signedProjection, anchored }), now);
   };
   Object.defineProperty(read, 'chainIdentity', { value: chainIdentity, enumerable: true });

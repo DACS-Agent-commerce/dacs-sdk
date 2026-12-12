@@ -32,6 +32,7 @@ import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponen
 import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
+import { createCommitmentReceiptReader } from './commitment-receipt-reader.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
@@ -43,6 +44,7 @@ import {
   deliveryIsFinal,
   exchangeAgreement,
   fixedPriceAgreementLogicalAddress,
+  listingPin,
   ORCHESTRATION,
   paymentEvidenceAddress,
   planAgreement,
@@ -982,6 +984,27 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw signal.aborted && error === signal.reason ? sellerAuthorityTimeout(error) : error;
     }
   }
+  // A committed purchase's proof session for one request call: the seller's discovery document read again at the retained Listing's
+  // endpoint and verified for that call's `request` with the purchase's own receipt reader, which authenticates the seller's offered
+  // commitment receipt against the chain. The new-purchase eligibility reader is passed but not asked: the wire continues a committed
+  // purchase on its commitment. The session is never kept: each request call, also after a restart, acquires its own, and its one
+  // expiry refetch is `expired.refresh()`, which reads discovery again for the same request.
+  async function committedProofSession(operation, path, { signal, request, expired }) {
+    if (request?.path !== path || request.jobId !== operation.terms.protocol.jobId) throw new OperationError('peer_job_mismatch', 'request differs from the retained purchase');
+    const { listing } = operation.state.protocol;
+    if (!listing || canonicalize(listingPin(listing)) !== canonicalize(listingPinFor(operation))) throw new OperationError('seller_listing_changed', 'the retained Listing is not the one this purchase pins; nothing was signed or sent');
+    const reading = expired ? expired.refresh() : acquireCommittedProof(operation, path, request);
+    return signal ? settleOnAbort(reading, signal) : reading;
+  }
+  async function acquireCommittedProof(operation, path, request) {
+    const p = operation.state.protocol, jobId = operation.terms.protocol.jobId;
+    // Every route outside the new-purchase list, and the state read, carries the commitment evidence the wire checks. Only those routes
+    // are given the receipt reader: a stage route replayed to recover the commitment's signed CREATE has no receipt to authenticate.
+    const evidence = !NEW_PURCHASE_PATHS.has(path) || path === DACS_SELLER_HTTP_PATHS.state ? await continuationEvidence(operation) : undefined;
+    const readCommitmentReceipt = evidence && createCommitmentReceiptReader({ chainReadback, sourceCapability, now, purchase: { agreement: p.agreement?.artifact, listing: p.listing,
+      seller: operation.terms.seller.claim, jobId, signedProjection: signedCreateFor(finalityCommitmentAddress(jobId), { retained: p.chainReadback }) } });
+    return obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now, readListingEligibility, readCommitmentReceipt, request, ...evidence });
+  }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
   function sellerFor(holder) {
     const operation = holder.get();
@@ -991,11 +1014,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // The seller is reached only at the endpoint of the verified chain Listing this purchase retained.
     const url = operation.state.protocol.listing?.seller?.publicEndpoint;
     if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
-    // A new purchase's routes use its discovery proof session; committed routes use the transport's proof.
-    const proofForRoute = async (path, options) => {
+    // A committed request takes and releases its fence before any receipt source read; a boundary that cannot hold one signs none.
+    if (operation.state.protocol.commitment && typeof sellerTransport.effectBoundary.holdFence !== 'function') throw new TypeError('effect_boundary_hold_required');
+    // A new purchase's routes are signed with its discovery proof session. A committed purchase's routes, and its stage routes once it
+    // committed, are signed with a session acquired for each request call (committedProofSession); its expiry refresh is that session's.
+    const committedRoute = (path) => !NEW_PURCHASE_PATHS.has(path) || Boolean(holder.get().state.protocol.commitment);
+    const proofForRoute = async (path, { signal, expired, request } = {}) => {
       const current = holder.get();
-      if (!NEW_PURCHASE_PATHS.has(path) || current.state.protocol.commitment) return { endpointProof: sellerTransport.endpointProofFor(current), session: null };
-      const session = await proofSessionFor(current, options);
+      const session = committedRoute(path) ? await committedProofSession(current, path, { signal, request, expired }) : await proofSessionFor(current, { signal, expired });
       return { endpointProof: session.proof, session };
     };
     const requestRecords = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readbackReplay: readbackReplayScope.getStore() === true });
@@ -1006,7 +1032,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // A keyless boundary checks every request against the approval of the retained signed delegation it names.
     const approvalRef = stopKeylessSession && p.sessionDelegation?.signature !== undefined ? { purchaseId: operation.id, rev: sessionDelegationRev(p.sessionDelegation) } : undefined;
     const authentication = createSellerWireAuthentication({ admission, effectBoundary: sellerTransport.effectBoundary, sessionSigner, delegation: p.sessionDelegation, approvalRef,
-      seller: operation.terms.seller.claim, publicEndpoint: url, proofForRoute, now, evidence: () => continuationEvidence(holder.get()),
+      seller: operation.terms.seller.claim, publicEndpoint: url, proofForRoute, committedRoute, now, evidence: () => continuationEvidence(holder.get()),
       assertNotStopped: requestRecords.assertNotStopped,
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
