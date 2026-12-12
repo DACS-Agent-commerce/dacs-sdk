@@ -170,6 +170,17 @@ test("every job of the CI, package-artifact and secret-scan workflows sets a tim
   }
 });
 
+
+test("package-artifact runs the dependency audit in preparation mode right after the release set is verified, with no condition and no continue-on-error", () => {
+  const steps = workflow.jobs["package-artifact"].steps;
+  const at = steps.findIndex(({ run }) => run === "npm run release:set:verify -- --output-dir package-artifacts/release-set");
+  const audit = steps[at + 1];
+  assert.ok(at >= 0);
+  assert.equal(audit.run, "npm run release:dependency-audit -- --mode preparation --release-set package-artifacts/release-set");
+  assert.equal(audit.if, undefined);
+  assert.equal(audit["continue-on-error"], undefined);
+});
+
 test("the seller-templates job checks out and sets up Node with the same pinned actions as the build-test job", () => {
   const pinned = (job, action) => {
     const uses = ci.jobs[job].steps.filter(step => step.uses?.startsWith(`${action}@`)).map(step => step.uses);

@@ -1,16 +1,33 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { canonicalize } from "@kynesyslabs/dacs/canonical";
+import { QUALIFIED_NODE_BUILDS } from "../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { readNodeQualificationRecord } from "../../scripts/node-qualification-record.mjs";
+import * as publisherModule from "../../scripts/produce-qualification-manifest.mjs";
 import {
-  QualificationEvidenceError, createEvidencePublisher, nodeEvidenceFs,
+  PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError, RESULT_RECORD_MAX_BYTES, createEvidencePublisher, nodeEvidenceFs, publishRunRecord,
+  resolveQualificationContext,
 } from "../../scripts/produce-qualification-manifest.mjs";
+import {
+  CONSUME_RECEIPT_LOCK_MAX_BYTES, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES, REQUIRED_QUALIFICATION_RESULTS, dependencyGraphIdentity,
+  validateQualificationManifest,
+} from "../../scripts/qualification-manifest.mjs";
+import {
+  produceQualificationManifest, produceQualificationManifestForTests, qualificationGraphIdentities, readFrozenIdentities, readStrictProvenance, recordBindings,
+} from "../../scripts/qualification-producer.mjs";
+import {
+  kindOfResultFile, parseResultRecord, readNoFollowEvidence, readResultRecords, resultFileName,
+} from "../../scripts/qualification-result-records.mjs";
+import { packages } from "../../scripts/release-checks.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
+import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
 
 const run = promisify(execFile);
 const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../scripts/produce-qualification-manifest.mjs")).href;
@@ -352,4 +369,772 @@ test("the production file operations publish, refuse an existing name and read a
   assert.equal((await nodeEvidenceFs.readFile(join(evidence, "large.bin"), 10)).length, 10);
   mkdirSync(join(evidence, "folder"));
   await assert.rejects(nodeEvidenceFs.readFile(join(evidence, "folder"), 10));
+});
+
+// The manifest producer over a frozen qualification set in the file-system model.
+const RESULTS = `${EVIDENCE}/results`;
+const RUNS = `${EVIDENCE}/runs`;
+const PLUGIN_KINDS = PLUGIN_NAMES.map((plugin) => `plugin-regression:${plugin}`);
+const TEST_RUN_KINDS = ["r1", "r2", ...PLUGIN_KINDS];
+const WRITE_OPERATIONS = new Set(["mkdir", "write", "link", "unlink", "fsync"]);
+const writesOf = (model) => model.operations.filter(({ operation, flags }) => WRITE_OPERATIONS.has(operation) || (operation === "open" && flags === "wx"));
+const passingRecheck = async () => {};
+const canonicalBytes = (value) => Buffer.from(canonicalize(value), "utf8");
+const withGraphs = (record, graphs) => ({ ...record, bindings: { ...record.bindings, graphs } });
+const without = (object, key) => Object.fromEntries(Object.entries(object).filter(([name]) => name !== key));
+const admittedOf = (archives) => archives.map(({ name, version, integrity }) => ({ name, version, integrity }));
+
+// A model holding a complete frozen set under /work, with its operation log cleared.
+async function modelSet() {
+  const model = createEvidenceFsModel();
+  const set = await frozenSet({ model });
+  model.operations.length = 0;
+  return { model, set };
+}
+
+const produceInModel = (model, set, options = {}) =>
+  produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "producer", recheckTestRun: passingRecheck, ...options });
+
+async function refusedWith(promise, code) {
+  const error = await refusal(promise);
+  assert.equal(error.code, code, error.message);
+  return error;
+}
+
+// Expects the producer to refuse with `code` having written nothing.
+async function producerRefuses(model, set, code, label = code) {
+  model.operations.length = 0;
+  const error = await refusedWith(produceInModel(model, set), code);
+  assert.deepEqual(writesOf(model), [], `${label}: nothing is written`);
+  return error;
+}
+
+// The validated manifest a producer published, after checking its returned digest and path name its bytes.
+function publishedManifest(model, result) {
+  const bytes = model.read(result.manifestPath);
+  assert.equal(sha256(bytes), result.manifestSha256);
+  assert.equal(result.manifestPath, `${MANIFESTS}/${result.manifestSha256}.json`);
+  return validateQualificationManifest(bytes);
+}
+
+// Every manifest that survived has an index association for each of its results.
+function assertAssociated(model, manifest, label) {
+  for (const { record, contentSha256 } of manifest.results) {
+    assert.deepEqual(JSON.parse(model.read(`${INDEX}/${indexName(record.id)}`)), { id: record.id, contentSha256 }, label);
+  }
+}
+
+for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
+  test(`a ${kind} result that claims all nine graph identities is accepted and published`, async () => {
+    const { model, set } = await modelSet();
+    assert.deepEqual(Object.keys(set.records[kind].bindings.graphs), QUALIFICATION_GRAPH_NAMES);
+    const result = await produceInModel(model, set);
+    assert.equal(result.outcome, "created");
+    const manifest = publishedManifest(model, result);
+    assert.deepEqual(manifest.results.find(({ record }) => record.kind === kind).record, set.records[kind]);
+  });
+
+  test(`a ${kind} result with any one of the nine graph claims removed is refused before any write`, async () => {
+    const { model, set } = await modelSet();
+    const record = set.records[kind];
+    for (const name of QUALIFICATION_GRAPH_NAMES) {
+      set.writeResult(withGraphs(record, without(set.graphs, name)));
+      await producerRefuses(model, set, "result_graph_incomplete", `without ${name}`);
+    }
+    if (PLUGIN_KINDS.includes(kind)) {
+      const graph = `plugin:${kind.slice("plugin-regression:".length)}`;
+      set.writeResult(withGraphs(record, { [graph]: set.graphs[graph] }));
+      await producerRefuses(model, set, "result_graph_incomplete", "the one-name map");
+      set.writeResult(withGraphs(record, { ...set.graphs, "plugin:other": set.graphs[graph] }));
+      await producerRefuses(model, set, "result_graph_incomplete", "a tenth name");
+    }
+    set.writeResult(record);
+    assert.equal((await produceInModel(model, set)).outcome, "created");
+  });
+}
+
+test("a failed or missing required result refuses to produce", async () => {
+  const cases = [
+    ["result_not_passed", "a failed result", (model, set) => set.writeResult({ ...set.records.r2, status: "failed", cause: "two checks failed" })],
+    ["result_missing", "a missing result", (model) => model.fs.unlink(`${RESULTS}/${resultFileName("two-process-run")}`)],
+    ["result_entry_unexpected", "an extra file", (model, set) => set.writeFile(`${RESULTS}/extra.json`, Buffer.from("{}"))],
+    ["result_entry_unexpected", "a percent-encoding alias", async (model, set) => {
+      await model.fs.unlink(`${RESULTS}/${resultFileName("plugin-regression:stdio")}`);
+      set.writeFile(`${RESULTS}/plugin-regression%3astdio.json`, canonicalBytes(set.records["plugin-regression:stdio"]));
+    }],
+    ["result_entry_unexpected", "a directory", (model) => model.seedDirectory(`${RESULTS}/nested`)],
+    ["result_entry_unexpected", "a staging file", (model, set) => set.writeFile(`${RESULTS}/.staging-other-0`, Buffer.from("{}"))],
+    ["result_kind_mismatch", "a record under another kind's name", (model, set) => set.writeFile(`${RESULTS}/${resultFileName("r1")}`, canonicalBytes(set.records.r2))],
+  ];
+  for (const [code, label, change] of cases) {
+    const { model, set } = await modelSet();
+    await change(model, set);
+    await producerRefuses(model, set, code, label);
+    const listings = model.operations.filter(({ operation }) => operation === "readdir").map(({ limit }) => limit);
+    assert.deepEqual(listings, [REQUIRED_QUALIFICATION_RESULTS.length], label);
+  }
+});
+
+test("plugin regression results must bind the adapter revisions and the exact five archive integrities", async () => {
+  const { model, set } = await modelSet();
+  const changes = {
+    "a plugin revision": (bindings) => { bindings.pluginRevisions.stdio = createHash("sha1").update("other revision").digest("hex"); },
+    "an archive integrity": (bindings) => { bindings.archives[2].integrity = `sha512-${createHash("sha512").update("other archive").digest("base64")}`; },
+    "the source commit": (bindings) => { bindings.sourceCommit = createHash("sha1").update("other commit").digest("hex"); },
+    "the node digest": (bindings) => { bindings.nodeRecordSha256 = sha256("other node evidence"); },
+  };
+  for (const kind of PLUGIN_KINDS) {
+    for (const [label, change] of Object.entries(changes)) {
+      const record = structuredClone(set.records[kind]);
+      change(record.bindings);
+      set.writeResult(record);
+      await producerRefuses(model, set, "result_binding_mismatch", `${kind}: ${label}`);
+      set.writeResult(set.records[kind]);
+    }
+  }
+});
+
+test("a result recorded under fixture authority cannot enter the manifest", async () => {
+  const { model, set } = await modelSet();
+  const rechecked = [];
+  const fixtureRecords = [
+    { ...set.records.r1, authority: "fixture" },
+    { ...set.records.r1, authority: "fixture", status: "failed", cause: "a fixture run" },
+    ...PLUGIN_NAMES.map((plugin) => withGraphs({ ...set.records[`plugin-regression:${plugin}`], authority: "fixture" }, { [`plugin:${plugin}`]: set.graphs[`plugin:${plugin}`] })),
+  ];
+  for (const record of fixtureRecords) {
+    set.writeResult(record);
+    model.operations.length = 0;
+    await refusedWith(produceInModel(model, set, { recheckTestRun: async (kind) => { rechecked.push(kind); } }), "result_authority_refused");
+    assert.deepEqual(writesOf(model), []);
+    set.writeResult(set.records[record.kind]);
+  }
+  assert.deepEqual(rechecked, []);
+});
+
+test("each result check refuses across every result before the next check starts", async () => {
+  const { model, set } = await modelSet();
+  const last = REQUIRED_QUALIFICATION_RESULTS.at(-1);
+  const otherCommit = createHash("sha1").update("other commit").digest("hex");
+  // In check order. `kind` pins the result a defect can be put on; without one, the first result or the last is used.
+  const checks = [
+    { code: "result_authority_refused", defect: (record) => ({ ...record, authority: "fixture" }) },
+    { code: "result_not_passed", defect: (record) => ({ ...record, status: "failed", cause: "a failed run" }) },
+    { code: "result_scope_incomplete", kind: "two-process-run", defect: (record) => ({ ...record, skipped: 1 }) },
+    { code: "result_graph_incomplete", defect: (record) => withGraphs(record, without(set.graphs, "consume:with-native")) },
+    { code: "result_binding_mismatch", defect: (record) => ({ ...record, bindings: { ...record.bindings, sourceCommit: otherCommit } }) },
+  ];
+  for (const [earlier, first] of checks.entries()) {
+    for (const second of checks.slice(earlier + 1)) {
+      // The later check's defect sits on an earlier result than the earlier check's defect, which must still be found first.
+      const laterKind = second.kind ?? "r1";
+      const earlierKind = first.kind ?? last;
+      set.writeResult(second.defect(set.records[laterKind]));
+      set.writeResult(first.defect(set.records[earlierKind]));
+      await producerRefuses(model, set, first.code, `${first.code} before ${second.code}`);
+      set.writeResult(set.records[laterKind]);
+      set.writeResult(set.records[earlierKind]);
+    }
+  }
+  assert.equal((await produceInModel(model, set)).outcome, "created");
+});
+
+test("the producer refuses a manifest above the size limit", async () => {
+  const { model, set } = await modelSet();
+  const evidence = Array.from({ length: 16 }, (_, index) => ({ name: `${String(index).padStart(2, "0")}-${"e".repeat(120)}`, sha256: sha256(`evidence ${index}`) }));
+  for (const record of Object.values(set.records)) set.writeResult({ ...record, evidence });
+  const error = await producerRefuses(model, set, "manifest_oversized");
+  assert.equal(error.name, "QualificationManifestError");
+});
+
+test("no package archive contains the producer or a manifest", () => {
+  const policy = JSON.parse(readFileSync(join(import.meta.dirname, "../../scripts/release-policy.json"), "utf8"));
+  assert.equal(policy.packages.length, 5);
+  for (const { name, allow } of policy.packages) {
+    for (const entry of allow) {
+      assert.ok(!entry.startsWith("scripts/") && !/qualification-(producer|result-records|manifest)|manifests\//.test(entry), `${name} ships ${entry}`);
+    }
+  }
+});
+
+test("a result whose content changed while an advertised hash is kept is refused; the hash is computed from the bytes read, and a record carrying its own hash or pass field is refused", async () => {
+  const { model, set } = await modelSet();
+  const original = set.records.r1;
+  for (const extra of [{ contentSha256: sha256("advertised") }, { hash: sha256("advertised") }, { passed: true }]) {
+    set.writeResult({ ...original, ...extra });
+    await producerRefuses(model, set, "manifest_malformed", Object.keys(extra)[0]);
+  }
+  set.writeResult(original);
+  const first = await produceInModel(model, set);
+  const staged = model.read(`${RESULTS}/${resultFileName("r1")}`);
+  assert.equal(parseResultRecord(staged).contentSha256, sha256(staged));
+  assert.equal(publishedManifest(model, first).results.find(({ record }) => record.kind === "r1").contentSha256, sha256(staged));
+
+  set.writeResult({ ...original, evidence: [{ name: "report", sha256: sha256("changed report") }] });
+  await refusedWith(produceInModel(model, set, { invocationId: "changed" }), "result_content_changed");
+  assert.deepEqual(finalNames(model, MANIFESTS), [`${first.manifestSha256}.json`]);
+});
+
+test("a restart after each publication cut (index temporary written; index linked before the directory fsync; manifest temporary written; manifest linked) leaves no partial manifest and no replaced association, and the rerun completes idempotently", async () => {
+  const cuts = {
+    "index temporary written": (operation, path) => operation === "fsync" && path.startsWith(`${INDEX}/.staging-`),
+    "index linked before the directory fsync": (operation, path, details) => operation === "open" && path === INDEX && details.flags === "r",
+    "manifest temporary written": (operation, path) => operation === "fsync" && path.startsWith(`${MANIFESTS}/.staging-`),
+    "manifest linked": (operation, path, details) => operation === "open" && path === MANIFESTS && details.flags === "r",
+  };
+  for (const [label, isCut] of Object.entries(cuts)) {
+    const { model, set } = await modelSet();
+    model.intercept = (operation, path, details) => { if (isCut(operation, path, details)) throw model.kill(); };
+    await refusal(produceInModel(model, set));
+    model.intercept = undefined;
+    model.powerLoss();
+    for (const name of finalNames(model, MANIFESTS)) validateQualificationManifest(model.read(`${MANIFESTS}/${name}`));
+
+    const rerun = await produceInModel(model, set, { invocationId: "rerun" });
+    assertAssociated(model, publishedManifest(model, rerun), label);
+    assert.deepEqual(await produceInModel(model, set, { invocationId: "repeat" }), { ...rerun, outcome: "identical" }, label);
+  }
+});
+
+test("the manifest records each SBOM digest and each recorded graph identity from the frozen evidence; a result bound to another graph is refused", async () => {
+  const { model, set } = await modelSet();
+  const provenance = strictProvenance();
+  const manifest = publishedManifest(model, await produceInModel(model, set));
+  assert.deepEqual(manifest.packages.map(({ name, sbomSha256 }) => [name, sbomSha256]), packages.map(({ name }) => [name, provenance.packages[name].sbomSha256]));
+  for (const { name } of packages) assert.equal(manifest.dependencyGraphs[`sbom:${name}`], provenance.packages[name].sbomGraph);
+  assert.deepEqual(manifest.dependencyGraphs, set.graphs);
+
+  const other = await modelSet();
+  other.set.writeResult(withGraphs(other.set.records["empty-directory-install"], { ...other.set.graphs, "consume:with-native": sha256("another graph") }));
+  await producerRefuses(other.model, other.set, "result_graph_incomplete");
+});
+
+test("a passed result that claims fewer than all nine graph names, or an unequal identity, is refused before any index write", async () => {
+  const { model, set } = await modelSet();
+  const variants = [
+    ...QUALIFICATION_GRAPH_NAMES.map((name) => [`without ${name}`, without(set.graphs, name)]),
+    ...QUALIFICATION_GRAPH_NAMES.map((name) => [`changed ${name}`, { ...set.graphs, [name]: sha256(`other ${name}`) }]),
+    ["a tenth name", { ...set.graphs, "plugin:other": set.graphs["plugin:stdio"] }],
+  ];
+  for (const [label, graphs] of variants) {
+    set.writeResult(withGraphs(set.records["two-process-run"], graphs));
+    await producerRefuses(model, set, "result_graph_incomplete", label);
+  }
+});
+
+test("an imports-only record, or one from a run that skipped any test, is refused as two-process-run evidence", async () => {
+  const { model, set } = await modelSet();
+  for (const change of [{ scope: "imports-only" }, { skipped: 1 }]) {
+    set.writeResult({ ...set.records["two-process-run"], ...change });
+    await producerRefuses(model, set, "result_scope_incomplete", Object.keys(change)[0]);
+  }
+});
+
+test("producer A pauses after linking an index entry and before its directory fsync; producer B takes the identical-content branch, synchronizes the index directory and publishes a manifest; after power loss, every surviving manifest has its id association", async () => {
+  const { model, set } = await modelSet();
+  let resume, reached;
+  const gate = new Promise((resolve) => { resume = resolve; });
+  const paused = new Promise((resolve) => { reached = resolve; });
+  model.intercept = async (operation, path, details) => {
+    if (reached !== undefined && operation === "open" && path === INDEX && details.flags === "r") {
+      reached();
+      reached = undefined;
+      await gate;
+    }
+  };
+  const producerA = produceInModel(model, set, { invocationId: "a" });
+  await paused;
+  const resultB = await produceInModel(model, set, { invocationId: "b" });
+  assert.ok(model.operations.some(({ operation, path }) => operation === "readFile" && path.startsWith(`${INDEX}/`)), "B compared an existing index entry");
+  model.kill();
+  resume();
+  await refusal(producerA);
+  model.intercept = undefined;
+  model.powerLoss();
+
+  assert.deepEqual(finalNames(model, MANIFESTS), [`${resultB.manifestSha256}.json`]);
+  for (const name of finalNames(model, MANIFESTS)) assertAssociated(model, validateQualificationManifest(model.read(`${MANIFESTS}/${name}`)), name);
+});
+
+test("an existing content-addressed manifest is byte-compared and its directory synchronized before its digest is returned; different bytes under that name refuse with manifest_content_conflict", async () => {
+  const { model, set } = await modelSet();
+  const first = await produceInModel(model, set);
+  model.operations.length = 0;
+  assert.deepEqual(await produceInModel(model, set, { invocationId: "repeat" }), { ...first, outcome: "identical" });
+  const steps = model.operations.map(({ operation, path }) => `${operation} ${path}`);
+  const compared = steps.indexOf(`readFile ${first.manifestPath}`);
+  const synchronized = steps.lastIndexOf(`fsync ${MANIFESTS}`);
+  assert.ok(compared !== -1 && synchronized > compared, "compared, then synchronized");
+  assert.ok(steps.lastIndexOf(`readFile ${first.manifestPath}`) > synchronized, "the digest is taken from a read after the sync");
+
+  const other = await modelSet();
+  const otherBytes = Buffer.from("other manifest bytes");
+  other.set.writeFile(first.manifestPath, otherBytes);
+  await refusedWith(produceInModel(other.model, other.set), "manifest_content_conflict");
+  assert.deepEqual(other.model.read(first.manifestPath), otherBytes);
+});
+
+test("an fsync failure during manifest publication refuses with evidence_sync_failed and its cause, and returns no digest", async () => {
+  for (const failing of [(path) => path.startsWith(`${MANIFESTS}/.staging-`), (path) => path === MANIFESTS]) {
+    const { model, set } = await modelSet();
+    const cause = Object.assign(new Error("disk failure"), { code: "EIO" });
+    model.intercept = (operation, path) => { if (operation === "fsync" && failing(path)) throw cause; };
+    assertRefusal(await refusal(produceInModel(model, set)), "evidence_sync_failed", cause);
+  }
+});
+
+test("plugin candidate-install receipts with ordinary plugin dependencies produce the two plugin graph identities, and a plugin result bound to another graph is refused", async () => {
+  const { model, set } = await modelSet();
+  const manifest = publishedManifest(model, await produceInModel(model, set));
+  for (const plugin of PLUGIN_NAMES) {
+    const expected = dependencyGraphIdentity(lockWith([`${plugin}-transport`]), admittedOf(set.archives));
+    assert.equal(manifest.dependencyGraphs[`plugin:${plugin}`], expected, plugin);
+  }
+  assert.notEqual(manifest.dependencyGraphs["plugin:http-mcp"], manifest.dependencyGraphs["plugin:stdio"]);
+
+  const other = await modelSet();
+  other.set.writeResult(withGraphs(other.set.records["plugin-regression:stdio"], { ...other.set.graphs, "plugin:stdio": other.set.graphs["plugin:http-mcp"] }));
+  await producerRefuses(other.model, other.set, "result_graph_incomplete");
+
+  const receipt = `${EVIDENCE}/graphs/plugin-http-mcp/package.json`;
+  const faults = [
+    ["evidence_unreadable", "no package.json", (faulty) => faulty.model.fs.unlink(receipt)],
+    ["evidence_unsafe", "a linked package.json", (faulty) => faulty.model.symlink(receipt, `${EVIDENCE}/graphs/plugin-stdio/package.json`)],
+    ["evidence_oversized", "an oversized package.json", (faulty) => faulty.set.writeFile(receipt, Buffer.alloc(PLUGIN_PACKAGE_MAX_BYTES + 1, 0x20))],
+    ["graph_receipt_invalid", "a package.json that is not an object", (faulty) => faulty.set.writeFile(receipt, Buffer.from("[1]"))],
+  ];
+  for (const [code, label, change] of faults) {
+    const faulty = await modelSet();
+    await change(faulty);
+    await producerRefuses(faulty.model, faulty.set, code, label);
+  }
+});
+
+test("the qualification producer consumes only a bounded canonical live node record and hashes its accepted raw bytes", async () => {
+  const { model, set } = await modelSet();
+  const [build] = QUALIFIED_NODE_BUILDS;
+  const raw = model.read(set.nodeRecordPath);
+  const identities = await readFrozenIdentities(set, model.fs);
+  assert.equal(identities.nodeRecord.sha256, sha256(raw));
+  assert.equal(identities.node.recordSha256, identities.nodeRecord.record.liveProof.evidenceDigest);
+  assert.equal(identities.node.buildIdentity, identities.nodeRecord.record.reviewedRebuildSha256);
+  assert.equal(identities.node.buildIdentity, build.artifactSha256);
+  assert.match(identities.node.buildIdentity, /^[0-9a-f]{64}$/);
+  const result = await produceInModel(model, set);
+  const manifest = publishedManifest(model, result);
+  assert.deepEqual(manifest.node, identities.node);
+  assert.ok(manifest.results.every(({ record }) => record.bindings.nodeRecordSha256 === identities.node.recordSha256));
+  assert.equal(new Set([identities.nodeRecord.sha256, identities.node.recordSha256, result.manifestSha256]).size, 3);
+
+  const changed = (change) => { const record = JSON.parse(raw); change(record); return canonicalBytes(record); };
+  const faults = [
+    ["fixture authority", (faulty) => faulty.set.writeFile(set.nodeRecordPath, changed((record) => { record.liveProof.authorityClass = "fixture"; }))],
+    ["an extra key", (faulty) => faulty.set.writeFile(set.nodeRecordPath, changed((record) => { record.extra = 1; }))],
+    ["a symbolic link", (faulty) => {
+      faulty.set.writeFile(`${PARENT}/node-record-target.json`, raw);
+      faulty.model.symlink(set.nodeRecordPath, `${PARENT}/node-record-target.json`);
+    }],
+    ["changed bytes", (faulty) => faulty.set.writeFile(set.nodeRecordPath, Buffer.from(JSON.stringify(JSON.parse(raw), null, 2)))],
+    ["over-limit bytes", (faulty) => faulty.set.writeFile(set.nodeRecordPath, Buffer.alloc(4097, 0x20))],
+  ];
+  for (const [label, change] of faults) {
+    const faulty = await modelSet();
+    change(faulty);
+    await producerRefuses(faulty.model, faulty.set, "node_record_invalid", label);
+  }
+  const replaced = await modelSet();
+  const pause = replaced.model.pauseAfterRead(set.nodeRecordPath);
+  const producing = produceInModel(replaced.model, replaced.set);
+  await pause.reached;
+  replaced.model.replaceLeaf(set.nodeRecordPath, raw);
+  pause.resume();
+  await refusedWith(producing, "node_record_invalid");
+  assert.deepEqual(writesOf(replaced.model), []);
+});
+
+test("the frozen identity reader returns the node record from its single read", async () => {
+  const { model, set } = await modelSet();
+  const identities = await readFrozenIdentities(set, model.fs);
+  const onNodeRecord = model.operations.filter(({ path }) => path === set.nodeRecordPath).map(({ operation }) => operation);
+  assert.equal(onNodeRecord.filter((operation) => operation === "open").length, 1);
+  assert.equal(onNodeRecord.filter((operation) => operation === "read").length, 1);
+  assert.deepEqual(identities.nodeRecord, await readNodeQualificationRecord(set.nodeRecordPath, { fs: model.fs }));
+  assert.deepEqual(identities.provenance, strictProvenance());
+  const { provenance, source, toolchain, archives } = identities;
+  assert.deepEqual(await readStrictProvenance(set.provenancePath, model.fs), { provenance, source, toolchain, archives });
+});
+
+test("the frozen identity reader refuses provenance that is not strict, not clean, incomplete, oversized or linked, and plugin revisions that are not exact", async () => {
+  const { model, set } = await modelSet();
+  const [{ name: first }] = packages;
+  const variant = (change) => { const provenance = strictProvenance(); change(provenance); return Buffer.from(JSON.stringify(provenance)); };
+  const faults = [
+    ["provenance_not_strict", "a preparation set", variant((provenance) => { provenance.admission = "preparation"; })],
+    ["provenance_not_strict", "an unclean source", variant((provenance) => { provenance.source.clean = false; })],
+    ["provenance_not_strict", "a tracked diff", variant((provenance) => { provenance.source.trackedDiffSha256 = sha256("diff"); })],
+    ["provenance_incomplete", "a missing package", variant((provenance) => { delete provenance.packages[first]; })],
+    ["provenance_incomplete", "an extra package", variant((provenance) => { provenance.packages.extra = provenance.packages[first]; })],
+    ["provenance_incomplete", "no SBOM digest", variant((provenance) => { delete provenance.packages[first].sbomSha256; })],
+    ["provenance_incomplete", "no SBOM graph", variant((provenance) => { delete provenance.packages[first].sbomGraph; })],
+    ["provenance_incomplete", "upper-case hex", variant((provenance) => { provenance.source.lockfileSha256 = provenance.source.lockfileSha256.toUpperCase(); })],
+    ["provenance_incomplete", "a duplicate key", Buffer.from(JSON.stringify(strictProvenance()).replace('{"schema"', '{"schema":"x","schema"'))],
+    ["provenance_incomplete", "a byte-order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), variant(() => {})])],
+    ["evidence_oversized", "8 MiB and one byte", Buffer.alloc(8 * 1024 * 1024 + 1, 0x20)],
+  ];
+  for (const [code, label, bytes] of faults) {
+    set.writeFile(set.provenancePath, bytes);
+    await refusedWith(readStrictProvenance(set.provenancePath, model.fs), code).catch((error) => assert.fail(`${label}: ${error.message}`));
+    await refusedWith(readFrozenIdentities(set, model.fs), code);
+  }
+  set.writeFile(`${PARENT}/provenance-target.json`, variant(() => {}));
+  model.symlink(set.provenancePath, `${PARENT}/provenance-target.json`);
+  await refusedWith(readFrozenIdentities(set, model.fs), "evidence_unsafe");
+
+  set.writeFile(set.provenancePath, variant(() => {}));
+  const revisions = set.pluginRevisions;
+  const inexact = [{ ...revisions, stdio: revisions.stdio.slice(1) }, { ...revisions, stdio: revisions.stdio.toUpperCase() }, without(revisions, "stdio"), { ...revisions, extra: revisions.stdio }];
+  for (const pluginRevisions of inexact) await refusedWith(readFrozenIdentities({ ...set, pluginRevisions }, model.fs), "plugin_revision_invalid");
+  assert.deepEqual(writesOf(model), []);
+});
+
+test("the nine graph identities come from the provenance SBOM graphs, the two consume locks and the two plugin receipts", async () => {
+  const { model, set } = await modelSet();
+  const provenance = strictProvenance();
+  const directories = { receiptsDirectory: set.receiptsDirectory, evidenceDirectory: set.evidenceDirectory };
+  const graphs = await qualificationGraphIdentities({ provenance, ...directories }, model.fs);
+  assert.deepEqual(Object.keys(graphs), QUALIFICATION_GRAPH_NAMES);
+  const admitted = admittedOf(set.archives);
+  assert.deepEqual(graphs, {
+    ...Object.fromEntries(packages.map(({ name }) => [`sbom:${name}`, provenance.packages[name].sbomGraph])),
+    "consume:without-native": dependencyGraphIdentity(lockWith([]), admitted),
+    "consume:with-native": dependencyGraphIdentity(lockWith(["better-sqlite3"]), admitted),
+    ...Object.fromEntries(PLUGIN_NAMES.map((plugin) => [`plugin:${plugin}`, dependencyGraphIdentity(lockWith([`${plugin}-transport`]), admitted)])),
+  });
+  delete provenance.packages[packages[0].name].sbomGraph;
+  await refusedWith(qualificationGraphIdentities({ provenance, ...directories }, model.fs), "provenance_incomplete");
+});
+
+test("a missing, linked, oversized or malformed graph receipt refuses and nothing is written", async () => {
+  const locks = [
+    "/work/receipts/without-native/package-lock.json", "/work/receipts/with-native/package-lock.json",
+    ...PLUGIN_NAMES.map((plugin) => `${EVIDENCE}/graphs/plugin-${plugin}/package-lock.json`),
+  ];
+  const faults = [
+    ["evidence_unreadable", "missing", ({ model }, path) => model.fs.unlink(path)],
+    ["evidence_unsafe", "linked", ({ model, set }, path) => {
+      set.writeFile(`${PARENT}/lock-target.json`, model.read(path));
+      model.symlink(path, `${PARENT}/lock-target.json`);
+    }],
+    ["evidence_oversized", "oversized", ({ set }, path) => set.writeFile(path, Buffer.alloc(CONSUME_RECEIPT_LOCK_MAX_BYTES + 1, 0x20))],
+    ["graph_lock_malformed", "malformed", ({ set }, path) => set.writeFile(path, Buffer.from('{"packages":'))],
+  ];
+  for (const path of locks) {
+    for (const [code, label, change] of faults) {
+      const faulty = await modelSet();
+      await change(faulty, path);
+      await producerRefuses(faulty.model, faulty.set, code, `${label} ${path}`);
+    }
+  }
+});
+
+test("bindings carry the source commit, the five archive triples, the nine graphs, both revisions and the node payload digest", async () => {
+  const { model, set } = await modelSet();
+  const identities = await readFrozenIdentities(set, model.fs);
+  const provenance = strictProvenance();
+  const bindings = recordBindings(identities, set.graphs);
+  assert.deepEqual(Object.keys(bindings), ["sourceCommit", "archives", "graphs", "pluginRevisions", "nodeRecordSha256"]);
+  assert.deepEqual(bindings, {
+    sourceCommit: provenance.source.commit,
+    archives: packages.map(({ name }) => ({ name, version: provenance.version, integrity: provenance.packages[name].integrity })),
+    graphs: set.graphs,
+    pluginRevisions: set.pluginRevisions,
+    nodeRecordSha256: identities.nodeRecord.record.liveProof.evidenceDigest,
+  });
+});
+
+test("an operator file is read through one no-follow handle and refused when linked, replaced, changed or over its limit", async () => {
+  const FILE = `${PARENT}/operator.json`;
+  const LIMIT = 64;
+  // A model holding FILE, whose `fs.open` counts opened and closed handles and keeps the last one.
+  function setup(bytes = Buffer.from("operator bytes")) {
+    const model = modelWithParent();
+    model.seedFile(FILE, bytes);
+    const counts = { opened: 0, closed: 0 };
+    const fs = { ...model.fs, open: async (path, flags) => {
+      const handle = await model.fs.open(path, flags);
+      counts.opened += 1;
+      counts.last = handle;
+      return { ...handle, close: async () => { counts.closed += 1; } };
+    } };
+    return { model, fs, counts, path: FILE };
+  }
+
+  const accepted = setup(Buffer.alloc(LIMIT, 0x61));
+  assert.equal((await readNoFollowEvidence(accepted.fs, FILE, LIMIT)).length, LIMIT);
+  const opened = accepted.model.operations.find(({ operation }) => operation === "open");
+  assert.equal(opened.flags & constants.O_NOFOLLOW, constants.O_NOFOLLOW);
+  assert.deepEqual([accepted.counts.opened, accepted.counts.closed], [1, 1]);
+
+  const cases = [
+    ["evidence_oversized", "one byte over the limit", () => setup(Buffer.alloc(LIMIT + 1, 0x61))],
+    ["evidence_unsafe", "a symbolic link leaf", () => {
+      const reader = setup();
+      reader.model.seedFile(`${PARENT}/target.json`, Buffer.from("target"));
+      reader.model.symlink(FILE, `${PARENT}/target.json`);
+      return reader;
+    }],
+    ["evidence_unsafe", "a directory", () => { const reader = setup(); reader.model.seedDirectory(`${PARENT}/folder`); return { ...reader, path: `${PARENT}/folder` }; }],
+    ["evidence_unreadable", "a missing file", () => ({ ...setup(), path: `${PARENT}/missing.json` })],
+    ["evidence_unsafe", "an inode changed after lstat", () => {
+      const reader = setup();
+      reader.model.intercept = (operation) => { if (operation === "open") reader.model.replaceLeaf(FILE, Buffer.from("operator bytes")); };
+      return reader;
+    }],
+    ["evidence_unsafe", "a size changed during the read", () => {
+      const reader = setup();
+      reader.model.intercept = (operation) => {
+        if (operation !== "read") return;
+        reader.counts.last.node.content = Buffer.from("operator bytes, now longer");
+        reader.counts.last.node.mtimeMs += 1;
+      };
+      return reader;
+    }],
+  ];
+  for (const [code, label, build] of cases) {
+    const reader = build();
+    await refusedWith(readNoFollowEvidence(reader.fs, reader.path, LIMIT), code).catch((error) => assert.fail(`${label}: ${error.message}`));
+    assert.equal(reader.counts.closed, reader.counts.opened, `${label}: every handle closed`);
+  }
+
+  const replaced = setup();
+  const pause = replaced.model.pauseAfterRead(FILE);
+  const reading = readNoFollowEvidence(replaced.fs, FILE, LIMIT);
+  await pause.reached;
+  replaced.model.replaceLeaf(FILE, Buffer.from("operator bytes"));
+  pause.resume();
+  await refusedWith(reading, "evidence_unsafe");
+  assert.deepEqual([replaced.counts.opened, replaced.counts.closed], [1, 1]);
+});
+
+test("result file names map to kinds only in their exact canonical encoding", () => {
+  for (const kind of REQUIRED_QUALIFICATION_RESULTS) assert.equal(kindOfResultFile(resultFileName(kind)), kind);
+  assert.equal(resultFileName("plugin-regression:stdio"), "plugin-regression%3Astdio.json");
+  for (const name of ["plugin-regression%3astdio.json", "plugin-regression:stdio.json", "r1.json.tmp", "r1", "R1.json", ".staging-producer-0"]) {
+    assert.equal(kindOfResultFile(name), undefined, name);
+  }
+});
+
+test("the closed results directory is listed with a bound of one entry beyond the required count", async () => {
+  const { model, set } = await modelSet();
+  set.writeFile(`${RESULTS}/extra-a.json`, Buffer.from("{}"));
+  set.writeFile(`${RESULTS}/extra-b.json`, Buffer.from("{}"));
+  await refusedWith(readResultRecords(EVIDENCE, model.fs), "result_entry_unexpected");
+  assert.deepEqual(model.operations.map(({ operation, limit }) => [operation, limit]), [["readdir", REQUIRED_QUALIFICATION_RESULTS.length]]);
+});
+
+test("the production directory listing stops after one entry beyond the limit", async () => {
+  const directory = realEvidenceDirectory();
+  mkdirSync(directory, { recursive: true });
+  for (let index = 0; index < 5; index += 1) writeFileSync(join(directory, `file-${index}`), "x");
+  const names = await nodeEvidenceFs.readdir(directory, 2);
+  assert.equal(names.length, 3);
+  assert.ok(names.every((name) => name.startsWith("file-")));
+});
+
+test("the test-run re-check runs after the manifest validator admits the manifest and before any directory or index write", async () => {
+  const { model, set } = await modelSet();
+  const calls = [];
+  const recheckTestRun = async (kind, record, evidenceDirectory, fs) => { calls.push({ kind, record, evidenceDirectory, fs, writes: writesOf(model).length }); };
+  set.writeResult({ ...set.records.r1, passed: true });
+  await refusedWith(produceInModel(model, set, { recheckTestRun }), "manifest_malformed");
+  assert.deepEqual(calls, []);
+
+  set.writeResult(set.records.r1);
+  model.operations.length = 0;
+  await produceInModel(model, set, { recheckTestRun });
+  const inManifestOrder = TEST_RUN_KINDS.map((kind) => set.records[kind]).sort((one, other) => (one.id < other.id ? -1 : 1)).map(({ kind }) => kind);
+  assert.deepEqual(calls.map(({ kind }) => kind), inManifestOrder);
+  for (const call of calls) {
+    assert.deepEqual(call.record, set.records[call.kind]);
+    assert.equal(call.evidenceDirectory, EVIDENCE);
+    assert.equal(call.fs, model.fs);
+    assert.equal(call.writes, 0, `${call.kind} re-checked before any write`);
+  }
+
+  const refused = new Error("the report does not cover the suite");
+  const other = await modelSet();
+  await assert.rejects(produceInModel(other.model, other.set, { recheckTestRun: async () => { throw refused; } }), (error) => error === refused);
+  assert.deepEqual(writesOf(other.model), []);
+});
+
+test("the shipped producer refuses with production_proof_required even when a no-op re-check is supplied, and writes nothing", async () => {
+  const { model, set } = await modelSet();
+  let rechecked = 0;
+  const options = { fs: model.fs, invocationId: "shipped", recheckTestRun: async () => { rechecked += 1; } };
+  await refusedWith(produceQualificationManifest(set, options), "production_proof_required");
+  assert.equal(rechecked, 0);
+  assert.deepEqual(writesOf(model), []);
+});
+
+test("the test-only producer entry needs an injected file system, defaults its omitted re-check, and is not exported by the manifest command module", async () => {
+  const { model, set } = await modelSet();
+  for (const options of [undefined, {}, { fs: undefined }, { fs: nodeEvidenceFs }]) {
+    await refusedWith(produceQualificationManifestForTests(set, options), "test_entry_requires_injected_fs");
+  }
+  assert.deepEqual(model.operations, []);
+  for (const options of [{ fs: model.fs }, { fs: model.fs, recheckTestRun: undefined }]) {
+    await refusedWith(produceQualificationManifestForTests(set, options), "result_test_run_incomplete");
+  }
+  assert.deepEqual(writesOf(model), []);
+  assert.equal(Object.hasOwn(publisherModule, "produceQualificationManifestForTests"), false);
+});
+
+const RUN_RECORD = { kind: "r1", id: "r1:run-7", status: "passed" };
+
+test("a run record is published once under runs/<run-id>/ and an identical repeat is idempotent", async () => {
+  const model = modelWithParent();
+  const bytes = canonicalBytes(RUN_RECORD);
+  const path = `${RUNS}/run-7/r1.json`;
+  for (const outcome of ["created", "identical"]) {
+    model.operations.length = 0;
+    const result = await publishRunRecord(publisherOn(model, outcome), EVIDENCE, "run-7", RUN_RECORD);
+    assert.deepEqual(result, { path, contentSha256: sha256(bytes), outcome });
+    const synchronized = model.operations.filter(({ operation }) => operation === "fsync").map(({ path: synced }) => synced);
+    for (const target of [PARENT, EVIDENCE, RUNS, `${RUNS}/run-7`, `${RUNS}/run-7/.staging-${outcome}-0`]) {
+      assert.ok(synchronized.includes(target), `${outcome}: ${target} synchronized`);
+    }
+    model.powerLoss();
+    assert.deepEqual(model.readDurable(path), bytes);
+  }
+});
+
+test("a restart after a run-record publication cut (temporary written; linked before the directory fsync) leaves no partial record and the rerun completes", async () => {
+  const path = `${RUNS}/run-7/r1.json`;
+  const cuts = {
+    "temporary written": (operation, target) => operation === "fsync" && target.startsWith(`${RUNS}/run-7/.staging-`),
+    // Creating the run directory synchronizes its parent, so the first sync of the directory itself follows the link.
+    "linked before the directory fsync": (operation, target, details) => operation === "open" && target === `${RUNS}/run-7` && details.flags === "r",
+  };
+  for (const [label, isCut] of Object.entries(cuts)) {
+    const model = modelWithParent();
+    model.intercept = (operation, target, details) => { if (isCut(operation, target, details)) throw model.kill(); };
+    await refusal(publishRunRecord(publisherOn(model, "crashed"), EVIDENCE, "run-7", RUN_RECORD));
+    model.intercept = undefined;
+    model.powerLoss();
+    if (finalNames(model, `${RUNS}/run-7`).includes("r1.json")) assert.deepEqual(model.read(path), canonicalBytes(RUN_RECORD), `${label}: no partial record`);
+    const rerun = await publishRunRecord(publisherOn(model, "rerun"), EVIDENCE, "run-7", RUN_RECORD);
+    assert.ok(["created", "identical"].includes(rerun.outcome), label);
+    model.powerLoss();
+    assert.deepEqual(model.readDurable(path), canonicalBytes(RUN_RECORD), label);
+  }
+});
+
+test("a changed record under the same run id and kind refuses with run_record_conflict and keeps the first", async () => {
+  const model = modelWithParent();
+  await publishRunRecord(publisherOn(model, "first"), EVIDENCE, "run-7", RUN_RECORD);
+  await refusedWith(publishRunRecord(publisherOn(model, "second"), EVIDENCE, "run-7", { ...RUN_RECORD, status: "failed" }), "run_record_conflict");
+  assert.deepEqual(model.read(`${RUNS}/run-7/r1.json`), canonicalBytes(RUN_RECORD));
+});
+
+test("run ids outside 1 to 64 of letters, digits, dot, dash and underscore, and the ids . and .., are refused before any file operation", async () => {
+  const model = modelWithParent();
+  for (const runId of ["", "a".repeat(65), "run/7", "run 7", "run:7", ".", "..", 7, undefined]) {
+    await refusedWith(publishRunRecord(publisherOn(model, "ids"), EVIDENCE, runId, RUN_RECORD), "run_id_invalid");
+  }
+  assert.deepEqual(model.operations, []);
+  const longest = `A-z_0.${"9".repeat(58)}`;
+  assert.equal((await publishRunRecord(publisherOn(model, "ids"), EVIDENCE, longest, RUN_RECORD)).path, `${RUNS}/${longest}/r1.json`);
+});
+
+test("a run record that is over the limit, not an object or without a string kind is refused before any file operation", async () => {
+  const model = modelWithParent();
+  const records = [
+    { kind: "r1", padding: "x".repeat(RESULT_RECORD_MAX_BYTES) }, ["r1"], null, "r1", {}, { kind: 1 }, { kind: "" }, { kind: "k".repeat(65) }, { kind: "r1", count: 1n },
+  ];
+  for (const record of records) await refusedWith(publishRunRecord(publisherOn(model, "records"), EVIDENCE, "run-7", record), "run_record_invalid");
+  assert.deepEqual(model.operations, []);
+});
+
+test("two publishers racing with different run record bytes: exactly one wins and the other refuses", async () => {
+  const model = modelWithParent();
+  let resume, reached;
+  const gate = new Promise((resolve) => { resume = resolve; });
+  const paused = new Promise((resolve) => { reached = resolve; });
+  model.intercept = async (operation, path) => {
+    if (reached !== undefined && operation === "link" && path === `${RUNS}/run-7/r1.json`) {
+      reached();
+      reached = undefined;
+      await gate;
+    }
+  };
+  const first = publishRunRecord(publisherOn(model, "a"), EVIDENCE, "run-7", RUN_RECORD);
+  await paused;
+  const second = await publishRunRecord(publisherOn(model, "b"), EVIDENCE, "run-7", { ...RUN_RECORD, status: "failed" });
+  resume();
+  await refusedWith(first, "run_record_conflict");
+  assert.equal(second.outcome, "created");
+  assert.deepEqual(model.read(second.path), canonicalBytes({ ...RUN_RECORD, status: "failed" }));
+});
+
+test("the release scripts form no static import cycle", () => {
+  const scripts = join(import.meta.dirname, "../../scripts");
+  const staticImports = (file) => [...readFileSync(join(scripts, file), "utf8").matchAll(/^(?:import|export)\s[^;]*?\bfrom\s+"([^"]+)";/gm)].map(([, specifier]) => specifier);
+  assert.ok(staticImports("produce-qualification-manifest.mjs").every((specifier) => specifier.startsWith("node:")));
+  const visiting = new Set(), visited = new Set();
+  const visit = (file, path) => {
+    assert.ok(!visiting.has(file), `static import cycle: ${[...path, file].join(" -> ")}`);
+    if (visited.has(file)) return;
+    visiting.add(file);
+    for (const specifier of staticImports(file)) if (specifier.startsWith("./")) visit(specifier.slice(2), [...path, file]);
+    visiting.delete(file);
+    visited.add(file);
+  };
+  for (const file of ["produce-qualification-manifest.mjs", "qualification-result-records.mjs", "qualification-producer.mjs", "qualification-manifest.mjs"]) visit(file, []);
+  assert.ok(visited.has("node-qualification-record.mjs"));
+});
+
+test("a result file that is malformed, has a duplicate key, starts with a byte-order mark or is not canonical is refused with result_record_invalid and nothing is written", async () => {
+  const { model, set } = await modelSet();
+  const canonical = canonicalBytes(set.records.r1);
+  const faults = [
+    ["malformed", Buffer.from('{"kind":'), true],
+    ["a duplicate key", Buffer.concat([Buffer.from('{"kind":"r1",'), canonical.subarray(1)]), true],
+    ["a byte-order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), canonical]), true],
+    ["not canonical", Buffer.from(JSON.stringify(set.records.r1, null, 2)), false],
+  ];
+  for (const [label, bytes, fromCore] of faults) {
+    set.writeFile(`${RESULTS}/${resultFileName("r1")}`, bytes);
+    const read = await refusedWith(readResultRecords(EVIDENCE, model.fs), "result_record_invalid");
+    assert.equal(read.cause?.name === "RawJsonAdmissionError", fromCore, `${label}: core cause`);
+    const produced = await producerRefuses(model, set, "result_record_invalid", label);
+    assert.equal(produced.cause?.name, read.cause?.name, label);
+  }
+});
+
+test("a complete set of ten results each carrying all nine graph claims fits the manifest limit", async () => {
+  const { model, set } = await modelSet();
+  REQUIRED_QUALIFICATION_RESULTS.forEach((kind, index) => set.writeResult({ ...set.records[kind], id: `${String(index).padStart(2, "0")}${"x".repeat(126)}` }));
+  const result = await produceInModel(model, set);
+  const manifest = publishedManifest(model, result);
+  assert.ok(manifest.results.every(({ record }) => record.id.length === 128 && Object.keys(record.bindings.graphs).length === 9));
+  assert.ok(model.read(result.manifestPath).length <= QUALIFICATION_MANIFEST_MAX_BYTES);
+});
+
+test("the qualification context keeps given members, passes unknown members through unchanged and defaults the rest", () => {
+  const runCommand = () => {};
+  const nodePorts = { read() {} };
+  const stdout = { write() {} };
+  const given = { stdout, runCommand, nodePorts };
+  const context = resolveQualificationContext(given);
+  assert.notEqual(context, given);
+  assert.deepEqual(Object.keys(given), ["stdout", "runCommand", "nodePorts"]);
+  assert.equal(context.stdout, stdout);
+  assert.equal(context.runCommand, runCommand);
+  assert.equal(context.nodePorts, nodePorts);
+  assert.equal(context.stderr, process.stderr);
+  assert.equal(context.fs, nodeEvidenceFs);
+  assert.equal(context.env, process.env);
+  assert.ok(Number.isSafeInteger(context.now()));
+  assert.equal(resolveQualificationContext({ now: () => 42 }).now(), 42);
+  assert.equal(resolveQualificationContext().stdout, process.stdout);
 });

@@ -108,6 +108,11 @@ export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "@kynesyslabs/dacs-seller": "seller",
   "create-dacs-agent": "generator",
 });
+/**
+ * The release labels whose SBOM consumer installs and writes its tree without optional packages. Only core's does;
+ * every other SBOM consumer keeps the optional packages its tree installs.
+ */
+export const SBOM_OMITS_OPTIONAL = new Set(["core"]);
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
 function registrySpec(value, policy) {
   if (typeof value !== "string") return false;

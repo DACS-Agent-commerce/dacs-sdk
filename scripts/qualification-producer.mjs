@@ -1,0 +1,225 @@
+// The qualification manifest producer: it binds the staged result records to the frozen release evidence (strict
+// provenance, graph receipts, the live node record), validates the manifest with the shared validator and publishes it
+// content-addressed. The shipped entry refuses with `production_proof_required` after validation, before any write.
+import { join } from "node:path";
+import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { readNodeQualificationRecord } from "./node-qualification-record.mjs";
+import { createEvidencePublisher, nodeEvidenceFs, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError } from "./produce-qualification-manifest.mjs";
+import {
+  admittedArchivesOf, CONSUME_RECEIPT_LOCK_MAX_BYTES, dependencyGraphIdentity, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES,
+  QUALIFICATION_MANIFEST_SCHEMA, QualificationManifestError, validateQualificationManifest,
+} from "./qualification-manifest.mjs";
+import { readNoFollowEvidence, readResultRecords } from "./qualification-result-records.mjs";
+import { packages } from "./release-checks.mjs";
+
+const PROVENANCE_MAX_BYTES = 8 * 1024 * 1024;
+const POLICY_NAMES = packages.map(({ name }) => name);
+const CONSUME_PHASES = ["without-native", "with-native"];
+const MANIFESTS_DIRECTORY = "manifests";
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
+
+const refusal = (code, message, cause) => new QualificationEvidenceError(code, message, cause === undefined ? undefined : { cause });
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const matches = (value, pattern) => typeof value === "string" && pattern.test(value);
+const isText = (value) => typeof value === "string" && value.length > 0;
+const sameList = (list, expected) => list.length === expected.length && list.every((item, index) => item === expected[index]);
+
+// The source, toolchain and five archives of admitted provenance that is strict, clean and complete.
+function strictIdentitiesOf(provenance) {
+  const incomplete = (problem) => refusal("provenance_incomplete", `the release provenance ${problem}`);
+  if (!isPlainObject(provenance) || !isPlainObject(provenance.source)) throw incomplete("has no source");
+  const { source, toolchain, version, packages: rows } = provenance;
+  if (provenance.admission !== "strict-five" || source.clean !== true || source.trackedDiffSha256 !== null || source.worktreeStatusSha256 !== null) {
+    throw refusal("provenance_not_strict", "the release provenance is not of a strict release set built from a clean source");
+  }
+  if (!isText(version)) throw incomplete("has no version");
+  if (!isPlainObject(rows) || !sameList(Object.keys(rows), POLICY_NAMES)) throw incomplete("does not list exactly the five policy packages, in order");
+  const unbound = POLICY_NAMES.find((name) => !isPlainObject(rows[name]) || !matches(rows[name].sha256, HEX64) || !matches(rows[name].integrity, INTEGRITY)
+    || !matches(rows[name].sbomSha256, HEX64) || !matches(rows[name].sbomGraph, HEX64));
+  if (unbound !== undefined) throw incomplete(`entry ${unbound} lacks its digest, integrity, SBOM digest or SBOM graph`);
+  if (!isText(source.repository) || !matches(source.commit, HEX40) || !matches(source.tree, HEX40) || !matches(source.lockfileSha256, HEX64)) throw incomplete("source is incomplete");
+  if (!isPlainObject(toolchain) || typeof toolchain.node !== "string" || typeof toolchain.npm !== "string") throw incomplete("toolchain is incomplete");
+  return {
+    source: { repository: source.repository, commit: source.commit, tree: source.tree, lockfileSha256: source.lockfileSha256 },
+    toolchain: { node: toolchain.node, npm: toolchain.npm },
+    archives: POLICY_NAMES.map((name) => ({ name, version, sha256: rows[name].sha256, integrity: rows[name].integrity })),
+  };
+}
+
+/** Reads the release provenance (no-follow, at most 8 MiB) of a strict set from a clean source, complete for the five
+ * packages. Returns `{provenance, source, toolchain, archives}`, archives in policy order. Throws
+ * `provenance_not_strict`, `provenance_incomplete` (a core JSON refusal as cause) or the reader's codes. */
+export async function readStrictProvenance(provenancePath, fs = nodeEvidenceFs) {
+  const bytes = await readNoFollowEvidence(fs, provenancePath, PROVENANCE_MAX_BYTES);
+  let provenance;
+  try { provenance = admitRawJson(bytes, { maxBytes: PROVENANCE_MAX_BYTES }); } catch (cause) {
+    throw refusal("provenance_incomplete", "the release provenance is not admissible JSON", cause);
+  }
+  return { provenance, ...strictIdentitiesOf(provenance) };
+}
+
+function checkedPluginRevisions(pluginRevisions) {
+  if (!isPlainObject(pluginRevisions) || !sameList(Object.keys(pluginRevisions).sort(), PLUGIN_NAMES)
+    || !PLUGIN_NAMES.every((plugin) => matches(pluginRevisions[plugin], HEX40))) {
+    throw refusal("plugin_revision_invalid", `plugin revisions must be exactly ${PLUGIN_NAMES.join(" and ")}, each 40 lower-case hex digits`);
+  }
+  return Object.fromEntries(PLUGIN_NAMES.map((plugin) => [plugin, pluginRevisions[plugin]]));
+}
+
+/** Reads the frozen identities: strict provenance, the plugin revisions and the live node record, read once by its
+ * reader. Returns `{provenance, source, toolchain, archives, sbom, pluginRevisions, nodeRecord, node}`: `nodeRecord` is
+ * the reader's `{record, bytes, sha256}` (raw file digest), `node.recordSha256` the verified evidence digest. Writes
+ * nothing. Throws `provenance_not_strict`, `provenance_incomplete`, `plugin_revision_invalid` and the readers' codes. */
+export async function readFrozenIdentities({ provenancePath, nodeRecordPath, pluginRevisions }, fs = nodeEvidenceFs) {
+  const strict = await readStrictProvenance(provenancePath, fs);
+  const rows = strict.provenance.packages;
+  const sbom = Object.fromEntries(POLICY_NAMES.map((name) => [name, { sbomSha256: rows[name].sbomSha256, sbomGraph: rows[name].sbomGraph }]));
+  const revisions = checkedPluginRevisions(pluginRevisions);
+  const nodeRecord = await readNodeQualificationRecord(nodeRecordPath, { fs });
+  const { record } = nodeRecord;
+  const node = { recordSha256: record.liveProof.evidenceDigest, version: record.version, buildIdentity: record.reviewedRebuildSha256, chainIdentity: record.chainIdentity };
+  return { ...strict, sbom, pluginRevisions: revisions, nodeRecord, node };
+}
+
+// The graph identity of the npm lock at `path`, read through the no-follow reader.
+async function lockGraphIdentity(fs, path, admittedArchives) {
+  const bytes = await readNoFollowEvidence(fs, path, CONSUME_RECEIPT_LOCK_MAX_BYTES);
+  let lock;
+  try { lock = admitRawJson(bytes, { maxBytes: CONSUME_RECEIPT_LOCK_MAX_BYTES }); } catch (cause) {
+    throw new QualificationManifestError("graph_lock_malformed", `receipt lock ${path} is not admissible JSON`, { detail: { path }, cause });
+  }
+  return dependencyGraphIdentity(lock, admittedArchives);
+}
+
+// A plugin's retained candidate-install `package.json` must be present and a JSON object.
+async function requirePluginManifest(fs, path) {
+  let manifest;
+  try { manifest = admitRawJson(await readNoFollowEvidence(fs, path, PLUGIN_PACKAGE_MAX_BYTES), { maxBytes: PLUGIN_PACKAGE_MAX_BYTES }); } catch (cause) {
+    if (cause instanceof QualificationEvidenceError) throw cause;
+    throw refusal("graph_receipt_invalid", `${path} is not admissible JSON`, cause);
+  }
+  if (!isPlainObject(manifest)) throw refusal("graph_receipt_invalid", `${path} is not a JSON object`);
+}
+
+/** The nine graph identities in QUALIFICATION_GRAPH_NAMES order: `sbom:*` from the re-checked `provenance`,
+ * `consume:<phase>` from `<receiptsDirectory>/<phase>/package-lock.json`, `plugin:<name>` from the receipt
+ * `<evidenceDirectory>/graphs/plugin-<name>/{package.json,package-lock.json}`. Reads only. Throws the provenance and
+ * reader codes, `graph_receipt_invalid`, `graph_names_unexpected` and the shared graph function's codes. */
+export async function qualificationGraphIdentities({ provenance, receiptsDirectory, evidenceDirectory }, fs = nodeEvidenceFs) {
+  const admittedArchives = admittedArchivesOf({ packages: strictIdentitiesOf(provenance).archives });
+  const graphs = Object.fromEntries(POLICY_NAMES.map((name) => [`sbom:${name}`, provenance.packages[name].sbomGraph]));
+  for (const phase of CONSUME_PHASES) {
+    graphs[`consume:${phase}`] = await lockGraphIdentity(fs, join(receiptsDirectory, phase, "package-lock.json"), admittedArchives);
+  }
+  for (const plugin of PLUGIN_NAMES) {
+    const receipt = join(evidenceDirectory, "graphs", `plugin-${plugin}`);
+    await requirePluginManifest(fs, join(receipt, "package.json"));
+    graphs[`plugin:${plugin}`] = await lockGraphIdentity(fs, join(receipt, "package-lock.json"), admittedArchives);
+  }
+  if (!sameList(Object.keys(graphs), QUALIFICATION_GRAPH_NAMES)) throw refusal("graph_names_unexpected", "the computed graph names are not the nine qualification graphs");
+  return graphs;
+}
+
+/** The bindings a result record carries: `{sourceCommit, archives, graphs, pluginRevisions, nodeRecordSha256}` from
+ * readFrozenIdentities' `identities` and the graph map `graphs`. Assembles only; the producer checks all nine graphs. */
+export function recordBindings(identities, graphs) {
+  return {
+    sourceCommit: identities.source.commit,
+    archives: identities.archives.map(({ name, version, integrity }) => ({ name, version, integrity })),
+    graphs: { ...graphs },
+    pluginRevisions: { ...identities.pluginRevisions },
+    nodeRecordSha256: identities.node.recordSha256,
+  };
+}
+
+// Each check refuses one way for a single result. They run in this order, each over every result before the next one
+// starts, so a result of fixture authority is refused on authority whatever else is wrong with another result.
+const RESULT_CHECKS = [
+  ({ kind, record }) => {
+    if (record.authority !== "production") throw refusal("result_authority_refused", `the ${kind} result is not of production authority`);
+  },
+  ({ kind, record }) => {
+    if (record.status !== "passed") throw refusal("result_not_passed", `the ${kind} result did not pass`);
+  },
+  ({ kind, record }) => {
+    if (kind === "two-process-run" && (record.scope !== "full" || record.skipped !== 0)) throw refusal("result_scope_incomplete", "the two-process run was not full or skipped a test");
+  },
+  ({ kind, record }, expected) => {
+    const claimed = isPlainObject(record.bindings) ? record.bindings.graphs : undefined;
+    if (!isPlainObject(claimed) || canonicalize(claimed) !== canonicalize(expected.graphs)) {
+      throw refusal("result_graph_incomplete", `the ${kind} result does not claim exactly the nine recorded graph identities`);
+    }
+  },
+  ({ kind, record }, expected) => {
+    if (canonicalize(record.bindings) !== canonicalize(expected)) throw refusal("result_binding_mismatch", `the ${kind} result is bound to other frozen identities`);
+  },
+];
+
+// Refuses unless every result is a passed production result bound to all nine graphs and to `expected`.
+function admitResults(results, expected) {
+  for (const check of RESULT_CHECKS) for (const result of results) check(result, expected);
+}
+
+const byRecordId = (one, other) => (one.record.id < other.record.id ? -1 : one.record.id > other.record.id ? 1 : 0);
+
+// Steps that read and check, and write nothing: returns the validated manifest and its canonical bytes.
+async function admittedManifest(inputs, fs) {
+  const identities = await readFrozenIdentities(inputs, fs);
+  const { receiptsDirectory, evidenceDirectory } = inputs;
+  const graphs = await qualificationGraphIdentities({ provenance: identities.provenance, receiptsDirectory, evidenceDirectory }, fs);
+  const expected = recordBindings(identities, graphs);
+  const results = await readResultRecords(evidenceDirectory, fs);
+  admitResults(results, expected);
+  const bytes = Buffer.from(canonicalize({
+    schema: QUALIFICATION_MANIFEST_SCHEMA, source: identities.source, toolchain: identities.toolchain,
+    packages: identities.archives.map((archive) => ({ ...archive, sbomSha256: identities.sbom[archive.name].sbomSha256 })),
+    dependencyGraphs: graphs, pluginRevisions: identities.pluginRevisions, node: identities.node,
+    results: results.map(({ record, contentSha256 }) => ({ record, contentSha256 })).sort(byRecordId),
+  }), "utf8");
+  return { manifest: validateQualificationManifest(bytes), bytes };
+}
+
+// Re-checks every test-run result of the validated manifest, then publishes its index entries and the manifest.
+async function recheckAndPublish({ manifest, bytes }, { evidenceDirectory }, { fs, invocationId, recheckTestRun }) {
+  for (const { record } of manifest.results) {
+    if (record.testRun !== undefined) await recheckTestRun(record.kind, record, evidenceDirectory, fs);
+  }
+  const publisher = createEvidencePublisher(fs, invocationId);
+  await publisher.ensureDirectories(evidenceDirectory);
+  for (const { record, contentSha256 } of manifest.results) await publisher.publishIndexAssociation(evidenceDirectory, record.id, contentSha256);
+  const directory = join(evidenceDirectory, MANIFESTS_DIRECTORY);
+  const name = `${sha256Hex(bytes)}.json`;
+  const manifestPath = join(directory, name);
+  const { outcome } = await publisher.publishExclusive(directory, name, bytes);
+  if (outcome === "different") throw refusal("manifest_content_conflict", `${manifestPath} already holds other bytes; they are left as they were`);
+  let published;
+  try { published = await fs.readFile(manifestPath, QUALIFICATION_MANIFEST_MAX_BYTES + 1); } catch (cause) {
+    throw refusal("evidence_unreadable", `${manifestPath} cannot be read back`, cause);
+  }
+  if (!published.equals(bytes)) throw refusal("manifest_content_conflict", `${manifestPath} does not hold the published bytes`);
+  return { manifestSha256: sha256Hex(published), manifestPath, outcome };
+}
+
+// The default test-run re-check: a test-run result never passes unchecked.
+async function refuseUncheckedTestRun(kind) {
+  throw refusal("result_test_run_incomplete", `the ${kind} test run has no re-check of its report`);
+}
+
+/** Checks the manifest of `{evidenceDirectory, provenancePath, receiptsDirectory, pluginRevisions, nodeRecordPath}`
+ * (identities, every staged result's authority, status, scope, nine graph claims and bindings, the shared validator),
+ * writing nothing, then throws `production_proof_required`: no observed-run proof re-checks test-run results yet. */
+export async function produceQualificationManifest(inputs, { fs = nodeEvidenceFs } = {}) {
+  await admittedManifest(inputs, fs);
+  throw refusal("production_proof_required", "no manifest is published until test-run results are re-checked against an observed run");
+}
+
+/** The producer without its gate, over an injected `fs` (never the process's own): after the same checks it awaits
+ * `recheckTestRun(kind, record, evidenceDirectory, fs)` per test-run result (default: refuse `result_test_run_incomplete`),
+ * publishes the index entries and `manifests/<sha256>.json`, and reads it back. Resolves `{manifestSha256, manifestPath,
+ * outcome}`. Throws `test_entry_requires_injected_fs` first, `manifest_content_conflict`, the hook's and publisher's errors. */
+export async function produceQualificationManifestForTests(inputs, { fs, invocationId, recheckTestRun = refuseUncheckedTestRun } = {}) {
+  if (fs === undefined || fs === nodeEvidenceFs) throw refusal("test_entry_requires_injected_fs", "the test entry needs an injected file system");
+  return recheckAndPublish(await admittedManifest(inputs, fs), inputs, { fs, invocationId, recheckTestRun });
+}

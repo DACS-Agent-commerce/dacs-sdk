@@ -272,6 +272,11 @@ describe("code ownership", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
     expect(owners).toContain("/scripts/admit-qualified-release.mjs @randomblocker");
   });
+
+  it("CODEOWNERS covers the dependency audit script", () => {
+    const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
+    expect(owners).toContain("/scripts/release-dependency-audit.mjs @randomblocker");
+  });
 });
 
 // The release suite is run either through its npm script or by `node --test` over the release test glob. Words may be
@@ -384,9 +389,10 @@ describe("every workflow", () => {
 // Release admission in the publish job. The `Admit qualified release` step runs the real command in a checkout that is its own
 // git repository, on a fresh copy of a release set built with real archives, as a re-run job gets a fresh runner. The test hook
 // (helpers/admission-hook.mjs) replaces the node reader, strict consume and graph admission as each run's plan says, and
-// records every call. A step that passes is followed by stand-ins for the upload and publish steps, recorded by name.
+// records every call. A step that passes is followed by stand-ins for the audit, upload and publish steps, recorded by name.
 const QUALIFIED_ADMISSION_STEP = "Admit qualified release";
 const VERIFY_STEP = "Verify package lifecycle and exact release set";
+const AUDIT_STEP = "Audit the qualified dependency graphs";
 const UPLOAD_STEP = "Upload exact reviewed release set";
 const PUBLISH_STEP = "Publish or safely resume the exact release set";
 const ADMISSION_COMMAND = "node scripts/admit-qualified-release.mjs --artifact-dir package-artifacts/release-set";
@@ -467,6 +473,7 @@ type RefusalRow = {
 // The scripts are plain JavaScript, which the strict TypeScript project loads by path rather than by a static import.
 const admissionModulePath = "../../scripts/admit-qualified-release.mjs";
 const qualificationModulePath = "../../scripts/qualification-manifest.mjs";
+const releaseChecksModulePath = "../../scripts/release-checks.mjs";
 const nodeFixturePath = "../helpers/release-node-fixture.mjs";
 const consumeIntegrationPath = "./fixtures/release-consume-integration.mjs";
 const loadAdmission = async (): Promise<AdmissionModule> => import(admissionModulePath);
@@ -607,7 +614,7 @@ function expectPolicyForwarded(run: JobRun) {
 
 function expectAdmitted(run: JobRun, world: World, label: string) {
   expect(run.admitted, `${label}\n${run.stderr}`).toEqual([`qualification admitted: manifest ${world.manifest.sha256}`]);
-  expect(run.recorded, label).toEqual([UPLOAD_STEP, PUBLISH_STEP]);
+  expect(run.recorded, label).toEqual([AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
   expect(run.scratchLeft, label).toEqual([]);
 }
 
@@ -863,7 +870,7 @@ describe("release admission in the gated publish workflow", () => {
     const names = publishSteps.map((step) => step.name);
     const at = names.indexOf(QUALIFIED_ADMISSION_STEP);
     expect(names.filter((name) => name === QUALIFIED_ADMISSION_STEP)).toHaveLength(1);
-    expect(names.slice(at - 1, at + 3)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, UPLOAD_STEP, PUBLISH_STEP]);
+    expect(names.slice(at - 1, at + 4)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
     expect(Object.keys(admissionStep()).sort()).toEqual(["env", "name", "run"]);
     expect(admissionStep().env).toEqual(STEP_ENVIRONMENT);
     expect(admissionStep().run?.trim()).toBe(ADMISSION_COMMAND);
@@ -873,7 +880,7 @@ describe("release admission in the gated publish workflow", () => {
     }
     const run = runPublishJob(reviewed);
     expectAdmitted(run, reviewed, "the reviewed release set");
-    expect([...run.hook.map((entry) => entry.phase), ...run.recorded]).toEqual(["node", "consume", "graphs", UPLOAD_STEP, PUBLISH_STEP]);
+    expect([...run.hook.map((entry) => entry.phase), ...run.recorded]).toEqual(["node", "consume", "graphs", AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
     for (const phase of ["without-native", "with-native"]) {
       expect(existsSync(join(releaseSetCopy(), "consumer-receipts", phase, "package-lock.json")), phase).toBe(true);
     }
@@ -1081,7 +1088,7 @@ describe("release admission in the gated publish workflow", () => {
     } finally { rmSync(directory, { recursive: true, force: true }); }
   }, BOUNDED_RUN_TEST_TIMEOUT_MS);
 
-  it("the workflow admission command runs strict consume with the admitted root to two checked receipts; dropping that root refuses before installation", async () => {
+  it("the workflow admission command runs strict consume with the admitted root to two checked receipts that the audit step then reads; dropping that root refuses before installation", async () => {
     const integration = await loadConsumeIntegration();
     const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-consume-integration-")));
     try {
@@ -1110,11 +1117,37 @@ describe("release admission in the gated publish workflow", () => {
         expect(preparationRequests).toContain(`/${process.version}/SHASUMS256.txt`);
         expect(preparationRequests.some(isPrebuildPath), "the prebuild was asked for while the binary host answered 404").toBe(true);
 
+        // Each SBOM consumer here is the with-native consumer the independent consume left, kept under its own omit policy: the
+        // consumers of the packages in SBOM_OMITS_OPTIONAL were installed without optional packages, so the lock stays as it is;
+        // the others were installed with them, so the lock holds no entry that only an optional edge reaches (the loopback
+        // registry cannot resolve those, and the audit refuses a required edge it cannot resolve).
+        const checks = await import(releaseChecksModulePath) as { SBOM_OMITS_OPTIONAL: Set<string>; RELEASE_PACKAGE_LABELS: Record<string, string> };
+        const qualification = await import(qualificationModulePath) as { dependencyGraphIdentity(lock: unknown, archives: Archive[]): string };
+        const withNativeBytes = readFileSync(join(directory, "preparation-receipts/with-native/package-lock.json"), "utf8");
+        const sbomLocks = Object.fromEntries(POLICY_PACKAGES.map(({ name }) => {
+          const lock = JSON.parse(withNativeBytes) as Lock;
+          if (!checks.SBOM_OMITS_OPTIONAL.has(required(checks.RELEASE_PACKAGE_LABELS[name], name))) {
+            lock.packages = Object.fromEntries(Object.entries(lock.packages).filter(([, entry]) => entry.optional !== true));
+          }
+          return [name, `${JSON.stringify(lock, null, 2)}\n`];
+        }));
+        const sbomGraphs = Object.fromEntries(POLICY_PACKAGES.map(({ name }) => [`sbom:${name}`,
+          qualification.dependencyGraphIdentity(JSON.parse(required(sbomLocks[name], name)), world.admitted)]));
         const set = buildReleaseSet(join(directory, "release-set"), { source: world.source, toolchain: world.toolchain,
-          archives: Object.fromEntries(world.archives.map(({ name, bytes }) => [name, bytes])) });
+          archives: Object.fromEntries(world.archives.map(({ name, bytes }) => [name, bytes])),
+          editProvenance: (provenance) => { for (const { name } of POLICY_PACKAGES) required(provenance.packages[name], name).sbomGraph = sbomGraphs[`sbom:${name}`]; } });
+        for (const { name } of POLICY_PACKAGES) {
+          const retained = join(set.directory, "sbom-consumers", required(set.provenance.packages[name], name).sbom.replace(".cdx.json", ""));
+          mkdirSync(retained, { recursive: true });
+          copyFileSync(join(directory, "preparation-receipts/with-native/package.json"), join(retained, "package.json"));
+          writeFileSync(join(retained, "package-lock.json"), required(sbomLocks[name], name));
+        }
         const manifest = buildQualificationManifest(set, { node: expectedNode, source: world.source, toolchain: world.toolchain, mutate: (draft, records) => {
-          draft.dependencyGraphs = Object.assign({}, draft.dependencyGraphs, graphs);
-          for (const record of records) Object.assign(record.bindings.graphs, graphs);
+          draft.dependencyGraphs = Object.assign({}, draft.dependencyGraphs, graphs, sbomGraphs);
+          for (const record of records) {
+            Object.assign(record.bindings.graphs, graphs);
+            for (const graph of Object.keys(sbomGraphs)) if (graph in record.bindings.graphs) record.bindings.graphs[graph] = sbomGraphs[graph] ?? "";
+          }
         } });
         const reviewedReal: World = { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
         expect(() => integration.assertEnvironmentFits({ DACS_QUALIFICATION_MANIFEST: "x".repeat(32_769) }))
@@ -1173,6 +1206,13 @@ describe("release admission in the gated publish workflow", () => {
         }
         expect(await world.failures()).toEqual([]);
 
+        // The audit step reads what this real consume left: the retained manifest and lock of each phase, bound to its receipt.
+        const chained = await auditStepOver(world.root, manifest);
+        const audited = chained.runStep();
+        expect(audited.status, audited.stderr).toBe(0);
+        expect(audited.stdout).toBe("dependency audit passed: 7 graphs\n");
+        expect(chained.audits()).toBe(7);
+
         // The same world and job with only the consume call's source root removed from the working copy of the command.
         const commandPath = join(world.root, "scripts/admit-qualified-release.mjs"), command = readFileSync(commandPath, "utf8");
         const needle = "{ policy, sourceRoot, outputDirectory: receiptsDirectory }";
@@ -1191,4 +1231,165 @@ describe("release admission in the gated publish workflow", () => {
       } finally { await world.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   }, CONSUME_INTEGRATION_TIMEOUT_MS);
+
+  // The admission step runs for real: its dispatch checks, its consumed-graph admission and the real retention of each phase's
+  // manifest, lock and receipt (only the package installs are not run). The audit step then runs in a copy of the job's
+  // `package-artifacts`, so it finds the receipts only where the admission step left them.
+  it("the strict audit step reads the receipts and SBOM consumers that the real admission step leaves, at the path it is given; a delayed manifest starts nothing early", async () => {
+    const qualification = await import(qualificationModulePath) as { dependencyGraphIdentity(lock: unknown, archives: Archive[]): string };
+    const names = POLICY_PACKAGES.map(({ name }) => name);
+    const graphs: Record<string, string> = {}, sbomConsumers: Record<string, { manifest: unknown; lock: unknown }> = {};
+    const set = buildReleaseSet(join(admissionRoot, "audit-chain-release-set"), { source: checkout.source, toolchain: MEASURED_TOOLCHAIN, editProvenance: (provenance) => {
+      const admitted = names.map((name) => ({ name, version: provenance.version, integrity: required(provenance.packages[name], name).integrity }));
+      for (const name of names) {
+        // An SBOM consumer installs its subject, and the core package too for the node package, which peers on it.
+        const installed = name === POLICY_PACKAGES[1]?.name ? [CORE, name] : [name];
+        const dependencies = Object.fromEntries(installed.map((release) => [release, `file:../${required(provenance.packages[release], release).filename}`]));
+        const lock = { name: "sbom-consumer", version: "1.0.0", lockfileVersion: 3, requires: true, packages: {
+          "": { name: "sbom-consumer", version: "1.0.0", dependencies },
+          ...Object.fromEntries(installed.map((release) => [`node_modules/${release}`,
+            { version: provenance.version, resolved: dependencies[release], integrity: required(provenance.packages[release], release).integrity }])),
+        } };
+        sbomConsumers[name] = { manifest: { name: "sbom-consumer", version: "1.0.0", dependencies }, lock };
+        graphs[`sbom:${name}`] = required(provenance.packages[name], name).sbomGraph = qualification.dependencyGraphIdentity(lock, admitted);
+      }
+    } });
+    for (const name of names) {
+      const directory = join(set.directory, "sbom-consumers", required(set.provenance.packages[name], name).sbom.replace(".cdx.json", ""));
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "package.json"), JSON.stringify(required(sbomConsumers[name], name).manifest));
+      writeFileSync(join(directory, "package-lock.json"), JSON.stringify(required(sbomConsumers[name], name).lock));
+    }
+    // The consume locks hold what each phase installs: the first three archives, or all five and the native driver.
+    const admittedArchives = set.archives.map(({ name, version, integrity }) => ({ name, version, integrity }));
+    const consumeLocks = Object.fromEntries(["without-native", "with-native"].map((phase) => [phase, { name: "dacs-release-consumer", version: "1.0.0",
+      lockfileVersion: 3, requires: true, packages: {
+        "": { name: "dacs-release-consumer", version: "1.0.0" },
+        ...Object.fromEntries(set.archives.filter(({ name }) => phase === "with-native" || WITHOUT_NATIVE_PACKAGES.includes(name))
+          .map(({ name, version, integrity, filename }) => [`node_modules/${name}`, { version, resolved: `file:../${filename}`, integrity }])),
+        ...(phase === "with-native" ? { "node_modules/better-sqlite3": { version: "12.4.1", resolved: "https://registry.npmjs.org/better-sqlite3/-/better-sqlite3-12.4.1.tgz",
+          integrity: `sha512-${createHash("sha512").update("TEST better-sqlite3 archive").digest("base64")}` } } : {}),
+      } }]));
+    for (const [phase, lock] of Object.entries(consumeLocks)) graphs[`consume:${phase}`] = qualification.dependencyGraphIdentity(lock, admittedArchives);
+    const manifest = buildQualificationManifest(set, { node: expectedNode, source: checkout.source, toolchain: MEASURED_TOOLCHAIN, mutate: (draft, records) => {
+      Object.assign(draft.dependencyGraphs as Record<string, string>, graphs);
+      for (const { bindings } of records) {
+        for (const graph of Object.keys(bindings.graphs)) bindings.graphs[graph] = graphs[graph] ?? bindings.graphs[graph] ?? "";
+      }
+    } });
+    const world: World = { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
+
+    const admission = runPublishJob(world, { hook: { consume: "retain-receipts", receipts: consumeLocks } });
+    expectAdmitted(admission, world, "the real admission step with retained receipts");
+    // The roots the real admission step gave strict consume, and where it left the receipts: the audit step's own argument.
+    expectPolicyForwarded(admission);
+    expect(admission.hook.find((entry) => entry.phase === "consume")?.outputDirectory).toBe(join(checkout.root, AUDIT_COMMAND.split(" --receipts ")[1] ?? ""));
+
+    const { root, audits, runStep } = await auditStepOver(checkout.root, manifest);
+
+    // Receipts left anywhere but the audit step's path are not found: it refuses before any npm command.
+    const receipts = join(root, "package-artifacts/release-set/consumer-receipts");
+    renameSync(receipts, `${receipts}-elsewhere`);
+    const misplaced = runStep();
+    expect(misplaced.status).not.toBe(0);
+    expect(misplaced.stderr).toMatch(/^dependency audit refused: graph_receipt_unreadable/m);
+    expect(audits()).toBe(0);
+    renameSync(`${receipts}-elsewhere`, receipts);
+
+    // A manifest and a consumed-graph admission that resolve late: nothing is admitted or audited before the manifest resolves.
+    const plan = join(root, "audit-hook-plan.json"), log = join(root, "audit-hook.log");
+    writeFileSync(plan, JSON.stringify({ manifest: { delay: 400 }, graphs: "real", log, npmLog: join(root, "npm-calls.jsonl") }));
+    writeFileSync(log, "");
+    const delayed = runStep({ NODE_OPTIONS: `--import ${join(repoRoot, "test/scripts/helpers/audit-admission-hook-register.mjs")}`, DACS_AUDIT_HOOK_PLAN: plan });
+    expect(delayed.status, delayed.stderr).toBe(0);
+    const events = readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line): { phase: string; event: string; npmCalls: number } => JSON.parse(line));
+    expect(events.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`))
+      .toEqual(["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls", "graphs resolved after 0 npm calls"]);
+    expect(audits()).toBe(7);
+
+    const passed = runStep();
+    expect(passed.status, passed.stderr).toBe(0);
+    expect(passed.stdout).toBe("dependency audit passed: 7 graphs\n");
+    expect(audits()).toBe(14);
+  }, RUN_TIMEOUT_MS);
+});
+
+// The strict dependency audit in the publish job. Its parsed step runs the real command in a checkout whose release set
+// holds the seven retained graphs where admission leaves them, with a recording npm answering every audit.
+const AUDIT_COMMAND = "node scripts/release-dependency-audit.mjs --mode strict --release-set package-artifacts/release-set " +
+  "--receipts package-artifacts/release-set/consumer-receipts";
+type NpmReply = { stdout: string; exitCode: number };
+type AuditWorldModule = {
+  auditWorld(root: string): { releaseSet: string; receipts: string; environment(): Record<string, string>; retained(graph: string): string };
+  recordingNpm(directory: string, replies: Record<string, NpmReply>): { PATH: string; calls(): { args: string[] }[] };
+  auditReport(advisories: unknown[]): unknown;
+  reportReply(report: unknown): NpmReply;
+};
+const auditWorldPath = "./helpers/release-audit-world.mjs";
+
+// Runs the gated audit step in a copy of the `package-artifacts` that a job in `jobRoot` left, with a recording npm that
+// answers every audit with no findings. `manifest` is the reviewed qualification manifest the step is dispatched with.
+async function auditStepOver(jobRoot: string, manifest: { text: string; sha256: string }) {
+  const { recordingNpm, auditReport, reportReply }: AuditWorldModule = await import(auditWorldPath);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "dacs-gated-audit-chain-")));
+  scratch.push(root);
+  cpSync(join(jobRoot, "package-artifacts"), join(root, "package-artifacts"), { recursive: true });
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "docs"));
+  symlinkSync(join(repoRoot, "scripts/release-dependency-audit.mjs"), join(root, "scripts/release-dependency-audit.mjs"));
+  writeFileSync(join(root, "scripts/release-advisory-assessments.json"), JSON.stringify({ schema: "dacs-release-advisory-assessments/v1", assessments: [] }));
+  writeFileSync(join(root, "docs/release-advisory-assessments.md"), "# Release advisory assessments\n");
+  const npm = recordingNpm(root, { default: reportReply(auditReport([])) });
+  const audits = () => npm.calls().filter(({ args }) => args[0] === "audit").length;
+  const step = required(publishSteps.find((candidate) => candidate.name === AUDIT_STEP), "audit step");
+  const dispatch = dispatchOf(manifest.text, manifest.sha256);
+  const runStep = (extra: Record<string, string> = {}) => runBash(["-e", "-c", workflowStepScript(AUDIT_STEP, gatedPath)],
+    { cwd: root, env: { ...stepEnvironment(step, dispatch.inputs, dispatch.vars), PATH: npm.PATH, TMPDIR: tmpdir(), ...extra } });
+  return { root, audits, runStep };
+}
+
+describe("the dependency audit in the gated publish workflow", () => {
+  it("the gated workflow runs the strict SBOM checks before admission, and the strict audit after the consumed-graph admission and before upload and publish", async () => {
+    const names = publishSteps.map((step) => step.name);
+    const at = names.indexOf(AUDIT_STEP);
+    expect(names.slice(at - 2, at + 3)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
+    expect(commandsOf(publishSteps.filter((step) => step.name === VERIFY_STEP)))
+      .toContain("npm run release:set:verify -- --output-dir package-artifacts/release-set --strict");
+    const step = required(publishSteps[at], "audit step");
+    expect(Object.keys(step).sort()).toEqual(["env", "name", "run"]);
+    expect(step.env).toEqual(STEP_ENVIRONMENT);
+    expect(step.run?.trim()).toBe(AUDIT_COMMAND);
+
+    const { auditWorld, recordingNpm, auditReport, reportReply }: AuditWorldModule = await import(auditWorldPath);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dacs-gated-audit-")));
+    scratch.push(root);
+    const world = auditWorld(join(root, "package-artifacts"));
+    renameSync(world.receipts, join(world.releaseSet, "consumer-receipts"));
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "docs"));
+    symlinkSync(join(repoRoot, "scripts/release-dependency-audit.mjs"), join(root, "scripts/release-dependency-audit.mjs"));
+    writeFileSync(join(root, "scripts/release-advisory-assessments.json"), JSON.stringify({ schema: "dacs-release-advisory-assessments/v1", assessments: [] }));
+    writeFileSync(join(root, "docs/release-advisory-assessments.md"), "# Release advisory assessments\n");
+    const npm = recordingNpm(root, { default: reportReply(auditReport([])) });
+    const audits = () => npm.calls().filter(({ args }) => args[0] === "audit");
+    const manifest = world.environment();
+    const dispatch = dispatchOf(manifest.DACS_QUALIFICATION_MANIFEST ?? "", manifest.DACS_QUALIFICATION_MANIFEST_INPUT_SHA256);
+    const runStep = (vars: Record<string, string | undefined>) => runBash(["-e", "-c", workflowStepScript(AUDIT_STEP, gatedPath)],
+      { cwd: root, env: { ...stepEnvironment(step, dispatch.inputs, vars), PATH: npm.PATH, TMPDIR: tmpdir() } });
+
+    const passed = runStep(dispatch.vars);
+    expect(passed.status, passed.stderr).toBe(0);
+    expect(passed.stdout).toBe("dependency audit passed: 7 graphs\n");
+    expect(audits()).toHaveLength(7);
+    expect(audits().every(({ args }) => args.includes("--registry=https://registry.npmjs.org/"))).toBe(true);
+
+    const refused = runStep({ DACS_QUALIFICATION_MANIFEST_SHA256: undefined });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/^dependency audit refused: qualification_manifest_digest_missing/m);
+    unlinkSync(join(world.releaseSet, "consumer-receipts/with-native/package-lock.json"));
+    const unadmitted = runStep(dispatch.vars);
+    expect(unadmitted.status).not.toBe(0);
+    expect(unadmitted.stderr).toMatch(/^dependency audit refused: graph_receipt_unreadable/m);
+    expect(audits()).toHaveLength(7);
+  }, RUN_TIMEOUT_MS);
 });
