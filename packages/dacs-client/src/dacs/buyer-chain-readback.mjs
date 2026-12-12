@@ -26,7 +26,7 @@ import { commitmentContradicted, commitmentRecordContradicts } from '../devnet-d
 // before a run); neither verifies anything for the buyer. Both move with the
 // seller kit (P6).
 import { isCanonicalJobId, canonicalize, commitFixedPriceAgreement, contentHash, DacsError, faultCategory, finalityCommitmentAddress, NotImplementedError, sha256Hex, UnsupportedCapabilityError } from '@kynesyslabs/dacs';
-import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, demosSr2TxRef, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { commitmentSession, commitmentVerifier, deliverableAddress, deliveryEvidenceAddress, listingPin, plainJson } from './purchase-protocol.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
@@ -50,6 +50,9 @@ const missing = (artifactKind) => ({ ...held('indeterminate', `the original sign
 // seller-offered bytes that never authenticated proves nothing about the chain.
 const untrusted = (reason) => ({ ...held('indeterminate', reason), sellerAnswerDiagnostic: reason });
 const contradicted = (reason) => ({ ...held('rejected', reason), authenticated: true });
+// A diagnostic only: the error a failed source read threw. It never changes a status.
+const withCause = (result, cause) => (cause === undefined ? result : { ...result, cause });
+const isUnixMs = (value) => Number.isSafeInteger(value) && value >= 0;
 
 // Exceptions are classified by an explicit allowlist; anything else is
 // indeterminate and the normal poll reads again. A read's `invalid` is the
@@ -96,6 +99,7 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     journal: { ...createInMemoryDemosSr2Journal(), put: async () => { throw new Error('the buyer chain reader is read-only'); } } });
   if (typeof adapter?.read !== 'function' || typeof adapter.verifyReceipt !== 'function') throw new TypeError('an SR-2 reader with read and verifyReceipt is required');
   const immutable = createImmutableReadbacks();
+  const checkReceipt = (input) => verifyReceiptWithCause(adapter, input);
 
   // The expected writer is the verified Listing's seller key and nothing else.
   function writerFor(listing, seller) {
@@ -118,7 +122,8 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
       record = await adapter.read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: artifactKind, ...(deliveryBinding ? { expectedDeliveryBinding: deliveryBinding } : {}), signedProjection });
     } catch (error) {
       const reason = `native ${artifactKind} read: ${error?.code ?? 'error'}: ${error?.message ?? error}`;
-      return readContradicts(error) ? contradicted(reason) : { ...held('indeterminate', reason), ...(CONTRADICTED_READ_CODES.includes(error?.code) ? { code: error.code } : {}) };
+      return readContradicts(error) ? contradicted(reason)
+        : withCause({ ...held('indeterminate', reason), ...(CONTRADICTED_READ_CODES.includes(error?.code) ? { code: error.code } : {}) }, demosSr2LookupCause(error));
     }
     // Not found at the canonical address: unknown, not absent.
     if (record?.status === 'absent') return held('indeterminate', `no native ${artifactKind} is visible at the canonical address yet; a Demos not-found is not proof of absence`);
@@ -130,15 +135,16 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
         || record.receipt.contentHash !== hash || record.receipt.transactionRef?.value !== signedProjection.hash || record.receipt.nativeAddress !== signedProjection.content.to) {
       return contradicted(`native ${artifactKind} readback differs in writer, address, kind or content hash`);
     }
-    let verdict;
+    let checked;
     try {
-      verdict = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress, artifact: record.artifact, expectedWriter: writer, artifactKind,
+      checked = await checkReceipt({ receipt: record.receipt, logicalAddress, artifact: record.artifact, expectedWriter: writer, artifactKind,
         ...(deliveryBinding ? { deliveryBinding } : {}), receiptContentHash: hash, signedProjection });
     } catch (error) {
       const reason = `native ${artifactKind} receipt: ${error?.code ?? 'error'}: ${error?.message ?? error}`;
-      return readContradicts(error) ? contradicted(reason) : { ...held('indeterminate', reason), ...(error?.code ? { code: error.code } : {}) };
+      return readContradicts(error) ? contradicted(reason) : withCause({ ...held('indeterminate', reason), ...(error?.code ? { code: error.code } : {}) }, demosSr2LookupCause(error));
     }
-    if (verdict !== 'valid') return verdict === 'invalid' ? contradicted(`native ${artifactKind} receipt is ${verdict}`) : held('indeterminate', `native ${artifactKind} receipt is ${verdict}`);
+    const { verdict, cause } = checked;
+    if (verdict !== 'valid') return verdict === 'invalid' ? contradicted(`native ${artifactKind} receipt is ${verdict}`) : withCause(held('indeterminate', `native ${artifactKind} receipt is ${verdict}`), cause);
     return { status: 'present', artifact: record.artifact, receipt: record.receipt, signedProjection, demosEvidence: record.demosEvidence };
   }
 
@@ -157,18 +163,22 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     if (cached) { await sourceCapability.observeBinding(); return cached; }
     const read = await authenticated({ logicalAddress: address, writer, artifactKind: 'FinalityCommitmentRecord', signedProjection });
     if (read.status !== 'present') { immutable.delete(cacheKey); return { ...read, address }; }
+    // A local clock fault is no seller contradiction: refuse it before the resume can classify it.
+    const createdAt = now();
+    if (!isUnixMs(createdAt)) { immutable.delete(cacheKey); return { ...held('indeterminate', 'the local commitment clock is not a nonnegative unix ms time'), address }; }
     const refuse = () => { throw new Error('the buyer never signs or submits a commitment'); };
     // The anchored tuple the wire's continuation input takes (DC-CW15), returned with the verified result.
     const anchored = { record: read.artifact, nativeAddress: read.receipt.nativeAddress, anchorTxRef: demosSr2TxRef(read.receipt), anchorReceipt: read.receipt };
-    let receiptContradicted = false;
+    let receiptContradicted = false, receiptCause;
     try {
-      const finalized = await commitFixedPriceAgreement({ agreement, verifiedListing: { disposition: 'verified', listing, pin: listingPin(listing) }, session, createdAt: now(),
+      const finalized = await commitFixedPriceAgreement({ agreement, verifiedListing: { disposition: 'verified', listing, pin: listingPin(listing) }, session, createdAt,
         commitmentSigner: { algorithm: 'ed25519', signer: session.orchestrator, sign: refuse } }, {
         resolve: async () => ({ disposition: 'present', anchored }),
         verifyAnchorReceipt: async (anchored) => {
-          const verdict = await adapter.verifyReceipt({ receipt: anchored.anchorReceipt, logicalAddress: address, artifact: anchored.record, expectedWriter: writer,
-          artifactKind: 'FinalityCommitmentRecord', receiptContentHash: contentHash(anchored.record), signedProjection });
+          const { verdict, cause } = await checkReceipt({ receipt: anchored.anchorReceipt, logicalAddress: address, artifact: anchored.record, expectedWriter: writer,
+            artifactKind: 'FinalityCommitmentRecord', receiptContentHash: contentHash(anchored.record), signedProjection });
           if (verdict === 'invalid') receiptContradicted = true;
+          receiptCause = cause;
           return verdict;
         },
         submit: refuse,
@@ -182,8 +192,33 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     } catch (error) {
       immutable.delete(cacheKey);
       const reason = `commitment resume: ${error?.name ?? 'error'}: ${error?.message ?? error}`;
-      return { ...(commitmentContradicted(error, { receiptContradicted, recordContradicted: commitmentRecordContradicts(read.artifact, {agreement, listing, session}) }) ? contradicted(reason) : held('indeterminate', reason)), address };
+      return { ...(commitmentContradicted(error, { receiptContradicted, recordContradicted: commitmentRecordContradicts(read.artifact, {agreement, listing, session}) })
+        ? contradicted(reason) : withCause(held('indeterminate', reason), receiptCause)), address };
     }
+  }
+
+  // The exact offered commitment tuple of the receipt reader, authenticated afresh against this purchase's retained
+  // signed CREATE: the verdict string, never a cached one. Fields that do not match the retained purchase, or no
+  // retained CREATE, are indeterminate before any read. A failed source read rejects with the adapter's refusal, whose
+  // cause is the read's error.
+  async function verifyOfferedCommitment({ agreement, listing, seller, signedProjection: retained, anchored }) {
+    if (!isCanonicalJobId(agreement?.jobId)) return 'indeterminate';
+    const address = finalityCommitmentAddress(agreement.jobId), writer = writerFor(listing, seller), signedProjection = signedCreateBytes(retained);
+    if (!writer || !object(signedProjection) || !object(signedProjection.content) || !HASH.test(signedProjection.hash ?? '')) return 'indeterminate';
+    const op = signedProjection.content.data?.[1];
+    let owner;
+    try { owner = addressForClaim(writer); } catch { owner = null; }
+    if (!owner || signedProjection.content.from !== owner || op?.metadata?.logicalAddress !== address || op.metadata.artifactKind !== 'FinalityCommitmentRecord') return 'indeterminate';
+    const receipt = anchored?.anchorReceipt;
+    let artifactHash;
+    try { artifactHash = contentHash(anchored.record); } catch { return 'indeterminate'; }
+    if (!object(receipt) || anchored.nativeAddress !== signedProjection.content.to || receipt.nativeAddress !== anchored.nativeAddress
+        || receipt.transactionRef?.value !== signedProjection.hash || receipt.contentHash !== artifactHash
+        || !same(anchored.anchorTxRef, { kind: 'storage-program', address: anchored.nativeAddress, writeTxHash: signedProjection.hash })) return 'indeterminate';
+    const fresh = await adapter.verifyOfferedCommitment({ receipt, logicalAddress: address, artifact: anchored.record, expectedWriter: writer,
+      artifactKind: 'FinalityCommitmentRecord', receiptContentHash: artifactHash, signedProjection });
+    if (fresh.verdict !== 'valid') return fresh.verdict;
+    return fresh.nativeAddress === anchored.nativeAddress && fresh.txHash === signedProjection.hash && fresh.artifactHash === artifactHash ? 'valid' : 'indeterminate';
   }
 
   // The buyer derives the binding from its own Agreement and Listing; the
@@ -212,7 +247,8 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     return read;
   }
 
-  return Object.freeze({ source: BUYER_CHAIN_READBACK_SOURCE, readCommitment, readDeliverable, readDeliveryEvidence });
+  return Object.freeze({ source: BUYER_CHAIN_READBACK_SOURCE, readCommitment, readDeliverable, readDeliveryEvidence,
+    ...(typeof adapter.verifyOfferedCommitment === 'function' ? { verifyOfferedCommitment } : {}) });
 }
 
 // Seller answers offer original signed CREATE bytes under this field, keyed by

@@ -531,11 +531,15 @@ export const OPERATOR_CLOSING='operator_closing';
 const closingError=()=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again'),{code:OPERATOR_CLOSING});
 /** Returns the OPERATOR_CLOSING error of an approval that ends undecided, with `detail` (why it ended) and `cause` when given. */
 export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
+// A manual approval ended by its close signal (the seller's stop signal, or this approver's stop()) ends undecided as a stop,
+// whichever of the approver and the channel sees that stop first.
+const stoppedClosingError=()=>operatorClosingError('stopped');
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
  * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
  * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
- * askTerminalApproval) and records the answer.
+ * askTerminalApproval) and records the answer; an ask that `signal` (the seller's stop signal, or a function returning it)
+ * or stop() ends rejects operator_closing with detail `stopped`.
  * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
  * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
  * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
@@ -789,7 +793,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(request?.method!=='sendTransaction'||declared===null||declared>BigInt(maxTotalOs))return false;
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     let accepted;
     if(authorize){
       // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
@@ -798,7 +802,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
         Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
-      if(answer===STOPPED||closeSignal.aborted)throw closingError();
+      if(answer===STOPPED||closeSignal.aborted)throw stoppedClosingError();
       accepted=answer===true;
     }else{
       const terminal={input:process.stdin,output:process.stderr};
@@ -806,14 +810,14 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       const listing=copy.content?.artifactKind==='Listing';
       if(listing&&stopRequested())return false;
       try{accepted=await askTerminalApproval({approvalHash,request:copy,notice,signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal,...terminal});}
-      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
+      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw stoppedClosingError();}
     }
     live();
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     accepted&&=JSON.stringify(request)===requestBytes;
     const record=()=>{
       const recordedAt=clock();
-      if(closeSignal.aborted)throw closingError();
+      if(closeSignal.aborted)throw stoppedClosingError();
       if(accepted)freezeRequest(request);
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs:declared.toString(),decision:accepted?'approved':'rejected',...(attemptId?{attemptId}:{}),...(waiverId?{waiverId}:{}),recordedAt});
       return accepted;

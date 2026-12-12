@@ -7,8 +7,8 @@ of loopback, or its own TLS; see "Listener modes"). Its modules implement
 negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
 delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
 context, native payment evidence and native DEM delivery capabilities, which the
-host requires. The `dacs-seller` command line has six commands: `init`,
-`listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+host requires. The `dacs-seller` command line has seven commands: `init`,
+`doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's Node
@@ -325,8 +325,8 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
   agreementAnchor,      // { source, readAgreement(input) }: native Agreement readback
   artifactAnchor,       // { writer, publish, readRetained, verifyReceipt, optional retainedSignedCreate }: native artifact publication
   publishSignedCreates, // optional boolean (default false): put the seller's signed CREATEs of a job's commitment
-                        // (commit answer) and Deliverable (payments answer that reports its delivery) in the
-                        // answers; true needs an artifactAnchor with retainedSignedCreate
+                        // (commit answer), Deliverable and delivery evidence (payments answer that reports its
+                        // delivery) in the answers; true needs an artifactAnchor with retainedSignedCreate
   commitOnSignature: false, // optional boolean (default false): true mounts commitments/signature (see "Early
                         // commitment"); give the same value on every start of one data directory; any other
                         // value refuses the start with commit_on_signature_invalid
@@ -710,17 +710,17 @@ nothing. The stock devnet anchor and the wallet-session anchor have it. A host
 started with `publishSignedCreates: true` puts that CREATE for the job's
 commitment in the commit answer, under `publicSignedCreates[logicalAddress]`.
 A payments answer that reports its delivery `delivery-ready` or `delivered`
-carries the job's Deliverable CREATE the same way.
+carries the job's Deliverable CREATE and the job's delivery evidence CREATE
+(`dacs4:evidence:<job>`) the same way.
 The buyer authenticates those bytes on chain itself and can then confirm the
-commitment, and read the Deliverable, without asking the seller again.
-`dacs-seller start` always runs its host with this option. Without
+commitment, and read the Deliverable and its evidence, without asking the seller
+again. `dacs-seller start` always runs its host with this option. Without
 the option no answer carries an entry, and a buyer can neither confirm the
 commitment nor read the Deliverable through that host.
-When the anchor holds no such record the entry is left out. When the lookup
+When the anchor holds no such record the entry is left out. When a lookup
 throws, the commit or payments answer is refused with
 `503 signed_create_unavailable` and nothing is stored; the buyer sends the
-request again after the attempt's lease ends. The host does not offer the
-delivery evidence (`dacs4:evidence:<job>`) this way.
+request again after the attempt's lease ends.
 After that, a plain `absent` or `indeterminate` read holds the commitment. Only
 the actual object returned by `provenUnsignedAbsence(reason)` authorizes another call to publish.
 `provenUnsignedAbsence` is internal to the kit, and a custom capability has no
@@ -1148,8 +1148,9 @@ must send the public `Host`, or it is answered 421.
   the attempt's 5-minute lease; earlier ones get `503 seller_effect_pending`, proof unused),
   or with an `explicit_resume_refused:` message (nothing registered); `503
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
-  explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
-  ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  explicit_resume_mismatch` on discovery, the challenge, a signed read or the delegated
+  command path (`/dacs/v1/sessions/commands`), whose buyer resumes with a scope pointer
+  instead (below). The proposal and the two bundle routes ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
@@ -1184,7 +1185,19 @@ must send the public `Host`, or it is answered 421.
   `expectedJournalId` (else `wallet_journal_changed`) and an `authorize` that
   answers `true`, synchronously, under the journal's lock and right before each
   signature and broadcast (else `wallet_not_authorized`: nothing more is signed
-  or sent); the agent passes its job fence and settlement-credit check.
+  or sent); the agent passes its job fence and settlement-credit check. Both
+  also require the agent's own admission of the payment running now
+  (`paymentCreateAdmission`, else `session_scope_refused`), so only the agent
+  calls them. A delegated payment's CREATE whose send stopped before any
+  broadcast (the operator declined the send approval, for example) is kept
+  withheld: only the buyer's explicit resume sends it, and the payment command
+  answers a signed `503 seller_stopped` with cause `explicit_resume_required`.
+  The signed `state` answer's `resumeHint` then names that CREATE on the payments
+  route. The buyer, who holds no session key to sign a resume proof, resumes with
+  a new payment command carrying the suspended body and the unsigned
+  `x-dacs-explicit-resume-scope` pointer to that hint, while its delegated
+  capability is live; the seller compares the pointer with the CREATE it kept and
+  sends those bytes once (`docs/dacs-seller-http-v1.md`, "Resuming a delegated payment").
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for
@@ -1699,8 +1712,8 @@ must send the public `Host`, or it is answered 421.
   Node wallet's own source capability.
   The host checks `agreementAnchor` and `artifactAnchor` only by shape, and
   the wallet journal's `broadcast` is the operator's own callback, so those
-  can still reach a real node; keep them on the fixture too (see the start of
-  this file).
+  can still reach a real node; take them only from the reviewed, pinned TP-1
+  testnet composition (see the start of this file).
 - It signs no completed DACS-5 bundle (`bundle_finalization_unavailable`
   from both the bundle request and the countersignature, after the delivery
   check): the ST-11 finalizer, which needs finalized and independently
@@ -1934,17 +1947,26 @@ authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
 `sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
-send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
-from the stored steps. A stop that lands after the CREATE was sent is reported
-the same way. A stop that lands in the last check before the CREATE's
-confirmation or its send is recorded as an unknown outcome, because that check
-cannot show that nothing was sent: a rerun sends nothing and refuses, as
-described below, and the Listing needs a new `listingId`. A rerun never signs or
-sends a second CREATE: when a send may have
+send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
+the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
+suspends no operation: run the command again in a new process to resume from the
+stored steps, except that a stop that lands in the wallet's last check before the
+CREATE's confirmation or its send is recorded as an unknown outcome, because that
+check cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A `KILL` entry is
+different: it is recorded as the operation's suspension, which stays after `KILL`
+is removed and follows the suspension rules above. A stop that lands after the
+CREATE was sent is reported the same way. A rerun never signs or sends a second
+CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
-more before it sends them; an earlier confirmation is not reused.
+more before it sends them; an earlier confirmation is not reused. The same holds
+for a CREATE the wallet signed and held back right after signing it, when
+nothing else happened to it: the client checks its whole record again before
+each node call and sends those bytes at most once. A presentation or Listing
+signature held back right after it was made is reused, with no new signature,
+only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
@@ -1956,7 +1978,11 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. A new Listing is published with the testnet records the
+publish with a new `listingId`. Detail `retained-signature` is a presentation or
+Listing signature that was held back after it was made while a CREATE is already
+stored, one that no longer matches its stored step, or a signature record that
+cannot be read: the outcome is unknown, so do not publish again; read the Listing
+back first. A new Listing is published with the testnet records the
 package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
 steward and the deployment record. Each must match its digest file and the release's pins.
 Once the deployment record is more than 30 days old, publishing a new Listing refuses
@@ -2005,10 +2031,10 @@ data directory holding `{ format: "dacs-seller-key/v1", algorithm: "ed25519",
 mnemonic }`, and zeroes every copy it owns. It signs only through three roles:
 `sign(bytes)` for effects, which checks the kit operation guard on every call;
 `readOnlyAnswerSigner(...)`, which returns a Promise of a single-use signer for
-one read answer, refusal or discovery document, whose `sign` returns a Promise
+one read answer, refusal, session answer proof or discovery document, whose `sign` returns a Promise
 of the signature (always `await` both: a Promise is never accepted as signature
 bytes) and checks the TP-1 authority when it signs, the kit guard for a
-`ready: true` discovery document, and the caller's `live` check, when one is given, right
+`ready: true` discovery document or a session success, and the caller's `live` check, when one is given, right
 before it signs (a throw or any answer but `true` refuses `not-live`); and `integritySigner`,
 for seller-state journal bytes only.
 After `close()` every role refuses. The host, `createSellerAgent` and `createWireContext` each
@@ -2020,6 +2046,75 @@ document it serves at `/.well-known/dacs-seller.json`, each read answer and each
 `{ error, message }`; a cause is at the end of the message as `(cause: <cause>)`. Every other
 answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
 any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
+
+### Delegated session keys
+
+A buyer's wallet can delegate a purchase's requests to a session key that the seller host keeps. Start the host with
+`delegatedSessions: { encryptionKey }`, beside `dataDirectory` and `buildCapabilities`. The key is a `Uint8Array` of exactly
+32 bytes that you generate and keep; there is no default. Any other value is refused with a TypeError of code
+`seller_session_key_invalid` before the state lock. The host works on its own copy and zero-fills it when it closes or fails to start.
+
+The started host then has `sessions`:
+
+- `begin({ jobId, buyer, listingPin, expiresAt })` makes one Ed25519 key for the job and returns only `{ claim }`. The same
+  call again returns the same claim. A different buyer or expiry for the job is refused `seller_session_request_conflict`, and
+  a key past its expiry `seller_session_expired`. A key that does not open under the current encryption key is refused
+  `seller_session_row_invalid` and is never replaced.
+- `state(jobId)` returns the key's claim, scope, expiry and status, or `null`. It never decrypts the key.
+- `sweep()` and `reports(cursor?)`: the host keeps every key. It has no authenticated proof yet that a purchase is over, so the
+  sweep records `seller_session_retirement_proof_unavailable` for each key, or `seller_session_retirement_failed` for one that
+  does not open. It runs at startup and after each periodic sweep. `reports` pages these records, 100 at a time.
+
+The keys are sealed with AES-256-GCM in the host's private transport store. Restart with the same encryption key to keep using
+them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and signing refuse `seller_stopped`.
+
+A host started this way requires every signed request to carry a buyer delegation, and serves its purchase routes only to its
+own delegated commands. A direct request to any of them is refused 403 `seller_session_identity_required` before its body is
+read; discovery, `/health`, `/ready` and `/status` are served as usual. Commands go to `POST /dacs/v1/sessions/commands`
+(`src/dacs/seller-delegated-command.mjs`). A command is the canonical JSON `{ capability, requestId, bodyHash, scope, delegation,
+body: { route, jobId, payload } }`, where `bodyHash` is the SHA-256 of the canonical body without that member and `scope` is
+`{ buyer, seller, jobId, listingPin, contextScopeHash, agreementHash, route, expiresAt }`. Its capability is checked first, then
+each scope member against the capability (the expiry against the earlier of the session's and the delegation's), and the
+capability's endpoint must be the Listing's `seller.publicEndpoint`; any mismatch is refused 403 `session_scope_refused`. Before
+any row is written the host verifies its own discovery document, the bytes it serves, as its endpoint proof, and it signs a command's
+internal request only under that proof. A document it cannot read within 10 seconds, or one the wire refuses, refuses the command
+503 `seller_endpoint_proof_unavailable`. After the Listing's `notAfter` only the payment, bundle and buyer-copy routes of a job
+with a finalized commitment still get a proof; every other command is refused that way. A command reaches the nine purchase
+routes: state, buyer copy, context challenge, context, proposal, commitment, payment, bundle request and bundle countersignature
+(`src/dacs/seller-effect-rows.mjs` forwards the last five payloads as sent); any other route is refused 403 `session_scope_refused`.
+A proposal is refused 409 `session_context_required` until the context is accepted. Once the seller has retained the proposed
+Agreement, it binds that Agreement's hash to the capability, and the proposal answer's `request.agreementHash` carries it (null
+while nothing is bound). After the binding every command's scope must carry that hash, so a proposal resent unchanged is refused
+403 `session_scope_refused`; a new request ID whose scope carries it gets the seller's recorded proposal answer with the hash
+again, and no second effect. A commitment or payment is refused 409 `session_agreement_unbound` until then, and
+`session_agreement_mismatch` when the seller retains another Agreement. A commitment or payment answer carries the seller's
+`publicSignedCreates` as a direct answer does, stored and signed with it; a lookup that fails refuses 503 `signed_create_unavailable`.
+The command answer is canonical JSON, which sorts object keys, so each of those signed CREATEs, and a payment answer's
+`signedProjection`, travels as its exact signed JSON text: the CREATE's hash covers its content in the key order it was signed in.
+A delegated session asks the seller to open the Agreement context with these two context commands, the challenge first, and the
+seller sends the challenge scope frozen at begin and the identity it stored at the identity step. Their payload must be `{}`, so
+they take no scope or identity from the caller: anything else is refused 400 `bad_request` before the capability is read. The host keeps one row per
+capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
+key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
+is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
+before anything is signed. A stored 200 is sent again only after the current agent checks it, and nothing is signed again. A
+payment answer is first checked as the payments route checks a cached one: a host not assembled for authenticated payment
+refuses it, and payment work the seller retains for another transaction or payer refuses 409 `payment_already_recorded`. A
+proposal, commitment or payment answer is then read again from the seller's retained sources; a change there refuses 503
+`seller_source_unavailable`. Every replayed 200 then waits for the agent's credit check, and a failure or a wait over 10
+seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
+agent's co-signature pass, which refuses 409 `cosignature_answer_unavailable` when the agent no longer names it. A replayed
+answer keeps its stored status, text and both headers byte for byte, the seller's `publicSignedCreates` included.
+
+`completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
+or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
+`endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller
+key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
+SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. An answer is signed once and its proof stored in
+its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
+session success only while the kit operation guard admits, and may sign a refusal under a hold. The buyer's
+`verifySessionAnswer` (`src/dacs/session-answer-proof.mjs` in the client) checks the proof against the seller and endpoint of
+the verified Listing before the buyer keeps anything from the answer.
 
 To run a seller, use the `dacs-seller` command line as "Install a testnet seller"
 describes. To import the kit's modules from a checkout, build the core from the
