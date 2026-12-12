@@ -198,8 +198,20 @@ export async function runDispositionChild(input, output) {
   let world = null, drive = null, releaseHeld = () => {};
   const control = { next: (route) => (route === PAYMENTS_PATH ? changes.shift() ?? null : null),
     verified: async (entry) => (await verifyCommandAnswer(world, { derived: entry.response.derived, ...entry.response })).verified };
-  // A recorded exchange with whether its answer verified when it arrived (null for an unsigned request or no answer).
-  const checked = (entry, index) => ({ ...exchangeJson(entry, index), verified: entry.verified ?? null });
+  // A recorded exchange with whether its answer verified when it arrived (null for an unsigned request or no answer). A delegated
+  // command answer carries the Base route's answer inside `result.answer`; the exchange reports that answer's own body, as the
+  // older direct route did.
+  const checked = (entry, index) => {
+    const exchange = exchangeJson(entry, index);
+    if (exchange.response === null) return { ...exchange, verified: entry.verified ?? null };
+    let answer;
+    try {
+      const body = JSON.parse(Buffer.from(entry.response.body).toString('utf8'));
+      if (body !== null && typeof body === 'object' && body.request !== undefined && body.result !== null && typeof body.result === 'object') answer = body.result.answer;
+    } catch { /* not a delegated command answer */ }
+    return answer === undefined ? { ...exchange, verified: entry.verified ?? null }
+      : { ...exchange, response: { ...exchange.response, body: b64(Buffer.from(canonicalize(answer))) }, verified: entry.verified ?? null };
+  };
   const commands = {
     async open({ paths = {}, access, sellerRequestTimeoutMs }) {
       await world?.close();
