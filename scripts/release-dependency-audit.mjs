@@ -1,15 +1,33 @@
-// Which npm advisories apply to each released package in one qualified dependency graph: the package's installed
-// closure, the versions direct to it, every affected lock combination and whether an assessment covers it. The module
-// reads only the releases' local tarball files, under the archive byte limit, and runs no command; it returns a
-// decision or throws "advisory applicability unevaluated".
+#!/usr/bin/env node
+// The dependency audit of the seven qualified SDK graphs: the five SBOM consumers and both strict-consume installs.
+// Each graph's retained manifest and lock are bound to the admitted qualification manifest, the release set and its
+// receipts, copied into a fresh directory and audited there with `npm audit --package-lock-only`, which must leave the
+// lock unchanged. Per graph, `evaluateReleaseGraph` decides which advisories apply to each released package.
+// Usage: release-dependency-audit.mjs --mode strict|observation|preparation --release-set <dir> [--receipts <dir>]
+//   [--registry <url>]. Strict prints `dependency audit passed: 7 graphs`; a refusal prints `dependency audit refused: <code>: <reason>` and exits 1.
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { admitRawJson } from "@kynesyslabs/dacs/canonical";
 import { readBoundedFile } from "./acceptance-evidence-io.mjs";
 import { directDependencyEntries, isOmitted } from "./check-npm-advisories.mjs";
+import { nodeEvidenceFs } from "./produce-qualification-manifest.mjs";
 import { readPackedManifest } from "./publish-exact-local-registry.mjs";
-import { dependencyGraphIdentity, lockEntryName, QUALIFICATION_GRAPH_NAMES } from "./qualification-manifest.mjs";
-import { advisoryId, advisoryUrlId, auditAdvisories, directAdvisoryIds, NPM_ADVISORY_SEMVER, npmModule } from "./registry-container-disposition.mjs";
+import {
+  admitConsumedGraphs, admittedArchivesOf, CONSUME_RECEIPT_LOCK_MAX_BYTES, dependencyGraphIdentity, lockEntryName, QUALIFICATION_GRAPH_NAMES,
+  QualificationManifestError, readAdmittedManifestFromEnvironment,
+} from "./qualification-manifest.mjs";
+import {
+  advisoryId, advisoryUrlId, AUDIT_REPORT_FIELDS, auditAdvisories, directAdvisoryIds, expectedAuditExitCode, NPM_ADVISORY_SEMVER, npmModule,
+} from "./registry-container-disposition.mjs";
 import { packages, RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL } from "./release-checks.mjs";
+import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
 import { consumerPackages } from "./release-consumer-commands.mjs";
+import { finalInstallRecipe } from "./release-install-recipe.mjs";
 import { isRecord } from "./release-policy-rules.mjs";
 
 const POLICY_NAMES = packages.map(({ name }) => name);
@@ -257,5 +275,343 @@ export function evaluateReleaseGraph(input) {
   try { return decide(input); } catch (error) {
     if (error instanceof Error && error.message.startsWith(UNEVALUATED)) throw error;
     throw unevaluated(error instanceof Error ? error.message : String(error), error);
+  }
+}
+
+const MODES = ["strict", "observation", "preparation"];
+const DEFAULT_REGISTRY = "https://registry.npmjs.org/";
+const LOOPBACK_REGISTRY = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?\/$/;
+const ASSESSMENTS_SCHEMA = "dacs-release-advisory-assessments/v1";
+// Read from the checkout the command runs in.
+const ASSESSMENTS_PATH = "scripts/release-advisory-assessments.json";
+const DOCUMENT_PATH = "docs/release-advisory-assessments.md";
+const ASSESSMENTS_MAX_BYTES = 256 * 1024;
+const DOCUMENT_MAX_BYTES = 1024 * 1024;
+const DOCUMENT_MAX_LINES = 20_000;
+const PACKAGE_JSON_MAX_BYTES = 1024 * 1024;
+const EVIDENCE_MAX_BYTES = 8 * 1024 * 1024;
+const ARCHIVE_MAX_BYTES = 16 * 1024 * 1024;
+const AUDIT_COMMAND_SECONDS = 300;
+// All audits of one run: strict and observation inside the 45-minute publish job, preparation inside its 20-minute job.
+const AUDIT_BUDGET_SECONDS = { strict: 15 * 60, observation: 15 * 60, preparation: 8 * 60 };
+const RECORD_KEYS = ["id", "section", "affected"];
+const AFFECTED_KEYS = ["graph", "package", "location", "version"];
+const RECEIPT_KEYS = ["node", "npm", "platform", "arch", "artifacts", "resolved"];
+// A provenance package record carries all of these once its SBOM was generated and bound, and none of them otherwise.
+const SBOM_RECORD_FIELDS = ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"];
+const MANIFEST_EDGE_FIELDS = ROOT_EDGE_FIELDS.map(([field]) => field);
+const LOCK_LOCATION = /^node_modules\/(?:@[^/]+\/)?[^/@][^/]*(?:\/node_modules\/(?:@[^/]+\/)?[^/@][^/]*)*$/;
+const INPUT_INVALID = "audit_input_invalid";
+const UNREADABLE = "audit_evidence_unreadable";
+const MISMATCH = "audit_evidence_mismatch";
+const GRAPH_MISMATCH = "audit_graph_mismatch";
+const COMMAND_FAILED = "audit_command_failed";
+
+const refuse = (code, message, options) => { throw new QualificationManifestError(code, message, options); };
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const byTuple = (left, right) => byCodeUnit(tupleKey(left), tupleKey(right));
+const tallies = (list) => list.reduce((counts, item) => counts.set(item, (counts.get(item) ?? 0) + 1), new Map());
+const stderrTail = ({ stderr }) => (stderr.trim() ? `: ${stderr.trim().slice(-300)}` : "");
+
+// The bytes of the regular file at `path`, at most `maxBytes`; a missing, linked, non-regular or larger file refuses.
+async function readEvidence(path, maxBytes) {
+  let bytes;
+  try {
+    if (!(await lstat(path)).isFile()) throw new Error(`${path} is not a regular file`);
+    bytes = await nodeEvidenceFs.readFile(path, maxBytes + 1);
+  } catch (cause) { refuse(UNREADABLE, `cannot read ${path}: ${cause.message}`, { cause }); }
+  if (bytes.length > maxBytes) refuse(UNREADABLE, `${path} is over ${maxBytes} bytes`);
+  return bytes;
+}
+
+async function readEvidenceJson(path, maxBytes) {
+  const bytes = await readEvidence(path, maxBytes);
+  try { return { bytes, value: admitRawJson(bytes, { maxBytes }) }; } catch (cause) {
+    refuse(UNREADABLE, `${path} is not admissible JSON: ${cause.message}`, { cause });
+  }
+}
+
+/**
+ * Reads the release advisory assessments: `jsonBytes` holds `{schema, assessments: [{id, section, affected: [{graph,
+ * package, location, version}]}]}`, `package` naming a released package, and `documentBytes` the Markdown document with
+ * one `## <section>` heading per record and no other `##` heading. Returns the affected combinations as
+ * `{id, graph, releasePackage, location, version, assessment}` (assessment: the section), sorted. Throws
+ * QualificationManifestError `audit_assessments_malformed` for oversized, unknown, missing, repeated or malformed entries.
+ */
+export function readAssessmentRecords(jsonBytes, documentBytes) {
+  const malformed = (problem, cause) => refuse("audit_assessments_malformed", `the release advisory assessments ${problem}`, cause === undefined ? undefined : { cause });
+  if (jsonBytes.length > ASSESSMENTS_MAX_BYTES || documentBytes.length > DOCUMENT_MAX_BYTES) malformed("are over their size limits");
+  let json;
+  try { json = admitRawJson(jsonBytes, { maxBytes: ASSESSMENTS_MAX_BYTES }); } catch (cause) { malformed(`are not admissible JSON: ${cause.message}`, cause); }
+  if (!hasKeys(json, ["schema", "assessments"]) || json.schema !== ASSESSMENTS_SCHEMA || !Array.isArray(json.assessments)) malformed(`are not a ${ASSESSMENTS_SCHEMA} list`);
+  const semver = npmModule("semver"), ids = new Set(), tuples = new Map();
+  for (const record of json.assessments) {
+    if (!hasKeys(record, RECORD_KEYS) || typeof record.id !== "string" || !advisoryId.test(record.id) || ids.has(record.id) || typeof record.section !== "string"
+        || record.section.trim() === "" || !Array.isArray(record.affected) || record.affected.length === 0) malformed(`hold a malformed or repeated record ${JSON.stringify(record?.id)}`);
+    ids.add(record.id);
+    for (const item of record.affected) {
+      if (!hasKeys(item, AFFECTED_KEYS) || !AUDITED_GRAPHS.includes(item.graph) || !POLICY_NAMES.includes(item.package) || typeof item.location !== "string"
+          || !LOCK_LOCATION.test(item.location) || typeof item.version !== "string" || semver.valid(item.version, NPM_ADVISORY_SEMVER) === null) {
+        malformed(`hold a malformed affected combination in ${record.id}`);
+      }
+      const tuple = { id: record.id, graph: item.graph, releasePackage: item.package, location: item.location, version: item.version, assessment: record.section };
+      if (tuples.has(tupleKey(tuple))) malformed(`repeat an affected combination in ${record.id}`);
+      tuples.set(tupleKey(tuple), tuple);
+    }
+  }
+  const lines = Buffer.from(documentBytes).toString("utf8").split("\n");
+  if (lines.length > DOCUMENT_MAX_LINES) malformed(`document is over ${DOCUMENT_MAX_LINES} lines`);
+  const headings = tallies(lines.flatMap((line) => { const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line); return match === null ? [] : [match[1] ?? ""]; }));
+  const sections = tallies(json.assessments.map(({ section }) => section));
+  if ([...sections.keys()].some((section) => headings.get(section) !== 1) || [...headings].some(([heading, count]) => count !== 1 || sections.get(heading) !== 1)) {
+    malformed("document must hold exactly one `## <section>` heading per record and no other");
+  }
+  return [...tuples.values()].sort(byTuple);
+}
+
+/**
+ * Requires `results` to be the seven graph results in audit order, each with `passed: true`. Throws
+ * QualificationManifestError `audit_graph_failed` otherwise; a partial result is never a release pass.
+ */
+export function assertSevenGraphResults(results) {
+  if (!Array.isArray(results) || results.length !== AUDITED_GRAPHS.length || results.some((result, index) => result?.graph !== AUDITED_GRAPHS[index] || result.passed !== true)) {
+    refuse("audit_graph_failed", `the release passes only when its ${AUDITED_GRAPHS.length} graphs all pass: ${AUDITED_GRAPHS.join(", ")}`);
+  }
+}
+
+// The five archives of the release set in `directory`, each bound to the provenance and, when given, the admitted manifest.
+async function readReleaseArchives(directory, provenance, manifest) {
+  const held = provenance?.schema === "dacs-release-set/v1" && isRecord(provenance.packages) ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance.packages, name)) : [];
+  const bound = manifest === undefined || (["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
+    && ["node", "npm"].every((key) => provenance?.toolchain?.[key] === manifest.toolchain[key]));
+  if (held.length === 0 || !bound) refuse(MISMATCH, "the provenance is not the admitted release set that holds its archives");
+  const names = manifest === undefined ? held : POLICY_NAMES;
+  const archives = [];
+  for (const name of names) {
+    const record = provenance?.packages?.[name], entry = manifest?.packages.find((item) => item.name === name);
+    if (typeof record?.filename !== "string" || basename(record.filename) !== record.filename || record.filename.startsWith(".")) refuse(MISMATCH, `the provenance names no archive file for ${name}`);
+    const tarball = resolve(directory, record.filename), bytes = await readEvidence(tarball, ARCHIVE_MAX_BYTES);
+    const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    if (sha256(bytes) !== record.sha256 || integrity !== record.integrity || (entry !== undefined && (entry.sha256 !== record.sha256 || entry.integrity !== integrity))) {
+      refuse(MISMATCH, `the ${name} archive is not the recorded one`);
+    }
+    const packed = readPackedManifest(bytes);
+    if (packed.name !== name || (entry !== undefined && packed.version !== entry.version)) refuse(MISMATCH, `the ${name} archive packs ${packed.name}@${packed.version}`);
+    archives.push({ name, version: packed.version, integrity, tarball, packed, sha512: createHash("sha512").update(bytes).digest("hex"), record });
+  }
+  return archives;
+}
+
+// A graph's retained manifest and lock; the lock's root must record the manifest's dependency declarations.
+async function retainedPair(directory) {
+  const manifest = await readEvidenceJson(join(directory, "package.json"), PACKAGE_JSON_MAX_BYTES);
+  const lock = await readEvidenceJson(join(directory, "package-lock.json"), CONSUME_RECEIPT_LOCK_MAX_BYTES);
+  const root = lock.value?.packages?.[""];
+  if (!isRecord(root) || !isRecord(manifest.value) || !MANIFEST_EDGE_FIELDS.every((field) => isDeepStrictEqual(root[field], manifest.value[field]))) {
+    refuse(MISMATCH, `the lock in ${directory} does not record its manifest's dependencies`);
+  }
+  return { manifestBytes: manifest.bytes, lockBytes: lock.bytes, lock: lock.value };
+}
+
+function admittedGraph(graph, pair, observed, expected) {
+  if (observed !== expected) refuse(GRAPH_MISMATCH, `the ${graph} lock is not the admitted graph`, { detail: { graph, expected, observed } });
+  return { graph, ...pair, expectedGraphIdentity: expected };
+}
+
+// The retained SBOM consumer of `archive`, after its SBOM file, subject and graph match the provenance and, in strict
+// and observation modes, the manifest's SBOM digest `sbomSha256` and graph identity `admittedIdentity`.
+async function sbomGraph(directory, archive, admittedArchives, { sbomSha256, admittedIdentity } = {}) {
+  const graph = `sbom:${archive.name}`, label = RELEASE_PACKAGE_LABELS[archive.name], { record } = archive;
+  if (record.sbom !== `${label}.cdx.json`) refuse(MISMATCH, `the ${graph} SBOM file is not ${label}.cdx.json`);
+  const digest = sha256(await readEvidence(join(directory, record.sbom), EVIDENCE_MAX_BYTES));
+  if (digest !== record.sbomSha256 || (sbomSha256 !== undefined && digest !== sbomSha256) || record.sbomSubjectSha512 !== archive.sha512) {
+    refuse(MISMATCH, `the ${graph} SBOM is not the one recorded for its archive`);
+  }
+  const pair = await retainedPair(join(directory, "sbom-consumers", label));
+  const observed = dependencyGraphIdentity(pair.lock, admittedArchives);
+  if (observed !== record.sbomGraph) refuse(MISMATCH, `the ${graph} lock is not the graph its SBOM records`);
+  return admittedGraph(graph, pair, observed, admittedIdentity ?? record.sbomGraph);
+}
+
+// A strict-consume phase's retained manifest and lock, bound to its receipt, the admitted archives and run, and the
+// identity consumed-graph admission returned for it.
+async function consumeGraph(receiptsDirectory, phase, archives, manifest, admitted) {
+  const graph = `consume:${phase}`, directory = join(receiptsDirectory, phase), pair = await retainedPair(directory);
+  const { value: receipt } = await readEvidenceJson(join(directory, "receipt.json"), CONSUME_RECEIPT_LOCK_MAX_BYTES);
+  const installed = archives.filter(({ name }) => phaseReleases(phase).includes(name)).map(({ name, version, sha512 }) => ({ name, version, sha512 }));
+  if (!hasKeys(receipt, RECEIPT_KEYS) || !isDeepStrictEqual(receipt.resolved, pair.lock.packages) || !isDeepStrictEqual(receipt.artifacts, installed)
+      || receipt.node !== manifest.toolchain.node || receipt.npm !== manifest.toolchain.npm || receipt.platform !== process.platform || receipt.arch !== process.arch) {
+    refuse(MISMATCH, `the ${graph} receipt does not bind its lock, the admitted archives and the admitted run`);
+  }
+  if (admitted !== manifest.dependencyGraphs[graph]) refuse(GRAPH_MISMATCH, `${graph} was admitted as another graph`, { detail: { graph, expected: manifest.dependencyGraphs[graph], observed: admitted } });
+  return admittedGraph(graph, pair, dependencyGraphIdentity(pair.lock, admittedArchivesOf(manifest)), admitted);
+}
+
+// One graph's npm audit in a fresh directory holding only its retained pair; the copied lock must match the retained
+// bytes before npm runs and after. The directory is removed on every path.
+async function runAudit({ graph, manifestBytes, lockBytes }, { registry, env, deadline, omitOptional }) {
+  const directory = await mkdtemp(join(tmpdir(), "dacs-release-audit-")), lockPath = join(directory, "package-lock.json"), retained = sha256(lockBytes);
+  const unchanged = async () => (await readEvidence(lockPath, CONSUME_RECEIPT_LOCK_MAX_BYTES).then(sha256, () => null)) === retained;
+  const resolvedAgain = () => refuse("audit_graph_resolved_again", `the ${graph} audit lock changed, so npm audited another graph`, { detail: { graph } });
+  try {
+    await writeFile(join(directory, "package.json"), manifestBytes);
+    await writeFile(lockPath, lockBytes);
+    if (!(await unchanged())) resolvedAgain();
+    const seconds = Math.min(AUDIT_COMMAND_SECONDS, Math.floor((deadline - Date.now()) / 1000));
+    if (seconds < 1) refuse(COMMAND_FAILED, `the audit budget ran out before ${graph}`, { cause: Object.assign(new Error("ETIMEDOUT audit budget"), { code: "ETIMEDOUT" }) });
+    const args = ["audit", "--json", "--package-lock-only", "--audit-level=low", `--registry=${registry}`, "--omit=dev", ...(omitOptional ? ["--omit=optional"] : [])];
+    const result = await runReleaseCommand("npm", args, { cwd: directory, env: credentialFreeNpmEnvironment(env), seconds });
+    if (!(await unchanged())) resolvedAgain();
+    return result;
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+// The parsed report of a finished audit; an unfinished command, an endpoint error (a string message, an integer status if any,
+// none of a report's fields) or another exit code refuses as a command failure, output that is not JSON as a malformed report.
+function auditReportOf(graph, result) {
+  const failed = (problem, cause) => refuse(COMMAND_FAILED, `npm audit of ${graph} ${problem}${stderrTail(result)}`, cause === undefined ? undefined : { cause });
+  if (result.cause !== undefined) failed("did not complete", result.cause);
+  if (result.timedOut) failed("timed out", Object.assign(new Error("ETIMEDOUT command deadline"), { code: "ETIMEDOUT" }));
+  if (result.signal !== null) failed(`ended on ${result.signal}`);
+  let report;
+  try { report = JSON.parse(result.stdout); } catch (cause) {
+    if (result.exitCode !== 0 && result.exitCode !== 1) failed(`exited ${result.exitCode} without a report`);
+    refuse("audit_report_malformed", `npm audit of ${graph} wrote no JSON report: ${cause.message}`, { cause });
+  }
+  if (isRecord(report) && typeof report.message === "string" && !AUDIT_REPORT_FIELDS.some((field) => Object.hasOwn(report, field))
+      && (report.statusCode === undefined || Number.isInteger(report.statusCode))) {
+    failed(`reached an audit endpoint error (status ${report.statusCode ?? "none"}): ${report.message.slice(0, 300)}`);
+  }
+  if (result.exitCode !== 0 && result.exitCode !== 1) failed(`exited ${result.exitCode}`);
+  return report;
+}
+
+// Audits one admitted graph and decides it; the exit code must be npm's for the report the evaluator read.
+async function auditAndEvaluate(admitted, context) {
+  const { graph, lock, expectedGraphIdentity } = admitted;
+  const omit = omissionsOf(graph);
+  // The audit omits the same dependency classes the graph's install does, so it reports on the tree the evaluator reads.
+  const omitOptional = graph === "consume:with-native" ? context.recipe.omitOptional : omit.has("optional");
+  const result = await runAudit(admitted, { ...context, omitOptional });
+  const report = auditReportOf(graph, result);
+  const releases = context.archives.filter(({ name }) => (graph.startsWith("consume:") ? phaseReleases(graph.slice("consume:".length)).includes(name)
+    : isRecord(lock.packages[`node_modules/${name}`]) && !isOmitted(lock.packages[`node_modules/${name}`], omit))).map(({ name, tarball }) => ({ name, tarball }));
+  const decision = evaluateReleaseGraph({ graph, lock, audit: report, admittedArchives: context.admittedArchives, releases,
+    assessments: context.assessments, mode: context.mode, expectedGraphIdentity });
+  const expected = expectedAuditExitCode(report.metadata.vulnerabilities);
+  if (result.exitCode !== expected) refuse("audit_exit_mismatch", `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
+  return decision;
+}
+
+const readAssessmentFiles = async () => readAssessmentRecords(await readEvidence(ASSESSMENTS_PATH, ASSESSMENTS_MAX_BYTES), await readEvidence(DOCUMENT_PATH, DOCUMENT_MAX_BYTES));
+const graphSummary = (results) => results.map(({ graph, graphIdentity }) => ({ graph, graphIdentity }));
+
+// Both directions of the strict comparison: every observed combination has a record and every record was observed.
+function compareWithRecords(affected, records) {
+  const recorded = new Set(records.map(tupleKey)), observed = new Set(affected.map(tupleKey));
+  const missing = affected.filter((tuple) => !recorded.has(tupleKey(tuple))), extra = records.filter((record) => !observed.has(tupleKey(record)));
+  if (missing.length > 0 || extra.length > 0) {
+    refuse("audit_assessments_mismatch", `${missing.length} affected combinations have no assessment record and ${extra.length} records match no affected combination`,
+      { detail: { missing, extra: extra.map((record) => Object.fromEntries(TUPLE_KEYS.map((key) => [key, record[key]]))) } });
+  }
+}
+
+async function auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run) {
+  const { manifest } = await readAdmittedManifestFromEnvironment(run.env);
+  const consumed = await admitConsumedGraphs({ manifest, receiptsDirectory });
+  const assessments = mode === "strict" ? await readAssessmentFiles() : [];
+  const provenance = (await readEvidenceJson(join(releaseSetDirectory, "release-provenance.json"), EVIDENCE_MAX_BYTES)).value;
+  const archives = await readReleaseArchives(releaseSetDirectory, provenance, manifest);
+  const admittedArchives = admittedArchivesOf(manifest);
+  const graphs = [];
+  for (const graph of AUDITED_GRAPHS) {
+    const name = graph.slice(graph.indexOf(":") + 1), entry = manifest.packages.find((item) => item.name === name);
+    graphs.push(graph.startsWith("sbom:")
+      ? await sbomGraph(releaseSetDirectory, archives.find((archive) => archive.name === name), admittedArchives,
+        { sbomSha256: entry.sbomSha256, admittedIdentity: manifest.dependencyGraphs[graph] })
+      : await consumeGraph(receiptsDirectory, name, archives, manifest, consumed[graph]));
+  }
+  const recipe = finalInstallRecipe(archives.map(({ packed }) => packed), archives.map(({ tarball }) => tarball), { cache: join(tmpdir(), "dacs-release-audit-cache"), source: "archive" });
+  const results = [];
+  for (const graph of graphs) results.push(await auditAndEvaluate(graph, { ...run, recipe, archives, admittedArchives, assessments, mode: "strict" }));
+  const outcome = { graphs: graphSummary(results), affected: results.flatMap(({ affected }) => affected).sort(byTuple), warnings: [] };
+  if (mode === "observation") return { ...outcome, passed: false };
+  compareWithRecords(outcome.affected, assessments);
+  assertSevenGraphResults(results);
+  return { ...outcome, passed: true };
+}
+
+// Preparation audits the SBOM consumers the release set holds, against its provenance alone; command and endpoint
+// failures and absent assessments are warnings, and it never passes.
+async function auditPreparation(releaseSetDirectory, run) {
+  const provenance = (await readEvidenceJson(join(releaseSetDirectory, "release-provenance.json"), EVIDENCE_MAX_BYTES)).value;
+  const archives = await readReleaseArchives(releaseSetDirectory, provenance);
+  const admittedArchives = archives.map(({ name, version, integrity }) => ({ name, version, integrity }));
+  const warnings = [];
+  let assessments = [];
+  try { assessments = await readAssessmentFiles(); } catch (error) {
+    if (error.code !== UNREADABLE || error.cause?.code !== "ENOENT") throw error;
+    warnings.push("no release advisory assessments exist yet, so every finding is unassessed");
+  }
+  const results = [];
+  // A package the preparation set did not pack, and one whose SBOM generation warned and left no records, are absent
+  // evidence: each is named in a warning and audited by nothing. A record holding only some of the SBOM fields is
+  // malformed available evidence and refuses before any audit runs.
+  const packed = new Set(archives.map(({ name }) => name));
+  for (const name of POLICY_NAMES.filter((candidate) => !packed.has(candidate))) {
+    warnings.push(`${name}: the preparation set holds no archive, so its SBOM consumer was not audited`);
+  }
+  for (const { name, record } of archives) {
+    const held = SBOM_RECORD_FIELDS.filter((field) => record[field] !== undefined);
+    if (held.length > 0 && held.length < SBOM_RECORD_FIELDS.length) refuse(MISMATCH, `the provenance record for ${name} holds only some SBOM fields`);
+    if (held.length === 0) warnings.push(`${name}: the preparation set holds no SBOM, so its SBOM consumer was not audited`);
+  }
+  for (const archive of archives.filter(({ record }) => record.sbom !== undefined)) {
+    const admitted = await sbomGraph(releaseSetDirectory, archive, admittedArchives);
+    try { results.push(await auditAndEvaluate(admitted, { ...run, archives, admittedArchives, assessments, mode: "preparation" })); } catch (error) {
+      if (error.code !== COMMAND_FAILED) throw error;
+      warnings.push(`${admitted.graph}: ${error.message}`);
+    }
+  }
+  return { graphs: graphSummary(results), affected: results.flatMap(({ affected }) => affected).sort(byTuple), passed: false,
+    warnings: [...warnings, ...results.flatMap((result) => result.warnings)] };
+}
+
+/**
+ * Audits the qualified SDK dependency graphs of the release set in `releaseSetDirectory` with `npm audit` against
+ * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials.
+ * - `strict`: awaits the admitted manifest in `env` and consumed-graph admission of `receiptsDirectory`, binds all seven
+ *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every graph
+ *   passes and the assessment records match the affected combinations exactly.
+ * - `observation`: the same graphs without assessments; resolves the sorted affected combinations with `passed: false`.
+ * - `preparation`: the release set's SBOM consumers against its provenance; npm failures become `warnings`; never passes.
+ * Rejects QualificationManifestError (`audit_*`, the admission codes) or the evaluator's "advisory applicability unevaluated" error.
+ */
+export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env }) {
+  if (!MODES.includes(mode)) refuse(INPUT_INVALID, `unknown mode ${JSON.stringify(mode)}`);
+  if (registry !== DEFAULT_REGISTRY && !LOOPBACK_REGISTRY.test(registry)) refuse("audit_registry_refused", `the audit registry must be ${DEFAULT_REGISTRY} or a loopback test registry`);
+  const run = { registry, env, deadline: Date.now() + AUDIT_BUDGET_SECONDS[mode] * 1000 };
+  return mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
+}
+
+async function main(args, env) {
+  const options = { mode: { type: "string" }, "release-set": { type: "string" }, receipts: { type: "string" }, registry: { type: "string" } };
+  const { values } = parseArgs({ args, options, strict: true });
+  if (!MODES.includes(values.mode) || !values["release-set"] || (values.mode === "preparation") === (values.receipts !== undefined)) {
+    refuse(INPUT_INVALID, "usage: --mode strict|observation|preparation --release-set <dir> [--receipts <dir>, not in preparation] [--registry <url>]");
+  }
+  const outcome = await auditQualifiedGraphs({ mode: values.mode, releaseSetDirectory: resolve(values["release-set"]),
+    receiptsDirectory: values.receipts === undefined ? undefined : resolve(values.receipts), registry: values.registry, env });
+  for (const warning of outcome.warnings) process.stderr.write(`warning: ${warning}\n`);
+  if (values.mode === "observation") process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);
+  else if (values.mode === "strict") process.stdout.write(`dependency audit passed: ${outcome.graphs.length} graphs\n`);
+  else process.stdout.write(`dependency audit preparation: ${outcome.graphs.length} graphs audited, ${outcome.warnings.length} warnings\n`);
+}
+
+// Node runs a module by its real path, so a linked entry point is resolved before deciding to run.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await main(process.argv.slice(2), process.env); } catch (error) {
+    process.stderr.write(`dependency audit refused: ${error?.code ?? "unevaluated"}: ${error?.message ?? String(error)}\n`);
+    process.exitCode = 1;
   }
 }

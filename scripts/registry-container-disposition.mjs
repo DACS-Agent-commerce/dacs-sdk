@@ -747,7 +747,7 @@ export function failureSummary({ stage, exitCode, read }) {
 const firstNpmErrorCode = text => /^npm error code (\S+)$/m.exec(text ?? "")?.[1] ?? null;
 const networkErrorCode = code => code === "FETCH_ERROR" || networkSignature.test(code);
 // Fields of an audit report; npm's audit error object has none of them.
-const AUDIT_REPORT_FIELDS = ["auditReportVersion", "vulnerabilities", "metadata"];
+export const AUDIT_REPORT_FIELDS = ["auditReportVersion", "vulnerabilities", "metadata"];
 const retryableStatus = status => status === 408 || status === 429 || (status >= 500 && status <= 599);
 
 // Whether one saved diagnostic shows a transient network failure: npm's audit

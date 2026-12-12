@@ -45,7 +45,7 @@ export type Sbom = {
 };
 type ProvenancePackage = {
   filename: string; bytes: number; sha256: string; shasum: string; integrity: string; reproduciblePackCount: number; sbom: string; sbomSha256: string;
-  sbomSubjectSha512: string;
+  sbomSubjectSha512: string; sbomGraph?: string;
 };
 /** `release-provenance.json` as the strict release set run writes it. */
 export type Provenance = {
