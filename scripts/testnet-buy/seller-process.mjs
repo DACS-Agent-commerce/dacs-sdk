@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { START_DRAIN_DEADLINE_MS } from '../../packages/dacs-seller/src/cli/start.mjs';
 
-/** How long the seller gets to answer readiness before the run stops: 60 seconds. */
+/** How long the seller gets to report its listener and answer readiness before the run stops: 60 seconds. */
 export const SELLER_READY_DEADLINE_MS = 60_000;
 
 const SELLER_CONFIG_FILE = 'seller.json';
@@ -24,9 +24,10 @@ const READY_BODY_MAX_BYTES = 1_024;
 const READY_ATTEMPT_TIMEOUT_MS = 2_000;
 const READY_POLL_MS = 500;
 const READY_STATUS = 200;
-// The stop's bound and the last wait after SIGKILL, both on the supplied clock.
+// Statuses the Response constructor takes without a body; any other answer carries its bytes.
+const BODYLESS_STATUSES = new Set([204, 205]);
+// The stop's bound before SIGKILL, on the supplied clock.
 const STOP_DEADLINE_MS = START_DRAIN_DEADLINE_MS + 10_000;
-const KILL_WAIT_MS = 5_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const PROXY_LISTENER = 'proxy';
 const TLS_LISTENER = 'tls';
@@ -71,7 +72,9 @@ const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(resolve, 
 /**
  * The production readiness read: `GET <listening>/ready` over `node:http`, connecting only to the parsed loopback listener and
  * sending the public origin's authority (port included) as `Host`. A 3xx answer, a body over 1 KiB, its own 2 s timer or an
- * aborted supplied signal rejects with code `seller_not_ready`; it never resolves or connects to the public origin.
+ * aborted supplied signal rejects with code `seller_not_ready`; it never resolves or connects to the public origin. A
+ * bodyless answer (204 or 205) resolves with its status and an empty body, so the caller can keep polling; a 3xx answer,
+ * 304 included, is still a redirect refusal.
  */
 export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = {}, signal } = {}) {
   return new Promise((resolve, reject) => {
@@ -99,7 +102,7 @@ export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = 
           if (size > READY_BODY_MAX_BYTES) abort('the readiness body is over its byte limit');
           else chunks.push(chunk);
         });
-        response.on('end', () => finish(resolve, new Response(Buffer.concat(chunks), { status, headers: response.headers })));
+        response.on('end', () => finish(resolve, new Response(BODYLESS_STATUSES.has(status) ? null : Buffer.concat(chunks), { status, headers: response.headers })));
         response.on('error', (cause) => abort('the readiness read failed', cause));
       });
     request.on('error', (cause) => finish(reject, refusal('seller_not_ready', 'the readiness read failed', cause)));
@@ -110,40 +113,54 @@ export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = 
   });
 }
 
-// Resolves true when the child exited within `ms`, false when the timer fired first.
+// Resolves true when the child exited within `ms`, false when the timer fired first; with no `ms` it resolves only on exit.
 function waitForExit(state, ms) {
   if (state.exited) return Promise.resolve(true);
   return new Promise((resolve) => {
     let timer;
-    const onExit = () => { state.clock.clearTimer(timer); state.exitWaiters.delete(onExit); resolve(true); };
+    const onExit = () => {
+      if (timer !== undefined) state.clock.clearTimer(timer);
+      state.exitWaiters.delete(onExit);
+      resolve(true);
+    };
     state.exitWaiters.add(onExit);
-    timer = state.clock.setTimer(() => { state.exitWaiters.delete(onExit); resolve(false); }, ms);
+    if (ms !== undefined) timer = state.clock.setTimer(() => { state.exitWaiters.delete(onExit); resolve(false); }, ms);
   });
 }
 
-// SIGTERM once, the bounded wait, then SIGKILL and a last bounded wait; closes the stderr fd exactly once.
-async function terminate(state) {
-  if (state.outcome !== null) return state.outcome;
-  let timedOut = false;
-  if (!state.exited) {
-    state.child.kill('SIGTERM');
-    if (!(await waitForExit(state, STOP_DEADLINE_MS))) {
-      timedOut = true;
-      state.child.kill('SIGKILL');
-      await waitForExit(state, KILL_WAIT_MS);
-    }
+// SIGTERM once, the bounded wait, then SIGKILL and the wait for the exit event; one shared termination closes the stderr fd exactly once.
+function terminate(state) {
+  if (state.termination === null) {
+    state.termination = (async () => {
+      let timedOut = false;
+      if (!state.exited) {
+        state.child.kill('SIGTERM');
+        if (!(await waitForExit(state, STOP_DEADLINE_MS))) {
+          timedOut = true;
+          state.child.kill('SIGKILL');
+          await waitForExit(state);
+        }
+      }
+      if (!state.stderrClosed) { state.stderrClosed = true; closeSync(state.stderrFd); }
+      return { timedOut, exitCode: state.exitCode, signal: state.signal };
+    })();
   }
-  if (!state.stderrClosed) { state.stderrClosed = true; closeSync(state.stderrFd); }
-  state.outcome = { timedOut, exitCode: state.exitCode, signal: state.signal };
-  return state.outcome;
+  return state.termination;
 }
 
-// Reads the startup lines, resolving once both are seen and then draining later output silently.
-function watchStartup(stream) {
+// Reads the startup lines until both are seen, the child exits or the deadline passes; then drains later output silently.
+function watchStartup(stream, state, deadline) {
   return new Promise((resolve, reject) => {
-    let settled = false, total = 0, pending = '', listening, publicOrigin;
+    let settled = false, total = 0, pending = '', listening, publicOrigin, timer;
     const decoding = new TextDecoder();
-    const fail = (cause) => { if (!settled) { settled = true; reject(cause); } };
+    const settle = (finish, value) => {
+      if (settled) return;
+      settled = true;
+      state.clock.clearTimer(timer);
+      finish(value);
+    };
+    const fail = (cause) => settle(reject, cause);
+    timer = state.clock.setTimer(() => fail(refusal('seller_start_failed', 'the seller did not report its listener within 60 s')), Math.max(0, deadline - state.clock.now()));
     (async () => {
       try {
         for await (const chunk of stream) {
@@ -162,9 +179,9 @@ function watchStartup(stream) {
             if (originMatch && publicOrigin === undefined) publicOrigin = originMatch[1];
           }
           if (Buffer.byteLength(pending, 'utf8') > STDOUT_LINE_MAX_BYTES) { fail(refusal('seller_output_invalid', 'a seller output line is over its byte limit')); return; }
-          if (listening !== undefined && publicOrigin !== undefined) { settled = true; resolve({ listening, publicOrigin }); }
+          if (listening !== undefined && publicOrigin !== undefined) settle(resolve, { listening, publicOrigin });
         }
-        if (!settled) { settled = true; reject(refusal('seller_start_failed', 'the seller stopped before it reported its listener')); }
+        if (!settled) settle(reject, refusal('seller_start_failed', 'the seller stopped before it reported its listener'));
       } catch (cause) { fail(typeof cause?.code === 'string' ? cause : refusal('seller_start_failed', 'the seller output could not be read', cause)); }
     })().catch(fail);
   });
@@ -192,24 +209,26 @@ async function readyAttempt(state, fetchImpl, readyUrl, host) {
   finally { state.clock.clearTimer(timer); }
 }
 
-// Polls readiness until 200 or the 60 s deadline; an early exit stops it at once.
-async function waitReady(state, { fetchImpl, listener, origin }) {
-  const readyUrl = new URL('/ready', listener).href, host = origin.host, deadline = state.clock.now() + SELLER_READY_DEADLINE_MS;
+// Polls readiness until 200 or the start's 60 s deadline; an early exit stops it at once.
+async function waitReady(state, { fetchImpl, listener, origin, deadline }) {
+  const readyUrl = new URL('/ready', listener).href, host = origin.host;
   for (;;) {
     if (state.exited) throw refusal('seller_start_failed', 'the seller exited before it answered readiness');
     const answer = await readyAttempt(state, fetchImpl, readyUrl, host);
     if (answer?.status === READY_STATUS) return;
-    if (state.clock.now() >= deadline) throw refusal('seller_not_ready', 'the seller did not answer readiness within 60 s');
+    if (state.clock.now() >= deadline) throw refusal('seller_not_ready', 'the seller did not become ready within 60 s');
     await sleep(state.clock, READY_POLL_MS);
   }
 }
 
 /**
  * Starts the packaged seller as its own process for one run. The config checks in `readStartupModes` run before anything opens;
- * the child then runs with stdin ignored, stdout piped and stderr in `<stateDir>/seller-stderr.log` (0600). Resolves
- * `{ listening, publicOrigin, stop() }` once `/ready` answers 200 with the public origin's `Host`. Every post-spawn refusal
- * reaps the child and closes the log before rejecting with the primary code plus `{ exitCode, signal }`. `stop()` sends SIGTERM
- * once, waits `START_DRAIN_DEADLINE_MS + 10_000`, then SIGKILLs and reports `seller_stop_timeout`.
+ * the child then runs with stdin ignored, stdout piped and stderr in `<stateDir>/seller-stderr.log` (0600). It must report
+ * both startup lines and answer `/ready` 200 with the public origin's `Host` within 60 seconds. Resolves
+ * `{ listening, publicOrigin, stop() }` once that answer arrives. Every post-spawn refusal reaps the child and closes the
+ * log before rejecting with the primary code plus `{ exitCode, signal }`. `stop()` sends SIGTERM, waits
+ * `START_DRAIN_DEADLINE_MS + 10_000`, then SIGKILLs, waits for the child's exit and reports `seller_stop_timeout`; a
+ * second call shares the first termination and its outcome.
  */
 export async function startSellerProcess({ sellerDataDir, stateDir, spawnImpl = spawn, clock = realClock, fetchImpl = fetchSellerReady }) {
   readStartupModes(sellerDataDir);
@@ -219,16 +238,17 @@ export async function startSellerProcess({ sellerDataDir, stateDir, spawnImpl = 
   let child;
   try { child = spawnImpl(process.execPath, [SELLER_BIN, 'start', '--data-dir', sellerDataDir], { stdio: ['ignore', 'pipe', stderrFd] }); }
   catch (cause) { closeSync(stderrFd); throw refusal('seller_start_failed', 'the seller process did not start', cause); }
-  const state = { child, stderrFd, stderrClosed: false, clock, exited: false, exitCode: null, signal: null, exitWaiters: new Set(), outcome: null };
+  const state = { child, stderrFd, stderrClosed: false, clock, exited: false, exitCode: null, signal: null, exitWaiters: new Set(), termination: null };
   child.once('exit', (exitCode, signal) => {
     if (state.exited) return;
     state.exited = true; state.exitCode = exitCode; state.signal = signal;
     for (const waiter of [...state.exitWaiters]) waiter();
   });
   try {
-    const reported = await watchStartup(child.stdout);
+    const deadline = state.clock.now() + SELLER_READY_DEADLINE_MS;
+    const reported = await watchStartup(child.stdout, state, deadline);
     const { listener, origin } = checkReportedUrls(reported.listening, reported.publicOrigin);
-    await waitReady(state, { fetchImpl, listener, origin });
+    await waitReady(state, { fetchImpl, listener, origin, deadline });
     return Object.freeze({
       listening: reported.listening,
       publicOrigin: reported.publicOrigin,
