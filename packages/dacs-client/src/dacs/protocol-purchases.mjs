@@ -72,7 +72,7 @@ import { sessionDelegationRev } from './session-delegation-revision.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, isPublicEndpoint, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { createSellerSessionCommandClient } from './seller-session-command-client.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
-import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
+import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionRequestKey, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
 import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';
 import { anchoredTupleMembers, createContinuationEvidence, keepCommitmentTuple, matchesCommitmentSummary } from './continuation-evidence.mjs';
 import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
@@ -440,9 +440,15 @@ function requestBody(text) {
 }
 
 // The checked stored bytes of the purchase's proposals request, or null when there is none or they fail their checks.
+// A delegated purchase sends its proposal as a seller session command; the latest one is the proposal the exchange published.
 function storedProposalTextOf(row) {
-  const record = row.state.protocol.sellerRequests?.[DACS_SELLER_HTTP_PATHS.proposals];
-  try { return record ? storedRequestBody(record, DACS_SELLER_HTTP_PATHS.proposals).text : null; } catch { return null; }
+  const p = row.state.protocol, record = p.sellerRequests?.[DACS_SELLER_HTTP_PATHS.proposals];
+  if (record !== undefined) {
+    try { return storedRequestBody(record, DACS_SELLER_HTTP_PATHS.proposals).text; } catch { return null; }
+  }
+  if (!p.sessionBegin?.scope) return null;
+  const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals), session = latest && p.sellerRequests?.[sessionRequestKey(latest[0])];
+  try { return session ? storedRequestBody(session, DACS_SELLER_SESSION_PATHS.commands).text : null; } catch { return null; }
 }
 
 // The body bytes of a stored record, or stored_request_corrupt. Nothing is re-derived from the caller's body.
@@ -2130,6 +2136,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
       save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
       revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
+      // The latest complete answer a delegated seller session saved on the proposals route. A repeat or restart finds the
+      // seller's proposal already present and publishes nothing, so the durable answer stands for this exchange's.
+      storedAnswer: async () => {
+        const { row } = read(), p = row.state.protocol;
+        if (!p.sessionBegin?.scope) return null;
+        const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals).filter(([, entry]) => entry.answer && !entry.refusal);
+        if (!latest) return null;
+        try { const answer = savedAnswer(latest[1]); return answer?.disposition === 'complete' ? answer : null; } catch { return null; }
+      },
     };
   }
   // Runs before the Agreement coordinator. When the seller holds the proposal, the coordinator reads it from the seller's state and
