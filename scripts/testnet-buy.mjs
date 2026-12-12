@@ -1,0 +1,373 @@
+#!/usr/bin/env node
+// The testnet buy driver: one fixed-price TP-1 purchase, driven as the buyer from the client's package entries, against
+// the packaged seller started as its own process. The script enforces the run's limits itself, records one closed result
+// record, and never retries a step. `buy` creates the run's state directory; `readback` reads a retained purchase after a
+// crash or an interrupted run through a passive-only service. It adds no package code.
+import { constants } from 'node:fs';
+import * as nodeFs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { isAbsolute, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
+import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
+import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRunLatch, armRunDeadline, openPurchasePolicy, validatePurchasePolicy } from './testnet-buy/limits.mjs';
+import { writeResultRecord } from './testnet-buy/result-record.mjs';
+import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
+import { createTerminalApproval } from './testnet-buy/approval.mjs';
+import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, readSellerEnrollment } from './testnet-buy/buyer.mjs';
+import { createRunRecord, readbackPurchase, runPurchase } from './testnet-buy/steps.mjs';
+
+/** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
+export const RUN_USAGE_EXIT = 2;
+export const RUN_REFUSAL_EXIT = 1;
+
+const POLICY_MAX_BYTES = 65_536;
+const GAS_OS = 1_000_000_000n;
+const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
+const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
+  'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
+const READBACK_OPTIONS = new Set(['state-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'seller-enrollment-file',
+  'purchase-policy', 'result']);
+const PATH_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'keystore', 'seller-enrollment-file', 'purchase-policy', 'result']);
+const USAGE_LINES = [
+  'Usage:',
+  '  testnet-buy.mjs buy --state-dir <new absolute dir> --seller-data-dir <dir> --rpc <https root> --transport-authority <token>',
+  '    --keystore <file> --buyer-address <Demos address> --directory-origin <https origin> --listing-id <id>',
+  '    --listing-version <positive integer> --seller-claim <did:demos:agent claim> --seller-enrollment-file <absolute file>',
+  '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
+  '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
+  '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
+  '',
+  'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
+  'journal and idempotency key, so it cannot protect against a second payment.',
+].join('\n');
+const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
+
+const usageError = (message) => Object.assign(new Error(message), { code: 'cli_usage' });
+
+// The result file must live outside the state root, resolved lexically so a root that does not exist yet still counts.
+function insideStateRoot(resultPath, stateDir) {
+  const root = resolve(stateDir), target = resolve(resultPath);
+  return target === root || target.startsWith(`${root}${sep}`);
+}
+
+function parseOptions(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) throw usageError('a command is required');
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) return { help: true };
+  const [command, ...rest] = argv;
+  if (command !== 'buy' && command !== 'readback') throw usageError(`unknown command: ${String(command)}`);
+  const allowed = command === 'buy' ? BUY_OPTIONS : READBACK_OPTIONS;
+  const values = Object.create(null);
+  for (let index = 0; index < rest.length; index += 2) {
+    const flag = rest[index], value = rest[index + 1];
+    if (typeof flag !== 'string' || !flag.startsWith('--')) throw usageError(`unexpected argument: ${String(flag)}`);
+    const name = flag.slice(2);
+    if (!allowed.has(name)) throw usageError(`unknown option: ${flag}`);
+    if (Object.hasOwn(values, name)) throw usageError(`repeated option: ${flag}`);
+    if (value === undefined || (typeof value === 'string' && value.startsWith('--'))) throw usageError(`missing value for ${flag}`);
+    if (PATH_OPTIONS.has(name) && !isAbsolute(value)) throw usageError(`${flag} must be an absolute path`);
+    values[name] = value;
+  }
+  return { command, values };
+}
+
+function checkSelector(command, values) {
+  if (command !== 'buy') return;
+  if (!values['directory-origin']) throw usageError('--directory-origin is required');
+  if (!URL.canParse(values['directory-origin'])) throw usageError('--directory-origin must be a URL');
+  const origin = new URL(values['directory-origin']);
+  if (origin.protocol !== 'https:' || origin.origin !== values['directory-origin']) throw usageError('--directory-origin must be a bare public HTTPS origin');
+  if (!values['listing-id'] || typeof values['listing-id'] !== 'string') throw usageError('--listing-id is required');
+  if (!values['listing-version'] || !POSITIVE_INTEGER.test(values['listing-version']) || !Number.isSafeInteger(Number(values['listing-version']))) {
+    throw usageError('--listing-version must be a positive integer');
+  }
+  if (!values['seller-claim'] || parseDemosAgentClaimReference(values['seller-claim'])?.canonicalIdentity !== values['seller-claim']) {
+    throw usageError('--seller-claim must be a canonical did:demos:agent claim');
+  }
+}
+
+// The checks that must finish before any file, process or socket opens; a missing wallet has its own message.
+function checkArguments(command, values) {
+  if (!values.keystore || !values['buyer-address']) {
+    return { exitCode: RUN_USAGE_EXIT, message: NO_WALLET_MESSAGE };
+  }
+  if (command === 'buy' && values['fee-ceiling-os'] !== undefined) assertFeeCeiling(values['fee-ceiling-os']);
+  checkSelector(command, values);
+  const required = command === 'buy'
+    ? ['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'fee-ceiling-os', 'purchase-policy', 'result', 'seller-enrollment-file']
+    : ['state-dir', 'rpc', 'transport-authority', 'purchase-policy', 'result', 'seller-enrollment-file'];
+  for (const name of required) if (!values[name]) throw usageError(`--${name} is required`);
+  if (command === 'buy') assertFeeCeiling(values['fee-ceiling-os']);
+  return null;
+}
+
+async function readOwnerOnlyConfig(path) {
+  const refuse = (why, options) => Object.assign(new TypeError(`the purchase policy file ${why}`, options ?? undefined), { code: 'purchase_policy_invalid' });
+  let handle;
+  try {
+    handle = await nodeFs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || (info.mode & 0o077) !== 0) throw refuse('is not a regular file readable by its owner only');
+    const buffer = Buffer.alloc(POLICY_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > POLICY_MAX_BYTES) throw refuse(`is over ${POLICY_MAX_BYTES} bytes`);
+    return buffer.subarray(0, bytesRead);
+  } catch (error) {
+    if (error?.code === 'purchase_policy_invalid') throw error;
+    throw refuse('could not be opened as a file without following links', { cause: error });
+  } finally { if (handle !== undefined) await handle.close().catch(() => {}); }
+}
+
+async function readPurchasePolicy(path) {
+  const bytes = await readOwnerOnlyConfig(path);
+  let parsed;
+  try { parsed = JSON.parse(bytes.toString('utf8')); } catch (cause) {
+    throw Object.assign(new TypeError('the purchase policy file is not JSON', { cause }), { code: 'purchase_policy_invalid' });
+  }
+  return validatePurchasePolicy(parsed);
+}
+
+// Reads one passphrase from the terminal with echo off; the typed characters are never written back.
+function readPassphrase({ input, output, latch }) {
+  return new Promise((resolvePromise) => {
+    let text = '', settled = false, unsubscribe;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      unsubscribe?.();
+      input.off?.('data', onData);
+      input.off?.('end', onClosed);
+      input.setRawMode?.(false);
+      input.pause?.();
+      output.write('\n');
+      resolvePromise(value);
+    };
+    const onClosed = () => finish('');
+    const onData = (chunk) => {
+      for (const character of String(chunk)) {
+        if (character === '\n' || character === '\r') { finish(text); return; }
+        if (character === '\u0003' || character === '\u0004') { finish(''); return; }
+        if (character === '\u007f' || character === '\b') { text = text.slice(0, -1); continue; }
+        text += character;
+      }
+    };
+    unsubscribe = latch.subscribe(() => finish(''));
+    input.setRawMode?.(true);
+    input.resume?.();
+    input.on('data', onData);
+    input.on('end', onClosed);
+    output.write('Keystore passphrase: ');
+  });
+}
+
+async function openStateRoot(command, stateDir) {
+  if (command === 'buy') {
+    try { await nodeFs.mkdir(stateDir, { mode: 0o700 }); }
+    catch (cause) {
+      if (cause?.code === 'EEXIST') throw Object.assign(new Error('the buy state directory already exists', { cause }), { code: 'state_dir_exists' });
+      throw Object.assign(new Error('the buy state directory could not be created', { cause }), { code: 'state_dir_invalid' });
+    }
+    return;
+  }
+  let info;
+  try { info = await nodeFs.stat(stateDir); }
+  catch (cause) {
+    if (cause?.code === 'ENOENT') throw Object.assign(new Error('the readback state directory does not exist', { cause }), { code: 'state_dir_missing' });
+    throw Object.assign(new Error('the readback state directory cannot be read', { cause }), { code: 'state_dir_invalid' });
+  }
+  if (!info.isDirectory()) throw Object.assign(new TypeError('the readback state path is not a directory'), { code: 'state_dir_invalid' });
+}
+
+async function openResultFile(path) {
+  try { return await nodeFs.open(path, 'wx', 0o600); }
+  catch (cause) {
+    if (cause?.code === 'EEXIST') throw Object.assign(new Error('the result file already exists', { cause }), { code: 'result_file_exists' });
+    throw Object.assign(new Error('the result file could not be created', { cause }), { code: 'result_file_invalid' });
+  }
+}
+
+function refusalRecord(record, step, error) {
+  const { code, causeCode, unknown } = classifyStepError(error);
+  record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
+  const reason = error?.stopReason ?? (unknown ? 'unknown-outcome' : 'refused');
+  record.stop = { reason, ...(code === undefined ? {} : { code }), ...(causeCode === undefined ? {} : { causeCode }) };
+}
+
+async function finishRecord(handle, record, wallNow) {
+  record.endedAt = new Date(wallNow()).toISOString();
+  if (record.stop === null) record.stop = { reason: 'none' };
+  await writeResultRecord(handle, record);
+}
+
+// Names the one startup step a thrown refusal came from, so the record names a closed step value.
+async function atStep(step, work) {
+  try { return await work(); } catch (error) {
+    if (error !== null && typeof error === 'object' && error.step === undefined) error.step = step;
+    throw error;
+  }
+}
+
+// A stop latched before `prepare` starts no further step; the record keeps the latch's own reason.
+function stopIfLatched(latch, step) {
+  if (!latch.stopped()) return;
+  throw Object.assign(new Error('the run stopped before the purchase was prepared'), { code: 'run_stopped', step, stopReason: latch.reason() });
+}
+
+async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow }) {
+  const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
+  await openStateRoot('buy', stateDir);
+  const policy = await openPurchasePolicy({ stateDir, mode: 'buy', policy: values.policy });
+  const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+  const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
+  const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
+  let buyer = null, seller = null;
+  try {
+    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
+      transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
+      feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
+      purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
+    seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
+    record.step('seller-start', 'ok');
+    record.step('seller-ready', 'ok');
+    stopIfLatched(latch, 'seller-ready');
+
+    const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
+      seller: selection.seller, fresh: true }));
+    if (verified?.transactable !== true) throw Object.assign(new Error('the Listing did not verify'), { code: 'listing_verification_failed', step: 'listing-verify' });
+    if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
+      throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
+    }
+    record.step('listing-verify', 'ok');
+    stopIfLatched(latch, 'listing-verify');
+
+    const fee = await atStep('price-check', () => buyer.readTransactionFees());
+    if (typeof fee !== 'bigint' || fee < GAS_OS) throw Object.assign(new TypeError('the fee view is not a non-negative OS fee'), { code: 'transaction_fee_invalid', step: 'price-check' });
+    await atStep('price-check', () => assertListingWithinLimit(verified, values['fee-ceiling-os'], fee - GAS_OS));
+    record.step('price-check', 'ok');
+    stopIfLatched(latch, 'price-check');
+
+    await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
+    record.step('discovery-verify', 'ok');
+    stopIfLatched(latch, 'discovery-verify');
+
+    const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
+      publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
+    const passiveReadback = createInRunPassiveReadback(buyer);
+    await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+  } finally {
+    try {
+      if (seller !== null) {
+        const stopped = await seller.stop();
+        record.seller.exitCode = Number.isInteger(stopped.exitCode) ? stopped.exitCode : null;
+        if (stopped.code === 'seller_stop_timeout') {
+          record.step('seller-stop', 'refused', stopped.code);
+          record.success = false;
+        } else record.step('seller-stop', 'ok');
+      }
+      if (buyer !== null) await buyer.close();
+    } catch (error) {
+      if (error !== null && typeof error === 'object') error.shutdown = true;
+      throw error;
+    }
+  }
+}
+
+async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow }) {
+  const stateDir = values['state-dir'];
+  await openStateRoot('readback', stateDir);
+  const policy = await openPurchasePolicy({ stateDir, mode: 'readback', policy: values.policy });
+  const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+  const opened = await openBuyerReadback({ stateDir, validatedPolicy: policy, keystorePath: values.keystore, passphrase,
+    buyerAddress: values['buyer-address'], rpcUrl: values.rpc, transportAuthority: values['transport-authority'],
+    sellerEnrollmentFile: values['seller-enrollment-file'], fetchImpl, clock, now: wallNow });
+  try {
+    const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
+      token: opened.token, clock, tokenWindowEnd: opened.tokenWindowEnd });
+    record.purchaseId = opened.operationId;
+    record.readback = rows;
+    const verified = rows.some((row) => row.read === 'verify-deal' && row.result === 'verified');
+    record.step('readback', verified ? 'incomplete' : (rows[0]?.result ?? 'unknown'), verified ? 'payment_only' : rows[0]?.code);
+    record.stop = { reason: 'none' };
+  } finally { await opened.close().catch(() => {}); }
+}
+
+/**
+ * runTestnetBuy({ argv, io, clock, fetchImpl, spawnImpl }) runs one command of the driver and resolves the exit code:
+ * 0 only for a buy whose authenticated Deliverable and separately verified passive payment observation both hold, 1 for
+ * any refusal, stop or unknown outcome after the startup checks (its record is written), and 2 for usage, a missing
+ * wallet and every refusal before the result file opens. `io` supplies `{ stdin, stdout, stderr, now }`; `clock` is the
+ * monotonic `{ now, setTimer, clearTimer }`; `fetchImpl` is the buyer's network read and `spawnImpl` the seller child.
+ * The 30-minute timer is disarmed on every exit, including a thrown seller stop or record write.
+ */
+export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn }) {
+  const wallNow = io.now ?? Date.now;
+  const input = io.stdin ?? process.stdin, output = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
+  let parsed;
+  try {
+    parsed = parseOptions(argv);
+    if (parsed.help) { output.write(`${USAGE_LINES}\n`); return 0; }
+    const walletCheck = checkArguments(parsed.command, parsed.values);
+    if (walletCheck !== null) { errorOutput.write(`${walletCheck.message}\n`); return walletCheck.exitCode; }
+    if (input.isTTY !== true || output.isTTY !== true) {
+      errorOutput.write('approval_terminal_required: stdin and stdout must both be a TTY\n');
+      return RUN_USAGE_EXIT;
+    }
+    if (insideStateRoot(parsed.values.result, parsed.values['state-dir'])) throw usageError('--result must not be inside --state-dir');
+  } catch (error) {
+    errorOutput.write(`${classifyStepError(error).code ?? 'cli_usage'}\n`);
+    return RUN_USAGE_EXIT;
+  }
+
+  const { command, values } = parsed;
+  let policy, enrollment;
+  try {
+    policy = await readPurchasePolicy(values['purchase-policy']);
+    enrollment = await readSellerEnrollment({ file: values['seller-enrollment-file'] });
+    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0) {
+      throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
+    }
+  } catch (error) {
+    errorOutput.write(`${classifyStepError(error).code ?? 'refused'}\n`);
+    return RUN_USAGE_EXIT;
+  }
+
+  let handle;
+  try { handle = await openResultFile(values.result); }
+  catch (error) { errorOutput.write(`${error.code}\n`); return RUN_USAGE_EXIT; }
+
+  const latch = createRunLatch();
+  const record = createRunRecord(new Date(wallNow()).toISOString());
+  const disarm = armRunDeadline({ clock, latch });
+  const stopRequested = () => latch.stop('operator-interrupt');
+  process.on?.('SIGINT', stopRequested);
+  process.on?.('SIGTERM', stopRequested);
+  const runValues = { ...values, policy };
+  try {
+    try {
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
+      else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow });
+    } catch (error) {
+      if (error?.shutdown === true) throw error;
+      refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error);
+    }
+    await finishRecord(handle, record, wallNow);
+    return record.success ? 0 : RUN_REFUSAL_EXIT;
+  } finally {
+    disarm();
+    process.off?.('SIGINT', stopRequested);
+    process.off?.('SIGTERM', stopRequested);
+    await handle.close().catch(() => {});
+  }
+}
+
+/** main(argv) runs the driver on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
+export async function main(argv = process.argv.slice(2)) {
+  const exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
+    clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
+    fetchImpl: globalThis.fetch, spawnImpl: spawn });
+  process.exitCode = exitCode;
+  return exitCode;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

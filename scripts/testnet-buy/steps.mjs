@@ -6,6 +6,12 @@ import { classifyStepError } from './limits.mjs';
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
 
+/** TOKEN_WINDOW_MS bounds every token-authenticated call: 14 minutes from the monotonic reading before `prepare`. */
+export const TOKEN_WINDOW_MS = 840_000;
+
+// How often the active continuation re-observes a reported payment; it never repeats a payment or Agreement call.
+const POLL_INTERVAL_MS = 2_000;
+
 /**
  * READBACK_PASSIVE_METHODS names every function member of the client's passive-only purchase service. readbackPurchase
  * refuses a service with any other function member, so a service that can write or pay is never read back through.
@@ -81,5 +87,266 @@ export async function readbackPurchase({ service, accountId, operationId, token,
     ];
   } finally {
     if (timer !== undefined) clock.clearTimer(timer);
+  }
+}
+
+// Wildcard match for one table cell: `*` alone, an exact value, or a list of exact values.
+const cellMatches = (value, cell) => cell === '*' || (Array.isArray(cell) ? cell.includes(value) : cell === value);
+
+/**
+ * PURCHASE_STEPS is the runner's closed routing table for one TP-1 purchase, keyed by the operation's `status`, its
+ * protocol `stage` and the last completed local step. `next` names the one next call, or a stop: `poll` re-observes the
+ * reported payment, `success` is the verified Deliverable, `agreementCommitPending` stops refused, `bootstrapFailed`
+ * stops refused, and `approval` and `paymentHandoff` drive the payment. A pair no row names stops the run.
+ */
+export const PURCHASE_STEPS = Object.freeze([
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'prepare', next: 'agreementIdentity' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementIdentity', next: 'agreementDelegation' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementDelegation', next: 'agreementPlan' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'agreement-signing', completed: 'agreementPlan', next: 'agreementSubmit' }),
+  Object.freeze({ status: 'agreement_pending', stage: ['agreement-signing', 'agreement-anchored'], completed: 'agreementSubmit', next: 'agreementCommitPending' }),
+  Object.freeze({ status: 'awaiting_approval', stage: 'seller-committed', completed: 'agreementSubmit', next: 'approval' }),
+  Object.freeze({ status: 'payment_handoff', stage: 'seller-committed', completed: 'approve', next: 'paymentHandoff' }),
+  Object.freeze({ status: 'broadcast_reported', stage: '*', completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
+  Object.freeze({ status: 'settled_verified', stage: ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held'],
+    completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
+  Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
+  Object.freeze({ status: '*', stage: 'bootstrap-failed', completed: '*', next: 'bootstrapFailed' }),
+]);
+
+// The record step name for a completed local step, so a stop names a value the result writer admits.
+const RECORD_STEP_OF = Object.freeze({
+  prepare: 'prepare', agreementIdentity: 'agreement-identity', agreementDelegation: 'agreement-delegation',
+  agreementPlan: 'agreement-plan', agreementSubmit: 'agreement-submit', approve: 'payment-approval',
+  reportWalletResult: 'payment-report', 'verify-deal-poll': 'verify-deal-poll',
+});
+
+/**
+ * resolveNextStep(operation, completedStep) returns the next-call token `PURCHASE_STEPS` names for the operation's
+ * status and protocol stage and the last completed local step, or null when no row matches.
+ */
+export function resolveNextStep(operation, completedStep) {
+  const status = operation?.status, stage = operation?.state?.protocol?.stage;
+  return PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && cellMatches(stage, row.stage)
+    && cellMatches(completedStep, row.completed))?.next ?? null;
+}
+
+const refusalError = (code, message, options) => Object.assign(new Error(message, options), { code });
+
+/**
+ * createRunRecord(startedAt) returns the mutable run record `runPurchase` and the command fill:
+ * `{ startedAt, endedAt, purchaseId, steps, transactions, readback, stop, seller, success, step(step, outcome, code,
+ * causeCode), transaction(step, hash) }`. It carries only the result writer's allowlisted fields.
+ */
+export function createRunRecord(startedAt) {
+  const record = {
+    startedAt, endedAt: null, purchaseId: null, steps: [], transactions: [], readback: [], stop: null,
+    seller: { exitCode: null }, success: false,
+    step(step, outcome, code, causeCode) {
+      record.steps.push({ step, outcome, ...(code === undefined ? {} : { code }), ...(causeCode === undefined ? {} : { causeCode }) });
+    },
+    transaction(step, hash) { record.transactions.push({ step, hash }); },
+  };
+  return record;
+}
+
+const CREATE_HASH = /^[0-9a-f]{64}$/;
+const SLEEP = Symbol('purchase poll wait');
+
+const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(() => resolve(SLEEP), ms); });
+
+/**
+ * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
+ * `prepare` through the closed `PURCHASE_STEPS` table: Agreement identity, delegation, plan and submit; the approval
+ * challenge and its exact-content wallet transfer; one `reportWalletResult`; a bounded active `verifyDeal` poll every
+ * two seconds; then one passive readback through `passiveReadback.service`. The token comes only from
+ * `buyer.soleRetainedPurchase()` after `prepare`; the 14-minute window starts at the monotonic reading before `prepare`
+ * and is shared with the poll and the readback. A step runs at most once (`step_repeated`), every thrown step stops the
+ * run, and the record is filled with closed step names and codes only. Resolves the same record; `record.success` is
+ * true only for an authenticated Deliverable followed by a verified passive payment observation. Throws TypeError for a
+ * missing buyer, service, wallet, selection field or clock.
+ */
+export async function runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) {
+  if (typeof buyer?.service?.prepare !== 'function' || typeof buyer?.wallet?.request !== 'function' || typeof buyer?.soleRetainedPurchase !== 'function') {
+    throw new TypeError('runPurchase needs the composed buyer with a service, wallet and soleRetainedPurchase');
+  }
+  for (const name of ['accountId', 'listingId', 'version', 'seller', 'idempotencyKey', 'walletAddress', 'protocol']) {
+    if (selection?.[name] === undefined || selection[name] === null) throw new TypeError(`runPurchase needs selection.${name}`);
+  }
+  if (typeof latch?.stopped !== 'function' || typeof latch?.stop !== 'function') throw new TypeError('runPurchase needs the run latch');
+  if (typeof clock?.now !== 'function' || typeof clock?.setTimer !== 'function') throw new TypeError('runPurchase needs the monotonic clock');
+  if (record === null || typeof record !== 'object' || typeof record.step !== 'function') throw new TypeError('runPurchase needs the run record');
+
+  const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
+  let operation = null, completed = null, token = null, operationId = null;
+  let delegationSignature = null, identitySignature = null, agreementSignatures = null, handoffPayload = null;
+  let lastCodes = {}, currentStep = 'prepare';
+  const attempted = new Set();
+
+  const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown ? 'unknown-outcome' : 'refused'); };
+  const stepOf = (step) => record.step(step, 'ok');
+  const refuseStep = (step, error) => {
+    const { code, causeCode, unknown } = classifyStepError(error);
+    record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
+    stopWith({ code, causeCode, unknown });
+  };
+  const sign = async (message) => {
+    const answer = await buyer.wallet.request({ method: 'sign', params: [message] });
+    if (answer?.success !== true) throw refusalError(answer?.error?.code ?? 'wallet_sign_refused', 'the wallet refused the signature request');
+    return answer.data?.signature ?? answer.data;
+  };
+  const readback = async (passiveService) => {
+    record.readback = await readbackPurchase({ service: passiveService, accountId: selection.accountId, operationId, token, clock, tokenWindowEnd });
+    const verified = record.readback.some((row) => row.read === 'verify-deal' && row.result === 'verified');
+    record.step('readback', verified ? 'ok' : 'incomplete');
+    return verified;
+  };
+
+  // Nothing is prepared, signed or sent once the run is stopped; a stop before `prepare` has no token and no readback.
+  if (latch.stopped()) {
+    record.stop = { reason: latch.reason() ?? 'none' };
+    return record;
+  }
+
+  try {
+    let prepared;
+    try {
+      prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
+        seller: selection.seller, idempotencyKey: selection.idempotencyKey, walletAddress: selection.walletAddress, protocol: selection.protocol });
+    } catch (error) { refuseStep('prepare', error); return finish(); }
+    operation = prepared?.operation;
+    const retained = buyer.soleRetainedPurchase();
+    if (operation?.id === undefined || retained?.operationId !== operation.id || retained?.accountId !== selection.accountId) {
+      refuseStep('prepare', refusalError('retained_purchase_mismatch', 'the retained purchase is not the one just prepared'));
+      return finish();
+    }
+    operationId = retained.operationId;
+    token = retained.token;
+    record.purchaseId = operation.id;
+    stepOf('prepare');
+    completed = 'prepare';
+
+    for (;;) {
+      if (latch.stopped()) break;
+      if (clock.now() >= tokenWindowEnd) {
+        record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'incomplete', 'token_window_elapsed');
+        latch.stop('unknown-outcome');
+        break;
+      }
+      const next = resolveNextStep(operation, completed);
+      if (next !== 'poll' && next !== 'success') {
+        if (attempted.has(next)) {
+          record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', 'step_repeated');
+          latch.stop('refused');
+          break;
+        }
+        attempted.add(next);
+      }
+      try {
+        if (next === 'agreementIdentity') {
+          currentStep = 'agreement-identity';
+          const answer = await buyer.service.agreementIdentity({ operationId, token, address: selection.walletAddress });
+          operation = answer.operation;
+          delegationSignature = await sign(answer.delegation.message);
+          stepOf('agreement-identity'); completed = 'agreementIdentity';
+        } else if (next === 'agreementDelegation') {
+          currentStep = 'agreement-delegation';
+          const answer = await buyer.service.agreementDelegation({ operationId, token, delegationSignature });
+          operation = answer.operation;
+          identitySignature = await sign(answer.message);
+          stepOf('agreement-delegation'); completed = 'agreementDelegation';
+        } else if (next === 'agreementPlan') {
+          currentStep = 'agreement-plan';
+          const answer = await buyer.service.agreementPlan({ operationId, token, signature: identitySignature });
+          operation = answer.operation;
+          const request = answer.request;
+          const agreementSignature = await sign(request.agreementMessage);
+          const anchorSignature = request.anchorMessage == null ? null : await sign(request.anchorMessage);
+          agreementSignatures = { agreementSignature, ...(anchorSignature === null ? {} : { anchorSignature }) };
+          stepOf('agreement-plan'); completed = 'agreementPlan';
+        } else if (next === 'agreementSubmit') {
+          currentStep = 'agreement-submit';
+          const answer = await buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures });
+          operation = answer.operation;
+          const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
+          if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
+          stepOf('agreement-submit'); completed = 'agreementSubmit';
+        } else if (next === 'agreementCommitPending') {
+          record.step('agreement-submit', 'refused', 'agreement_commit_pending');
+          latch.stop('refused');
+          break;
+        } else if (next === 'approval') {
+          currentStep = 'payment-approval';
+          const challenge = await buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress });
+          const signature = await sign(challenge.message);
+          const handoff = await buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature });
+          if (handoff?.payload === undefined || handoff.payload === null) throw refusalError(handoff?.refused ?? 'payment_handoff_refused', 'the purchase service returned no payment payload');
+          operation = handoff.operation; handoffPayload = handoff.payload;
+          stepOf('payment-approval'); completed = 'approve';
+        } else if (next === 'paymentHandoff') {
+          currentStep = 'payment-handoff';
+          const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoffPayload] }, { agreedAmountOs: handoffPayload?.content?.amount });
+          if (sent?.success !== true) throw refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not send the payment');
+          const txHash = sent.data?.hash;
+          if (typeof txHash !== 'string' || !CREATE_HASH.test(txHash)) throw refusalError('wallet_result_invalid', 'the wallet reported no transaction hash');
+          stepOf('payment-handoff');
+          const reported = await buyer.service.reportWalletResult({ operationId, token, txHash });
+          record.transaction('payment-report', txHash);
+          operation = reported.operation; stepOf('payment-report'); completed = 'reportWalletResult';
+        } else if (next === 'poll' || next === 'success') {
+          currentStep = 'verify-deal-poll';
+          const verified = await poll((answer) => {
+            operation = answer.operation ?? operation;
+            return answer.verification;
+          });
+          if (verified) { completed = 'verify-deal-poll'; break; }
+          if (latch.stopped()) break;
+          // A pair outside the poll rows: route once more without polling.
+          continue;
+        } else if (next === 'bootstrapFailed') {
+          record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', 'bootstrap_failed');
+          latch.stop('refused');
+          break;
+        } else {
+          record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'unknown', 'unexpected_purchase_state');
+          latch.stop('unknown-outcome');
+          break;
+        }
+      } catch (error) { refuseStep(currentStep, error); break; }
+    }
+    return finish();
+  } catch (error) {
+    refuseStep(currentStep, error);
+    return finish();
+  }
+
+  // One bounded active observation pass: poll while the pair stays in a poll row, stop at the window or the latch.
+  async function poll(accept) {
+    while (!latch.stopped() && clock.now() < tokenWindowEnd) {
+      const answer = await buyer.service.verifyDeal({ accountId: selection.accountId, operationId, token });
+      const verification = accept(answer) ?? {};
+      if (verification.outcome === 'verified') { record.step('verify-deal-poll', 'ok'); return true; }
+      const next = resolveNextStep(operation, 'verify-deal-poll');
+      if (next !== 'poll' && next !== 'success') return false;
+      if (clock.now() + POLL_INTERVAL_MS >= tokenWindowEnd) {
+        record.step('verify-deal-poll', 'incomplete', 'token_window_elapsed');
+        latch.stop('unknown-outcome');
+        return false;
+      }
+      await sleep(clock, POLL_INTERVAL_MS);
+    }
+    return false;
+  }
+
+  async function finish() {
+    let success = false;
+    if (token !== null) {
+      try { success = await readback(passiveReadback?.service) && !latch.stopped(); }
+      catch (error) { refuseStep('readback', error); }
+    }
+    record.stop = { reason: latch.reason() ?? 'none', ...(lastCodes.code === undefined ? {} : { code: lastCodes.code }),
+      ...(lastCodes.causeCode === undefined ? {} : { causeCode: lastCodes.causeCode }) };
+    record.success = success;
+    return record;
   }
 }
