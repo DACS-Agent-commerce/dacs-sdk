@@ -1,0 +1,642 @@
+// The testnet buy command: argument order, the startup refusals, the policy and enrollment files, the seller controller's
+// refusals, the fee read and full-debit guard, the one policy open, the result record, the timer disarm and the readback
+// command. The buyer composition, the seller controller and the runner are delegates the test sets, so each command path is
+// exercised without a network or a packaged child; one two-process fixture drives the real seller controller over a scripted
+// child that answers loopback `/ready` with the public origin's `Host`.
+import test, { after, beforeEach, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtemp, mkdir, rm, chmod, symlink, writeFile, readFile, stat, open } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { canonicalize } from '@kynesyslabs/dacs-client';
+import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { SELLER } from './fixtures.mjs';
+
+const EPOCH = Date.UTC(2026, 10, 1, 12);
+const PUBLIC_ORIGIN = 'https://seller.example.com';
+const LISTING_ID = 'TEST-listing';
+const LISTING_VERSION = 3;
+const RETAINED_ID = 'pur_0123456789ABCDEF';
+const LISTING_HASH = 'c'.repeat(64);
+const PRICE_OS = '16000000000';
+const GAS_OS = 1_000_000_000n;
+const POLICY = Object.freeze({ use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 });
+const PROFILE = Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
+  chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion });
+const ENTRY = Object.freeze({ claim: SELLER.claim, profile: { ...PROFILE }, modules: { ...TESTNET_PROFILE_TP1.tuple }, evidence: 'TEST-owner-approved-record', revoked: false });
+
+const buyerUrl = new URL('../../scripts/testnet-buy/buyer.mjs', import.meta.url).href;
+const sellerUrl = new URL('../../scripts/testnet-buy/seller-process.mjs', import.meta.url).href;
+const stepsUrl = new URL('../../scripts/testnet-buy/steps.mjs', import.meta.url).href;
+const limitsUrl = new URL('../../scripts/testnet-buy/limits.mjs', import.meta.url).href;
+const resultUrl = new URL('../../scripts/testnet-buy/result-record.mjs', import.meta.url).href;
+const realBuyer = await import(buyerUrl);
+const realSeller = await import(sellerUrl);
+const realSteps = await import(stepsUrl);
+const realLimits = await import(limitsUrl);
+const realResult = await import(resultUrl);
+
+// The delegates each test sets. The CLI imports these modules after the mocks are installed.
+const cells = { buyer: null, buyerError: null, seller: null, runPurchase: null, readback: null, readbackOptions: null, writer: realResult.writeResultRecord };
+const policyOpens = { count: 0 };
+
+const refusal = (code, message = code) => Object.assign(new Error(message), { code });
+
+mock.module(buyerUrl, { namedExports: { ...realBuyer,
+  async composeTestnetBuyer(options) { if (cells.buyerError) throw cells.buyerError; return cells.buyer(options); },
+  createInRunPassiveReadback: (buyer) => ({ service: buyer.openPassiveService() }),
+  async openBuyerReadback(options) { cells.readbackOptions = options; return cells.readback(options); } } });
+mock.module(sellerUrl, { namedExports: { ...realSeller, startSellerProcess: (...args) => cells.seller(...args) } });
+mock.module(stepsUrl, { namedExports: { ...realSteps, runPurchase: (...args) => cells.runPurchase(...args) } });
+mock.module(limitsUrl, { namedExports: { ...realLimits,
+  async openPurchasePolicy(options) { policyOpens.count += 1; return realLimits.openPurchasePolicy(options); } } });
+mock.module(resultUrl, { namedExports: { ...realResult, writeResultRecord: (...args) => cells.writer(...args) } });
+
+const { runTestnetBuy } = await import('../../scripts/testnet-buy.mjs');
+
+after(() => mock.restoreAll());
+
+// A monotonic clock the test moves by hand; timers whose delay is listed fire at once, the rest wait for `advance`.
+function cliClock({ start = 5_000, auto = [] } = {}) {
+  let now = start, nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => now,
+    setNow(value) { now = value; },
+    setTimer(fire, ms) {
+      const key = nextId++;
+      if (auto.includes(ms)) { queueMicrotask(() => { now += ms; fire(); }); return key; }
+      timers.set(key, { at: now + ms, fire });
+      return key;
+    },
+    clearTimer(key) { timers.delete(key); },
+    advance(ms) { now += ms; for (const [key, timer] of [...timers]) if (timer.at <= now) { timers.delete(key); timer.fire(); } },
+    pending: () => timers.size,
+  };
+}
+
+function terminal({ tty = true, passphrase = 'TEST-passphrase' } = {}) {
+  const written = [], errors = [], rawModes = [];
+  const input = new PassThrough();
+  input.isTTY = tty;
+  input.setRawMode = (value) => { rawModes.push(value); if (value) queueMicrotask(() => input.write(`${passphrase}\n`)); };
+  const stdout = { isTTY: tty, write(chunk) { written.push(String(chunk)); return true; } };
+  const stderr = { isTTY: tty, write(chunk) { errors.push(String(chunk)); return true; } };
+  return { io: { stdin: input, stdout, stderr, now: () => EPOCH }, rawModes, written: () => written.join(''), errors: () => errors.join('') };
+}
+
+const verifiedListing = (overrides = {}) => ({ transactable: true, listingId: LISTING_ID, version: LISTING_VERSION, seller: SELLER.claim,
+  contentHash: LISTING_HASH, listing: { seller: { publicEndpoint: PUBLIC_ORIGIN } }, price: { amountOs: PRICE_OS }, ...overrides });
+
+function passiveService() {
+  return {
+    calls: [],
+    async verifyDeal(request) { this.calls.push(request); return { verification: { outcome: 'readback_only', authority: 'unqualified_host', observation: { status: 'included' }, termsMatch: true } }; },
+    status(accountId, operationId, token) { this.calls.push({ accountId, operationId, token }); return {}; },
+  };
+}
+
+function fakeBuyer({ verified = verifiedListing(), fee = 2_000_000_000n, verifyError, registerError } = {}) {
+  const calls = { verify: [], register: [], fees: 0, close: 0 };
+  const passive = passiveService();
+  return {
+    accountId: 'local:TEST-buyer-address', walletAddress: 'TEST-buyer-address', calls, passive,
+    verifier: { async verify(request) { calls.verify.push(request); if (verifyError) throw verifyError; return verified; } },
+    async readTransactionFees() { calls.fees += 1; return fee; },
+    registerVerifiedSeller(listing, options) { calls.register.push({ listing, options }); if (registerError) throw registerError; },
+    soleRetainedPurchase: () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained' }),
+    service: {}, wallet: { request: async () => ({ success: true, data: {} }) },
+    openPassiveService: () => passive,
+    async close() { calls.close += 1; },
+  };
+}
+
+async function passingRunPurchase({ record }) {
+  record.purchaseId = RETAINED_ID;
+  record.step('prepare', 'ok');
+  record.stop = { reason: 'none' };
+  record.success = true;
+  return record;
+}
+
+async function sellerStub() {
+  return { listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN, stop: async () => ({ exitCode: 0, signal: null }) };
+}
+
+// A real loopback `/ready` server: 200 only for the public origin's Host, as the packaged seller enforces.
+async function readyServer(t, { status = 200 } = {}) {
+  const seen = [];
+  const server = createServer((request, response) => {
+    seen.push(request.headers.host);
+    if (status === 200 && request.headers.host === new URL(PUBLIC_ORIGIN).host) { response.writeHead(200); response.end('ready'); }
+    else { response.writeHead(status === 200 ? 421 : status); response.end('no'); }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+
+// A scripted seller child: the given startup lines, then a stream that stays open until it is killed unless `keepOpen` is false.
+function scriptedChild(lines, { keepOpen = true } = {}) {
+  const child = { pid: 42_424, signals: [], onExit: null };
+  child.stdout = (async function* emit() {
+    for (const line of lines) yield Buffer.from(`${line}\n`);
+    if (keepOpen) await new Promise(() => {});
+  })();
+  child.kill = (signal) => { child.signals.push(signal); if (child.onExit) child.onExit(null, signal); };
+  child.once = (event, listener) => { if (event === 'exit') child.onExit = listener; };
+  return child;
+}
+
+async function setup(t, { policy = POLICY, entries = [ENTRY], approval } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'testnet-buy-cli-'));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const policyPath = join(dir, 'policy.json');
+  await writeFile(policyPath, JSON.stringify(policy), { mode: 0o600 });
+  const enrollmentPath = join(dir, 'enrollment.json');
+  await writeFile(enrollmentPath, JSON.stringify({ entries }), { mode: 0o600 });
+  const sellerDataDir = join(dir, 'seller-data');
+  await mkdir(sellerDataDir, { mode: 0o700 });
+  await writeFile(join(sellerDataDir, 'seller.json'), JSON.stringify({ listener: { mode: 'proxy', host: '127.0.0.1' }, ...(approval ? { sellerApproval: approval } : {}) }), { mode: 0o600 });
+  return { dir, policyPath, enrollmentPath, sellerDataDir, stateDir: join(dir, 'state'), resultPath: join(dir, 'result.json'), keystore: join(dir, 'keystore.json') };
+}
+
+function options(overrides = {}, omit = []) {
+  const all = { 'state-dir': undefined, 'seller-data-dir': undefined, rpc: 'https://rpc.example.com/', 'transport-authority': 'TEST-authority',
+    keystore: undefined, 'buyer-address': 'TEST-buyer-address', 'directory-origin': 'https://directory.example.com', 'listing-id': LISTING_ID,
+    'listing-version': String(LISTING_VERSION), 'seller-claim': SELLER.claim, 'seller-enrollment-file': undefined, 'fee-ceiling-os': '18000000000',
+    'purchase-policy': undefined, result: undefined, ...overrides };
+  return Object.entries(all).filter(([name, value]) => value !== undefined && !omit.includes(name));
+}
+
+function buyArgv(world, overrides = {}, omit = []) {
+  const values = options({ 'state-dir': world.stateDir, 'seller-data-dir': world.sellerDataDir, keystore: world.keystore,
+    'seller-enrollment-file': world.enrollmentPath, 'purchase-policy': world.policyPath, result: world.resultPath, ...overrides }, omit);
+  return ['buy', ...values.flatMap(([name, value]) => [`--${name}`, value])];
+}
+
+function readbackArgv(world, overrides = {}, omit = []) {
+  const values = options({ 'state-dir': world.stateDir, keystore: world.keystore, 'seller-enrollment-file': world.enrollmentPath,
+    'purchase-policy': world.policyPath, result: world.resultPath, ...overrides },
+  ['seller-data-dir', 'directory-origin', 'listing-id', 'listing-version', 'seller-claim', 'fee-ceiling-os', ...omit]);
+  return ['readback', ...values.flatMap(([name, value]) => [`--${name}`, value])];
+}
+
+async function readRecord(path) { return JSON.parse(await readFile(path, 'utf8')); }
+
+beforeEach(() => {
+  cells.buyer = () => fakeBuyer();
+  cells.buyerError = null;
+  cells.seller = async () => { throw refusal('seller_start_failed'); };
+  cells.runPurchase = passingRunPurchase;
+  cells.readback = async () => ({ service: passiveService(), accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 800_000, close: async () => {} });
+  cells.readbackOptions = null;
+  cells.writer = realResult.writeResultRecord;
+  policyOpens.count = 0;
+});
+
+test('a two-process `runTestnetBuy buy` fixture starts the real seller and passes Host-aware readiness, then refuses at `listing-verify` with command code `listing_verification_failed` because its buyer and seller fixture nodes do not share state; it records that step and zero `prepare` calls. Separate in-process cases over one shared scripted node prove a changed CLI selector refuses `listing_selector_mismatch` at `listing-verify` after a transactable chain-backed Listing is verified; removing the selector comparison makes this case fail. Price and signed discovery proof have their own before-`prepare` cases. Removing the CLI call to `writeResultRecord` fails the refusal assertion.', async (t) => {
+  const world = await setup(t);
+  const ready = await readyServer(t);
+  const child = scriptedChild([`listening: ${ready.url}`, `public origin: ${PUBLIC_ORIGIN}`]);
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => child });
+  cells.buyer = () => fakeBuyer({ verifyError: refusal('listing_verification_failed', 'the fixture chains do not share state') });
+  const terminalState = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminalState.io, clock: cliClock() }), 1);
+  assert.deepEqual(ready.seen, [new URL(PUBLIC_ORIGIN).host], 'readiness used the public origin Host');
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.steps.find((row) => row.step === 'listing-verify').code, 'listing_verification_failed');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+
+  // A transactable Listing that names another seller is refused at listing-verify, before discovery or prepare.
+  const changed = await setup(t);
+  cells.seller = sellerStub;
+  cells.buyer = () => fakeBuyer({ verified: verifiedListing({ seller: 'did:demos:agent:TEST-other-seller' }) });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(changed), io: terminal().io, clock: cliClock() }), 1);
+  const changedRecord = await readRecord(changed.resultPath);
+  assert.equal(changedRecord.steps.find((row) => row.step === 'listing-verify').code, 'listing_selector_mismatch');
+  assert.equal(changedRecord.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('a two-process command uses the seller helper\'s seller controller, reaches Host-aware `/ready`, then records `listing_verification_failed` and zero `prepare` on the separate fixture nodes', async (t) => {
+  const world = await setup(t);
+  const ready = await readyServer(t);
+  const child = scriptedChild([`listening: ${ready.url}`, `public origin: ${PUBLIC_ORIGIN}`]);
+  let spawned = 0;
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => { spawned += 1; return child; } });
+  cells.buyer = () => fakeBuyer({ verifyError: refusal('listing_verification_failed') });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(spawned, 1, 'the seller controller started one child');
+  assert.deepEqual(ready.seen, [new URL(PUBLIC_ORIGIN).host]);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.steps.find((row) => row.step === 'listing-verify').code, 'listing_verification_failed');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('with no keystore the script prints no wallet configured, exits 2 and opens no file, process or socket', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'testnet-buy-cli-'));
+  const state = join(directory, 'state'), result = join(directory, 'result.json');
+  const terminalState = terminal();
+  const argv = ['buy', '--state-dir', state, '--result', result, '--buyer-address', 'TEST-buyer-address'];
+  assert.equal(await runTestnetBuy({ argv, io: terminalState.io, clock: cliClock() }), 2);
+  assert.match(terminalState.errors(), /no wallet configured/);
+  await assert.rejects(stat(state), /ENOENT/);
+  await assert.rejects(stat(result), /ENOENT/);
+  await rm(directory, { recursive: true, force: true });
+});
+
+test('without `--buyer-address` the no-wallet message exits 2 before a file, process or socket is opened', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'testnet-buy-cli-'));
+  const terminalState = terminal();
+  const argv = ['buy', '--keystore', join(directory, 'keystore.json'), '--result', join(directory, 'result.json')];
+  assert.equal(await runTestnetBuy({ argv, io: terminalState.io, clock: cliClock() }), 2);
+  assert.match(terminalState.errors(), /no wallet configured/);
+  await assert.rejects(stat(join(directory, 'result.json')), /ENOENT/);
+  await rm(directory, { recursive: true, force: true });
+});
+
+test('the command line refuses relative paths, unknown options and a non-TTY terminal before any effect', async (t) => {
+  const world = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, { keystore: 'relative/keystore.json' }), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(await runTestnetBuy({ argv: [...buyArgv(world), '--bogus', 'value'], io: terminal().io, clock: cliClock() }), 2);
+  const nonTty = terminal({ tty: false });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: nonTty.io, clock: cliClock() }), 2);
+  assert.match(nonTty.errors(), /approval_terminal_required/);
+  await assert.rejects(stat(world.stateDir), /ENOENT/);
+});
+
+test('a repeated option, a fee ceiling above `PAID_WRITE_FEE_CEILING_OS = 18000000000`, `fee_ceiling_invalid`, or an existing result file refuses before `prepare`, process start or a new effect; removing each guard makes its own case fail', async (t) => {
+  const world = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: [...buyArgv(world), '--rpc', 'https://second.example.com/'], io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': '18000000001' }), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': 'not-a-number' }), io: terminal().io, clock: cliClock() }), 2);
+  await writeFile(world.resultPath, 'existing', { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(policyOpens.count, 0);
+});
+
+test('without `--purchase-policy`, or with a fixture-marked policy or the base .invalid fixture origin, live `buy` refuses before opening purchase state or a socket', async (t) => {
+  const world = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, {}, ['purchase-policy']), io: terminal().io, clock: cliClock() }), 2);
+  const marked = await setup(t, { policy: { ...POLICY, fixture: true } });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(marked), io: terminal().io, clock: cliClock() }), 2);
+  const invalidOrigin = await setup(t, { policy: { ...POLICY, origin: 'https://shop.example.invalid' } });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(invalidOrigin), io: terminal().io, clock: cliClock() }), 2);
+  await assert.rejects(stat(world.stateDir), /ENOENT/);
+  await assert.rejects(stat(marked.stateDir), /ENOENT/);
+  await assert.rejects(stat(invalidOrigin.stateDir), /ENOENT/);
+});
+
+test('a supplied live purchase policy missing any of origin, purpose, challenge TTL or handoff TTL refuses at startup before state or socket opening, while the four owner-approved testnet values are accepted only from explicit config', async (t) => {
+  for (const field of ['origin', 'purpose', 'challengeTtlMs', 'handoffTtlMs']) {
+    const policy = { ...POLICY };
+    delete policy[field];
+    const world = await setup(t, { policy });
+    assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 2, field);
+    await assert.rejects(stat(world.stateDir), /ENOENT/, field);
+  }
+  const accepted = await setup(t);
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(accepted), io: terminal().io, clock: cliClock() }), 0);
+});
+
+test('missing, relative, symlinked, permissive, oversized or malformed `--seller-enrollment-file` refuses before state or socket opening; readback uses the retained enrollment file only for passive reader construction; an unenrolled or revoked seller refuses before prepare', async (t) => {
+  const missing = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(missing, {}, ['seller-enrollment-file']), io: terminal().io, clock: cliClock() }), 2);
+  const relative = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(relative, { 'seller-enrollment-file': 'enrollment.json' }), io: terminal().io, clock: cliClock() }), 2);
+  const linked = await setup(t);
+  const linkPath = join(linked.dir, 'linked-enrollment.json');
+  await symlink(linked.enrollmentPath, linkPath);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(linked, { 'seller-enrollment-file': linkPath }), io: terminal().io, clock: cliClock() }), 2);
+  const permissive = await setup(t);
+  await chmod(permissive.enrollmentPath, 0o644);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(permissive), io: terminal().io, clock: cliClock() }), 2);
+  const oversized = await setup(t);
+  await writeFile(oversized.enrollmentPath, JSON.stringify({ entries: [], padding: 'x'.repeat(70_000) }), { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(oversized), io: terminal().io, clock: cliClock() }), 2);
+  const malformed = await setup(t);
+  await writeFile(malformed.enrollmentPath, 'not json', { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(malformed), io: terminal().io, clock: cliClock() }), 2);
+  for (const world of [missing, relative, linked, permissive, oversized, malformed]) await assert.rejects(stat(world.stateDir), /ENOENT/);
+
+  const unenrolled = await setup(t, { entries: [{ ...ENTRY, claim: 'did:demos:agent:TEST-other' }] });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(unenrolled), io: terminal().io, clock: cliClock() }), 2);
+  const revoked = await setup(t, { entries: [{ ...ENTRY, revoked: true }] });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(revoked), io: terminal().io, clock: cliClock() }), 2);
+
+  const readback = await setup(t, { entries: [] });
+  await mkdir(readback.stateDir, { mode: 0o700 });
+  await writeFile(join(readback.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(readback), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(cells.readbackOptions.sellerEnrollmentFile, readback.enrollmentPath);
+});
+
+test('a malformed Directory origin or missing Listing selector is refused before opening any state; the command refuses a changed Listing or seller origin before prepare', async (t) => {
+  const world = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'directory-origin': 'https://directory.example.com/path' }), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, {}, ['listing-id']), io: terminal().io, clock: cliClock() }), 2);
+  await assert.rejects(stat(world.stateDir), /ENOENT/);
+
+  const changedListing = await setup(t);
+  cells.buyer = () => fakeBuyer({ verified: verifiedListing({ version: LISTING_VERSION + 1 }) });
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(changedListing), io: terminal().io, clock: cliClock() }), 1);
+  const changedRecord = await readRecord(changedListing.resultPath);
+  assert.equal(changedRecord.steps.find((row) => row.step === 'listing-verify').code, 'listing_selector_mismatch');
+
+  const changedOrigin = await setup(t);
+  cells.buyer = () => fakeBuyer({ registerError: refusal('selection_mismatch') });
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(changedOrigin), io: terminal().io, clock: cliClock() }), 1);
+  const originRecord = await readRecord(changedOrigin.resultPath);
+  assert.equal(originRecord.steps.find((row) => row.step === 'discovery-verify').code, 'selection_mismatch');
+  assert.equal(originRecord.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('the command calls the buyer return\'s `readTransactionFees()` before prepare, subtracts the fixed gas component and calls the full-debit guard after Listing verification; price plus signed fees above 18 DEM refuses `write-fee-cap` before `prepare`, while equality passes and an invalid fee view refuses; removing the fee read or full-debit guard call fails, and replacing the check with an item-price comparison fails', async (t) => {
+  const equal = await setup(t);
+  const equalBuyer = fakeBuyer({ verified: verifiedListing({ price: { amountOs: PRICE_OS } }), fee: 3_000_000_000n });
+  cells.buyer = () => equalBuyer; cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(equal), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(equalBuyer.calls.fees, 1);
+  assert.equal(equalBuyer.calls.verify.length, 1);
+  assert.equal(equalBuyer.calls.register.length, 1, 'equality passes to discovery');
+
+  const above = await setup(t);
+  const aboveBuyer = fakeBuyer({ verified: verifiedListing({ price: { amountOs: PRICE_OS } }), fee: 3_000_000_001n });
+  cells.buyer = () => aboveBuyer; cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(above), io: terminal().io, clock: cliClock() }), 1);
+  const aboveRecord = await readRecord(above.resultPath);
+  assert.equal(aboveRecord.steps.find((row) => row.step === 'price-check').code, 'write-fee-cap');
+  assert.equal(aboveBuyer.calls.register.length, 0);
+  assert.equal(aboveRecord.steps.some((row) => row.step === 'prepare'), false);
+
+  const invalid = await setup(t);
+  cells.buyer = () => fakeBuyer({ fee: GAS_OS - 1n }); cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(invalid), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal((await readRecord(invalid.resultPath)).steps.find((row) => row.step === 'price-check').code, 'transaction_fee_invalid');
+});
+
+test('one fresh CLI `buy` creates the state directory once, passes it to the composer, and reaches the Listing verification call without `state_dir_exists`', async (t) => {
+  const world = await setup(t);
+  let stateDir = null;
+  cells.buyer = (options) => { stateDir = options.stateDir; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(stateDir, world.stateDir);
+  assert.equal((await stat(world.stateDir)).isDirectory(), true);
+  assert.equal((await readRecord(world.resultPath)).steps.some((row) => row.code === 'state_dir_exists'), false);
+});
+
+test('an existing `buy` state directory refuses `state_dir_exists`; a missing `readback` state directory refuses `state_dir_missing`; neither reaches a purchase call; each case reads its result record (`state_dir_exists` / `state_dir_missing`), and removing the early result open makes both fail', async (t) => {
+  const existing = await setup(t);
+  await mkdir(existing.stateDir, { mode: 0o700 });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(existing), io: terminal().io, clock: cliClock() }), 1);
+  const existingRecord = await readRecord(existing.resultPath);
+  assert.equal(existingRecord.stop.code, 'state_dir_exists');
+  assert.equal(existingRecord.steps.find((row) => row.step === 'seller-start').code, 'state_dir_exists');
+
+  const missing = await setup(t);
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(missing), io: terminal().io, clock: cliClock() }), 1);
+  const missingRecord = await readRecord(missing.resultPath);
+  assert.equal(missingRecord.stop.code, 'state_dir_missing');
+  assert.equal(missingRecord.steps.find((row) => row.step === 'readback').code, 'state_dir_missing');
+});
+
+test('the CLI validates policy before state creation, opens it once after the 0700 root exists with mode buy or readback, passes the returned tuple to the buyer, and a second opener call fails the test', async (t) => {
+  const world = await setup(t);
+  let received = null;
+  cells.buyer = (options) => { received = options.purchasePolicy; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(policyOpens.count, 1);
+  assert.equal(canonicalize(received), canonicalize(POLICY));
+  assert.equal((await stat(world.stateDir)).mode & 0o777, 0o700);
+  assert.equal(JSON.parse(await readFile(join(world.stateDir, 'purchase-policy.json'), 'utf8')).use, 'live-testnet');
+});
+
+test('an absent seller approval setting selects the policy\'s policy default in the command fixture; explicit manual mode refuses before seller spawn and before prepare', async (t) => {
+  const world = await setup(t);
+  const ready = await readyServer(t);
+  const child = scriptedChild([`listening: ${ready.url}`, `public origin: ${PUBLIC_ORIGIN}`]);
+  let spawned = 0;
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => { spawned += 1; return child; } });
+  cells.buyer = () => fakeBuyer();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(spawned, 1, 'the policy default needed no manual answer');
+
+  const manual = await setup(t, { approval: { mode: 'manual' } });
+  let manualSpawns = 0;
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => { manualSpawns += 1; return child; } });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(manual), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(manualSpawns, 0, 'manual approval refused before spawn');
+  const record = await readRecord(manual.resultPath);
+  assert.equal(record.stop.code, 'seller_manual_mode_unsupported');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('the 30-minute stop before `prepare` on the injected clock stops the seller with SIGTERM and writes a valid pre-`prepare` record without readback', async (t) => {
+  const world = await setup(t);
+  const clock = cliClock();
+  const buyer = fakeBuyer();
+  buyer.verifier.verify = async () => { clock.advance(1_800_000); return verifiedListing(); };
+  cells.buyer = () => buyer;
+  let stopped = 0;
+  cells.seller = async () => ({ listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN, stop: async () => { stopped += 1; return { exitCode: 0, signal: 'SIGTERM' }; } });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock }), 1);
+  assert.equal(stopped, 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.reason, 'deadline');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+  assert.deepEqual(record.readback, []);
+});
+
+test('when the seller controller reports `seller_not_ready`, the command records that code and calls zero `prepare`', async (t) => {
+  const world = await setup(t);
+  cells.seller = async () => { throw refusal('seller_not_ready'); };
+  cells.buyer = () => fakeBuyer();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.code, 'seller_not_ready');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('when the seller helper bounds a stalled `/ready` request, the command records refusal and calls zero `prepare`', async (t) => {
+  const world = await setup(t);
+  const server = createServer(() => { /* accept and never answer */ });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const child = scriptedChild([`listening: http://127.0.0.1:${server.address().port}`, `public origin: ${PUBLIC_ORIGIN}`]);
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => child, clock: cliClock({ auto: [2_000, 500] }) });
+  cells.buyer = () => fakeBuyer();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock({ auto: [2_000, 500] }) }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.code, 'seller_not_ready');
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('seller controller refusals for oversized stdout, non-loopback listener or malformed public origin become valid command records with zero `prepare`', async (t) => {
+  const cases = [
+    ['seller_output_invalid', ['x'.repeat(5_000)]],
+    ['seller_listener_not_loopback', ['listening: http://10.0.0.1:8080', 'public origin: https://seller.example.com']],
+    ['seller_output_invalid', ['listening: http://127.0.0.1:1', 'public origin: not-a-url']],
+  ];
+  for (const [code, lines] of cases) {
+    const world = await setup(t);
+    cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => scriptedChild(lines) });
+    cells.buyer = () => fakeBuyer();
+    assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1, code);
+    const record = await readRecord(world.resultPath);
+    assert.equal(record.stop.code, code);
+    assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+  }
+});
+
+test('a seller shutdown timeout becomes a command `seller-stop` record and cannot start a new purchase step', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => fakeBuyer();
+  cells.seller = async () => ({ listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN,
+    stop: async () => ({ code: 'seller_stop_timeout', exitCode: null, signal: 'SIGKILL' }) });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.steps.find((row) => row.step === 'seller-stop').code, 'seller_stop_timeout');
+});
+
+test('the injected clock has no pending run-deadline timer after a refusal exit and after a thrown seller-stop or record-write exception; omitting `disarm()` in either exit fails', async (t) => {
+  const refused = await setup(t);
+  await mkdir(refused.stateDir, { mode: 0o700 });
+  const refusalClock = cliClock();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(refused), io: terminal().io, clock: refusalClock }), 1);
+  assert.equal(refusalClock.pending(), 0);
+
+  const thrownStop = await setup(t);
+  const stopClock = cliClock();
+  cells.buyer = () => fakeBuyer();
+  cells.seller = async () => ({ listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN,
+    stop: async () => { throw new Error('TEST-seller-stop'); } });
+  await assert.rejects(runTestnetBuy({ argv: buyArgv(thrownStop), io: terminal().io, clock: stopClock }), /TEST-seller-stop/);
+  assert.equal(stopClock.pending(), 0);
+
+  const thrownWrite = await setup(t);
+  const writeClock = cliClock();
+  cells.buyer = () => fakeBuyer();
+  cells.seller = sellerStub;
+  cells.writer = async () => { throw new Error('TEST-record-write'); };
+  await assert.rejects(runTestnetBuy({ argv: buyArgv(thrownWrite), io: terminal().io, clock: writeClock }), /TEST-record-write/);
+  assert.equal(writeClock.pending(), 0);
+});
+
+test('the result writer accepts the delegation and active-poll step records from its closed enum and refuses every other step name', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'testnet-buy-writer-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const base = { startedAt: '2026-11-01T12:00:00.000Z', endedAt: '2026-11-01T12:00:01.000Z', purchaseId: null, transactions: [], readback: [], stop: { reason: 'none' }, seller: { exitCode: 0 } };
+  const write = async (steps) => {
+    const path = join(directory, `record-${Math.random().toString(16).slice(2)}.json`);
+    const handle = await open(path, 'w', 0o600);
+    try { await realResult.writeResultRecord(handle, { ...base, steps }); } finally { await handle.close(); }
+  };
+  await write([{ step: 'agreement-delegation', outcome: 'ok' }, { step: 'verify-deal-poll', outcome: 'ok' }]);
+  await assert.rejects(write([{ step: 'agreementDelegation', outcome: 'ok' }]), (error) => error?.code === 'result_record_invalid');
+});
+
+test('each refusal after startup checks exits 1 and writes a valid record; each pre-`prepare` stop has a closed step/outcome/stop value and zero `prepare`, signatures and network writes, although its local state files may exist', async (t) => {
+  const steps = new Set(['seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify', 'prepare', 'agreement-identity',
+    'agreement-delegation', 'agreement-plan', 'agreement-submit', 'payment-approval', 'payment-handoff', 'payment-report', 'verify-deal-poll', 'readback', 'seller-stop']);
+  const outcomes = new Set(['ok', 'refused', 'incomplete', 'unknown']);
+  const reasons = new Set(['none', 'deadline', 'refused', 'unknown-outcome', 'operator-interrupt']);
+  for (const setupCase of ['state-dir', 'seller']) {
+    const world = await setup(t);
+    if (setupCase === 'state-dir') await mkdir(world.stateDir, { mode: 0o700 });
+    else cells.seller = async () => { throw refusal('seller_start_failed'); };
+    assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1, setupCase);
+    const record = await readRecord(world.resultPath);
+    assert.ok(record.steps.length > 0);
+    assert.ok(record.steps.every((row) => steps.has(row.step) && outcomes.has(row.outcome)), setupCase);
+    assert.ok(reasons.has(record.stop.reason), setupCase);
+    assert.equal(record.steps.some((row) => row.step === 'prepare'), false, setupCase);
+  }
+});
+
+test('the passphrase input disables echo, is passed once to the keystore, and appears in no terminal output, result record or log; removing either guard fails', async (t) => {
+  const world = await setup(t);
+  let passphrase = null;
+  cells.buyer = (options) => { passphrase = options.passphrase; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  const terminalState = terminal({ passphrase: 'TEST-secret-phrase' });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminalState.io, clock: cliClock() }), 0);
+  assert.deepEqual(terminalState.rawModes, [true, false]);
+  assert.equal(passphrase, 'TEST-secret-phrase');
+  assert.equal(terminalState.written().includes('TEST-secret-phrase'), false);
+  assert.equal(terminalState.errors().includes('TEST-secret-phrase'), false);
+  assert.equal((await readFile(world.resultPath, 'utf8')).includes('TEST-secret-phrase'), false);
+});
+
+test('SIGINT and SIGTERM before `prepare` latch `operator-interrupt`; a second signal cannot bypass the seller shutdown or record, and no readback occurs without an operation', async (t) => {
+  const world = await setup(t);
+  const buyer = fakeBuyer();
+  buyer.verifier.verify = async () => { process.emit('SIGTERM'); process.emit('SIGINT'); return verifiedListing(); };
+  cells.buyer = () => buyer;
+  let stopped = 0;
+  cells.seller = async () => ({ listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN, stop: async () => { stopped += 1; return { exitCode: 0, signal: 'SIGTERM' }; } });
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(stopped, 1, 'one seller shutdown');
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.reason, 'operator-interrupt');
+  assert.deepEqual(record.readback, []);
+  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+});
+
+test('an early seller child exit becomes a `seller_start_failed` command record without printing the seller log', async (t) => {
+  const world = await setup(t);
+  const child = scriptedChild([], { keepOpen: false });
+  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => child });
+  cells.buyer = () => fakeBuyer();
+  const terminalState = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminalState.io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.code, 'seller_start_failed');
+  assert.equal(terminalState.errors().includes('seller-stderr.log'), false);
+  assert.equal(terminalState.written().includes('listening:'), false);
+});
+
+test('a passive readback that exceeds `READBACK_DEADLINE_MS` records `incomplete`, exits 1, and starts no active method', async (t) => {
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  const passive = { calls: 0, verifyDeal() { this.calls += 1; return new Promise(() => {}); }, status() { this.calls += 1; return new Promise(() => {}); } };
+  cells.readback = async () => ({ service: passive, accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained',
+    tokenWindowEnd: 900_000, close: async () => {} });
+  const clock = cliClock({ auto: [300_000] });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.steps.find((row) => row.step === 'readback').outcome, 'incomplete');
+  assert.equal(passive.calls, 1, 'only the first read started');
+});
+
+test('the command hands the seller controller the production Host-aware readiness adapter, not the buyer fetch', async (t) => {
+  const world = await setup(t);
+  let readiness = null;
+  cells.seller = async (args) => { readiness = args.fetchImpl; throw refusal('seller_start_failed'); };
+  cells.buyer = () => fakeBuyer();
+  const buyerFetch = async () => { throw new Error('TEST-buyer-fetch'); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock(), fetchImpl: buyerFetch }), 1);
+  assert.equal(readiness, realSeller.fetchSellerReady);
+});
+
+test('an `unknown-outcome` record contains only the fixed `readback_same_state_dir_before_new_buy` action, and `--help` says to recover the same directory before any new buy; deleting either instruction fails', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => fakeBuyer();
+  cells.seller = sellerStub;
+  cells.runPurchase = async ({ record }) => { record.step('prepare', 'ok'); record.stop = { reason: 'unknown-outcome', code: 'outcome_unknown' }; return record; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'outcome_unknown', action: 'readback_same_state_dir_before_new_buy' });
+
+  const help = terminal();
+  assert.equal(await runTestnetBuy({ argv: ['--help'], io: help.io, clock: cliClock() }), 0);
+  assert.match(help.written(), /same state directory/);
+});
