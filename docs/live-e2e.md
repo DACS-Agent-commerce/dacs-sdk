@@ -22,8 +22,8 @@ RPC list in §3 apply to it; the rest of this page describes this test's own har
 ## 1. Node version (required)
 
 demosdk's ESM packaging + `avsc` break on Node ≥ 25 (`buffer.SlowBuffer is not a
-constructor`). Use **Node 22 or 24** (the versions CI runs; the supported range
-is `^22.22.2 || ^24.15.0`). Select it with your version manager, then run
+constructor`). Use **Node 22 or 24** (the versions CI runs; the live run needs
+`^22.22.2 || ^24.15.0`, narrower than the package `engines`). Select it with your version manager, then run
 through the local binary:
 
 ```bash

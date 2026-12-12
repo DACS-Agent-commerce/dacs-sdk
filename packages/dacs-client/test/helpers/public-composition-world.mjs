@@ -6,7 +6,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { compositeVerificationAddress, contentHash } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
-import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, SellerTlsUnusableError, PURCHASE_STATE_SCHEMA,
+import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, PURCHASE_STATE_SCHEMA,
   createPurchaseOperations, createPurchaseChallenges, createLocalPurchaseAccount, createNativePaymentEvidenceConsumer, createSourceDemoSellerTransport, PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { OFFLINE_AGREEMENT_MODE } from '../../src/dacs/protocol-purchases.mjs';
@@ -20,8 +20,9 @@ import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { fixtureListing } from '../fixtures/listings.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
 import { bindFixture, createAuthorityFixture } from '../fixtures/tp1-authority-reader.mjs';
+import { answerDiscovery } from './discovery-connector-loader.mjs';
 
-export { OFFLINE_AGREEMENT_MODE, NOW, SellerTlsUnusableError };
+export { OFFLINE_AGREEMENT_MODE, NOW };
 export const ACCOUNT_ID = 'TEST-buyer';
 // The seller client accepts only a public https origin; nothing here connects to it.
 export const SELLER_ENDPOINT = 'https://seller.example.test';
@@ -66,7 +67,8 @@ function presentAnswer({ scope, buyerIdentityBundle }, listing) {
 }
 
 /**
- * Builds the composed world. `sellerEndpoint(claim, options)` answers the protocol's seller lookups; `contextGate` (a Promise) holds the
+ * Builds the composed world. `publicEndpoint` is the chain Listing's seller endpoint, whose discovery reads the seller answers
+ * (`ready()` is the readiness it signs) and which `counters.sellerLookups` counts; `contextGate` (a Promise) holds the
  * operator's context read; `demDeliveryContext` (a capability) replaces the operator context. `unpaid` composes the default
  * configuration instead: no native payment, no payment evidence and no seller transport. `passiveOnly` builds both factories
  * read-only; `native` replaces the native source world (a `passiveNativeWorld` over another journal, say). With `shippedAdapters`,
@@ -76,7 +78,7 @@ function presentAnswer({ scope, buyerIdentityBundle }, listing) {
  * function of the world's `{ payer, payee }` returning the native world. `accountsFor(accounts)` replaces the service's accounts
  * provider, `buyerAccess` the protocol's counting buyer-access capability, and `nonceSlotProof` sets that service setting.
  */
-export async function compositionWorld(t, { sellerEndpoint = () => SELLER_ENDPOINT, contextGate = Promise.resolve(), demDeliveryContext = null, unpaid = false, stopped,
+export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, unpaid = false, stopped,
   passiveOnly = false, native: nativeOption = passiveNativeWorld(), shippedAdapters = false, feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, accountsFor = (accounts) => accounts,
   buyerAccess, nonceSlotProof } = {}) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
@@ -89,8 +91,9 @@ export async function compositionWorld(t, { sellerEndpoint = () => SELLER_ENDPOI
   const native = typeof nativeOption === 'function' ? nativeOption({ payer: wallet.address, payee: seller.address }) : nativeOption;
   const db = shippedAdapters ? freshDatabase() : openDatabase(':memory:'), store = createSqlitePurchaseStore();
   t.after(() => db.close());
-  // Every protocol call that reaches a seller or the buyer-access seam is counted.
-  const counters = { sellerLookups: 0, buyerAccess: 0, challengesIssued: 0 };
+  // Every protocol call that reaches a seller (its discovery reads, the first seller contact) or the buyer-access seam is counted.
+  let discovery;
+  const counters = { get sellerLookups() { return discovery.reads.length; }, buyerAccess: 0, challengesIssued: 0 };
   const stubAdapters = () => {
     db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(NOW).toISOString());
     return { ops: createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now: () => NOW }), accounts: { listWallets: () => [{ address: wallet.address }] },
@@ -107,9 +110,11 @@ export async function compositionWorld(t, { sellerEndpoint = () => SELLER_ENDPOI
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => HANDOFF_NONCE_FENCE, broadcasts: 0,
     observePassiveTransfer: async () => ({ status: 'not-found' }), broadcastTransaction: async () => { chain.broadcasts++; } };
-  const listing = fixtureListing(seller, { listingId: 'TEST-listing', now: NOW });
+  const listing = fixtureListing(seller, { listingId: 'TEST-listing', now: NOW, publicEndpoint });
   const verifier = { verify: async () => ({ transactable: true, payee: seller.address, price: { amount: '2.5', amountOs: '2500000000' }, contentHash: contentHash(listing),
     anchor: { kind: 'storage-program', locator: 'TEST-locator' }, listing, checks: [], evidence: {} }) };
+  discovery = answerDiscovery(t, { binding, local: currentLocal(), signer: { claim: seller.claim, sign: seller.signBytes }, publicEndpoint, now: () => NOW, ready,
+    listingPin: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) } });
   const contextReads = { count: 0 };
   const agreementContext = { authority: OPERATOR_CONTEXT_AUTHORITY, resolve: async (request) => { contextReads.count++; await contextGate; return presentAnswer(request, listing); } };
   // Prepare admits only terms that declare a seller transport, which needs native payment and its evidence. The buyer's
@@ -124,11 +129,12 @@ export async function compositionWorld(t, { sellerEndpoint = () => SELLER_ENDPOI
     transportOwner: { getContext: unused('evidence context'), acquireConnectionFence: unused('evidence fence') } });
   const compose = ({ ops, accounts, challenges }, now) => {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped, chain, feeCeilingOs, ...(passiveOnly ? { passiveOnly } : {}), now, buyerAccess: buyerAccess ?? { assertWallet() { counters.buyerAccess++; } }, ...RECEIPT_LIMITS,
+      listingVerifier: verifier, service: { kind: 'fixed-text' },
       dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
         nativeSellerCommitment: commitment,
         ...(unpaid ? {} : { nativeAgreementPayment: native.source, sellerTransport,
           nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }) }),
-        ...(demDeliveryContext ? { demDeliveryContext } : { agreementContext }), sellerEndpoint: (claim, options) => { counters.sellerLookups++; return sellerEndpoint(claim, options); } } });
+        ...(demDeliveryContext ? { demDeliveryContext } : { agreementContext }) } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: accountsFor(accounts), verifier, chain, protocol,
       challenges, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, ...(nonceSlotProof ? { nonceSlotProof } : {}) }, now, purposes, admission, stopped, feeCeilingOs,
       ...(passiveOnly ? { passiveOnly } : {}) });
