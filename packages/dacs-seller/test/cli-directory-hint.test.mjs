@@ -2,6 +2,8 @@
 // a loopback HTTPS harness, with only the TLS dependency pair substituted (doctor-running-world.mjs) so the Directory's test host
 // reaches the harness. The routing hook is registered first, before any kit module loads.
 import { limitedHintUrl, wrapTlsHelper } from './helpers/directory-hint-routing.mjs';
+import { installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -197,9 +199,9 @@ try {
     { resolveHost: async () => { counts.lookups += 1; return [${JSON.stringify(ADMITTED_ADDRESS)}]; }, connectTls: async () => { counts.connects += 1; throw new Error('TEST no connection'); } });
 } catch (error) { refused = { name: error.name, code: error.code, entry: error.entry }; }
 process.stdout.write(JSON.stringify({ refused, counts }) + '\\n');`;
-  // A clean child in the prepared consumer: no inherited flags, loaders or NODE_OPTIONS, so the installed guard is off.
+  // A clean child in the prepared consumer: no inherited flags or loaders, and the test-only held loader serves the installed guard off, as a re-held build ships it.
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: realpathSync(preparedPath), encoding: 'utf8',
-    timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR ?? '/tmp' } });
+    timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_OPTIONS: heldNodeOptions([installedGuardUrl(realpathSync(preparedPath))]) } });
   assert.equal(child.status, 0, child.stderr);
   const answer = JSON.parse(child.stdout.trim().split('\n').at(-1));
   assert.deepEqual(answer, { refused: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'postDirectoryHint' }, counts: { lookups: 0, connects: 0, requests: 0, socketWrites: 0 } });

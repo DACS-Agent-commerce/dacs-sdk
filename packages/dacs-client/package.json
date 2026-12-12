@@ -1,7 +1,7 @@
 {
   "name": "@kynesyslabs/dacs-client",
   "version": "0.1.0-alpha.0",
-  "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients.",
+  "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients, admitting purchases on the DACS TP-1 testnet only.",
   "exports": {
     ".": "./src/index.mjs",
     "./wallet/durable-journal": "./src/wallet/durable-journal.mjs",

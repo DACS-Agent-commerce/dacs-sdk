@@ -42,10 +42,9 @@
 //    'withheld' while that CREATE's send stopped before its broadcast was invoked, else null;
 //  - clearHeldWrite({ logicalAddress, txHash }) is the operator's step for a kept
 //    CREATE held above the per-write ceiling, as the payment-evidence journal's.
-// input is { logicalAddress, report, writer, jobId, receiptContentHash, deliveryBinding, expectedJournalId,
-// paymentCreateAdmission }, where the last is the seller agent's 'direct' or 'delegated' admission of the payment
-// running now (the shared journal's guardedCreate checks it), writer names an account, receiptContentHash is the
-// SHA-256 of the canonical report, the report, the binding and logicalAddress
+// input is { logicalAddress, report, writer, jobId, receiptContentHash, deliveryBinding, expectedJournalId, paymentCreateAdmission },
+// where the last is the seller agent's 'direct' or 'delegated' admission of the payment running now (the shared journal's guardedCreate checks it); writer names an account,
+// receiptContentHash is the SHA-256 of the canonical report, the report, the binding and logicalAddress
 // (the Deliverable address) must all name jobId, and the binding (version 1,
 // with its fulfilmentId) commits to the report as its payloadHash; anything else
 // is refused (TypeError) before the wallet is asked.
