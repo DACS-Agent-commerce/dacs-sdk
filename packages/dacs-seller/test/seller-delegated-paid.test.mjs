@@ -24,7 +24,7 @@ const REQUEST_KEYS = ['agreementHash', 'bodyHash', 'buyer', 'contextScopeHash', 
   'requestId', 'route', 'seller', 'wireBodyHash'];
 // No change in any counted effect.
 const NONE = Object.freeze({ proofReads: 0, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, journalRows: 0, buyerTransfers: 0,
-  evidenceSignatures: 0, rows: 0, baseCalls: { receiveProposal: 0, commit: 0, submitPayment: 0, bundleRequest: 0, countersign: 0, confirmBuyerCopy: 0 } });
+  evidenceSignatures: 0, rows: 0, baseCalls: { receiveProposal: 0, commit: 0, submitPayment: 0, submitDelegatedPayment: 0, bundleRequest: 0, countersign: 0, confirmBuyerCopy: 0 } });
 const only = (moves, baseCalls = {}) => ({ ...NONE, ...moves, baseCalls: { ...NONE.baseCalls, ...baseCalls } });
 
 const rowsOf = (w) => commandRows({ path: transportPath(w.native.dataDirectory) });
@@ -147,7 +147,7 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   assertRequest(w, s, sent, paid);
   // Past the window nothing is kept: the proof is read before the row and again for the signature.
   assert.deepEqual(moved(before, tally(w)), only({ proofReads: 2, delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 },
-    { submitPayment: 1 }));
+    { submitDelegatedPayment: 1 }));
 
   const stored = rowOf(w, sent.requestId);
   await w.restart();
@@ -156,7 +156,7 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   storedAnswer(retried, stored, 'a completed payment is answered again from its row');
   assert.deepEqual(moved(restarted, tally(w)), NONE, 'the retry read, signed, wrote, transferred and dispatched nothing');
   assert.deepEqual(rowOf(w, sent.requestId), stored, 'the stored row keeps its nonce, expiry and bytes');
-  assert.equal(w.counts.baseCalls.submitPayment, 1, 'one Base payment over the whole run');
+  assert.equal(w.counts.baseCalls.submitDelegatedPayment, 1, 'one Base payment over the whole run');
 
   const ordering = tally(w);
   const refused = await w.command(second, { route: CHALLENGE, requestId: 'TEST-challenge-after-window', payload: {} });
@@ -177,7 +177,7 @@ test('a retried delegated payment after a crash never repeats the effect', async
     const pending = rowOf(w, sent.requestId);
     assert.deepEqual([pending.state, typeof pending.envelope, pending.status], ['pending', 'string', null]);
     assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'the Base payment happened once');
-    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }));
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitDelegatedPayment: 1 }));
 
     // The restarted host keeps no endpoint proof, so the new request reads it once.
     await w.restart();
@@ -209,7 +209,7 @@ test('a retried delegated payment after a crash never repeats the effect', async
     assert.deepEqual(moved(restarted, tally(w)), NONE);
     assert.deepEqual(rowOf(w, sent.requestId), stored);
     assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
-    assert.equal(w.counts.baseCalls.submitPayment, 1);
+    assert.equal(w.counts.baseCalls.submitDelegatedPayment, 1);
   });
 });
 
@@ -228,7 +228,7 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     assertRequest(w, s, sent, paid);
     // The real agent's settlement credit passed, so the 200 was signed, once.
     assert.equal(w.native.counts.responseSignatures - answerSignatures, 1);
-    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }));
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitDelegatedPayment: 1 }));
     const { delivery, publicSignedCreates } = paid.json.result.answer;
     assert.deepEqual([delivery.status, delivery.logicalAddress], ['delivered', deliverable]);
     assert.deepEqual(lookups, [{ logicalAddress: deliverable, artifactKind: 'Deliverable' }, { logicalAddress: evidence, artifactKind: 'SettlementEvidence' }],
@@ -263,7 +263,7 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     const pending = rowOf(w, sent.requestId);
     assert.deepEqual([pending.state, typeof pending.envelope], ['pending', 'string']);
     assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'the Base payment happened once');
-    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }),
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitDelegatedPayment: 1 }),
       'no answer was signed');
 
     // The running host still keeps its endpoint proof, so the new request reads none.
