@@ -378,13 +378,15 @@ async function finalizedResult({ plan, buyerSignature, result, anchorInput }) {
 }
 
 /**
- * Verifies the complete proposal answer `answer` (exactly `{disposition, contribution}`, its contribution the one the
- * seller's state read returned) for the stored proposal bytes, as `finalizedResult` does. Resolves
- * `{result: {acceptedRequestHash, answerBodyHash, sellerContribution}}` or `{refusal}`; no wallet is asked.
+ * Verifies the complete proposal answer `answer` (exactly `{disposition, contribution}`) for the stored proposal bytes, as
+ * `finalizedResult` does. Given `stateContribution` (the seller's state read, null for none yet), the answer's contribution must
+ * be that one; a stored proposal sent again before the coordinator runs has no state read and passes neither it nor `anchorInput`.
+ * Resolves `{result: {acceptedRequestHash, answerBodyHash, sellerContribution}}` or `{refusal}`; no wallet is asked.
  */
 export async function verifyProposalResult({ plan, buyerSignature, storedProposalText, answer, stateContribution, anchorInput }) {
+  const otherState = stateContribution !== undefined && canonicalize(stateContribution) !== canonicalize(answer?.contribution ?? null);
   if (typeof storedProposalText !== 'string' || !answer || typeof answer !== 'object' || Object.keys(answer).sort().join() !== PROPOSAL_ANSWER_MEMBERS
-    || answer.disposition !== 'complete' || canonicalize(stateContribution ?? null) !== canonicalize(answer.contribution ?? null)) return { refusal: 'the proposal answer is not the seller\'s complete contribution for the stored proposal' };
+    || answer.disposition !== 'complete' || otherState) return { refusal: 'the proposal answer is not the seller\'s complete contribution for the stored proposal' };
   return finalizedResult({ plan, buyerSignature, anchorInput,
     result: { acceptedRequestHash: sha256Hex(storedProposalText), answerBodyHash: proposalAnswerHash(answer.contribution), sellerContribution: answer.contribution } });
 }

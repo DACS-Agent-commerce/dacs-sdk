@@ -31,18 +31,18 @@ export async function revalidateClientContext({ operation, demDeliveryContext })
   return { disposition: 'present' };
 }
 
-// The kind of continuation the purchase's durable records grant on `path`, or null. A possible dispatch is a retry on the
-// context and commitment routes; a proposal follows a verified context, and a commitment a saved verified proposal result.
+// The kind of continuation the purchase's durable records grant on `path`, or null. A stored request that may have reached the
+// seller is a retry when its outcome is unresolved, and a proposal always: the seller may hold it already, with or without a
+// saved result and after a verified context too. Otherwise a proposal follows a verified context, and a commitment a saved
+// verified proposal result.
 async function continuationKind({ operation, path, history, demDeliveryContext, savedResultValid }) {
-  const p = operation.state.protocol;
-  const retry = UNRESOLVED.has(p.sellerRequests?.[path]?.lastClass) && history.classification.status === 'earlier-possible';
+  const p = operation.state.protocol, possible = history.classification.status === 'earlier-possible';
+  if (possible && (path === PATHS.proposals || UNRESOLVED.has(p.sellerRequests?.[path]?.lastClass))) return 'retry';
   if (path === PATHS.proposals) {
-    if (p.planned && p.agreementContext?.source === DEM_DELIVERY_CONTEXT_SOURCE) {
-      try { await revalidateClientContext({ operation, demDeliveryContext }); return 'next-stage'; } catch (error) { if (!retry) throw error; }
-    }
-    return retry ? 'retry' : null;
+    if (!p.planned || p.agreementContext?.source !== DEM_DELIVERY_CONTEXT_SOURCE) return null;
+    await revalidateClientContext({ operation, demDeliveryContext });
+    return 'next-stage';
   }
-  if (retry) return 'retry';
   return COMMITMENT_ROUTES.has(path) && await savedResultValid() ? 'next-stage' : null;
 }
 

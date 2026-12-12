@@ -1202,12 +1202,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
     // A retained route's pass over `preview`: the capability the stored row grants, and a fresh preview right before the key call.
+    // Under a ready proof a request needs no capability, so a purchase the records grant none refuses nothing there.
     const retainedRequest = (path, body, preview) => ({
-      decide: ({ binding, endpoint }) => {
+      decide: async ({ binding, endpoint, ready }) => {
         const row = holder.get();
-        return retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
-          readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
-          savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
+        try {
+          return await retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
+            readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
+            savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
+        } catch (error) {
+          if (ready && error instanceof OperationError) return null;
+          throw error;
+        }
       },
       authorizeCurrent: () => {
         const current = requestRecords.preview(path, body);
@@ -2149,6 +2155,34 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
     };
   }
+  // Runs before the Agreement coordinator. When the seller holds the proposal, the coordinator reads it from the seller's state and
+  // never sees a complete answer again, so a lost one would leave no result to anchor on. A stored proposal with no saved result
+  // that verifies is therefore sent again with its stored bytes when its dispatch log shows it may have reached the seller, or
+  // when the log was full and so holds no row for the current attempt (sent again as an ordinary request that asks for no
+  // capability, which a draining seller refuses seller_not_ready before signing). Its verified complete answer is saved by compare-and-set. Resolves `{pending: reason}` when
+  // the call ends here, or `{}` when the exchange goes on: after the save, with nothing to send again, or after a definite
+  // refusal or a rejected answer, whose outcome the coordinator's own state reads decide.
+  async function replayStoredProposal({ holder, seller, proposalResultGate }) {
+    const row = holder.get(), path = DACS_SELLER_HTTP_PATHS.proposals, record = row.state.protocol.sellerRequests?.[path];
+    if (!record) return {};
+    try {
+      const { text } = storedRequestBody(record, path);
+      if ((await proposalResultGate.revalidate({})).result) return {};
+      const history = readSellerWireDispatch({ operation: row, path, storedRequest: record });
+      const unregistered = history.full && !history.rows.some((entry) => entry.attemptId === record.attemptId);
+      if (history.classification.status !== 'earlier-possible' && !unregistered) return {};
+      const answer = await seller.propose(JSON.parse(text), { ordinaryOnly: unregistered });
+      if (answer.disposition === 'rejected') return {};
+      if (answer.disposition !== 'complete') return { pending: `the seller answered ${answer.disposition}` };
+      const verified = await proposalResultGate.verify({ answer });
+      const refusal = verified.refusal ?? (await proposalResultGate.save({ result: verified.result })).refusal;
+      return refusal ? { pending: refusal } : {};
+    } catch (error) {
+      if (error instanceof StaleProtocolCheck) throw error;
+      if (error instanceof SellerRefusedError) return {};
+      return { pending: [error?.code, error?.answerCode ?? error?.cause?.code, String(error?.message ?? error)].filter(Boolean).join(': ') };
+    }
+  }
   async function continueWalletAgreement(operation) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
@@ -2219,9 +2253,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       },
     };
     const holder = { get: () => current, set: (next) => { current = next; } };
+    // One gate for the stored proposal sent again and for the exchange's anchor.
+    const proposalResultGate = proposalResultGateFor(holder);
     const seller = sellerFor(holder);
+    const replay = await replayStoredProposal({ holder, seller, proposalResultGate });
+    if (replay.pending) return note(current, 'agreement', 'indeterminate', `proposal: ${replay.pending}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
-      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate: proposalResultGateFor(holder),
+      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
     if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     if (progress.disposition !== 'anchored') return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });
