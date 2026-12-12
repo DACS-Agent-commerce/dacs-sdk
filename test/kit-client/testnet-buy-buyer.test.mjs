@@ -4,19 +4,30 @@
 // real passive purchase services built through the client's package entry.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { PAID_WRITE_FEE_CEILING_OS, createAuthorityReader, createCoordinateStore, createPurchaseService } from '@kynesyslabs/dacs-client';
-import { openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
-import { createKeystoreReaders, createSelectionBinder, openBuyerState, readDiscoveryBytes, readSellerEnrollment, soleRetainedPurchase, verifyDiscovery }
-  from '../../scripts/testnet-buy/buyer.mjs';
+import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, canonicalize, createAuthorityReader, createCoordinateStore, createDevnetNativeCommitmentCapability,
+  createNativePaymentEvidenceConsumer, createPurchaseService, createSourceDemoSellerTransport } from '@kynesyslabs/dacs-client';
+import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY } from '@kynesyslabs/dacs-client/node-wallet';
+import { TP1_DELIVERY_SOURCE_OPTIONS, createDevnetDeliveryTransport } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
+import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
+import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
+import { composeTestnetBuyer, createKeystoreReaders, createSelectionBinder, deliverySourceOptions, openBuyerReadback, openBuyerState,
+  readDiscoveryBytes, readSellerEnrollment, sellerCommandsResolver, soleRetainedPurchase, verifyDiscovery } from '../../scripts/testnet-buy/buyer.mjs';
+import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { READBACK_DEADLINE_MS, READBACK_PASSIVE_METHODS, readbackPurchase } from '../../scripts/testnet-buy/steps.mjs';
 import { BUYER, SELLER, SESSION, bindWireProfile } from './fixtures.mjs';
 import { LOCAL } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
-import { api, scriptedNode } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { api, scriptedNode, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { queuedOwner } from '../../packages/dacs-client/test/helpers/queued-owner.mjs';
+import { finalizedWorld } from '../../packages/dacs-client/test/helpers/finalized-node-world.mjs';
+import { PASSPHRASE, addressOfFixture, keystoreDir } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
+import { BLOCK_ONE, BLOCK_TWO, CHAIN as NODE2_CHAIN, ENDPOINT as NODE2_ENDPOINT, actualZero } from '../../packages/dacs-client/test/helpers/devnet-operator-node2-blockone-layout-stub.mjs';
 
 const EPOCH = Date.UTC(2026, 10, 1, 12);
 const ORIGIN = 'https://seller.example.com';
@@ -35,6 +46,7 @@ const TUPLE = Object.freeze({ accountId: 'TEST-account', operationId: 'pur_TESTT
 const verifiedListing = (patch = {}, publicEndpoint = ORIGIN) => ({ transactable: true, listingId: SELECTION.listingId, version: SELECTION.version, seller: SELECTION.seller,
   contentHash: LISTING_HASH, listing: { seller: { publicEndpoint } }, ...patch });
 const withCode = (code) => ({ code });
+const refusedBecause = (causeCode) => (error) => { assert.equal(error?.code, 'unavailable'); assert.equal(error?.cause?.code, causeCode); return true; };
 const enrollmentEntry = (claim, patch = {}) => ({ claim, profile: { ...PROFILE }, modules: { ...wire.TESTNET_PROFILE_TP1.tuple }, evidence: 'TEST-owner-approved-record', revoked: false, ...patch });
 
 // A monotonic clock the test moves by hand; a timer fires when `advance` passes its time.
@@ -560,4 +572,439 @@ test('the keystore readers are built before any registration, then accept only t
   assert.equal(changes(), before, 'the readers write nothing');
   assert.equal(readers.participantImplementations, enrollment);
   assert.deepEqual(readers.participantImplementations.entriesFor(SELLER.claim), [enrollmentEntry(SELLER.claim)]);
+});
+
+// The live buyer composition. The keystore and the scripted TP-1 node are the client fixtures; the run clock is manual,
+// the epoch clock is the fixture's T0, and the terminal approval answers each prompt with the exact hash it was shown.
+const OWNER_ENDPOINT = 'https://rpc.example.invalid/';
+const OWNER_AUTHORITY = 'vector-authority';
+const DIRECTORY_ORIGIN = 'https://directory.example.com';
+const PAYEE = '0x' + '2'.repeat(64);
+const PRICE_OS = '2500000000';
+const SEED_OPERATION_ID = 'pur_' + 'A'.repeat(16);
+// The portal capability compares a purchase's handoff expiry with the real wall clock, so readback state is seeded on
+// an epoch just after the test starts; the injected epoch clock then moves only by known offsets from it.
+const READBACK_NOW = Date.now();
+
+function answeringTerminal() {
+  const input = new PassThrough(), prompts = [];
+  const terminal = { input, prompts, answer: (hash) => `APPROVE ${hash}` };
+  terminal.output = {
+    write(chunk) {
+      const text = String(chunk), hash = /SHA-256 ([0-9a-f]{64})\n/.exec(text)?.[1];
+      if (hash) { prompts.push(text); const line = terminal.answer(hash); if (line === null) input.end(); else input.write(`${line}\n`); }
+      return true;
+    },
+  };
+  return terminal;
+}
+
+// One policy file opened the way the CLI opens it, then the composed buyer over the fixture keystore and scripted node.
+async function composedBuyer(t, { stateDir, overrides = {}, now = () => T0, clock = manualClock(10_000), node = scriptedNode(), keystorePath = null } = {}) {
+  const dir = stateDir ?? await stateRoot(t);
+  const keystore = keystorePath ?? keystoreDir(t).file();
+  const buyerAddress = await addressOfFixture(t);
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
+  const enrollmentFile = await writeEnrollment(await stateRoot(t), { entries: [] });
+  const latch = createRunLatch(), terminal = answeringTerminal();
+  const approval = createTerminalApproval({ input: terminal.input, output: terminal.output, latch });
+  const buyer = await composeTestnetBuyer({ stateDir: dir, mode: 'buy', rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
+    keystorePath: keystore, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, latch, approval, clock, now,
+    fetchImpl: node.fetch, directoryOrigin: DIRECTORY_ORIGIN, purchasePolicy: policy, sellerEnrollmentFile: enrollmentFile,
+    selection: SELECTION, ...overrides });
+  t.after(() => buyer.close());
+  return { buyer, node, latch, terminal, clock, dir, keystore, buyerAddress, policy, enrollmentFile };
+}
+
+function openReadbackFor(world, { keystore = world.keystore, clock = manualClock(1_000), now = () => READBACK_NOW } = {}) {
+  return openBuyerReadback({ stateDir: world.dir, validatedPolicy: world.policy, keystorePath: keystore, passphrase: PASSPHRASE,
+    buyerAddress: world.buyerAddress, rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY, sellerEnrollmentFile: world.enrollmentFile,
+    fetchImpl: world.node.fetch, clock, now });
+}
+
+// One prepared-only purchase row in the state directory the composed buyer wrote, authenticated by its persisted secret.
+async function seedPreparedPurchase(world, { preparedAt = new Date(READBACK_NOW).toISOString() } = {}) {
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
+  db.exec('PRAGMA synchronous = EXTRA');
+  const secret = await fs.readFile(join(world.dir, 'handoff-secret'), 'utf8');
+  const token = createHmac('sha256', secret).update(`dacs-handoff:${SEED_OPERATION_ID}`).digest('base64url');
+  const tokenHash = createHash('sha256').update(`dacs-handoff-hash:${token}`).digest('hex');
+  const accountId = `local:${world.buyerAddress}`, at = new Date(READBACK_NOW).toISOString();
+  const terms = { domain: { ...DOMAIN }, buyer: { accountId, wallet: world.buyerAddress }, seller: { claim: SELLER.claim, payee: SELLER.address },
+    price: { amountOs: PRICE_OS }, ...(preparedAt === undefined ? {} : { preparedAt }) };
+  db.prepare('INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)')
+    .run(accountId, 'local-wallet', world.buyerAddress, at);
+  db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
+      handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
+    VALUES (?, ?, 'purchase', 'TEST-seed-key', 'TEST-request-hash', 'agreement_pending', NULL, ?, 'TEST-terms-hash', '{}', ?, ?, ?, ?, ?, NULL)`)
+    .run(SEED_OPERATION_ID, accountId, JSON.stringify(terms), tokenHash, new Date(READBACK_NOW + 3_600_000).toISOString(), at, at, new Date(READBACK_NOW + 900_000).toISOString());
+  db.close();
+  return { accountId, operationId: SEED_OPERATION_ID, token };
+}
+
+async function setPreparedAt(world, value) {
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
+  const row = db.prepare('SELECT terms FROM operations WHERE id = ?').get(SEED_OPERATION_ID);
+  const terms = JSON.parse(row.terms);
+  if (value === undefined) delete terms.preparedAt; else terms.preparedAt = value;
+  db.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(terms), SEED_OPERATION_ID);
+  db.close();
+}
+
+// The exact Node2 block layout the transport's binder validates: ten content members and the node's nine block members.
+const node2Content = (previousHash) => ({ ordered_transactions: [], encrypted_transactions_hashes: [], per_address_transactions: [], web2data: {},
+  previousHash, timestamp: 1, peerlist: [], l2ps_partecipating_nodes: [], l2ps_banned_nodes: [], native_tables_hashes: [] });
+const node2Block = ({ number, id, hash, previousHash }) => ({ result: 200, extra: '',
+  response: { id, number, status: 'confirmed', hash, content: node2Content(previousHash), proposer: null, next_proposer: null, validation_data: null, attrs: null },
+  require_reply: false });
+
+// A Node2 answer source that keeps numeric block zero and the string "0" genesis read distinct (an object key would
+// conflate them). It records each requested height and refuses every message or height it was not given.
+function node2Source({ zero = actualZero(), genesis = { result: 200, response: { number: 0, hash: NODE2_CHAIN }, require_reply: false, extra: '' },
+  one = node2Block({ number: 1, id: 2, hash: BLOCK_ONE, previousHash: NODE2_CHAIN }),
+  two = node2Block({ number: 2, id: 3, hash: BLOCK_TWO, previousHash: BLOCK_ONE }) } = {}) {
+  const heights = [];
+  const fetchImpl = async (_input, init = {}) => {
+    const call = JSON.parse(init.body).params[0], height = call.data?.blockNumber;
+    heights.push(height);
+    if (call.message !== 'getBlockByNumber') throw new Error(`TEST-unexpected-node-read:${call.message}`);
+    const answer = typeof height === 'number' ? (height === 0 ? zero : height === 1 ? one : height === 2 ? two : undefined)
+      : (height === '0' ? genesis : undefined);
+    if (answer === undefined) throw new Error(`TEST-unexpected-block:${String(height)}`);
+    return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
+  };
+  return { heights, fetchImpl };
+}
+
+const executeCalls = (node) => node.calls.filter((row) => row.body?.method === 'execute').length;
+const signedOrSent = (node) => ({ executes: executeCalls(node), broadcasts: node.broadcasts.length, confirms: node.confirms.length });
+
+// A real delivery source over a real keystore session, for the source-option and receipt-reader tests.
+async function deliverySourceWorld(t) {
+  const w = await finalizedWorld(t), session = await w.build();
+  const { binding } = session, { endpoint, transportAuthority } = w.owner.local;
+  const source = createDevnetDeliveryTransport({ admission: { binding, currentLocal: w.owner.currentLocal },
+    expected: { network: wire.TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
+      endpoint, transportAuthority }, transportOwner: w.owner, journal: w.journal, boundary: session.effectBoundary,
+    fetchImpl: w.node.fetch, settlementPublication: { artifactKind: 'SettlementEvidence', authority: 'TEST-settlement', phase: 'pay-dem',
+      phaseIndex: 2, policy: DEVNET_SETTLEMENT_POLICY, railId: 'demos-native:DEM' },
+    deliveryPublication: { artifactKind: 'Deliverable', authority: 'TEST-delivery', phase: 'deliver-storage-program',
+      phaseIndex: 3, policy: DEVNET_DELIVERY_POLICY }, authorityBinding: binding });
+  t.after(() => source.close());
+  return { w, session, binding, source };
+}
+
+test('a node on another chain refuses the composed buyer before any signature or execute call', async (t) => {
+  const node = scriptedNode(), dir = await stateRoot(t);
+  node.intercept = (row) => (row.body?.params?.[0]?.message === 'getBlockByNumber' && row.body.params[0].data.blockNumber === 0
+    ? new Response(JSON.stringify({ result: 200, response: { number: 0, status: 'confirmed', hash: 'f'.repeat(64), content: {} }, require_reply: false, extra: null }),
+      { headers: { 'content-type': 'application/json' } }) : null);
+  await assert.rejects(composedBuyer(t, { stateDir: dir, node }), (error) => typeof error?.code === 'string', 'the binding refuses');
+  assert.deepEqual(signedOrSent(node), { executes: 0, broadcasts: 0, confirms: 0 });
+});
+
+test('the real seller transport, commitment, payment-evidence and delivery constructors refuse a missing required capability or boundary before any effect', async () => {
+  const { binding } = await bindWireProfile();
+  const policy = () => ({ expiresAt: T0 + 60_000 }), proof = () => ({});
+  const base = { authority: 'TEST-LABEL-abcdefgh', binding, sessionPolicyFor: policy, endpointProofFor: proof };
+  assert.throws(() => createSourceDemoSellerTransport(base), TypeError);
+  assert.throws(() => createSourceDemoSellerTransport({ ...base, effectBoundary: {} }), TypeError);
+  assert.throws(() => createSourceDemoSellerTransport({ ...base, sessionPolicyFor: undefined, effectBoundary: { signerFor() {} } }), TypeError);
+  assert.throws(() => createSourceDemoSellerTransport({ ...base, endpointProofFor: undefined, effectBoundary: { signerFor() {} } }), TypeError);
+  assert.throws(() => createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-abcdefgh', binding, anchor: {} }), TypeError);
+  assert.throws(() => createNativePaymentEvidenceConsumer({ rpcUrl: OWNER_ENDPOINT, sourceCapability: {} }), TypeError);
+  assert.throws(() => createDevnetDeliveryTransport({}), TypeError);
+});
+
+test('a composed prepare with every Directory and chain read refused fails closed with no signature, execute call or purchase row', async (t) => {
+  const world = await composedBuyer(t), before = signedOrSent(world.node);
+  world.node.intercept = () => { throw new TypeError('TEST-network-refused'); };
+  await assert.rejects(world.buyer.service.prepare({ accountId: world.buyer.accountId, listingId: SELECTION.listingId, version: SELECTION.version,
+    seller: SELECTION.seller, idempotencyKey: 'TEST-refused-listing', walletAddress: world.buyer.walletAddress, protocol: OFFLINE_AGREEMENT_MODE }));
+  assert.deepEqual(signedOrSent(world.node), before);
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'), { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase'").get().n, 0);
+  db.close();
+});
+
+test('the composer builds the selection before the keystore, registers only the selected seller and refuses a missing or changed selector or seller origin before prepare', async (t) => {
+  const world = await composedBuyer(t);
+  const endpoint = world.buyer.registerVerifiedSeller(verifiedListing(), { publicOrigin: ORIGIN });
+  assert.deepEqual(endpoint, { seller: SELLER.claim, publicEndpoint: ORIGIN, listingPin: PIN });
+  assert.throws(() => world.buyer.registerVerifiedSeller(verifiedListing(), { publicOrigin: ORIGIN }), withCode('selection_already_registered'));
+  const otherOrigin = await composedBuyer(t);
+  assert.throws(() => otherOrigin.buyer.registerVerifiedSeller(verifiedListing({}, ORIGIN), { publicOrigin: 'https://other-seller.example.com' }), withCode('selection_mismatch'));
+  await assert.rejects(composedBuyer(t, { overrides: { selection: undefined }, keystorePath: '/nonexistent/TEST-keystore.json' }), TypeError,
+    'the selector is read before the keystore is opened');
+  const wrongSeller = await composedBuyer(t, { overrides: { selection: { ...SELECTION, seller: SESSION.claim } } });
+  assert.throws(() => wrongSeller.buyer.registerVerifiedSeller(verifiedListing(), { publicOrigin: ORIGIN }), withCode('selection_mismatch'));
+  const noOrigin = await composedBuyer(t);
+  assert.throws(() => noOrigin.buyer.registerVerifiedSeller(verifiedListing()), TypeError);
+  assert.deepEqual(signedOrSent(world.node), { executes: 0, broadcasts: 0, confirms: 0 });
+});
+
+test('a fractional run clock stays out of the epoch stamps while a fractional epoch clock refuses with invalid_clock before any state opens', async (t) => {
+  const runClock = { now: () => 5_000.5, setTimer: () => 1, clearTimer: () => {}, pending: () => 0 };
+  const world = await composedBuyer(t, { clock: runClock });
+  const answer = await world.buyer.readTransactionFees();
+  assert.equal(typeof answer, 'bigint');
+  assert.ok(answer > 0n);
+  assert.ok(world.node.calls.some((row) => row.body?.params?.[0]?.message === 'getNetworkParameters'));
+  for (const [name, now] of [['fractional', () => 5_000.5], ['zero', () => 0], ['negative', () => -1]]) {
+    const dir = await stateRoot(t);
+    await assert.rejects(composedBuyer(t, { stateDir: dir, overrides: { now } }), withCode('invalid_clock'), name);
+    await assert.rejects(fs.stat(join(dir, 'handoff-secret')), /ENOENT/, `${name}: no secret`);
+    await assert.rejects(fs.stat(join(dir, 'purchases.sqlite')), /ENOENT/, `${name}: no database`);
+    await assert.rejects(fs.stat(join(dir, 'wallet-journal.sqlite')), /ENOENT/, `${name}: no journal`);
+  }
+});
+
+test('the buyer holds no seller session key and resolves the seller only through the registered delegated endpoint', async () => {
+  const source = await fs.readFile(new URL('../../scripts/testnet-buy/buyer.mjs', import.meta.url), 'utf8');
+  assert.equal(source.includes('createSellerSessionKeys'), false);
+  assert.equal(source.includes('sessionSignerFor'), false);
+  assert.match(source, /delegatedCommandsFor:\s*sellerCommandsResolver\(binder\)/);
+  const binder = createSelectionBinder({ selection: SELECTION });
+  binder.registerVerifiedSeller(verifiedListing(), { publicOrigin: ORIGIN });
+  const resolve = sellerCommandsResolver(binder);
+  assert.deepEqual(resolve({ terms: { seller: { claim: SELLER.claim } } }), { endpoint: ORIGIN });
+  assert.throws(() => resolve({ terms: { seller: { claim: SESSION.claim } } }), withCode('selection_unbound'));
+  assert.throws(() => resolve({ terms: {} }), withCode('selection_unbound'));
+});
+
+test('the delivery source option parser accepts only the frozen four-field object and the real source refuses a non-Node2 block-zero answer, a malformed one or a missing field', async (t) => {
+  const parsed = deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS);
+  assert.ok(Object.isFrozen(parsed));
+  assert.deepEqual(Object.keys(parsed).sort(), ['blockOneLayout', 'blockZeroErrorEnvelope', 'fallback', 'reviewedBlockTwoHash']);
+  assert.deepEqual(parsed, { fallback: TP1_DELIVERY_SOURCE_OPTIONS.fallback, blockZeroErrorEnvelope: TP1_DELIVERY_SOURCE_OPTIONS.blockZeroErrorEnvelope,
+    blockOneLayout: TP1_DELIVERY_SOURCE_OPTIONS.blockOneLayout, reviewedBlockTwoHash: TP1_DELIVERY_SOURCE_OPTIONS.reviewedBlockTwoHash });
+  const frozenCopy = { ...TP1_DELIVERY_SOURCE_OPTIONS };
+  const changed = [{ ...TP1_DELIVERY_SOURCE_OPTIONS, extra: true }, { blockZeroErrorEnvelope: 'x', blockOneLayout: 'y', reviewedBlockTwoHash: 'z' }, null, [], 'x', 7];
+  for (const refused of changed) {
+    assert.throws(() => deliverySourceOptions(refused), withCode('buyer_source_options_invalid'), JSON.stringify(refused));
+  }
+  assert.throws(() => deliverySourceOptions(frozenCopy), withCode('buyer_source_options_invalid'), 'a mutable copy');
+
+  const owner = api.createNodeTransportOwner({ endpoint: NODE2_ENDPOINT, transportAuthority: OWNER_AUTHORITY, fetchImpl: async () => { throw new Error('TEST-owner'); } });
+  t.after(() => owner.close());
+  const rows = new Map();
+  const journal = { get: async (key) => rows.get(key) ?? null, put: async (key, value) => rows.set(key, structuredClone(value)), entries: async () => [...rows], withWalletLock: (_key, work) => work() };
+  const boundary = Object.fromEntries(['holdFence', 'withOperation', 'signPass', 'dispatchPass', 'signAuthentication'].map((name) => [name, async () => {}]));
+  const delivery = (stub) => createDevnetDeliveryTransport({ admission: { binding: {}, currentLocal: owner.currentLocal },
+    expected: { network: wire.TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: NODE2_CHAIN, pinVersion: wire.TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+      endpoint: NODE2_ENDPOINT, transportAuthority: OWNER_AUTHORITY }, transportOwner: owner, journal, boundary,
+    fetchImpl: stub.fetchImpl, authorityBinding: {}, ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
+    settlementPublication: { artifactKind: 'SettlementEvidence', authority: 'TEST-settlement', phase: 'pay-dem', phaseIndex: 2, policy: DEVNET_SETTLEMENT_POLICY, railId: 'demos-native:DEM' },
+    deliveryPublication: { artifactKind: 'Deliverable', authority: 'TEST-delivery', phase: 'deliver-storage-program', phaseIndex: 3, policy: DEVNET_DELIVERY_POLICY } });
+  const reviewed = node2Source();
+  const good = delivery(reviewed);
+  t.after(() => good.close());
+  await assert.rejects(good.observeBinding(), refusedBecause('identity_mismatch'));
+  assert.deepEqual(reviewed.heights, [0, '0', 1, 2]);
+  const malformed = delivery(node2Source({ zero: { result: 400, response: 'error' } }));
+  t.after(() => malformed.close());
+  await assert.rejects(malformed.observeBinding(), refusedBecause('malformed_observation'));
+  for (const key of Object.keys(TP1_DELIVERY_SOURCE_OPTIONS)) {
+    const omitted = Object.fromEntries(Object.entries(deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS)).filter(([name]) => name !== key));
+    const stub = node2Source();
+    assert.throws(() => createDevnetDeliveryTransport({ admission: { binding: {}, currentLocal: owner.currentLocal },
+      expected: { network: wire.TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: NODE2_CHAIN, pinVersion: wire.TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+        endpoint: NODE2_ENDPOINT, transportAuthority: OWNER_AUTHORITY }, transportOwner: owner, journal, boundary, fetchImpl: stub.fetchImpl,
+      authorityBinding: {}, ...omitted, settlementPublication: { artifactKind: 'SettlementEvidence', authority: 'TEST-settlement', phase: 'pay-dem', phaseIndex: 2, policy: DEVNET_SETTLEMENT_POLICY, railId: 'demos-native:DEM' },
+      deliveryPublication: { artifactKind: 'Deliverable', authority: 'TEST-delivery', phase: 'deliver-storage-program', phaseIndex: 3, policy: DEVNET_DELIVERY_POLICY } }), TypeError, key);
+  }
+});
+
+test('the purchase policy reaches the buyer state without a second open and a changed retained policy refuses a readback', async (t) => {
+  const fsOps = recordingFs(), world = await composedBuyer(t, { overrides: { fsOps } });
+  const secret = join(world.dir, 'handoff-secret');
+  assert.equal(fsOps.opens.filter((opened) => opened.path === secret).length, 1, 'the secret is created once');
+  assert.equal(fsOps.opens.some((opened) => opened.path.endsWith('purchase-policy.json')), false, 'the composer never opens the policy file');
+  const changed = { ...world.policy, origin: 'https://other-shop.example.com' };
+  const policy = validatePurchasePolicy(changed);
+  await fs.writeFile(join(world.dir, 'purchase-policy.json'), `${canonicalize(policy)}\n`, { mode: 0o600 });
+  await assert.rejects(openPurchasePolicy({ stateDir: world.dir, mode: 'readback', policy: world.policy }), withCode('purchase_policy_invalid'));
+});
+
+test('with the run latch set every active method refuses writes_stopped and nothing is signed or sent', async (t) => {
+  const world = await composedBuyer(t), before = signedOrSent(world.node), request = { accountId: world.buyer.accountId, listingId: SELECTION.listingId,
+    version: SELECTION.version, seller: SELECTION.seller, idempotencyKey: 'TEST-stopped', walletAddress: world.buyer.walletAddress, protocol: OFFLINE_AGREEMENT_MODE };
+  world.latch.stop('operator-interrupt');
+  await assert.rejects(world.buyer.service.prepare(request), withCode('writes_stopped'));
+  await assert.rejects(world.buyer.service.agreementBeginRequest({ operationId: 'pur_TESTTESTTESTTEST' }), withCode('writes_stopped'));
+  await assert.rejects(world.buyer.protocol.sessionBeginRequest({ id: 'pur_TESTTESTTESTTEST' }, world.buyer.walletAddress), withCode('writes_stopped'));
+  assert.deepEqual(signedOrSent(world.node), before);
+});
+
+test('the authenticated receipt reader reports unreadable seller evidence as indeterminate and the buyer composition builds without retained SR-2 records', async (t) => {
+  const { w, source } = await deliverySourceWorld(t);
+  const reader = createAuthenticatedReceiptReader({ rpcUrl: w.owner.local.endpoint, fetchImpl: async () => { throw new TypeError('TEST-refused'); },
+    now: () => T0, sourceCapability: source });
+  assert.equal(await reader.verifyReceipt({ logicalAddress: 'dacs4:deliverable:' + 'A'.repeat(20), artifact: { report: 'TEST' }, receipt: {} }), 'indeterminate');
+  await assert.rejects(reader.read('dacs4:deliverable:' + 'A'.repeat(20), { expectedArtifactKind: 'Deliverable' }));
+  const world = await composedBuyer(t);
+  assert.equal(world.buyer.service !== null, true, 'a composed buyer builds with no retained SR-2 records');
+});
+
+test('a prepared-only restart computes the token window end from the retained prepare time, refuses an invalid stamp and stops reading once the window has ended', async (t) => {
+  const world = await composedBuyer(t);
+  await world.buyer.close();
+  const seeded = await seedPreparedPurchase(world);
+  const inside = manualClock(1_000);
+  const opened = await openReadbackFor(world, { clock: inside, now: () => READBACK_NOW + 839_999 });
+  t.after(() => opened.close());
+  assert.equal(opened.tokenWindowEnd, 1_001);
+  const endedClock = manualClock(2_000);
+  const ended = await openReadbackFor(world, { clock: endedClock, now: () => READBACK_NOW + 840_000 });
+  t.after(() => ended.close());
+  assert.equal(ended.tokenWindowEnd, 2_000);
+  assert.deepEqual(await readbackPurchase({ service: ended.service, accountId: seeded.accountId, operationId: seeded.operationId, token: seeded.token,
+    clock: endedClock, tokenWindowEnd: ended.tokenWindowEnd }),
+  [{ read: 'verify-deal', result: 'incomplete', causeCode: 'readback_deadline' }, { read: 'status', result: 'incomplete', causeCode: 'readback_deadline' }]);
+
+  const refusals = [
+    ['a missing prepare time', undefined, () => READBACK_NOW],
+    ['a malformed prepare time', 'not-a-time', () => READBACK_NOW],
+    ['a non-canonical prepare time', new Date(READBACK_NOW).toISOString().replace('Z', '+00:00'), () => READBACK_NOW],
+    ['a future prepare time', new Date(READBACK_NOW + 1_000).toISOString(), () => READBACK_NOW],
+    ['a fractional epoch clock', new Date(READBACK_NOW).toISOString(), () => READBACK_NOW + 0.5],
+    ['a negative epoch clock', new Date(READBACK_NOW).toISOString(), () => -1],
+  ];
+  for (const [name, preparedAt, now] of refusals) {
+    await setPreparedAt(world, preparedAt);
+    await assert.rejects(openReadbackFor(world, { now }), withCode('buyer_readback_window_invalid'), name);
+  }
+
+  await setPreparedAt(world, new Date(READBACK_NOW).toISOString());
+  const clock = manualClock(3_000);
+  let epoch = READBACK_NOW;
+  const rechecked = await openReadbackFor(world, { clock, now: () => epoch });
+  t.after(() => rechecked.close());
+  epoch = READBACK_NOW + 840_000;
+  const late = await readbackPurchase({ service: rechecked.service, accountId: seeded.accountId, operationId: seeded.operationId, token: seeded.token, clock,
+    tokenWindowEnd: rechecked.tokenWindowEnd });
+  assert.equal(late[0].result, 'incomplete', 'the post-read epoch recheck discards a read completed after the window');
+});
+
+test('a prepared-only purchase reads back through the real passive service with buyer access and no reported payment hash', async (t) => {
+  const world = await composedBuyer(t);
+  await world.buyer.close();
+  const seeded = await seedPreparedPurchase(world);
+  const opened = await openReadbackFor(world);
+  t.after(() => opened.close());
+  assert.deepEqual(Object.keys(opened.service).sort(), ['status', 'verifyDeal']);
+  const answer = await opened.service.verifyDeal({ accountId: seeded.accountId, operationId: seeded.operationId, token: seeded.token });
+  assert.equal(answer.verification.outcome, 'readback_only');
+  assert.equal(answer.verification.authority, 'unqualified_host');
+  assert.equal(JSON.stringify(answer).includes('buyer_access_closed'), false);
+});
+
+test('the composed buyer paid wallet signs and sends one exactly agreed native transfer', async (t) => {
+  const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
+  const world = await composedBuyer(t);
+  const transfer = () => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: world.buyer.walletAddress, to: PAYEE, amountOs: PRICE_OS,
+    nonce: world.node.nonce + 1, timestamp: T0, encoding: 'os-string' })] });
+  assert.equal((await world.buyer.wallet.request(transfer())).error.code, 'paid_amount_mismatch');
+  assert.equal((await world.buyer.wallet.request(transfer(), { agreedAmountOs: '1' })).error.code, 'paid_amount_mismatch');
+  assert.equal(world.terminal.prompts.length, 0, 'a mismatched amount prompts for nothing');
+  const before = signedOrSent(world.node);
+  const sent = await world.buyer.wallet.request(transfer(), { agreedAmountOs: PRICE_OS });
+  assert.equal(sent.success, true, JSON.stringify(sent));
+  assert.equal(world.terminal.prompts.length, 1);
+  assert.match(world.terminal.prompts[0], /APPROVE [0-9a-f]{64}/);
+  assert.deepEqual(signedOrSent(world.node), { executes: before.executes + 2, broadcasts: before.broadcasts + 1, confirms: before.confirms + 1 });
+  assert.equal(world.node.broadcasts.at(-1).content.amount, PRICE_OS);
+  assert.equal(world.buyer.wallet.isLocked(), false);
+});
+
+test('the composed buyer reads the fee answer once within five seconds, refuses after close and discards a late completion', async (t) => {
+  const world = await composedBuyer(t);
+  const before = signedOrSent(world.node);
+  const answer = await world.buyer.readTransactionFees();
+  assert.equal(typeof answer, 'bigint');
+  assert.ok(answer > 0n);
+
+  let settle;
+  const stalled = new Promise((resolve) => { settle = resolve; });
+  world.node.intercept = (row) => (row.body?.params?.[0]?.message === 'getNetworkParameters' ? stalled : null);
+  const pending = world.buyer.readTransactionFees();
+  await new Promise(setImmediate);
+  world.clock.advance(5_000);
+  await assert.rejects(pending, withCode('buyer_fee_read_unavailable'));
+  settle(new Response(JSON.stringify({ result: 200, response: { networkFee: 1, rpcFee: 0, additionalFee: 0 }, require_reply: false, extra: null }),
+    { headers: { 'content-type': 'application/json' } }));
+  await new Promise(setImmediate);
+  assert.equal(world.clock.pending(), 0, 'the fee timer is cleared');
+
+  let fail;
+  const rejected = new Promise((_resolve, reject) => { fail = reject; });
+  world.node.intercept = (row) => (row.body?.params?.[0]?.message === 'getNetworkParameters' ? rejected : null);
+  const failing = world.buyer.readTransactionFees();
+  await new Promise(setImmediate);
+  world.clock.advance(5_000);
+  await assert.rejects(failing, withCode('buyer_fee_read_unavailable'));
+  fail(new Error('TEST-late-failure'));
+  await new Promise(setImmediate);
+  assert.equal(world.clock.pending(), 0);
+  assert.deepEqual(signedOrSent(world.node), before, 'no fee read signs or sends');
+
+  const calls = world.node.calls.length;
+  await world.buyer.close();
+  await assert.rejects(world.buyer.readTransactionFees(), withCode('buyer_fee_read_unavailable'));
+  assert.equal(world.node.calls.length, calls, 'a closed buyer makes no chain call');
+});
+
+test('the buyer passive service exposes only the passive readers and opens without a second keystore', async (t) => {
+  const world = await composedBuyer(t), moved = `${world.keystore}.moved`;
+  await fs.rename(world.keystore, moved);
+  try {
+    const passive = world.buyer.openPassiveService();
+    assert.deepEqual(ownFunctionMembers(passive).sort(), [...READBACK_PASSIVE_METHODS].sort());
+    assert.ok(READBACK_PASSIVE_METHODS.every((name) => typeof passive[name] === 'function'));
+  } finally {
+    await fs.rename(moved, world.keystore);
+  }
+});
+
+test('the buyer passive service refuses after the composition is closed', async (t) => {
+  const world = await composedBuyer(t);
+  await world.buyer.close();
+  assert.throws(() => world.buyer.openPassiveService(), withCode('buyer_passive_closed'));
+});
+
+test('the composed buyer binds the reviewed Node2 block two before its first fee read', async (t) => {
+  const world = await composedBuyer(t), stub = node2Source();
+  world.node.intercept = (row) => (row.body?.params?.[0]?.message === 'getBlockByNumber'
+    ? stub.fetchImpl(row.url, { body: JSON.stringify(row.body) }) : null);
+  await assert.rejects(world.buyer.readTransactionFees(), withCode('buyer_fee_read_unavailable'));
+  assert.equal(stub.heights.filter((height) => height === 2).length, 1, 'block two is read once');
+  assert.deepEqual(stub.heights.slice(0, 4), [0, '0', 1, 2]);
+  assert.equal(world.node.calls.filter((row) => row.body?.params?.[0]?.message === 'getNetworkParameters').length, 0, 'the bind refuses before the fee read');
+});
+
+test('closing the composed buyer locks its wallet, stops every member and a later readback opens the retained state', async (t) => {
+  const world = await composedBuyer(t);
+  assert.equal(world.buyer.wallet.isLocked(), false);
+  const calls = world.node.calls.length;
+  await world.buyer.close();
+  assert.equal(world.buyer.wallet.isLocked(), true);
+  await assert.rejects(world.buyer.wallet.request({ method: 'sign', params: ['TEST-after-close'] }), (error) => error?.code === 'profile_not_admitted');
+  await assert.rejects(world.buyer.readTransactionFees(), withCode('buyer_fee_read_unavailable'));
+  assert.equal(world.node.calls.length, calls);
+  assert.throws(() => world.buyer.openPassiveService(), withCode('buyer_passive_closed'));
+  await world.buyer.close();
+
+  const seeded = await seedPreparedPurchase(world);
+  const opened = await openReadbackFor(world);
+  t.after(() => opened.close());
+  const answer = await opened.service.verifyDeal({ accountId: seeded.accountId, operationId: seeded.operationId, token: seeded.token });
+  assert.equal(answer.verification.outcome, 'readback_only');
+  await opened.close();
+
+  await setPreparedAt(world, new Date(READBACK_NOW + 5_000).toISOString());
+  await assert.rejects(openReadbackFor(world, { now: () => READBACK_NOW }), withCode('buyer_readback_window_invalid'));
+  const valid = await openReadbackFor(world, { now: () => READBACK_NOW + 6_000 });
+  assert.ok(valid.tokenWindowEnd > 0);
+  await valid.close();
 });
