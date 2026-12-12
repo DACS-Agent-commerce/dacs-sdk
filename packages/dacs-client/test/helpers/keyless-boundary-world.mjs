@@ -1,4 +1,4 @@
-// A keyless effect boundary from the public factory over the real seller wire, a guarded session-key registry,
+// A keyless effect boundary from its module's factory over the real seller wire, a guarded session-key registry,
 // the durable history and actor fence of the public source constructor, a controlled boundary clock and an approval port double.
 // `k.signatures` counts the session signatures the registry made and `k.bytes` the requests that passed their
 // last checks before the first byte. `k.patch` changes fields of the port's current answer, and `k.read(answer, id)`
@@ -16,7 +16,7 @@ import { committedPurchase } from './wire-committed-purchase.mjs';
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { createSellerSessionKeys } = await import('../../src/dacs/seller-session-keys.mjs');
 export const { sessionDelegationRev } = await import('../../src/dacs/session-delegation-revision.mjs');
-export const { createKeylessEffectBoundary } = await import('@kynesyslabs/dacs-client/effect-boundary');
+export const { createKeylessEffectBoundary } = await import('../../src/wallet/keyless-effect-boundary.mjs');
 export const { createKeylessEffectSources } = await import('@kynesyslabs/dacs-client/effect-sources');
 
 // Inside the fixture endpoint proof's two-minute window, so a request at the deadline is refused only by the key end.

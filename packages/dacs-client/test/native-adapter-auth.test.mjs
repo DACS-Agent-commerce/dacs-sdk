@@ -77,9 +77,10 @@ for(const [name,options] of [
  await assert.rejects(async()=>{verified=await h.read();},e=>['invalid','indeterminate'].includes(e.code));
  assert.equal(verified,undefined);assert.equal(h.effects(),0);
 });
+// A changed receipt no longer describes the artifact, so it is not established; being unauthenticated, it contradicts nothing.
 test('receipt content binding cannot be changed after authentication',async()=>{
  const h=setup(),r=await h.read(),receipt={...r.receipt,contentHash:'b'.repeat(64)};
- assert.equal(await h.adapter.verifyReceipt({receipt,logicalAddress:f.logical,artifact:f.artifact,expectedWriter:writer,signedProjection:h.projection}),'invalid');assert.equal(h.effects(),0);
+ assert.equal(await h.adapter.verifyReceipt({receipt,logicalAddress:f.logical,artifact:f.artifact,expectedWriter:writer,signedProjection:h.projection}),'indeterminate');assert.equal(h.effects(),0);
 });
 test('with the signature domain inactive a bare-hash signature verifies',async()=>{
  const h=signedWorld(hash=>hash,DOMAIN_INACTIVE),r=await h.read();
@@ -103,18 +104,22 @@ for(const [name,messageFor] of [
  const h=signedWorld(messageFor,domainActive(7));
  await assert.rejects(h.read(),refusedUnmarked);
 });
-// The Demos SDK signs the bare hash when the node reports no signatureDomain fork.
+// The configured testnet node reports the signatureDomain fork, not yet active: the bare hash.
+const recordedInactive=recordedNetworkInfo('network-2026-10-20');
+test('with the recorded answer of a node build with the signatureDomain fork not active a bare-hash signature verifies',async()=>{
+ const h=setup({networkInfo:recordedInactive}),r=await h.read();
+ assert.equal(r.status,'present');assert.equal(await h.verifyReceipt(r.receipt),'valid');
+});
+test('with the recorded answer of a node build with the signatureDomain fork not active a signature over the domain form is refused',async()=>{
+ await assert.rejects(signedWorld(hash=>`demos-tx:v1:1:${hash}`,recordedInactive).read(),refusedUnmarked);
+});
+// An answer that does not say whether the fork is active names no signature domain, so no signature verifies.
 for(const [name,networkInfo] of [
  ['a signatureDomain-less network info answer',{forks:{osDenomination:{activated:true}},chainId:7}],
  ['the recorded answer of a node build without the signatureDomain fork',recordedNetworkInfo('network')],
- ['the recorded answer of a node build with the signatureDomain fork not active',recordedNetworkInfo('network-2026-10-20')],
 ]){
- test(`with ${name} a bare-hash signature verifies`,async()=>{
-  const h=setup({networkInfo}),r=await h.read();
-  assert.equal(r.status,'present');assert.equal(await h.verifyReceipt(r.receipt),'valid');
- });
- test(`with ${name} a signature over the domain form is refused`,async()=>{
-  await assert.rejects(signedWorld(hash=>`demos-tx:v1:1:${hash}`,networkInfo).read(),refusedUnmarked);
+ for(const [form,messageFor] of [['a bare-hash signature',hash=>hash],['a signature over the domain form',hash=>`demos-tx:v1:1:${hash}`]])test(`with ${name} ${form} leaves the readback indeterminate`,async()=>{
+  await assert.rejects(signedWorld(messageFor,networkInfo).read(),e=>e.code==='indeterminate');
  });
 }
 test('the recorded answer of the node build without the signatureDomain fork does not report it',()=>{

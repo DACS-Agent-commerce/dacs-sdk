@@ -12,6 +12,7 @@ import { contributionVerifier } from '../../src/dacs/purchase-protocol.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
 import { agreementCreateProjection } from './agreement-create-projection.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
+import { provingNoIntent } from './host-context-client.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';
 import { fetchAsHost, proxyListener } from './listener-host.mjs';
 import { JOB, buyer, seller } from './protocol-fixture.mjs';
@@ -49,7 +50,8 @@ export async function earlyHostWorld(t) {
   const events = [];
   const { readAgreement } = config.agreementAnchor;
   config.agreementAnchor = { ...config.agreementAnchor, readAgreement: async (query) => { counts.agreementReads++; return readAgreement(query); } };
-  const anchor = countedAnchor(nativeArtifactAnchor, { counts, events });
+  // The fixture anchor carries the devnet anchor's no-intent proof, so a refused early attempt that signed nothing can be retried.
+  const anchor = countedAnchor(provingNoIntent(nativeArtifactAnchor), { counts, events });
   t.after(() => anchor.releasePublish());
   const buildWith = (members) => async (lease) => {
     counts.factoryRuns++;

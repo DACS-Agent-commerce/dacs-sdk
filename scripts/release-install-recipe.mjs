@@ -76,10 +76,12 @@ function lockRefusal(problem, cause) {
   return new ReleaseError("final_install_lock_invalid", "the final install lock", problem, cause);
 }
 
-// Each non-root entry is a registry release: no link, and a canonical registry resolution.
-function checkResolutions(entries) {
+// Each non-root entry is a registry release: no link, and a canonical registry resolution, except an optional entry of an
+// install that omits optional dependencies, which npm records without installing.
+function checkResolutions(entries, omitOptional) {
   for (const [location, entry] of entries) {
     if (entry.link !== undefined && entry.link !== false) throw lockRefusal(`${location} is a link`);
+    if (omitOptional && entry.optional === true) continue;
     if (typeof entry.resolved !== "string" || !entry.resolved.startsWith(`${REGISTRY_ORIGIN}/`)) {
       throw lockRefusal(`${location} resolves to ${entry.resolved ?? "nothing"}, not the registry`);
     }
@@ -100,8 +102,9 @@ function checkSdkEntries(entries, archives) {
 /**
  * Checks the raw lock `lockBytes` of the final registry install that `recipe` (a registry-form finalInstallRecipe answer)
  * ran: each of the five `archives` ({name, version, integrity}, policy order) installed once at `node_modules/<name>` with
- * its version, integrity and canonical registry tarball, and every other entry resolved from the registry. Returns the
- * lock's dependencyGraphIdentity. Throws ReleaseError `final_install_lock_invalid`, with the parse or validation cause kept.
+ * its version, integrity and canonical registry tarball, and every other entry resolved from the registry, apart from the
+ * optional entries of a recipe that omits them. Returns the lock's dependencyGraphIdentity. Throws ReleaseError
+ * `final_install_lock_invalid`, with the parse or validation cause kept.
  */
 export function assertFinalInstallLock({ lockBytes, recipe, archives }) {
   if (!(lockBytes instanceof Uint8Array)) throw lockRefusal("the lock bytes are missing");
@@ -117,7 +120,7 @@ export function assertFinalInstallLock({ lockBytes, recipe, archives }) {
     identity = dependencyGraphIdentity(lock, archives);
   } catch (cause) { throw lockRefusal(`it cannot be read as a complete lock: ${cause.message}`, cause); }
   const entries = Object.entries(lock.packages).filter(([location]) => location !== "");
-  checkResolutions(entries);
+  checkResolutions(entries, recipe.omitOptional === true);
   checkSdkEntries(entries, archives);
   return identity;
 }

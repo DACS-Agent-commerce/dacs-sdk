@@ -45,7 +45,7 @@ export type Sbom = {
 };
 type ProvenancePackage = {
   filename: string; bytes: number; sha256: string; shasum: string; integrity: string; reproduciblePackCount: number; sbom: string; sbomSha256: string;
-  sbomSubjectSha512: string;
+  sbomSubjectSha512: string; sbomGraph?: string;
 };
 /** `release-provenance.json` as the strict release set run writes it. */
 export type Provenance = {
@@ -60,10 +60,12 @@ export type ReleaseSet = { directory: string; archives: ReleaseArchive[]; proven
 /**
  * `editPackage(name, manifest, files)` changes a package before it is packed, `editSbom(name, sbom)` an SBOM before it is
  * written (digests follow both), and `editProvenance(provenance)` the provenance last, so its digests can go stale.
+ * `archives` (package name to bytes) replaces the generated archives with real packed ones.
  */
 export type ReleaseSetOptions = {
   source: ReleaseSource;
   toolchain: Toolchain;
+  archives?: Record<string, Buffer>;
   editPackage?: (name: string, manifest: PackageManifest, files: Record<string, string>) => void;
   editSbom?: (name: string, sbom: Sbom) => void;
   editProvenance?: (provenance: Provenance) => void;
@@ -101,7 +103,8 @@ function sbomOf(name: string, version: string, archive: Buffer): Sbom {
 export function buildReleaseSet(directory: string, options: ReleaseSetOptions): ReleaseSet {
   mkdirSync(directory, { recursive: true });
   const archives = packages.map((definition): ReleaseArchive => {
-    const bytes = packageArchive(definition, options.editPackage);
+    if (options.archives !== undefined && options.archives[definition.name] === undefined) throw new Error(`no archive given for ${definition.name}`);
+    const bytes = options.archives?.[definition.name] ?? packageArchive(definition, options.editPackage);
     const label = RELEASE_PACKAGE_LABELS[definition.name] ?? "";
     const filename = `${definition.name.replace("@", "").replace("/", "-")}-${plannedVersion}.tgz`;
     const sbom = sbomOf(definition.name, plannedVersion, bytes);
