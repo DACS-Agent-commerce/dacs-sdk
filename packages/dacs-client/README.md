@@ -452,7 +452,7 @@ Payment and bundle requests (the wire's continuing routes) and the two ordinary 
 
 `createSourceDemoSellerTransport` takes an optional `sessionSignerFor`, a function of the purchase that returns `{claim, sign}` for a session key the host holds. The client package creates and exports no session key.
 
-After a restart, a purchase whose saved delegation names a key the host's signer no longer holds answers `session_gone_reapprove` before anything is signed, sent or recorded. Passive readers and chain readback keep working. To continue, the buyer approves a new key for the same authority:
+After a restart, a purchase whose saved delegation names a key the host's signer no longer holds answers `session_gone_reapprove` before any seller request is signed or sent. For a paid native purchase, the payment evidence step records that refusal as a held evidence attempt, unless it can read back a seller answer it already retained. Passive readers and chain readback keep working. To continue, the buyer approves a new key for the same authority:
 
 1. The host's signer starts a key in the new process.
 2. `sessionRenewal` returns `{operation, delegation: {payload, message}}`. The payload keeps the buyer, seller, Listing pin, job, profile and `expiresAt` of the saved delegation, and changes only `sessionPublicKey` and `notBefore`. The buyer's wallet signs `message`.
