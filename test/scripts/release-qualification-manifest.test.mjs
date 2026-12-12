@@ -11,17 +11,22 @@ import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../scripts/publish-exact-local
 import {
   CONSUME_RECEIPT_LOCK_MAX_BYTES, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES, QualificationManifestError,
   REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity, lockEntryName,
-  validateQualificationManifest,
+  readQualificationLock, validateQualificationManifest,
 } from "../../scripts/qualification-manifest.mjs";
-import { runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
+import { credentialFreeNpmEnvironment, runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { consumerPackages, externalPeers } from "../../scripts/release-consumer-commands.mjs";
-import { finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
+import { assertFinalInstallLock, finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { registryClosureOf, startLoopbackNpmRegistry } from "./fixtures/loopback-npm-registry.mjs";
+import { createConsumeIntegrationWorld, installedEntries, mutatedScriptModule } from "./fixtures/release-consume-integration.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../../", import.meta.url));
 const MODULE_PATH = join(REPOSITORY, "scripts", "qualification-manifest.mjs");
 const INSTALL_SECONDS = 900;
+// The publisher's final-install deadline (its own constant in scripts/publish-release-set.mjs is not exported).
+const FINAL_INSTALL_SECONDS = 300;
+// Two real installs, a real native build from headers and a real final registry install.
+const CONSUME_INTEGRATION_TIMEOUT_MS = 1_500_000;
 const VERSION = "0.1.0-alpha.1";
 const TEST_RUN_KINDS = ["r1", "r2", "plugin-regression:http-mcp", "plugin-regression:stdio"];
 const SDK_NAMES = packages.map(({ name }) => name);
@@ -195,9 +200,9 @@ async function generateLocks() {
   } finally { await registry.close(); }
 }
 
-/** A validated manifest whose packages and consume graphs are those of the generated locks. */
-async function manifestForLocks({ withoutNative, withNative }) {
-  const { admitted } = await npmGeneratedLocks();
+/** A validated manifest whose packages are `admitted` (by default the generated locks' archives) and whose consume graphs are those of the locks. */
+async function manifestForLocks({ withoutNative, withNative }, given) {
+  const admitted = given ?? (await npmGeneratedLocks()).admitted;
   const manifest = validManifest();
   manifest.packages.forEach((entry, index) => Object.assign(entry, { version: admitted[index].version, integrity: admitted[index].integrity }));
   manifest.dependencyGraphs["consume:without-native"] = dependencyGraphIdentity(withoutNative, admitted);
@@ -336,6 +341,76 @@ test("the final-install check refuses a lock with the graph of the three-package
     assert.deepEqual(error.detail, { graph: "consume:with-native", expected, observed: manifest.dependencyGraphs["consume:without-native"] });
     return true;
   });
+});
+
+const requestedPaths = (requests) => new Set(requests.map(({ path }) => decodeURIComponent(new URL(path, "http://127.0.0.1/").pathname)));
+const resolvedPath = (resolved) => decodeURIComponent(new URL(resolved).pathname);
+
+// Every entry npm installs, apart from the admitted packages, resolves to the public registry.
+function assertRegistryResolutions(lock, admitted, label) {
+  for (const [location, { resolved }] of installedEntries(lock, admitted)) {
+    assert.ok(typeof resolved === "string" && resolved.startsWith("https://registry.npmjs.org/"), `${label}: ${location} resolves to ${resolved}`);
+  }
+}
+
+test("a real final registry install matches the five-package consume receipt and refuses the three-package graph", { timeout: CONSUME_INTEGRATION_TIMEOUT_MS }, async () => {
+  const directory = await temporaryDirectory("release-consume-integration-");
+  const world = await createConsumeIntegrationWorld(directory);
+  try {
+    await world.consume(join(directory, "consume-scratch"), join(directory, "receipts"));
+    const { graphs, lockBytes: receiptBytes } = await world.receiptGraphs(join(directory, "receipts"));
+    const [withoutNative, withNative] = ["consume:without-native", "consume:with-native"].map((graph) => JSON.parse(receiptBytes[graph].toString("utf8")));
+    const manifest = await manifestForLocks({ withoutNative, withNative }, world.admitted);
+    for (const [graph, identity] of Object.entries(graphs)) assert.equal(manifest.dependencyGraphs[graph], identity);
+
+    // The publisher's final registry install: its consumer manifest, recipe, environment and deadline.
+    const consumer = join(directory, "final", "consumer");
+    await mkdir(consumer, { recursive: true });
+    await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "dacs-final-install", version: "1.0.0", private: true }));
+    const recipe = finalInstallRecipe(world.manifests, world.admitted.map(({ name, version }) => `${name}@${version}`),
+      { cache: join(directory, "final", "npm-cache"), source: "registry" });
+    const installed = await world.withEnvironment(() => runReleaseCommand("npm", recipe.args,
+      { cwd: consumer, env: credentialFreeNpmEnvironment(process.env), seconds: FINAL_INSTALL_SECONDS }));
+    assert.deepEqual([installed.exitCode, installed.signal, installed.timedOut, installed.cause], [0, null, false, undefined], installed.stderr.slice(-4000));
+    const lockBytes = await readQualificationLock(join(consumer, "package-lock.json"));
+    const finalLock = JSON.parse(lockBytes.toString("utf8"));
+
+    const npmCalls = world.takeNpmCalls().filter((args) => args[0] !== "--version");
+    assert.deepEqual(npmCalls.map((args) => args[0]), ["install", "install", "rebuild", "install"]);
+    assert.deepEqual(npmCalls[3], recipe.args);
+    const requested = requestedPaths(await world.takeRequests());
+    for (const { name, version } of world.admitted) {
+      assert.ok(requested.has(`/${name}`), `the packument of ${name} was requested`);
+      assert.ok(requested.has(`/${name}/-/${name.split("/").pop()}-${version}.tgz`), `the canonical tarball of ${name} was requested`);
+    }
+    for (const [location, { resolved }] of installedEntries(finalLock, world.admitted)) {
+      assert.ok(requested.has(resolvedPath(resolved)), `${location}: ${resolved} was requested`);
+    }
+    assert.deepEqual(await world.failures(), []);
+    assertRegistryResolutions(finalLock, world.admitted, "final install");
+    assertRegistryResolutions(withoutNative, world.admitted, "without-native receipt");
+    assertRegistryResolutions(withNative, world.admitted, "with-native receipt");
+
+    const expected = graphs["consume:with-native"];
+    assert.equal(assertFinalInstallLock({ lockBytes, recipe, archives: world.admitted }), expected);
+    assert.equal(dependencyGraphIdentity(finalLock, world.admitted), expected);
+    assert.notEqual(expected, graphs["consume:without-native"]);
+    const finalGraphIsFivePackage = (assertGraph) => {
+      assert.equal(assertGraph({ manifest, lockBytes }), expected);
+      assert.notEqual(expected, graphs["consume:without-native"]);
+    };
+    finalGraphIsFivePackage(assertFinalInstallGraph);
+    assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: receiptBytes["consume:without-native"] }), (error) => {
+      assert.ok(error instanceof QualificationManifestError);
+      assert.equal(error.code, "qualification_dependency_graph_changed");
+      assert.deepEqual(error.detail, { graph: "consume:with-native", expected, observed: graphs["consume:without-native"] });
+      return true;
+    });
+
+    // A copy of the check that compares with the three-package graph fails the same positive assertion.
+    const copied = await mutatedScriptModule(directory, "qualification-manifest.mjs", 'const graph = "consume:with-native"', 'const graph = "consume:without-native"');
+    assert.throws(() => finalGraphIsFivePackage(copied.assertFinalInstallGraph));
+  } finally { await world.close(); }
 });
 
 test("a result whose contentSha256 does not hash its embedded record, or whose record's status or bindings disagree with the manifest's identities, is refused", () => {
