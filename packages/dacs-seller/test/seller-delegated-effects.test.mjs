@@ -239,15 +239,17 @@ test('the five effect rows rebuild the Base body and name the hash the wire bind
 
 test('a payment answers the suspension only for the route\'s own withheld CREATE result', async () => {
   const scope = Object.freeze({ operationId: 'TEST-journal', lane: 'dacs4:deliverable:TEST-job', hash: 'ab'.repeat(32) });
-  const agent = { transportAgreementOf: () => null, retainsPaymentClaim: () => true, retainedPaymentCreate: async () => scope };
+  const agent = { transportAgreementOf: () => null, retainsPaymentClaim: () => true, paymentWithheldNeverInvoked: () => true, retainedPaymentCreate: async () => scope };
   const rows = createEffectCommandRows({ agent, publicSignedCreates: null });
   const hookCtx = { jobId: 'TEST-job', payload: { txHash: 'ab'.repeat(32), payerPayingKey: 'TEST-payer' } };
+  const replayed = { status: 409, text: JSON.stringify({ error: 'peer_request_replayed', message: 'TEST the stored request is a replay' }) };
   // A definite Base answer that is not the withheld refusal is kept exactly as the route wrote it.
   for (const outcome of [
     { status: 409, text: JSON.stringify({ error: 'seller_native_evidence_conflict', message: 'TEST the retained payment differs' }) },
     { status: 503, text: JSON.stringify({ error: 'seller_effect_pending', message: 'TEST the attempt is live' }) },
     { status: 503, text: JSON.stringify({ error: 'seller_source_unavailable', message: 'TEST the source cannot be read' }) },
     { status: 200, text: JSON.stringify({ status: 'delivered' }) },
+    replayed,
   ]) assert.deepEqual(await rows.payment.afterEffect(hookCtx, outcome), outcome);
   // The route's own withheld refusal, the uncertain answer another assembly classifies it as, and the 200 whose payment is not
   // final become the closed suspension.
@@ -258,7 +260,12 @@ test('a payment answers the suspension only for the route\'s own withheld CREATE
     const answer = await rows.payment.afterEffect(hookCtx, outcome);
     assert.deepEqual([answer.status, answer.resumeScope, JSON.parse(answer.text).cause], [503, scope, 'explicit_resume_required']);
   }
-  // An answer for a claim the seller does not retain is kept as written, withheld refusal included.
+  // An answer for a claim the seller does not retain, or for a CREATE that may already have been broadcast, is kept as written,
+  // withheld refusal included.
   const otherClaim = createEffectCommandRows({ agent: { ...agent, retainsPaymentClaim: () => false }, publicSignedCreates: null });
-  for (const outcome of [withheld, uncertain]) assert.deepEqual(await otherClaim.payment.afterEffect(hookCtx, outcome), outcome);
+  const broadcast = createEffectCommandRows({ agent: { ...agent, paymentWithheldNeverInvoked: () => false }, publicSignedCreates: null });
+  for (const outcome of [withheld, uncertain, pending]) {
+    assert.deepEqual(await otherClaim.payment.afterEffect(hookCtx, outcome), outcome);
+    assert.deepEqual(await broadcast.payment.afterEffect(hookCtx, outcome), outcome);
+  }
 });

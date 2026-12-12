@@ -41,9 +41,10 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
- * The payment's `afterEffect` answers that closed 503 only for an uncertain Base answer, the route's own withheld refusal, or a 200
- * whose payment is not final, when the job's own retained payment claim keeps a resumable CREATE: with its retained resume scope.
- * Every other answer is kept as written.
+ * The payment's `afterEffect` answers a command for the job's own retained payment claim, while `agent.paymentWithheldNeverInvoked(jobId)`
+ * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
+ * cause: 'explicit_resume_required' }` and the retained resume scope, when the Base answer is not final; any other Base answer,
+ * including the live-attempt refusal seller_effect_pending (503), is kept as it is.
  */
 export function createEffectCommandRows({ agent, publicSignedCreates }) {
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
@@ -69,11 +70,12 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
     try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer)
       : answer?.error === 'operation_uncertain' || (answer?.error === 'seller_stopped' && answer?.cause === 'explicit_resume_required'); } catch { return false; }
   };
-  // The job's own retained payment claim answers the closed seller_stopped refusal with cause explicit_resume_required and the
-  // retained resume scope; any other Base answer, including another claim's, is stored and replayed as the route wrote it.
+  // The job's own retained claim answers the closed seller_stopped refusal while its Deliverable CREATE is withheld and never
+  // broadcast, with the retained resume scope; any other Base answer, including seller_effect_pending and another claim's, stays as it is.
   const paymentAnswer = async (hookCtx, outcome) => {
-    const resumeScope = withheldCreate(outcome) && agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload) ? await agent.retainedPaymentCreate(hookCtx.jobId) : null;
-    if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
+    if (!withheldCreate(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
+        || !agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload)) return pointAnswer(payments)(hookCtx, outcome);
+    const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
     const { code, message, cause } = resumeRequired();
     return { status: 503, text: JSON.stringify({ error: code, message, cause }), resumeScope };
   };

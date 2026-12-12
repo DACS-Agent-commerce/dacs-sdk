@@ -49,8 +49,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  *   countersignature, buyer copy), without dispatching or signing; rejects with a `TEST` error for another route, a commitment before the
  *   proposal bound an Agreement, or a payment before `paymentTransfer`;
  * - `paymentTransfer(session)`: the buyer's one transfer of the Agreement's price to its payee on the node; repeats return the same hash;
- * - `command(session, { route, requestId, payload })`: sends the command and resolves `{ status, text, json, peerHeader, derivedHeader }`
- *   (the headers null for an unsigned refusal). A proposal first sends the session's context challenge and context step unless it sent
+ * - `command(session, { route, requestId, payload, headers })`: sends the command, with the extra request `headers` (none by default),
+ *   and resolves `{ status, text, json, peerHeader, derivedHeader }` (the headers null for an unsigned refusal). A proposal first sends the session's context challenge and context step unless it sent
  *   them, and each must answer 200. A proposal answered `complete` with a bound Agreement hash has its peer header verified, the hash
  *   checked against the plan's, the Agreement finalized into the native world (unless `storeAgreement` is false) and the hash recorded
  *   on the session, which later commands carry in their scope; a failed check rejects with a `TEST` error;
@@ -60,7 +60,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `restartOrdinary()`: `restart()` with a host that has no delegated sessions, over the same stores and with the world's `capabilities`
  *   applied to the native world's; the next restart is delegated again;
  * - `counts`: `proofReads` (discovery reads of the endpoint proof), `discoveryReady` (the last read's `ready`), `delegatedSignatures`,
- *   `responseSignatures` (command answers signed), `contextChallenges` (Base context challenges), `baseCalls` (calls that reached each
+ *   `responseSignatures` (command answers signed), `contextChallenges` (Base context challenges), `commandScopes` (the explicit
+ *   resume scope each call of the command path received, in order), `baseCalls` (calls that reached each
  *   agent method of `BASE_METHODS`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
  *   and `journalRows` (wire-journal attempts);
  * - `failNextStart()`: the next host start starts the host, closes it and throws; returns `{ host }`, a promise of that closed host;
@@ -77,7 +78,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
   onAgent, capabilities = (built) => built } = {}) {
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
-  const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
+  const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, commandScopes: [],
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
     get evidenceSignatures() { return native.counts.evidenceSignatures; },
@@ -89,6 +90,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     delegatedCommand: (create, options) => {
       const made = create(options);
       return { handlers: made.handlers, command: async (ctx) => {
+        counts.commandScopes.push(ctx.explicitResumeScope);
         const answer = await made.command({ ...ctx,
           signCommandAnswer: async (input) => { const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
         if (pausing === null) return answer;
@@ -142,9 +144,9 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   const { listing, buyerKey: buyer } = native, seller = listing.seller.identity.presentedBy, pin = listingPin(listing);
   const fetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
 
-  // POSTs the canonical `body` to `path` of the running host.
-  const post = async (path, body) => {
-    const response = await fetch(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: canonicalize(body) });
+  // POSTs the canonical `body` to `path` of the running host, with the request headers `headers` too.
+  const post = async (path, body, headers = {}) => {
+    const response = await fetch(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: canonicalize(body) });
     const text = await response.text();
     return { status: response.status, text, json: JSON.parse(text), peerHeader: response.headers.get(DACS_SELLER_HTTP_HEADER), derivedHeader: response.headers.get(DERIVED_HEADER) };
   };
@@ -227,8 +229,8 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     return verifyWireResponse(derivedOf({ derived: record.derivedHeader }).envelope.payload, { header: peerHeader, status: record.status, body: Buffer.from(text, 'utf8'),
       now: native.clock(), binding: await binding, local: TEST_CONNECTION });
   };
-  const send = async (s, { route, requestId, payload: body }) => {
-    const answer = await post(DELEGATED_COMMANDS_PATH, commandOf(s, { requestId, route, payload: body, scope: { agreementHash: s.agreementHash } }));
+  const send = async (s, { route, requestId, payload: body, headers }) => {
+    const answer = await post(DELEGATED_COMMANDS_PATH, commandOf(s, { requestId, route, payload: body, scope: { agreementHash: s.agreementHash } }), headers);
     if (answer.derivedHeader !== null) received.set(answer.text, { status: answer.status, derivedHeader: answer.derivedHeader });
     if ([CHALLENGE, CONTEXT].includes(route) && answer.status === 200) sentContext.get(s).add(route);
     return answer;

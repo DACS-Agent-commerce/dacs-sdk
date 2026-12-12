@@ -34,17 +34,23 @@ const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLE
 const SCHEMA_ID = 'delegated-command-requests';
 // The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction hash.
 const RESUME_SCOPE_MAX_LENGTH = 8192;
-// One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a completed
-// row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld before any
-// broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer and its scope as canonical text in `resumeScope`.
+// One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
+// completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
+// before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, with `scope`, the
+// canonical `{ operationId, lane, hash }` of that CREATE, and its payment is not complete. `pointer` is the canonical scope pointer
+// a command carried (null without one): a buyer's explicit resume is a new payment command whose pointer names a suspended row's
+// scope. While it runs, every such row is `resuming` with `resumedBy` its request ID; it is `resumed` once the resume completed,
+// and `suspended` again when the resume was itself suspended.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
   jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
-  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended')), envelope TEXT,
+  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended', 'resuming', 'resumed')), envelope TEXT,
   status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
-  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}),
-  resumeScope TEXT CHECK (resumeScope IS NULL OR (state = 'suspended' AND length(resumeScope) <= ${RESUME_SCOPE_MAX_LENGTH})),
-  revision INTEGER NOT NULL CHECK (revision >= 1),
-  PRIMARY KEY (capabilityDigest, requestId))`;
+  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), pointer TEXT,
+  scope TEXT CHECK (scope IS NULL OR length(scope) <= ${RESUME_SCOPE_MAX_LENGTH}), resumedBy TEXT,
+  revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (capabilityDigest, requestId))`;
+// The states of a row that holds a signed suspension, which a call under its own ID replays.
+const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
 
 const badRequest = () => refuse('bad_request', 400);
 const scopeRefused = () => refuse('session_scope_refused', 403);
@@ -183,23 +189,42 @@ async function replayCompleted(agent, row, live) {
 
 const ROW_SQL = 'SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND requestId = ?';
 const INSERT_SQL = `INSERT INTO delegated_command_requests (capabilityDigest, requestId, jobId, route, bodyHash, wireBody, wireBodyHash, generation, nonce,
-  expiresAt, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
+  expiresAt, pointer, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
 const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', envelope = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'prepared' AND revision = ?`;
-const COMPLETE_SQL = `UPDATE delegated_command_requests SET state = 'completed', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
-  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
-const SUSPEND_SQL = `UPDATE delegated_command_requests SET state = 'suspended', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, resumeScope = ?, revision = revision + 1
-  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+const finishSql = (state) => `UPDATE delegated_command_requests SET state = '${state}', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, scope = ?,
+  revision = revision + 1 WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+const COMPLETE_SQL = finishSql('completed');
+const SUSPEND_SQL = finishSql('suspended');
+// The suspended payment rows of a job whose scope and wire body a resume names, and the moves of the rows a resume holds.
+const RESUMABLE_SQL = `SELECT requestId FROM delegated_command_requests WHERE capabilityDigest = ? AND jobId = ? AND route = ? AND state = 'suspended'
+  AND scope = ? AND wireBody = ?`;
+const RESUMING_SQL = `UPDATE delegated_command_requests SET state = 'resuming', resumedBy = ?, revision = revision + 1 WHERE capabilityDigest = ? AND jobId = ?
+  AND route = ? AND state = 'suspended' AND scope = ? AND wireBody = ?`;
+const heldSql = (set) => `UPDATE delegated_command_requests SET ${set}, revision = revision + 1 WHERE capabilityDigest = ? AND state = 'resuming' AND resumedBy = ?`;
+const RESUMED_SQL = heldSql('state = \'resumed\'');
+const RESUSPENDED_SQL = heldSql('state = \'suspended\', resumedBy = NULL');
 // True for a payment answer that is the seller's signed withheld refusal (seller-effect-rows.mjs), which suspends its row.
 const suspends = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer?.cause === 'explicit_resume_required';
+const pointerMismatch = () => refuse('explicit_resume_mismatch', 409);
+// The canonical scope pointer of a command's context, or null without one.
+const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicalize(ctx.explicitResumeScope));
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
-// Inserts `row` as prepared unless a row of its key exists: one with the same body hash is returned, one with another is a conflict.
+// Inserts `row` as prepared unless a row of its key exists: one with the same body hash and pointer is returned, one with another body
+// is a conflict and one with another pointer a mismatch. A new row with a pointer is the buyer's explicit resume: in the same
+// transaction it holds every suspended payment row of the job with that scope and the same wire body, and with none it is refused
+// session_scope_refused, writing nothing.
 function insertCommand(tx, row) {
   const stored = readCommand(tx, row);
-  if (stored !== null) return stored.bodyHash === row.bodyHash ? stored : conflict();
+  if (stored !== null) return stored.bodyHash !== row.bodyHash ? conflict() : stored.pointer !== row.pointer ? pointerMismatch() : stored;
   tx.db.prepare(INSERT_SQL).run(row.capabilityDigest, row.requestId, row.jobId, row.route, row.bodyHash, row.wireBody, row.wireBodyHash, row.generation,
-    row.nonce, row.expiresAt);
+    row.nonce, row.expiresAt, row.pointer);
+  if (row.pointer !== null) {
+    const held = [row.capabilityDigest, row.jobId, row.route, row.pointer, row.wireBody];
+    if (tx.db.prepare(RESUMABLE_SQL).all(...held).length === 0) scopeRefused();
+    tx.db.prepare(RESUMING_SQL).run(row.requestId, ...held);
+  }
   return readCommand(tx, row);
 }
 // Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
@@ -235,15 +260,25 @@ export function mergedCommandRows(contextRows, effectRows) {
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
  * A label of this module's own state or buyer-copy rows, or a row path of theirs, throws a TypeError.
  * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
- * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
+ * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }`
+ *   (the last the request's decoded scope pointer, or null), resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
  *   fifteen-member request and `answer` the Base route's answer with its signed CREATEs as text (withSignedCreateTexts);
  *   `derivedHeader` is the unpadded base64url of the canonical
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
- *   A payment is dispatched inside the agent's delegated admission of its job (`agent.withPaymentResume`). When its row answers the
- *   signed 503 seller_stopped with cause explicit_resume_required, the row is suspended and a repeat with the same body resolves with it.
+ *   A payment is dispatched inside the agent's delegated admission of its job (`agent.withPaymentResume`). When its row answers
+ *   the signed 503 seller_stopped with cause explicit_resume_required (its Deliverable CREATE was withheld before any broadcast),
+ *   the row is suspended, and a repeat with the same body resolves with that stored answer with nothing dispatched, with or without
+ *   a pointer. The buyer's explicit resume is a new payment command with the suspended body whose pointer names the suspended
+ *   CREATE: it holds the suspended rows (resuming), then runs inside `agent.withPaymentResume({ jobId, scope })`, whose journal
+ *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, and before any dispatch when no
+ *   suspended row of the job has that scope and body (also while another resume holds it); a stored ID called with a pointer other
+ *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
+ *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
+ *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused
+ *   peer_expired (408) with nothing dispatched.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -295,12 +330,17 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
 
   // Dispatches `row`'s stored signed request, runs its row's `afterEffect` on the outcome, then signs and stores the answer before
   // returning it.
-  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
+  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx, resent = false) => {
+    // A stored payment request is answered after its own expiry only by refusing it: a withheld CREATE would otherwise answer a
+    // signature the buyer cannot verify against the expired request.
+    if (resent && row.route === DACS_SELLER_HTTP_PATHS.payments && row.expiresAt <= now()) refuse('peer_expired', 408);
     const envelope = JSON.parse(row.envelope);
     const dispatch = () => dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
-    // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs).
-    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: null }, dispatch) : await dispatch();
+    // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs), with the
+    // scope its pointer names when it is the buyer's explicit resume.
+    const resumed = row.pointer === null ? null : JSON.parse(row.pointer);
+    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: resumed, resent }, dispatch) : await dispatch();
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
     const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
     const outcome = afterEffect === undefined ? dispatched
@@ -311,16 +351,29 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    if (suspends(row.route, answer.status, baseAnswer)) inStore((tx) => updateCommand(tx, row, SUSPEND_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, outcome.resumeScope === undefined ? null : canonicalize(outcome.resumeScope)]));
+    // A suspended row keeps the scope of its withheld CREATE, as the payment row retained it. A resume's own answer moves the rows it
+    // holds in the same transaction: resumed by a 200, suspended again when the resume was suspended too, and left resuming (read
+    // back only) otherwise.
+    const suspended = suspends(row.route, answer.status, baseAnswer);
+    const kept = suspended ? outcome.resumeScope ?? null : null;
+    if (suspended) inStore((tx) => {
+      updateCommand(tx, row, SUSPEND_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, kept === null ? null : canonicalize(kept)]);
+      if (row.pointer !== null) tx.db.prepare(RESUSPENDED_SQL).run(row.capabilityDigest, row.requestId);
+    });
     // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
     // leaves the row pending for the next retry.
-    else if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer);
+    else if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer, row.pointer !== null && answer.status === 200 ? RESUMED_SQL : null);
     return answer;
   };
   // Stores the answer as the row's completion. A host that stopped before the write withholds the answer and leaves the row pending.
-  const completeCommand = (row, answer) => {
+  // A resume's 200 also moves the rows it holds in this transaction.
+  const completeCommand = (row, answer, held = null) => {
     try {
-      inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]); });
+      inStore((tx) => {
+        tx.assertLease(hostLease);
+        updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, null]);
+        if (held !== null) tx.db.prepare(held).run(row.capabilityDigest, row.requestId);
+      });
     } catch (error) {
       throw error?.code === 'seller_stopped' ? new SellerTransportError('seller_command_store_unavailable', 503, { cause: error }) : error;
     }
@@ -335,7 +388,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The seller's endpoint proof is read before any row is written.
     await endpointProof.current({ path: route, jobId, agreementHash, buyer: gate.scope.buyer });
     const wireText = canonicalize(wireBody);
-    const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation,
+    const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation, pointer: pointerOf(ctx),
       nonce: stored?.nonce ?? Buffer.from(sha256Hex(NONCE_DOMAIN + canonicalize({ ...key, bodyHash, generation: gate.generation })), 'hex').toString('base64url'),
       expiresAt: stored?.expiresAt ?? Math.min(now() + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs, session.expiresAt, delegation.payload.expiresAt) };
     assertHeaderBounds(internalRequest(fresh, gate.scope, agreementHash ?? STAND_IN_HASH, ctx.wire.binding.profile), delegation, projectionOf(fresh, gate.scope));
@@ -366,26 +419,31 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const gate = requireCapability();
     assertSuppliedScope(ctx.body, gate);
     if (gate.scope.endpoint !== listing.seller.publicEndpoint) scopeRefused();
+    // Only a payment resumes a withheld CREATE.
+    const pointer = pointerOf(ctx);
+    if (pointer !== null && body.route !== DACS_SELLER_HTTP_PATHS.payments) scopeRefused();
     const session = liveSession(gate.jobId, gate.generation);
     if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
     handle.registerSchema(SCHEMA_ID, SCHEMA);
     const key = { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId };
     const stored = inStore((tx) => readCommand(tx, key));
     if (stored !== null && stored.bodyHash !== bodyHash) conflict();
+    // A stored ID keeps the pointer it was first sent with, except that a suspended payment's own ID replays its suspension either way.
+    if (stored !== null && stored.pointer !== pointer && !(stored.pointer === null && SUSPENSIONS.has(stored.state))) pointerMismatch();
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
     const live = () => { const current = requireCapability(); liveSession(current.jobId, current.generation); };
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, live);
-    // A suspended payment is answered its stored signed refusal again, with nothing dispatched.
-    if (stored?.state === 'suspended') return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
+    // A suspended payment is answered its stored signed refusal again, with nothing dispatched, also while it is resumed.
+    if (SUSPENSIONS.has(stored?.state)) return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
-    // The run in progress is never replaced: an identical request joins it and another body under the ID is a conflict.
-    if (joined !== undefined) return joined.bodyHash === bodyHash ? joined.answer : conflict();
-    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx, live });
-    inFlight.set(flight, { bodyHash, answer });
+    // The run in progress is never replaced: an identical request joins it and another body or pointer under the ID is a conflict.
+    if (joined !== undefined) return joined.bodyHash === bodyHash && joined.pointer === pointer ? joined.answer : conflict();
+    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx, true) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx, live });
+    inFlight.set(flight, { bodyHash, pointer, answer });
     try { return await answer; } finally { if (inFlight.get(flight)?.answer === answer) inFlight.delete(flight); }
   };
 
