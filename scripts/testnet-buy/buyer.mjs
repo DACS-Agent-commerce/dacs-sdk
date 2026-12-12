@@ -1,8 +1,8 @@
 // The testnet buy driver's buyer: the durable state and its handoff secret, the owner's seller enrollment file, the
 // selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
 // bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
-// package entries. `composeTestnetBuyer` builds the active purchase; `openBuyerReadback` opens the retained purchase
-// through a passive-only service. The helpers read and write only the run's state directory and the enrollment file;
+// package entries. `composeTestnetBuyer` builds the active purchase; `createInRunPassiveReadback` reuses that live
+// composition's passive-only service; `openBuyerReadback` opens the retained purchase through a new passive-only service. The helpers read and write only the run's state directory and the enrollment file;
 // the composition makes the network reads its SDK constructors make.
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
@@ -485,6 +485,16 @@ export async function composeTestnetBuyer(options) {
     await close().catch(() => {});
     throw error;
   }
+}
+
+/**
+ * createInRunPassiveReadback(buyer) returns `{ service }`, the buyer's one passive-only purchase service for the run's
+ * in-process readback. Call it before `prepare` and while the buyer is open: it asks `buyer.openPassiveService()` once
+ * on the same live composition, so no second keystore, purchase database or wallet journal is opened and the phrase is
+ * never read again. Throws Error `buyer_passive_closed` after `buyer.close()`.
+ */
+export function createInRunPassiveReadback(buyer) {
+  return Object.freeze({ service: buyer.openPassiveService() });
 }
 
 /**
