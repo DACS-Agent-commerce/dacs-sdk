@@ -167,10 +167,18 @@ test('the effect pass deadline is accepted only inside the gate window of the se
 
 test('a storage CREATE through the paid factory refuses user_rejected for no answer or another digest, sends once on the exact approval, and keeps the bounded clock window', async (t) => {
   const w = await paidWorld(t), calls = [];
-  w.spy.viewWrap = recordingView(calls);
+  const blockReads = () => w.node.calls.filter((row) => row.body?.params?.[0]?.message === 'getBlockByNumber').length;
+  const recorded = recordingView(calls);
+  let readsAtPrepare;
+  w.spy.viewWrap = (real) => {
+    const view = recorded(real);
+    return { ...view, preparePaidWrite: (request, options) => { readsAtPrepare ??= blockReads(); return view.preparePaidWrite(request, options); } };
+  };
   const wallet = w.factory()(), create = await agreementRequest(w), before = w.marks();
+  const reads = blockReads();
   w.terminal.answer = (hash) => `APPROVE ${hash.replace(/^./, (first) => (first === '0' ? '1' : '0'))}`;
   refusedWith(await wallet.request(create), 'user_rejected');
+  assert.equal(readsAtPrepare, reads, 'a declined prompt reads no authority before preparing');
   assert.deepEqual(calls.map((call) => call.step), ['prepare'], 'a declined prompt authorizes nothing');
   refusedWith(await w.factory({ now: undefined })().request(create), 'paid_approval_unavailable');
   w.terminal.answer = (hash) => `APPROVE ${hash}`;
@@ -374,10 +382,16 @@ test('a paid native transfer signs only exactly the agreed amount: another amoun
     ['DEM number amounts', w.native(PRICE_OS, 'dem-number'), [{ agreedAmountOs: PRICE_OS }]],
     ['params that are not one transaction', { method: 'sendTransaction', params: [] }, [{ agreedAmountOs: PRICE_OS }]],
   ];
-  const sent = w.marks();
+  // An amount mismatch is decided locally, before any authority read, so a chain that cannot be read cannot change it.
+  const blockReads = () => w.node.calls.filter((row) => row.body?.params?.[0]?.message === 'getBlockByNumber').length;
+  const reads = blockReads(), sent = w.marks();
   for (const [name, request, rest] of legs) {
     refusedWith(await wallet.request(request, ...rest), 'paid_amount_mismatch');
     assert.deepEqual({ views: w.views.length, prepares, prompts: w.terminal.prompts.length, passes: w.passes.length, ...w.marks() },
       { views: 1, prepares: 1, prompts: 1, passes: 1, ...sent }, name);
+    assert.equal(blockReads(), reads, `${name}: refused before any authority read`);
   }
+  w.node.intercept = () => { throw new Error('TEST-chain-read-failed'); };
+  refusedWith(await wallet.request(w.native(plusOs(PRICE_OS, 1)), { agreedAmountOs: PRICE_OS }), 'paid_amount_mismatch');
+  w.node.intercept = null;
 });
