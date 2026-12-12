@@ -1628,6 +1628,16 @@ function auditSourceViolation(
 }
 
 /**
+ * The Vet provenance retained with a consumed permit is not valid in the configured Vet mode.
+ * It is permanent for that mode: repeating the call with the same mode fails the same way.
+ */
+export class VetModeMismatchError extends Error {
+  constructor(violation: string) {
+    super(`vet_mode_mismatch: ${violation}`);
+  }
+}
+
+/**
  * Re-run the complete fulfilment pre-delivery SessionRecord and provenance checks
  * against independently verified Agreement and Listing views. Durable recovery
  * and finalization use this seam instead of treating a signed source envelope
@@ -3101,6 +3111,11 @@ async function runFulfilmentCoreInner(
   try {
     inspection = await deps.receiptStore.inspectPermit(request.paymentPermitId);
   } catch (error) {
+    if (error instanceof VetModeMismatchError) {
+      return indeterminate("durable-vet-mode-mismatch", [String(error)], {
+        safeToRetryDelivery: false,
+      });
+    }
     return indeterminate("payment-permit-store-unavailable", [String(error)], {
       safeToRetryDelivery: true,
     });
@@ -3895,6 +3910,12 @@ async function runFulfilmentCoreInner(
         structuredClone(proposedHandoff),
       );
     } catch (error) {
+      if (error instanceof VetModeMismatchError) {
+        return indeterminate("durable-vet-mode-mismatch", [String(error)], {
+          fulfilmentId: id,
+          safeToRetryDelivery: false,
+        });
+      }
       return indeterminate("payment-permit-store-unavailable", [String(error)], {
         fulfilmentId: id,
         // Consumption may have committed before the response was lost.

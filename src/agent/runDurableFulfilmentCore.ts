@@ -30,6 +30,7 @@ import {
   type SellerFulfilmentSessionRecord,
 } from "../seller/fulfilmentAuditSource.js";
 import {
+  VetModeMismatchError,
   runFulfilmentCore,
   sellerFulfilmentAuditSourceViolation,
   sellerFulfilmentId,
@@ -1594,16 +1595,6 @@ function nonDpaVerificationResult(value: unknown): unknown {
     };
   }
   return value;
-}
-
-/**
- * The Vet provenance retained with a consumed permit is not valid in the configured Vet mode.
- * It is permanent for that mode: repeating the call with the same mode fails the same way.
- */
-class VetModeMismatchError extends Error {
-  constructor(violation: string) {
-    super(`vet_mode_mismatch: ${violation}`);
-  }
 }
 
 class DurableCoordinator {
@@ -3612,6 +3603,7 @@ class DurableCoordinator {
       }
       return result;
     } catch (error) {
+      if (error instanceof VetModeMismatchError) throw error;
       // Consumption may have committed before its response was lost. Inspecting
       // and binding the store-retained handoff closes that crash window without
       // trusting the caller's proposed handoff.
@@ -3624,7 +3616,8 @@ class DurableCoordinator {
           // consumed-authorization context and continue in this same run.
           return inspection;
         }
-      } catch {
+      } catch (recoveryError) {
+        if (recoveryError instanceof VetModeMismatchError) throw recoveryError;
         // Preserve the original ambiguous consumption error for `runFulfilmentCore`.
       }
       throw error;
