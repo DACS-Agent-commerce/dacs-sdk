@@ -131,9 +131,11 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
 });
 
 test('a missing or invalid paid factory input refuses a paid request with paid_approval_unavailable before any view, prompt, pass or signature', async (t) => {
-  const w = await paidWorld(t), before = w.marks();
+  const w = await paidWorld(t), before = w.marks(), foreign = (await paidWorld(t)).session.binding;
   const changes = [['no stopped', { approval: { ...w.approval, stopped: undefined } }], ['a stopped value', { approval: { ...w.approval, stopped: true } }],
-    ['no owner', { owner: undefined }], ['no binding', { binding: undefined }], ['no ceiling', { ceilingOs: undefined }], ['a zero ceiling', { ceilingOs: '0' }],
+    ['no owner', { owner: undefined }], ['no binding', { binding: undefined }], ['an empty binding', { binding: {} }],
+    ['an array binding', { binding: [] }], ['a copied binding', { binding: { ...w.session.binding } }],
+    ['another session binding', { binding: foreign }], ['no ceiling', { ceilingOs: undefined }], ['a zero ceiling', { ceilingOs: '0' }],
     ['a number ceiling', { ceilingOs: 18_000_000_000 }], ['a fractional ceiling', { ceilingOs: '1.5' }], ['no clock', { now: undefined }],
     ['a zero clock', { now: () => 0 }], ['a fractional clock', { now: () => T0 + 0.5 }]];
   for (const [name, change] of changes) {
