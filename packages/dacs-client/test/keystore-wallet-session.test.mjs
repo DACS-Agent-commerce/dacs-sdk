@@ -219,7 +219,7 @@ test("a decrypted phrase of the wrong shape is refused invalid_mnemonic, and a k
 test("keystore-file.mjs and keystore-wallet-opener.mjs import no file-writing, SQLite, journal or network module, and no package entry exports readKeystorePhrase or createKeystoreWalletOpener", async () => {
   const allowed = {
     'keystore-file.mjs': { 'node:crypto': ['createDecipheriv', 'scryptSync'], 'node:fs': ['closeSync', 'constants', 'fstatSync', 'lstatSync', 'openSync', 'readSync'], '../client-errors.mjs': ['OperationError'] },
-    'keystore-wallet-opener.mjs': { 'node:path': ['isAbsolute'], '../client-errors.mjs': ['OperationError'], '../public-admission.mjs': ['assertPurchaseRuntime'],
+    'keystore-wallet-opener.mjs': { 'node:path': ['isAbsolute'], '../client-errors.mjs': ['OperationError'], '../public-admission.mjs': ['POSITIVE_OS_AMOUNT', 'assertPurchaseRuntime'],
       '../signatures.mjs': ['normalizeDemosAddress'], './keystore-file.mjs': ['readKeystorePhrase'] },
   };
   for (const [file, imports] of Object.entries(allowed)) {
