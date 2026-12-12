@@ -34,7 +34,7 @@ async function sellerRig(t, handler, clientOptions = {}) {
   w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt, publicEndpoint: seller.origin });
   const bytes = (value) => Buffer.from(canonicalize(value));
   const verifications = [];
-  const base = w.createSellerWireAuthentication({ ...w.options, evidence: async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) }) });
+  const base = w.signedPeerAuthentication({ ...w.options, evidence: async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) }) });
   const authentication = { request: (...args) => base.request(...args), verifyResponse: (...args) => { verifications.push(args); return base.verifyResponse(...args); },
     resumeProof: (...args) => base.resumeProof(...args) };
   const sends = [];

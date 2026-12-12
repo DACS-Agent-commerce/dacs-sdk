@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, T0 } from './helpers/wire-client-fixture.mjs';
@@ -269,4 +272,41 @@ test('a signed suspended payment refusal resumes once for the matching buyer act
   const laterSends = w.sent(COMMANDS_PATH).length;
   await assert.rejects(act(later.p, laterSuspension.id), { code: 'explicit_resume_unavailable' });
   assert.deepEqual([w.sent(COMMANDS_PATH).length, suspensionOf(w, later.p).id], [laterSends, laterSuspension.id], 'the purchase stays suspended');
+});
+
+const sourceDirectory = fileURLToPath(new URL('../src/', import.meta.url));
+const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
+const REMOVED_NAMES = ['seller-session-keys', 'seller-wire-authentication', 'createSellerSessionKeys', 'createSellerSessionKeysInternal', 'createSellerWireAuthentication'];
+
+// Source text with comments removed: a doc that names a retired symbol is not a use of it.
+function withoutComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+}
+function removedNames(text) {
+  const code = withoutComments(text);
+  return REMOVED_NAMES.filter((name) => code.includes(name));
+}
+function sourceFiles(directory) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => entry.isDirectory()
+    ? sourceFiles(join(directory, entry.name)) : entry.name.endsWith('.mjs') ? [join(directory, entry.name)] : []);
+}
+const filesNamingRemoved = (entries) => entries.filter(([, text]) => removedNames(text).length > 0);
+
+test('no shipped client module imports or names the removed session key and wire authentication files', async () => {
+  const root = await import('../src/index.mjs');
+  const files = sourceFiles(sourceDirectory);
+  assert.deepEqual(filesNamingRemoved(files.map((file) => [file, readFileSync(file, 'utf8')])).map(([file]) => file.slice(sourceDirectory.length)), []);
+  // Only the delegated transport still names a session signer, in its refusal of a buyer-supplied one.
+  const namesSigner = files.filter((file) => withoutComments(readFileSync(file, 'utf8')).includes('sessionSignerFor')).map((file) => file.slice(sourceDirectory.length));
+  assert.deepEqual(namesSigner, ['dacs/source-demo-seller-transport.mjs']);
+  // The two deleted files are gone; the brand module stays for its wallet importers.
+  for (const path of ['src/dacs/seller-session-keys.mjs', 'src/dacs/seller-wire-authentication.mjs']) assert.equal(existsSync(join(packageDirectory, path)), false, path);
+  assert.equal(existsSync(join(packageDirectory, 'src/dacs/keyless-brands.mjs')), true);
+  // Every shipped source file exists, and the root has no registry export.
+  const manifest = JSON.parse(readFileSync(join(packageDirectory, 'package.json'), 'utf8'));
+  for (const path of manifest.files.filter((entry) => entry.startsWith('src/'))) assert.equal(existsSync(join(packageDirectory, path)), true, path);
+  assert.equal('createSellerSessionKeys' in root, false);
+  assert.equal('createSellerSessionKeysInternal' in root, false);
+  // A source file that imports a deleted module is one scan hit, so the scan would catch its return.
+  assert.equal(filesNamingRemoved([['TEST-sample.mjs', "import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';"]]).length, 1);
 });

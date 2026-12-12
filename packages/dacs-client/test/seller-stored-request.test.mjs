@@ -6,6 +6,7 @@ const { sha256Hex, finalityCommitmentAddress } = await import('@kynesyslabs/dacs
 const { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } = await import('./helpers/stored-request-fixture.mjs');
 const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
+const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const wire = await import('@kynesyslabs/dacs/wire');
 const { signatureCommitmentAnchor } = await import('../src/dacs/commit-on-signature.mjs');
@@ -232,4 +233,22 @@ test("a failed record write rolls back and sends nothing, and a failed outcome w
   await assert.rejects(s.client({ respond }).propose(bodyFor(P)), errorCode('seller_request_readback_required'));
   await s.client({ respond, readbackReplay: true }).propose(bodyFor(P));
   assert.equal(s.fetches.length, 2); assert.equal(effects.size, 1); assert.equal(s.record(P).lastClass, 'result'); sameBodies(s.fetches);
+});
+
+test('the five purchase flows reach the delegated seller and save from the current revision', async (t) => {
+  const flows = [['agreement', PATHS.proposals], ['commit', PATHS.commitments], ['signature', PATHS.commitmentSignature], ['payment', PATHS.payments], ['replay', PATHS.commitments]];
+  for (const [kind, path] of flows) {
+    const { s, result, path: reported, service } = await sellerFlow(t, kind, () => {}, {}, {}, {}, { delegated: true });
+    const saved = s.p.get();
+    assert.equal(reported, path, `${kind}: the reported route is the mapped inner seller route`);
+    assert.ok(service, `${kind}: the real protocol service ran`);
+    assert.equal(result?.state?.protocol?.revision ?? saved.state.protocol.revision, saved.state.protocol.revision, `${kind}: the returned revision is the saved one`);
+    if (kind === 'payment') {
+      assert.equal(saved.status, 'settled_verified', 'the payment recheck saved its outcome');
+      assert.equal(saved.state.protocol.sellerRequests?.[path], undefined, 'the payment recheck sends no request');
+    } else {
+      assert.ok(Object.values(saved.state.protocol.delegatedCommandHandoffs ?? {}).some((entry) => entry.route === path && entry.stage === 'answered'), `${kind}: an answered delegated handoff on its route`);
+      assert.ok(Object.values(saved.state.protocol.sellerRequests ?? {}).some((record) => record.path === wire.DACS_SELLER_SESSION_PATHS.commands && record.attempts >= 1), `${kind}: the command request record is saved`);
+    }
+  }
 });

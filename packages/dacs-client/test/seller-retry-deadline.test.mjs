@@ -15,12 +15,12 @@ for (const boundary of ['storage', 'evidence', 'authority', 'stop-check', 'host-
     if (boundary === 'evidence') {
       path = PATHS.payments;
       const bytes = value => Buffer.from(canonicalize(value));
-      authentication = s.w.createSellerWireAuthentication({ ...s.w.options, evidence: async () => {
+      authentication = s.w.signedPeerAuthentication({ ...s.w.options, evidence: async () => {
         s.advance(15000); return { commitment: bytes(s.made.anchored), agreement: bytes(s.made.agreement), signedListing: bytes(s.made.listing) };
       } });
     }
     if (boundary === 'stop-check') s.w.requests.control.onStop = () => { s.advance(15000); };
-    if (boundary === 'host-sign') authentication = s.w.createSellerWireAuthentication({ ...s.w.options, sessionSigner: { claim: s.w.session.claim,
+    if (boundary === 'host-sign') authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner: { claim: s.w.session.claim,
       async sign(bytes) { s.w.state.signs.push(bytes); s.advance(15000); return s.w.session.sign(bytes); } } });
     if (boundary === 'signed') authentication = { ...s.auth, async request(...args) { const signed = await s.auth.request(...args); s.advance(15000); return signed; } };
     if (boundary === 'check') requestRecords = { ...requestRecords, start(...args) { const attempt = s.records().start(...args); return { ...attempt, check() { attempt.check(); s.advance(15000); } }; } };
@@ -34,7 +34,7 @@ for (const boundary of ['storage', 'evidence', 'authority', 'stop-check', 'host-
 
 test('a failed signer is never retried as an unknown dispatch', async t => {
   const s = await storedWorld(t); let signs = 0;
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, sessionSigner: { claim: s.w.session.claim, sign() { signs++; throw new Error('TEST-sign'); } } });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner: { claim: s.w.session.claim, sign() { signs++; throw new Error('TEST-sign'); } } });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), e => e.causeCode === 'client-sign' && e.answerClass === 'not-sent');
   assert.equal(signs, 1); assert.equal(s.fetches.length, 0); assert.equal(s.record(P).clearAttempts, 1);
 });

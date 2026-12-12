@@ -35,7 +35,7 @@ export function reader(s, protocol = s.p.service) {
 }
 
 /**
- * A purchase row with a retained Agreement plan, the real wire authentication and an in-process seller that
+ * A purchase row with a retained Agreement plan, the test wire authentication and an in-process seller that
  * signs with the wire's `signWireResponse`. `clock` is injected, and `advance(ms)` moves it and the purchase clock.
  * `records(holder, transaction, hostStop, readbackReplay)` and `client({ readbackReplay: true })` make the request records of a
  * readback replay, which may send a held route's stored bytes again. `delegated` gives the purchase the transport's delegated
@@ -52,7 +52,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
     protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true }, ...delegatedPatch } });
   const bytes = value => Buffer.from(canonicalize(value));
   const evidence = async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) });
-  const auth = w.createSellerWireAuthentication({ ...w.options, evidence });
+  const auth = w.signedPeerAuthentication({ ...w.options, evidence });
   const { transaction } = createSqlitePurchaseStore();
   let current = p.get(), time = 0;
   const holder = { get: () => current, set: next => { current = next; } };
@@ -69,7 +69,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
   // `stopped` gives the client the host stop check on its request records and its wire signer, as the protocol factory does.
   const client = ({ respond = init => reply(init), stopped, readbackReplay = false, requestRecords = records(holder, transaction, createHostStop(stopped), readbackReplay), ...options } = {}) => clientOverFetch({
     url: PUBLIC_ENDPOINT, requestRecords, clock, commitOnSignature: true,
-    authentication: stopped ? w.createSellerWireAuthentication({ ...w.options, evidence, assertNotStopped: requestRecords.assertNotStopped }) : auth,
+    authentication: stopped ? w.signedPeerAuthentication({ ...w.options, evidence, assertNotStopped: requestRecords.assertNotStopped }) : auth,
     fetchImpl: async (_url, init) => { fetches.push(init); return respond(init); }, ...options
   });
   const patch = (protocol = {}, nextStatus = p.get().status) => {

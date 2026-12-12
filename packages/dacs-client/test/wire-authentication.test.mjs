@@ -36,9 +36,3 @@ test('resumeProof signs the selected authenticated hint scope and refuses a miss
   }
   assert.equal(w.state.signs.length, signs, 'nothing is signed for a missing or malformed scope');
 });
-
-test('wire authentication refuses another job before signing', async (t) => {
-  const w = await world(t);
-  await assert.rejects(w.auth.request(DACS_SELLER_HTTP_PATHS.state, { jobId: 'other-job' }, '{"jobId":"other-job"}'), { code: 'peer_job_mismatch' });
-  assert.equal(w.state.signs.length, 0);
-});

@@ -95,7 +95,7 @@ const storedText = s => Buffer.from(s.record(P).bodyB64, 'base64url').toString()
 async function staysSuspendedAfterRestart(s, held) {
   s.restart(); s.w.requests.reopen();
   const signs = s.w.state.signs.length, fetches = s.fetches.length;
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), errorCode('invalid_state'));
   const { service, request, counters } = stoppedService(s, () => false);
   await service.verifyDeal(request);
@@ -151,7 +151,7 @@ test('a stop observed before the first signature, and separately before dequeue,
   await service.protocolRecheck({ ...request, resumeSuspensionId: held[0].id });
   assert.equal(suspension(first), undefined); assert.equal(events(first, 'seller_resumed').length, 1);
   // The request is signed through the effect boundary over the reopened journal.
-  const authentication = first.w.createSellerWireAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
+  const authentication = first.w.signedPeerAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
   await first.client({ authentication }).propose(bodyFor(P));
   assert.equal(first.fetches.length, 1);
 });
@@ -337,7 +337,7 @@ test('a signature returning after a stop is retained and never sent by automatic
   const s = await storedWorld(t, { paid: true }), control = s.w.requests.control;
   const signer = s.w.options.sessionSigner;
   const sessionSigner = { claim: signer.claim, sign: bytes => { control.stopped = true; return signer.sign(bytes); } };
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, sessionSigner });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), error => error instanceof OperationError && error.code === 'writes_stopped');
   assert.equal(s.w.state.signs.length, 1); assert.equal(s.fetches.length, 0);
   assert.deepEqual(await effectStates(s), ['signed', 'signed-held']);
@@ -395,7 +395,7 @@ test("a re-hold observed before signing, and a stop seam that fails, times out o
     const control = s.w.requests.control, clock = controlledClock();
     control.clock = clock; s.w.requests.reopen();
     control.onStop = () => new Promise(() => {});
-    const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+    const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
     const sending = s.client({ authentication }).propose(bodyFor(P));
     await settleUntil(() => control.stopCalls === 1);
     clock.advance(AUTHORITY_READ_DEADLINE_MS);

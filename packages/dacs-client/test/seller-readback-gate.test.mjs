@@ -10,7 +10,6 @@ const { armCommitmentReadback } = await import('./helpers/delegated-commitment-r
 const { canonicalize, contentHash, demosSignedTransactionProofHash, finalityCommitmentAddress, generateCanonicalJobId, logicalToStorageProgramName, sha256Hex } = await import('@kynesyslabs/dacs');
 const wire = await import('@kynesyslabs/dacs/wire');
 const { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } = await import('./helpers/stored-request-fixture.mjs');
-const { keylessWorld } = await import('./helpers/keyless-boundary-world.mjs');
 const { sellerWorld, purchase, T0 } = await import('./helpers/wire-client-fixture.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
@@ -191,31 +190,50 @@ test('a held commit request is settled by the real readback: a matching record m
   }
 });
 
-// A host stop seen by verifyDeal records a suspension with no route, so its resume has no request to carry a proof.
-test('on a keyless transport, recheck naming a host-stop suspension clears it, and nothing is signed or sent', async (t) => {
-  const k = await keylessWorld(t, { purchaseId: null, base: await sellerWorld(t) });
-  k.w.options.effectBoundary = k.boundary;
-  const p = await purchase(t, k.w);
-  await k.start(p.op.id);
+test('a recheck naming a host-stop suspension clears it, and nothing is signed or sent', async (t) => {
+  const w = await sellerWorld(t);
+  const p = await purchase(t, w);
   const row = p.get(), protocol = row.state.protocol;
   const sellerSuspension = { id: 'TEST-suspension', cause: 'writes_stopped', path: null, at: new Date(T0).toISOString() };
   p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, sellerSuspension, revision: (protocol.revision ?? 0) + 1 } }, event: 'test_suspension', data: {} });
   await p.service.recheck(p.get(), null, { resumeSuspensionId: sellerSuspension.id });
   assert.equal(p.get().state.protocol.sellerSuspension, undefined);
-  assert.deepEqual([k.signatures, k.bytes], [0, 0]);
+  assert.equal(w.state.signs.length, 0);
 });
 
-test('on a keyless transport, a readback replay of an unknown payment route sends the stored bytes once through the guarded signer with a fresh nonce', async (t) => {
-  const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' }), k = await keylessWorld(t, { base: s.w });
-  const bytes = value => Buffer.from(canonicalize(value));
-  k.evidence = { commitment: bytes(s.made.anchored), agreement: bytes(s.made.agreement), signedListing: bytes(s.made.listing) };
+test('a delegated request with a lost answer keeps its identity across readback and reopen', async (t) => {
+  const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+  const COMMANDS = '/dacs/v1/sessions/commands';
+  const commands = () => w.sent(COMMANDS).map((request) => JSON.parse(request.body.toString('utf8')));
+  const signature = () => w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage);
+  const pending = () => Object.entries(w.stored(p.id).state.protocol.delegatedCommandHandoffs ?? {}).find(([, entry]) => entry.route === PATHS.proposals);
+  w.gate(PATHS.proposals, 'lose-answer');
+  const before = commands().length;
+  await p.call('agreementSubmit', { agreementSignature: signature() });
+  const [lostId, lost] = pending();
+  assert.equal(lost.stage, 'pending', 'the lost answer leaves the handoff pending');
+  const sent = commands().slice(before).find((command) => command.requestId === lostId);
+  assert.deepEqual([sent.body.route, lost.bodyB64], [PATHS.proposals, Buffer.from(canonicalize(sent)).toString('base64url')], 'the saved body is the exact sent command');
+  assert.equal(w.host.counts.baseCalls.receiveProposal, 1, 'the seller ran the proposal once');
+  const saved = lost.bodyB64;
+  w.restart();
+  assert.equal(w.stored(p.id).state.protocol.delegatedCommandHandoffs[lostId].bodyB64, saved, 'the reopened row keeps the same request ID and body');
+  const answered = await p.call('agreementSubmit', { agreementSignature: signature() });
+  const resent = commands().find((command) => command.requestId === lostId && command.bodyHash === sent.bodyHash);
+  assert.ok(resent, 'the readback resends the same request ID and body');
+  assert.deepEqual([w.host.counts.baseCalls.receiveProposal, answered.operation.status], [1, 'awaiting_approval'], 'one seller effect, and the flow then completes');
+});
+
+test('a readback replay of an unknown payment route sends the stored bytes once through the signer with a fresh nonce', async (t) => {
+  const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' });
+  const signs = () => s.w.state.signs.length;
   const lost = guardedConnector(() => { throw Object.assign(new Error('TEST-answer-lost'), { code: 'ECONNRESET' }); });
-  await assert.rejects(s.client({ authentication: k.wire({ evidence: true }), connector: lost }).request(PATHS.payments, bodyFor(PATHS.payments)), e => e.answerClass === 'unknown');
-  await assert.rejects(s.client({ authentication: k.wire({ evidence: true }), connector: lost }).request(PATHS.payments, bodyFor(PATHS.payments)), errorCode(HELD));
-  assert.deepEqual([k.signatures, lost.sent.length], [1, 1]);
+  await assert.rejects(s.client({ authentication: s.auth, connector: lost }).request(PATHS.payments, bodyFor(PATHS.payments)), e => e.answerClass === 'unknown');
+  await assert.rejects(s.client({ authentication: s.auth, connector: lost }).request(PATHS.payments, bodyFor(PATHS.payments)), errorCode(HELD));
+  assert.deepEqual([signs(), lost.sent.length], [1, 1]);
   const answered = guardedConnector((init) => s.reply(init));
-  await s.client({ authentication: k.wire({ evidence: true }), connector: answered, readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
-  assert.deepEqual([k.signatures, answered.sent.length], [2, 1]);
+  await s.client({ authentication: s.auth, connector: answered, readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
+  assert.deepEqual([signs(), answered.sent.length], [2, 1]);
   assert.equal(answered.sent[0].body, lost.sent[0].body);
   assert.notEqual(nonce(answered.sent[0]).nonce, nonce(lost.sent[0]).nonce);
   assert.equal(s.record(PATHS.payments).lastClass, 'result');
