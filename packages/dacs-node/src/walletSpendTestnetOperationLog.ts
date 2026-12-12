@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 
 import { DacsWalletSpendRemoteError, type DacsWalletSpendRemoteOperationStoreV1 } from "./walletSpendRemote.js";
@@ -11,13 +13,16 @@ type Retained = NonNullable<Awaited<ReturnType<DacsWalletSpendRemoteOperationSto
  * has been kept for at least `minRetainMs`, so a client that lost a reply can
  * still read its outcome by an exact query. A new claim is refused as `full`
  * while every kept operation is unresolved or younger than that. A dropped
- * operation is not lost: the durable wallet state still answers its exact
- * repeat, the same as after a restart.
+ * operation can no longer be looked up: a query by its operation id answers
+ * `wallet-spend-authority-operation-missing` (HTTP 404). A client recovering a
+ * lost reply must therefore query within `minRetainMs` of the operation's
+ * completion. Retention is measured on a monotonic clock by default, so a step
+ * in the system clock neither shortens nor stretches it.
  */
 export function createRetainingDacsWalletSpendOperationLogV1(
   limit: number,
   minRetainMs = 0,
-  now: () => number = Date.now,
+  now: () => number = () => performance.now(),
 ): DacsWalletSpendRemoteOperationStoreV1 {
   if (!Number.isSafeInteger(limit) || limit <= 0 ||
       !Number.isSafeInteger(minRetainMs) || minRetainMs < 0) {
