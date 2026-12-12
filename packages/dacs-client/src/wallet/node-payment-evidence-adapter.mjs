@@ -7,8 +7,8 @@
 //   signed bytes, same input      the stored bytes come back with no new signature and no write.
 //   signed bytes, other input     `signer_lane_busy`. Signed bytes are never retired: only an execution frees them. For another
 //                                 address, `signCreate` first reads the chain for those bytes and consumes them if they executed.
-//   approval request, no bytes    `signer_reservation_uncertain`: an earlier call stopped while its approval could still be
-//                                 prepared. Startup recovery retires it.
+//   approval request, no bytes    the next call releases it once the ledger can be read, then signs at the same nonce.
+//                                 A lookup that still fails is `signer_reservation_uncertain`.
 //   a fresh claim                 reads the fees, stores the approval request, prepares the approval, binds its id, signs
 //                                 with the final content check, stores the signed bytes and returns them.
 // A failure before the signed bytes are stored retires the reservation, which releases its approval and keeps the nonce for
@@ -41,8 +41,11 @@
 //   confirmation   the node's chain identity is checked first, then `confirmTx` with the exact projection. An answer that is not a
 //                  valid confirmation of those bytes is unknown and never advances; a valid refusal is `confirm_rejected`.
 //   policy         `approval.confirm` runs on every replay against the held authorization; `false` or a throw sends nothing.
-//   dispatch       under the signer's reservation lock, the reservation must still hold these bytes; then one `broadcastTx`, still
-//                  under the lock. Whatever goes wrong after it starts is `outcome_unknown`: the receiver may hold the bytes.
+//   dispatch       under the signer lock, the reservation must still hold these bytes and the chain nonce is read again.
+//                  Before dispatch is noted, a used nonce whose hash the chain has not seen is `nonce_consumed` and nothing
+//                  is sent; after that note the same bytes are sent again. Dispatch is `started` before `broadcastTx` and
+//                  `answered` after it is accepted. A last-step gate refusal restores the record. After the send starts,
+//                  any failure is `outcome_unknown`.
 // `readTransactionState` answers `applied` only when the chain executed exactly these bytes, lists the hash in its block and serves
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
@@ -279,10 +282,27 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     signal.throwIfAborted();
     await connected();
     const finalContent = content => { finalCheck(); return plan.finalContent(content); };
-    const signed = await settleOnAbort(demos.sign(structuredClone(plan.transaction), { nonce, finalContent }), signal);
-    const projectionText = JSON.stringify({ hash: signed.hash, content: signed.content, signature: { type: signed.signature.type, data: signed.signature.data } });
-    await reservations.bindSigned(held, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest });
-    return { signedTransaction: projectionText, txHash: signed.hash, nonce };
+    let settled = false;
+    const signing = demos.sign(structuredClone(plan.transaction), { nonce, finalContent });
+    const tracked = signing.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      const signed = await settleOnAbort(signing, signal);
+      const projectionText = JSON.stringify({ hash: signed.hash, content: signed.content, signature: { type: signed.signature.type, data: signed.signature.data } });
+      await reservations.bindSigned(held, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest });
+      return { signedTransaction: projectionText, txHash: signed.hash, nonce };
+    } catch (error) {
+      // An abort during signing keeps the nonce until it settles or the same address calls again. The late result is dropped.
+      if (!settled && error && typeof error === 'object') {
+        error.keepReservation = true;
+        tracked.then(async () => {
+          try {
+            const current = await reservations.current(signer);
+            if (current?.active?.attemptId === held.active.attemptId && current.active.signed === null) await reservations.retireUnsigned(current);
+          } catch (cause) { recordCause(error, cause); }
+        });
+      }
+      throw error;
+    }
   }
   // Signs a fresh claim in one call and stores the bytes.
   async function signFresh(request, reservation, nonce, signal) {
@@ -293,7 +313,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       ({ held } = await approveFresh(held, requestText, signal));
       return await signPlanned({ request, held, plan, nonce }, signal, () => {});
     } catch (error) {
-      await retireUnlessUncertain(held, error);
+      if (!error?.keepReservation) await retireUnlessUncertain(held, error);
       throw error;
     }
   }
@@ -351,10 +371,16 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return binding === null && !ask ? null : await renewedBinding(held, binding);
     } catch (cause) { throw signal.aborted || cause?.code === ALREADY_EXECUTED ? cause : refuse('approval_required', cause); }
   }
-  // The replacement must be for the held request; the reservation stores a new id before anything is sent.
   async function renewedBinding(held, binding) {
     if (binding?.requestText !== held.active.approvalIntent) throw refuse('approval_mismatch');
-    if (binding.ledgerId !== null && binding.ledgerId !== held.active.approvalId) await reservations.renewApproval(held, binding);
+    if (binding.ledgerId !== null && binding.ledgerId !== held.active.approvalId) {
+      try { await reservations.renewApproval(held, binding); }
+      catch (cause) {
+        const current = await reservations.current(signer);
+        if (current?.active?.signed?.txHash !== held.active.signed?.txHash) await approval.settle(binding, 'released', 'reservation-ended');
+        throw cause;
+      }
+    }
     return binding;
   }
   // Asks for the held request's replacement, outside the queue: its open authorization again, else a new one, then the renewal.
@@ -460,13 +486,21 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       throw new EmbeddedWalletError('approval_required', 'the approval held for this send is no longer current; nothing was sent');
     } : undefined;
     return journal.withWalletLock(signerReservationKey(pins, signer), async () => {
-      if (await reservationHolding(retained) === null) throw refuse(RETAINED_INVALID);
+      const held = await reservationHolding(retained);
+      if (held === null) throw refuse(RETAINED_INVALID);
       signal.throwIfAborted();
+      await assertNonceStillThisWrite(held, signal);
+      const noted = await reservations.noteDispatch(held, 'started');
       try {
         const answer = await execute('broadcastTx', validity, signal, finalCheck);
         if (classifyStorageWriteSubmission(answer, retained.txHash) !== 'accepted') throw refuse('node_reply_invalid');
+        await reservations.noteDispatch(noted, 'answered');
         return { status: 'accepted', txHash: retained.txHash };
-      } catch (cause) { throw refuse(refusedAtBarrier ? 'approval_required' : 'outcome_unknown', cause); }
+      } catch (cause) {
+        // A refusal in the gate's last step happens before the request. Dispatch did not start.
+        if (refusedAtBarrier) await journal.put(signerReservationKey(pins, signer), held);
+        throw refuse(refusedAtBarrier ? 'approval_required' : 'outcome_unknown', cause);
+      }
     });
   }
 
@@ -506,6 +540,18 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && isObject(program.data) && canonicalize(program.data) === canonicalize(operation.data) && isObject(program.metadata) && canonicalize(program.metadata) === canonicalize(operation.metadata)
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
+  }
+  // Before broadcastTx, under the signer lock. A chain nonce below the reserved nonce is unused. At or past it, `unknown`
+  // before any dispatch note means another transaction took the nonce.
+  async function assertNonceStillThisWrite(held, signal) {
+    const chain = await readChainNonce({ signal });
+    if (!Number.isSafeInteger(chain) || chain < 0) throw refuse('invalid_nonce');
+    if (chain < held.active.nonce) return;
+    let status;
+    try { status = await nodeRead('getTransactionStatus', { hash: held.active.signed.txHash }, signal); }
+    catch (cause) { throw refuse('node_reply_invalid', cause); }
+    if (typeof status?.state !== 'string') throw refuse('node_reply_invalid');
+    if (status.state === 'unknown' && held.active.dispatch === null) throw refuse('nonce_consumed', new Error('the reserved nonce was used by another transaction; nothing was sent'));
   }
   // Only the exact answer `{state: 'unknown'}` says the chain has not seen the hash (`transaction_not_executed`); it is still not applied.
   async function verifyExecution(tx, signal) {
@@ -570,7 +616,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function claimFor(request, signal) {
     await freeSignerIfExecuted(request.logicalAddress, signal);
     // The lane is checked under the signer's lock, the lock the native transport holds to issue a write, so no write is issued between this check and the claim.
-    const { reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, readChainNonce, signal, beforeClaim: assertNativeLaneIdle });
+    let { reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, inputDigest: request.inputDigest, readChainNonce, signal, beforeClaim: assertNativeLaneIdle });
     const { signed, approvalIntent, attemptId } = reservation.active;
     if (signed !== null) {
       if (signed.inputDigest !== request.inputDigest) throw refuse('signer_lane_busy');
@@ -579,7 +625,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (approvalIntent === null) return { reservation, nonce };
     const inProgress = [...liveAttempts].some(attempt => attempt.kind === 'sign' && attempt.held.active.attemptId === attemptId);
     if (inProgress) throw refuse('signer_lane_busy', new Error('an approval for this evidence is in progress; nothing was signed'));
-    throw refuse(UNCERTAIN, new Error('an earlier call stopped while its approval could still be prepared'));
+    try { await reservations.retireUnsigned(reservation); }
+    catch (cause) { throw refuse(cause?.code === 'approval_lookup_refused' || cause?.code === UNCERTAIN ? UNCERTAIN : (cause?.code ?? UNCERTAIN), cause); }
+    ({ reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, inputDigest: request.inputDigest, readChainNonce, signal, beforeClaim: assertNativeLaneIdle }));
+    if (reservation.active.signed !== null || reservation.active.approvalIntent !== null) throw refuse('signer_lane_busy');
+    return { reservation, nonce };
   }
 
   // A grant the operator gave alone has no ledger id, and the reservation settles nothing for it: it is ended here by its token.
@@ -680,7 +730,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
         return await signPlanned(attempt, signal, finalCheck);
       });
     } catch (error) {
-      await retireAttempt(attempt, error, { retire });
+      if (!error?.keepReservation) await retireAttempt(attempt, error, { retire });
       throw error;
     } finally {
       endApprovalHold(hold);
