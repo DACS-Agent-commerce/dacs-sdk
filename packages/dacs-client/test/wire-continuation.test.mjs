@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { PATHS, bodyFor, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { T0 } from './helpers/wire-client-fixture.mjs';
 import { presentReadBack } from './helpers/dem-delivery-readback-stub.mjs';
@@ -288,6 +289,43 @@ test('the in-call leg of a lost complete answer without a saved result stays pen
     assert.ok(held.proposal, 'the seller accepted the proposal');
     const p = world.row().state.protocol;
     assert.deepEqual({ status: world.row().status, proposalResult: p.proposalResult, effects: anchorEffects(world) }, { status: 'agreement_pending', proposalResult: undefined, effects: NO_ANCHOR }, mode.name);
+  }
+});
+
+// A delegated purchase's proposal command saved the seller's complete answer in an earlier exchange, but that exchange saved no
+// proposal result. A later exchange finds the seller's proposal and contribution through its state read and publishes nothing,
+// so it captured no complete answer of its own: the earlier exchange's answer must not stand for one. The gate keeps its three
+// approved members and the purchase stays pending with no wallet intent or commitment.
+test('a complete proposal answer an earlier delegated exchange saved does not anchor an exchange that captured none', async (t) => {
+  for (const mode of MODES) {
+    const world = await retainedWorld(t, { commitOnSignature: mode.commitOnSignature });
+    const { held, contribution } = await realProposal(world);
+    const accept = world.answer[PATHS.proposals];
+    world.answer[PATHS.proposals] = (body) => { accept(body); return LOST_ANSWER(); };
+    world.coordinate();
+    await world.submit();
+    assert.ok(held.proposal, `${mode.name}: the seller accepted the proposal`);
+    world.restart();
+    // The earlier delegated exchange's durable records: the session, its answered proposals handoff and the stored command.
+    const stored = world.row().state.protocol, requestId = 'TEST-proposal-command', key = `session:${requestId}`;
+    // The session request record is keyed `session:<requestId>`; the handoff entry is keyed by the request ID itself.
+    const text = JSON.stringify({ requestId, route: PATHS.proposals }), bytes = Buffer.from(text);
+    const scope = { jobId: world.row().terms.protocol.jobId, buyer: 'TEST-session-buyer', seller: 'TEST-session-seller' };
+    const requests = { ...(stored.sellerRequests ?? {}) };
+    delete requests[PATHS.proposals];
+    world.s.patch({
+      sessionBegin: { scope },
+      sellerRequests: { ...requests, [key]: { path: DACS_SELLER_SESSION_PATHS.commands, bodyB64: bytes.toString('base64url'), bodyHash: sha256Hex(bytes),
+        attemptId: 'TEST-attempt', attempts: 1, clearAttempts: 0 } },
+      delegatedCommandHandoffs: { [requestId]: { route: PATHS.proposals, ...scope, revision: 1, stage: 'answered',
+        answer: { request: {}, result: { answer: { disposition: 'complete', contribution } } } } },
+    });
+    let gate;
+    world.coordinate((input) => { gate = input.proposalResultGate; return {}; });
+    await world.submit();
+    const p = world.row().state.protocol;
+    assert.deepEqual({ status: world.row().status, proposalResult: p.proposalResult, effects: anchorEffects(world) }, { status: 'agreement_pending', proposalResult: undefined, effects: NO_ANCHOR }, mode.name);
+    assert.deepEqual(Object.keys(gate).sort(), ['revalidate', 'save', 'verify'], `${mode.name}: the approved gate members`);
   }
 });
 

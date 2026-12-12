@@ -13,8 +13,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, externalPeers, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
+import { externalPeers } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
 
@@ -190,7 +191,10 @@ async function createSbom(definition, artifacts, scratch) {
   ]));
   const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
   if (omitOptional) {
-    for (const [name, version] of externalPeers(internal.map((item) => item.manifest), policy)) dependencies[name] = version;
+    for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
+      const at = peer.lastIndexOf("@");
+      dependencies[peer.slice(0, at)] = peer.slice(at + 1);
+    }
   }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;

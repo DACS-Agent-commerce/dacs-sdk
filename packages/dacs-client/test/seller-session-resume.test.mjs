@@ -475,13 +475,18 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.deepEqual(scopeHeadersSent(w).filter(Boolean), [scopeText(resumed.explicitResumeScope)]);
     assert.equal(deliverablesOn(w).length, 1, 'the kept CREATE was broadcast once');
     assertPaidResume(w, p);
-    // A repeat act, an automatic recheck and a restart send nothing more.
+    // A repeat act and a restart send nothing more. An automatic recheck of the resume's held delivery asks the seller again
+    // under a new command ID with the same payload, which is what delivers it.
     const after = w.sent(COMMANDS).length;
     await act(p, suspension.id);
+    assert.equal(w.commandSends(PAYMENTS).length, sends + 1, 'a repeat act sends nothing');
     await p.call('protocolRecheck');
+    const [[reaskId, reask]] = routeEntries(w.stored(p.id).state.protocol, PAYMENTS);
+    assert.deepEqual([reaskId === resumeId, reask.stage, reask.reaskOf, canonicalize(savedCommandBody(reask).body.payload), reask.answer.result.answer.delivery.status],
+      [false, 'answered', resumeId, canonicalize(savedCommandBody(resumed).body.payload), 'delivery-ready'], 'the recheck re-asks with the same payload and delivers');
     w.restart();
     await p.call('protocolRecheck');
-    assert.equal(w.commandSends(PAYMENTS).length, sends + 1);
+    assert.equal(w.commandSends(PAYMENTS).length, sends + 2);
     assert.equal(deliverablesOn(w).length, 1);
     assert.ok(w.sent(COMMANDS).length >= after);
     assert.deepEqual(resumeEntries(w, p).map(([id]) => id), [resumeId], 'no second resume ID');
