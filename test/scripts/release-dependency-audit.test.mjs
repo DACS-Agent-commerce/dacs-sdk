@@ -307,7 +307,6 @@ test("an installed non-optional peer of the released package counts as direct; a
     "node_modules/other": { version: "1.0.0", dependencies: { "peer-opt": "^1.0.0" } },
     "node_modules/other/node_modules/peer-opt": { version: "1.0.0" },
     [`${clientAt}/node_modules/opt-dep`]: { version: "1.0.0", optional: true },
-    [`${clientAt}/node_modules/peer-anc`]: { version: "2.0.0", optional: true },
     "node_modules/peer-anc": { version: "1.0.0", peer: true },
   };
   const decide = ({ advisories, assessments = [], change = () => {}, expectedGraphIdentity }) => {
@@ -323,10 +322,17 @@ test("an installed non-optional peer of the released package counts as direct; a
   assert.deepEqual(peerDecision.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
   assert.equal(peerDecision.passed, false);
 
-  const optionalPeer = decide({ advisories: [high("peer-opt"), high("opt-dep")] });
-  assert.deepEqual(optionalPeer.affected, []);
-  assert.deepEqual(optionalPeer.directAdvisories, []);
-  assert.equal(optionalPeer.passed, true);
+  const absentOptionalPeer = decide({ advisories: [high("peer-opt")] });
+  assert.deepEqual(absentOptionalPeer.affected, []);
+  assert.deepEqual(absentOptionalPeer.directAdvisories, []);
+  assert.equal(absentOptionalPeer.passed, true);
+
+  // A client SBOM consumer keeps optional packages, so an installed optional dependency is affected and direct.
+  const optionalDependency = [tuple(graph, CLIENT, `${clientAt}/node_modules/opt-dep`, "1.0.0")];
+  const optionalDependencyDecision = decide({ advisories: [high("opt-dep")] });
+  assert.deepEqual(optionalDependencyDecision.affected, optionalDependency);
+  assert.deepEqual(optionalDependencyDecision.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
+  assert.equal(optionalDependencyDecision.passed, false);
 
   const ancestor = [tuple(graph, CLIENT, "node_modules/peer-anc", "1.0.0")];
   const ancestorDecision = decide({ advisories: [high("peer-anc", "<3.0.0")], assessments: assessed(ancestor) });
@@ -629,6 +635,21 @@ for (const [label, name] of [["client", CLIENT], ["seller", SELLER]]) {
     const command = audits(run)[SEVEN.indexOf(`sbom:${name}`)];
     assert.ok(command, `missing audit for ${name}`);
     assert.ok(!command.args.includes("--omit=optional"));
+  });
+
+  test(`a ${label} SBOM graph's installed optional dependency is affected and direct in the strict decision`, () => {
+    const graph = `sbom:${name}`;
+    const set = releaseSet({ [name]: { optionalDependencies: { "opt-dep": "^1.0.0" } } });
+    const location = `node_modules/${name}/node_modules/opt-dep`;
+    const lock = lockOf(set, { root: { dependencies: { [name]: `file:${basename(name)}.tgz` } }, releases: [name],
+      entries: { [location]: { version: "1.0.0", optional: true } } });
+    const affected = [tuple(graph, name, location, "1.0.0")];
+    const decision = evaluateReleaseGraph(graphInput({ set, graph, lock, releases: [name], assessments: assessed(affected),
+      audit: auditOf([{ name: "opt-dep", id: ADVISORY, severity: "high", range: "<2.0.0" }]) }));
+    assert.deepEqual(decision.affected, affected, label);
+    assert.deepEqual(decision.uncovered, [], label);
+    assert.deepEqual(decision.directAdvisories, [{ releasePackage: name, id: ADVISORY }], label);
+    assert.equal(decision.passed, false, label);
   });
 }
 
