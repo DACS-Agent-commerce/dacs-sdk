@@ -277,20 +277,26 @@ function admitSbom(label, raw) {
 }
 
 // Components and dependency rows by bom-ref. Repeats of one component (one package installed at several locations)
-// are kept once, without their install location, when their name, version, purl, hashes and licenses agree; repeated
-// rows unite their dependsOn lists.
+// are kept once, without their install location, when their name, version, purl, hashes and licenses agree; only
+// those components' repeated rows unite their dependsOn lists. A row repeated for any other component refuses.
 function mergeRepeats(label, sbom) {
   const identity = (component) => canonicalSbomJson(label,
     [component.name, component.version, component.purl ?? null, component.hashes ?? null, component.licenses ?? null]);
-  const components = new Map();
+  const components = new Map(), repeated = new Set();
   for (const component of sbom.components) {
     const ref = component["bom-ref"], kept = components.get(ref);
     if (kept === undefined) { components.set(ref, component); continue; }
     if (identity(kept) !== identity(component)) throw refusal("sbom_malformed", `${label} SBOM repeats ${ref} with different content`);
+    repeated.add(ref);
     components.set(ref, { ...kept, properties: (kept.properties ?? []).filter(({ name }) => name !== SBOM_LOCATION_PROPERTY) });
   }
   const rows = new Map();
-  for (const { ref, dependsOn = [] } of sbom.dependencies) rows.set(ref, new Set([...(rows.get(ref) ?? []), ...dependsOn]));
+  for (const { ref, dependsOn = [] } of sbom.dependencies) {
+    if (rows.has(ref) && !repeated.has(ref)) {
+      throw refusal("sbom_malformed", `${label} SBOM repeats the dependency row ${ref} for a component it lists once`);
+    }
+    rows.set(ref, new Set([...(rows.get(ref) ?? []), ...dependsOn]));
+  }
   return { components, rows };
 }
 
@@ -327,10 +333,13 @@ function reroot(label, sbom, { components, rows }, subject) {
   };
 }
 
-// `component` with each release-set archive's file URL replaced by the archive's file name; any other file URL or
-// absolute path in its bom-ref, purl, external references or properties refuses.
+// `component` with each release-set archive's file URL in a distribution reference replaced by the archive's file name;
+// any other file URL or absolute path in its bom-ref, purl, external references or properties refuses.
 function withoutLocalLocations(label, component, archiveFiles) {
-  const externalReferences = component.externalReferences?.map((reference) => ({ ...reference, url: archiveFiles.get(reference.url) ?? reference.url }));
+  const externalReferences = component.externalReferences?.map((reference) => ({
+    ...reference,
+    url: reference.type === "distribution" ? (archiveFiles.get(reference.url) ?? reference.url) : reference.url,
+  }));
   const locations = [component["bom-ref"], component.purl, ...(externalReferences ?? []).map(({ url }) => url),
     ...(component.properties ?? []).map(({ value }) => value)];
   if (locations.some((location) => location !== undefined && LOCAL_LOCATION.test(location))) {
