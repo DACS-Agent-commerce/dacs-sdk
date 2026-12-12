@@ -51,6 +51,8 @@ const second = process.argv[2] === '--second' ? process.argv[3] : null;
 const readmeMode = process.argv[2] === '--readme';
 // `--early-route-probe`: ask a started host for the early commitment route and the ordinary commitment route instead of the negotiation run.
 const earlyRouteProbe = process.argv[2] === '--early-route-probe';
+// `--retirement-probe`: retire two key rows (one intact, one damaged) through the public sessions entry and report what it wrote and read.
+const retirementProbe = process.argv[2] === '--retirement-probe';
 
 // Every installed module, each imported by itself.
 if (second === null) {
@@ -316,6 +318,74 @@ if (readmeMode) {
   rmSync(started, { recursive: true, force: true });
   rmSync(old, { recursive: true, force: true });
   process.stdout.write(`${JSON.stringify(out.readme)}\n`);
+  process.exit(0);
+}
+if (retirementProbe) {
+  const Database = require('better-sqlite3');
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-retirement-')));
+  const storePath = join(directory, 'transport', 'transport.sqlite'), journalDirectory = join(directory, 'wire-journal');
+  const encryptionKey = randomBytes(32);
+  let authorityRpcCalls = 0, buyerLookups = 0;
+  const countedWalletSession = () => {
+    const port = walletSession();
+    return { ...port, authority: { ...port.authority, authorityRpc: (...args) => { authorityRpcCalls++; return port.authority.authorityRpc(...args); } } };
+  };
+  const countedBuyerAccess = () => seller.createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (id) => { buyerLookups++; return ownBundles.has(id) ? buyerKey.address : null; } });
+  const openHost = () => seller.startSellerHost({ dataDirectory: directory, delegatedSessions: { encryptionKey: Uint8Array.from(encryptionKey) },
+    buildCapabilities: async (lease) => members(lease, { walletSession: countedWalletSession(), buyerAccess: countedBuyerAccess() }) });
+  const refusalOf = (call) => { try { call(); return null; } catch (error) { return { name: error.name, code: error.code ?? null, status: error.status ?? null, hasCause: error.cause !== undefined }; } };
+  const withStore = (work, readonly = true) => { const db = new Database(storePath, { readonly }); try { return work(db); } finally { db.close(); } };
+  const reportRows = () => withStore((db) => db.prepare('SELECT jobId, code, at, revision FROM seller_delegated_retirement_reports ORDER BY jobId').all());
+  const keyRowCount = () => withStore((db) => db.prepare('SELECT COUNT(*) AS count FROM seller_delegated_keys').get().count);
+  const openedPaths = globalThis.__TEST_DATA_OPENS ?? [];
+  const journalOpens = () => openedPaths.filter((path) => path === journalDirectory || path.startsWith(journalDirectory + '/')).length;
+  const reads = () => ({ authorityRpc: authorityRpcCalls, buyerLookups, journalOpens: journalOpens() });
+  const scopeOf = (jobId) => ({ jobId, buyer: buyerKey.claim, listingPin: pin, expiresAt: now + 600_000 });
+
+  const intact = scopeOf(freshJob()), damaged = scopeOf(freshJob());
+  let host = await openHost();
+  const claims = { intact: host.sessions.begin(intact).claim, damaged: host.sessions.begin(damaged).claim };
+  const beforeRetire = reads();
+  const report = host.sessions.retireNow(intact.jobId);
+  const afterRetire = reads();
+  const beforeSweep = reads();
+  const swept = host.sessions.sweep();
+  const afterSweep = reads();
+  const state = { intact: host.sessions.state(intact.jobId), damaged: host.sessions.state(damaged.jobId) };
+  await host.close();
+
+  withStore((db) => db.prepare('UPDATE seller_delegated_keys SET ciphertext = ? WHERE jobId = ?').run(Buffer.alloc(48, 1), damaged.jobId), false);
+  const persisted = reportRows();
+  host = await openHost();
+  const reportsAfterRestart = host.sessions.reports().items;
+  const stateAfterRestart = { intact: host.sessions.state(intact.jobId), damaged: host.sessions.state(damaged.jobId) };
+  const beforeRetireDamaged = reads();
+  const damagedReport = host.sessions.retireNow(damaged.jobId);
+  const afterRetireDamaged = reads();
+  const reportsAfterRetire = host.sessions.reports().items;
+  const reportsBeforeRefusals = reportsAfterRetire.map(({ jobId }) => jobId);
+  const refusals = {
+    unknown: refusalOf(() => host.sessions.retireNow(freshJob())),
+    nonString: refusalOf(() => host.sessions.retireNow(7)),
+    lowercase: refusalOf(() => host.sessions.retireNow('not-a-job')),
+    short: refusalOf(() => host.sessions.retireNow('01J8N4')),
+  };
+  const reportsAfterRefusals = host.sessions.reports().items.map(({ jobId }) => jobId);
+  writeFileSync(join(directory, 'KILL'), '');
+  const killed = refusalOf(() => host.sessions.retireNow(intact.jobId));
+  const reportsUnderKill = host.sessions.reports().items;
+  rmSync(join(directory, 'KILL'));
+  await host.close();
+  const closed = refusalOf(() => host.sessions.retireNow(intact.jobId));
+
+  const retirement = { claims, report, damagedReport, state, stateAfterRestart, persisted, reportsAfterRestart, reportsAfterRetire, refusals,
+    reportsBeforeRefusals, reportsAfterRefusals, killed, closed, reportsUnderKill, swept,
+    reads: { beforeRetire, afterRetire, beforeSweep, afterSweep, beforeRetireDamaged, afterRetireDamaged }, keyRows: keyRowCount() };
+  retirement.keyPrinted = [encryptionKey.toString('hex'), encryptionKey.toString('base64'), encryptionKey.toString('base64url')]
+    .some((text) => JSON.stringify(retirement).includes(text));
+  out.retirement = retirement;
+  rmSync(directory, { recursive: true, force: true });
+  process.stdout.write(`${JSON.stringify(out.retirement)}\n`);
   process.exit(0);
 }
 // The packed Deliverable journal: its resume goes only with a capability made from its guarded submit. A factory opens it under the lease.

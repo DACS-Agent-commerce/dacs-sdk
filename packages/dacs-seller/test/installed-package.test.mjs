@@ -520,7 +520,7 @@ test('the installed seller entry owns delegated keys without exposing seed bytes
   assert.equal(out.hostError, undefined, JSON.stringify(out.hostError));
   assert.deepEqual(out.delegated, {
     resultKeys: ['close', 'drain', 'idle', 'listingPin', 'phase', 'publicOrigin', 'seller', 'sessions', 'timeouts', 'url'],
-    sessionKeys: ['begin', 'reports', 'state', 'sweep'],
+    sessionKeys: ['begin', 'reports', 'retireNow', 'state', 'sweep'],
     claim: true, sameClaim: true, sweep: { scanned: 1, reported: 1 }, codes: ['seller_session_retirement_proof_unavailable'], keyPrinted: false,
   });
 });

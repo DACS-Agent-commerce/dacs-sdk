@@ -125,6 +125,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The custody signs only through its returned handle's guarded signer.
   'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe', 'sellerSessionStore', 'validateDelegatedSessions'] },
   'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['delegatedCommandRoutes', 'sellerCapabilityStore'] },
+  // The retirement entry writes only the custody's latest report row; it signs and sends nothing.
+  'src/dacs/seller-delegated-retirement.mjs': { effect: {}, pure: ['createDelegatedRetireNow'] },
   // A session answer is signed only by the read-only role of the wire its caller passes in.
   'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
   // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
@@ -355,6 +357,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     pure: ['assertLease', 'now', 'open', 'readSession', 'registerSchema', 'reportRetirement', 'seal', 'transaction'] },
   'src/dacs/seller-delegated-keys.mjs#copyDelegatedKey': { role: [], effect: {}, pure: ['zero'] },
   'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe': { role: [], effect: {}, pure: ['keyCopyZeroed'] },
+  'src/dacs/seller-delegated-retirement.mjs#createDelegatedRetireNow': { role: [], effect: {}, pure: ['()'] },
   // The session store writes only its own rows; the challenge ledger's guarded issue runs its bootstrap callback.
   'src/dacs/seller-delegated-keys.mjs#sellerSessionStore': { role: [], effect: {}, pure: ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse',
     'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'] },
@@ -459,7 +462,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner': { role: [], effect: { '()': ['storageWriteRpcSigner'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule': { role: [], effect: {}, pure: ['()'] },
   'src/util/immutable-readbacks.mjs#createImmutableReadbacks': { role: [], effect: {}, pure: ['delete', 'get', 'put'] },
-  'src/host.mjs#startSellerHost': { role: [], effect: {}, pure: ['close', 'drain', 'idle', 'phase'] },
+  'src/host.mjs#startSellerHost': { role: [], effect: {},
+    pure: ['close', 'drain', 'idle', 'phase', 'sessions.begin', 'sessions.reports', 'sessions.retireNow', 'sessions.state', 'sessions.sweep'] },
   'src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider': { role: [],
     effect: { resolveBuyer: ['agreementContextProvider.resolveBuyer', 'effectBoundary'], recoverBuyer: ['agreementContextProvider.recoverBuyer'],
       resolveSeller: ['agreementContextProvider.resolveSeller', 'effectBoundary'], resumeWithheldVet: ['agreementContextProvider.resumeWithheldVet'] },
