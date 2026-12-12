@@ -48,6 +48,7 @@ import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.m
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
 import { nativeDemDeliveryConfig, hasGuardedNativeDemDelivery, submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, isDeadRefusedCreate, mayPublishAgain, PASSIVE_RETAINED_READ } from './native-dem-delivery-consumer.mjs';
 import { deliverableJournalFor } from './deliverable-wallet-journal.mjs';
+import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPaymentCreate, withDirectPaymentCreate } from './seller-payment-resume.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport, RAIL_REGISTRY_VERSION, verifyDelivery, verifyPaymentEvidence } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
@@ -102,9 +103,15 @@ export const isFinalPaymentAnswer = (answer) => ['delivered', 'delivery-ready'].
  * settles only what the store accepts (completion, or a proposal/payment retry
  * or release), and under an expired delegation only completion. A resume answer
  * (isResumeAnswer), checked first, is sent as itself and keeps its attempt open. */
-export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false } = {}) {
+export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false, scopedResume = false } = {}) {
   const { answer, error, held, cause = error } = result;
   if (isResumeAnswer(error)) return { disposition: 'refused', status: 503, value: { error: error.code, message: error.message, cause: error.cause }, settle: true, retry: false, noEffect: false };
+  // A delegated payment resume whose CREATE send was invoked but whose answer was lost is an unknown outcome, not progress: only a
+  // readback can settle it, so the attempt stays open and the next request reaches the wire again (which answers its replay). The
+  // ordinary payment answer keeps its progress classification.
+  if (scopedResume && path === '/dacs/v1/payments' && answer?.delivery?.sendUnresolved === true) {
+    return { disposition: 'indeterminate', reason: 'the payment resume\'s send outcome is unknown', status: 503, value: UNCERTAIN, settle: !recovering, retry: false, noEffect: false };
+  }
   const failed = Object.hasOwn(result, 'error');
   const payment = path === '/dacs/v1/payments', proposal = path === '/dacs/v1/agreements/proposals', bundle = BUNDLE_PATHS.has(path);
   const refusal = error instanceof SellerAgentError && NO_EFFECT_CODES.has(error.code);
@@ -665,6 +672,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let result;
     try { transport.check();const answer=await resumeAdmission.run(admission,()=>transportAuthority.run(transport,()=>fn(input,{transport})));transport.check();result={answer}; } catch (error) { result = { error }; }
     result = await withheldAnswer(transport.path, jobId, result, admission);
+    // A fresh delegated payment whose Deliverable CREATE was withheld before its broadcast settles the resume answer, which ends its
+    // attempt with no outcome (seller-effect-routes.mjs), so the buyer's resume recovers the operation at once.
+    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result);
     await transport.settle?.(transportOutcome(transport.path, result, { retained: retainedWork(transport.path, jobId) }));
     if (Object.hasOwn(result, 'error')) throw result.error;
     return result.answer;
@@ -1011,10 +1021,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return Object.defineProperty(answer, COSIGNATURE_ANSWER, { value: Object.freeze({ jobId: session.jobId, operationId: op.operationId, send }) });
   }
 
-  // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null.
+  // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null: one
+  // the artifact anchor withheld, or a delegated payment's Deliverable CREATE that the Deliverable journal kept. The anchor never
+  // names a Deliverable: a payment's Deliverable CREATE is kept by the Deliverable journal, never by the anchor. Two give no hint.
   async function resumeHint(identity) {
     try {
-      const [one, ...more] = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId })).filter((candidate) => resumeRouteOf(candidate.artifactKind) !== null);
+      const anchored = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId }))
+        .filter((candidate) => candidate.artifactKind !== 'Deliverable' && resumeRouteOf(candidate.artifactKind) !== null);
+      const payment = await retainedPaymentCreate(identity?.jobId);
+      const [one, ...more] = payment === null ? anchored : [...anchored, { artifactKind: 'Deliverable', ...payment }];
       return one && more.length === 0 ? { path: resumeRouteOf(one.artifactKind), operationId: one.operationId, lane: one.lane, hash: one.hash } : null;
     } catch { return null; }
   }
@@ -1615,12 +1630,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const report = deliveryReport(session, work.intake.settlementId);
     let answer;
     try {
+      // The admission is the seller's own, of the payment call running now, never taken from the retained input.
       answer = await resumeDeliverableCreate({ logicalAddress: deliverableAddress(session.jobId), report, writer: claim, jobId: session.jobId, expectedJournalId: session.deliveryWalletJournal,
-        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, work, fulfilmentId) }, heldFor(session.jobId));
+        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, work, fulfilmentId), paymentCreateAdmission: readPaymentCreateAdmission()?.mode }, heldFor(session.jobId));
     } catch (error) { return { status: 'held', reason: `${error?.code ?? 'wallet_journal_error'}: ${String(error?.message ?? error).slice(0, 180)}` }; }
     // The journal's bounded cause is kept with the held outcome: a refused or
     // timed-out broadcast, or a supersession, is told apart from a lost answer.
     const cause = typeof answer?.reason === 'string' && answer.reason ? `: ${answer.reason.slice(0, 240)}` : '';
+    // `pending` after a broadcast was invoked means its answer was lost: the send's outcome is unknown, and only a readback can settle it.
+    const sendUnresolved = answer?.status === 'pending';
     if (answer?.status === 'unsigned') {
       // A supersession reason is a fact of the chain read that proved the row
       // cannot land; once the row is superseded every later question about it
@@ -1635,7 +1653,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       }
       return { status: 'unsigned', reason };
     }
-    if (['rebroadcast', 'pending', 'applied'].includes(answer?.status)) return { status: 'held', reason: `the kept signed Deliverable CREATE was answered ${answer.status}; its readback is awaited${cause}` };
+    if (['rebroadcast', 'pending', 'applied'].includes(answer?.status)) return { status: 'held', reason: `the kept signed Deliverable CREATE was answered ${answer.status}; its readback is awaited${cause}`,
+      ...(sendUnresolved ? { sendUnresolved: true } : {}) };
     return { status: 'held', reason: 'the wallet journal answered no known status for the Deliverable CREATE' };
   }
 
@@ -1682,7 +1701,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (mayPublishAgain(read)) return { status: 'askable' };
     if (read?.status === 'absent' && deliverableJournal) {
       const asked = await resumeDeliverableJournal(session, work, result.fulfilmentId);
-      return asked.status === 'unsigned' ? { status: 'askable' } : { status: 'held', reason: asked.reason };
+      return asked.status === 'unsigned' ? { status: 'askable' } : { status: 'held', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
     }
     if (read?.status !== 'present') return { status: 'held', reason: read?.reason ?? 'original native Deliverable CREATE is not authenticated on fresh readback' };
     const reconciliationId = read.receipt?.transactionRef?.value;
@@ -1801,9 +1820,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           if(allowed===true&&stage==='signing'&&!release){let open;signingGates.set(work.intake.settlementId,new Promise((resolve)=>{open=resolve;}));release=()=>{signingGates.delete(work.intake.settlementId);open();};}
           return allowed;
         };
-        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too.
+        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too; the admission is the seller's own, of the call running now.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
-          ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal}:{})},authorize);}
+          ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
         finally{release?.();}
         if(answer.status==='rejected')return {status:'indeterminate',reason:`native delivery refused: ${String(answer.reason ?? 'no reason').slice(0,160)}`};
         if(answer.status!=='accepted')return answer;
@@ -1907,7 +1926,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (mayPublishAgain(read)) return { status: 'absent', reason: read.reason || 'the reader proved nothing signed for the Deliverable can still land' };
         if (read?.status === 'absent' && deliverableJournal) {
           const asked = await resumeDeliverableJournal(session, work, input.fulfilmentId);
-          return asked.status === 'unsigned' ? { status: 'absent', reason: asked.reason || 'the wallet journal keeps no signed Deliverable CREATE that can still land' } : { status: 'indeterminate', reason: asked.reason };
+          return asked.status === 'unsigned' ? { status: 'absent', reason: asked.reason || 'the wallet journal keeps no signed Deliverable CREATE that can still land' } : { status: 'indeterminate', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
         }
         if (read?.status !== 'present') return { status: 'indeterminate', reason: `a submitted Deliverable CREATE did not read back: ${read?.reason ?? read?.status ?? 'missing'}` };
         if (!reportMatches(read.artifact, session, work.intake.settlementId)) return { status: 'indeterminate', reason: 'canonical delivery bytes differ' };
@@ -2040,7 +2059,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (recovery.status === 'held') {
       session.deliveryHold = { reason: recovery.reason, ...(session.deliveryHold?.result ? { result: session.deliveryHold.result } : {}) };
       persist(session);
-      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason });
+      // The unknown-send marker is private to a delegated payment's explicit resume, whose transport answers it as uncertain. The
+      // ordinary payment answer, a fresh delegated payment and a read-only recheck keep their held progress answer.
+      const resumed = readDelegatedPaymentCreate()?.explicitResumeScope != null;
+      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason, ...(resumed && recovery.sendUnresolved ? { sendUnresolved: true } : {}) });
     }
     const delivery = await runSdkDeliveryReady(session, work, read);
     const resumeRefusal = resumeAdmission.getStore()?.refused;
@@ -2422,6 +2444,47 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { status: 'retained', stage: session.stage };
   }
 
+  // A delegated session's payment, which runs only inside the delegated admission its command made for this job (withPaymentResume).
+  async function delegatedPayment(input) {
+    if (readDelegatedPaymentCreate()?.jobId !== input?.jobId) throw new SellerAgentError('session_scope_refused', 'a delegated payment runs only inside its command\'s admission of this job', 403);
+    return submitPayment(input);
+  }
+  // The Deliverable journal question about the job's retained delegated CREATE, asked of the journal recorded for its order.
+  const retainedCreateQuery = (jobId) => { const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
+    return deliverableJournal && session?.deliveryWalletJournal ? { logicalAddress: deliverableAddress(jobId), jobId, expectedJournalId: session.deliveryWalletJournal } : null; };
+  // The resume scope of the job's retained delegated Deliverable CREATE that never reached a broadcast, or null.
+  async function retainedPaymentCreate(jobId) {
+    const query = retainedCreateQuery(jobId);
+    return query === null ? null : deliverableJournal.readWithheldCreateScope(query);
+  }
+  // Whether the job's retained delegated Deliverable CREATE is withheld with its broadcast never invoked: read synchronously, and false
+  // when the journal cannot tell.
+  function paymentWithheldNeverInvoked(jobId) {
+    const query = retainedCreateQuery(jobId);
+    try { return query !== null && query.expectedJournalId === deliverableJournal.journalId && deliverableJournal.withheldMarkerOf(query) === 'withheld'; } catch { return false; }
+  }
+  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now, while its
+  // Deliverable CREATE is withheld with its broadcast never invoked; otherwise `result` unchanged.
+  function delegatedWithheldAnswer(jobId, result) {
+    const finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
+    if (finished || isResumeAnswer(result.error) || readDelegatedPaymentCreate()?.jobId !== jobId) return result;
+    return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
+  }
+  // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
+  // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
+  // the stored signed request of an earlier call, which the wire answers as a replay (peer_request_replayed, peer_expired) when that
+  // call reached it: the comparison is then left to the journal, which makes it again before any send.
+  async function withPaymentResume({ jobId, scope, resent = false }, work) {
+    if (scope !== null && !resent) {
+      const query = retainedCreateQuery(jobId);
+      if (query === null) throw new SellerAgentError('session_scope_refused', 'the job keeps no Deliverable CREATE to resume', 403);
+      await deliverableJournal.requireWithheldCreateScope({ ...query, scope });
+    }
+    return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, work);
+  }
+  // An entry of the ordinary payment route or of the seller's own recovery, run under the direct admission of its job.
+  const directEntry = (entry) => (input, options) => withDirectPaymentCreate({ jobId: input?.jobId }, () => entry(input, options));
+
   const api = {
     assertAuthenticatedPayment:()=>{assertPaymentChain();if(nativeProfile)return;throw new SellerAgentError('settlement_profile_unavailable','authenticated payment recovery is not assembled',503);},
     assertSettlementCredit,
@@ -2438,34 +2501,50 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // transport hands in its store capabilities: claim, inside the job fence
     // before anything is restored or run, and settle, before the fence is
     // released. A trusted direct caller without them only gets the outcome.
-    reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, async (session) => {
-      const claimed=transport?.claim();
-      const { path, jobId } = input.request, readOnly = input.readOnly === true || claimed?.live===false;
-      let result;
-      // A retained context of another mode is held before anything else runs:
-      // no replay, adoption, readback or recovery transmission continues it.
-      const modeProblem = session && retainedVetModeProblem(session);
-      // An unpaid outside buyer only has issued unknown writes inspected:
-      // nothing is restored or run. Live and read-only proposal replay each
-      // apply the proposal wallet and profile gates themselves.
-      if (modeProblem) result = { held: modeProblem };
-      else if (path !== '/dacs/v1/agreements/proposals' && access && session && buyerAccessClosed(session, jobId)) {
-        result = { held: await readIssued?.(jobId, { unknownOnly: true }) ? 'buyer_access_closed; issued unknown writes inspected read-only; retained outcome unchanged' : 'buyer_access_closed; no unknown issued write, nothing was read; retained outcome unchanged' };
-      } else {
-        sessions.delete(jobId); await restore(session);
-        // A live recovery runs with the request's explicit resume and the claim's check; a read-only one ignores it.
-        const recovery = typeof claimed?.check==='function'?claimed:undefined, admission = readOnly || !recovery ? null : admissionFor(path, admitResume, () => recovery.check());
-        result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, () => recoverTransport({ ...input, readOnly, transport: recovery })), admission);
-      }
-      const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly });
-      if (outcome.settle) await transport?.settle(outcome);
-      return outcome;
+    // The recovery keeps the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated command's stays delegated, and one of another job is held session_scope_refused; its inner payment calls take no second fence.
+    reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, (session) => {
+      const admitted = readPaymentCreateAdmission();
+      const reconcile = async () => {
+        const claimed=transport?.claim();
+        const { path, jobId } = input.request, readOnly = input.readOnly === true || claimed?.live===false;
+        let result, scoped = false;
+        // A retained context of another mode is held before anything else runs:
+        // no replay, adoption, readback or recovery transmission continues it.
+        const modeProblem = session && retainedVetModeProblem(session);
+        // An unpaid outside buyer only has issued unknown writes inspected:
+        // nothing is restored or run. Live and read-only proposal replay each
+        // apply the proposal wallet and profile gates themselves.
+        if (admitted !== null && admitted.jobId !== jobId) result = { held: 'session_scope_refused' };
+        else if (modeProblem) result = { held: modeProblem };
+        else if (path !== '/dacs/v1/agreements/proposals' && access && session && buyerAccessClosed(session, jobId)) {
+          result = { held: await readIssued?.(jobId, { unknownOnly: true }) ? 'buyer_access_closed; issued unknown writes inspected read-only; retained outcome unchanged' : 'buyer_access_closed; no unknown issued write, nothing was read; retained outcome unchanged' };
+        } else {
+          sessions.delete(jobId); await restore(session);
+          // A live recovery runs with the request's explicit resume and the claim's check; a read-only one ignores it.
+          const recovery = typeof claimed?.check==='function'?claimed:undefined, admission = readOnly || !recovery ? null : admissionFor(path, admitResume, () => recovery.check());
+          // The buyer's explicit resume of a delegated payment runs every heldFor check with the claim's own, and a send that stops
+          // again before its broadcast answers the resume answer, which ends this attempt with no outcome.
+          scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
+          const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
+          result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => transportAuthority.run(recovery, recover) : recover), admission);
+          if (scoped) result = delegatedWithheldAnswer(jobId, result);
+        }
+        const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly, scopedResume: scoped });
+        if (outcome.settle) await transport?.settle(outcome);
+        return outcome;
+      };
+      return admitted === null ? withDirectPaymentCreate({ jobId: input.request?.jobId }, reconcile) : reconcile();
     }) : undefined,
     commitOnSignature: gated('commitOnSignature', recoveryCall((input) => {
       if (!input || canonicalize(Object.keys(input).sort()) !== canonicalize(['agreement', 'jobId', 'signedProjection']) || !input.agreement || typeof input.agreement !== 'object') throw new SellerAgentError('signature_agreement_invalid', 'expected exactly jobId, Agreement and signedProjection');
       return commit({ jobId: input.jobId, signedProjection: input.signedProjection }, { signatureAgreement: input.agreement });
     })),
-    submitPayment: gated('submitPayment', recoveryCall(submitPayment)),
+    submitPayment: gated('submitPayment', directEntry(recoveryCall(submitPayment))),
+    // A delegated session's payment command entry, inside the delegated admission its command made (withPaymentResume).
+    submitDelegatedPayment: gated('submitDelegatedPayment', recoveryCall(delegatedPayment)),
+    withPaymentResume,
+    retainedPaymentCreate,
+    paymentWithheldNeverInvoked,
     bundleRequest: gated('bundleRequest', recoveryCall(bundleRequest)),
     countersign: gated('countersign', recoveryCall(countersign)),
     confirmBuyerCopy: gated('confirmBuyerCopy', recoveryCall(confirmBuyerCopy)),
@@ -2589,12 +2668,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       }
       return durable.reconcileJob(jobId, anchors);
     } : undefined,
-    resume: durable ? recoveryCall(resume,async(session,jobId)=>{
+    resume: durable ? directEntry(recoveryCall(resume,async(session,jobId)=>{
       if(access&&session?.buyerBundle&&buyerAccessClosed(session,jobId)){
         const unknown=await readIssued?.(jobId,{unknownOnly:true});if(unknown)return unknown;
         throw new SellerAgentError('buyer_access_closed','this operator accepts only its configured custody buyer while openBuyerAccess is off; no unknown issued write remains to read back',409);
       }
-    }) : undefined,
+    })) : undefined,
 
     close: () => {if(!closed){durable?.close();closed=true;}},
     // Test/ops visibility only: never a signing capability.

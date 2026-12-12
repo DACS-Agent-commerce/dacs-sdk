@@ -6,7 +6,13 @@ import { setImmediate as turn } from 'node:timers/promises';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { answer, createListingEligibilityReader, discoveryWorld, ENDPOINT, FIXED_TEXT, obtainEndpointProof, serveDiscovery, T0 } from './helpers/discovery-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
+import { JOB } from './helpers/wire-client-fixture.mjs';
 import { SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
+// Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
+const { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+const { bodyFor, nonce, PATHS } = await import('./helpers/stored-request-fixture.mjs');
+const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
+const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
 
 const MAX_DISCOVERY_BYTES = wire.DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes;
 const DISCOVERY_DEADLINE_MS = 15_000;
@@ -459,4 +465,159 @@ test('a session is dropped at lookup for each of terminal purchase, abandoned pu
   const control = await startedOnce(t);
   await control.start();
   assert.equal(control.p.discovery.reads.length, 1, 'active control');
+});
+
+// ------------------------------------------------------------------------------------------------------- committed purchases
+
+// Discovery answers issued this long ago expire 10 s after they are read; one step past that expires them.
+const SHORT_LIVED_AGE = 590_000;
+const EXPIRY_STEP = 10_001;
+const DISCOVERY_LIFETIME_MS = 600_000;
+// A Listing whose window ends five minutes after the stored world's clock origin, and a time after that end that is still before
+// the Agreement's settle-by deadline and the session delegation's expiry (both at T0 + 599,000 ms).
+const endedWindow = () => ({ notBefore: T0 - 3_600_000, notAfter: T0 + 300_000 });
+const AFTER_WINDOW = T0 + 420_000;
+const committedCounts = (s) => ({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length, keyCalls: s.w.state.signs.length, posts: s.fetches.length });
+const sentTo = (s, path) => s.fetches.filter((init) => nonce(init).path === path);
+const settled = (pending) => pending.then((answer) => ({ answer }), (error) => ({ error }));
+// The proof request of a committed request on `path` in the stored world.
+const requestOf = (s, path) => ({ path, jobId: JOB, agreementHash: s.made.agreementHash, buyer: s.w.buyer.claim });
+const moveTo = (s, at) => s.advance(at - s.w.state.time);
+// The receipt checks the fixture node served since `from` trace entries: each full check ends with its block read.
+const receiptChecks = (node, from = 0) => node.trace.slice(from).filter((name) => name === 'getBlockByNumber').length;
+const readState = (seller, s) => seller.agreementState({ jobId: JOB, buyer: s.w.buyer.claim, seller: s.w.seller.claim, agreementHash: s.made.agreementHash });
+// From now on the seller's discovery answers announce `listingPin` in place of the purchase's own pin.
+const announce = (t, w, publicEndpoint, listingPin) => answerDiscovery(t, { binding: w.sellerBinding, local: w.local, signer: w.seller, listingPin, publicEndpoint, now: () => w.state.time });
+
+test('a refetched document omitting the pin is discovery_listing_missing for a new purchase and for a continuation, and chain readback still works', async (t) => {
+  // A new purchase: Start reads a document with the pin; once that proof expired, the refetch before the delegation is accepted omits it.
+  const start = await startWorld(t);
+  const { delegation } = await start.start();
+  const startPin = start.p.get().terms.listing;
+  const refetched = announce(t, start.w, start.p.get().state.protocol.listing.seller.publicEndpoint, { ...startPin, contentHash: 'f'.repeat(64) });
+  start.w.state.time += DISCOVERY_LIFETIME_MS + 1;
+  await assert.rejects(start.accept(delegation.message), refused('discovery_listing_missing'));
+  assert.deepEqual({ refetches: refetched.reads.length, keyCalls: start.w.state.signs.length, posts: start.posts.length }, { refetches: 1, keyCalls: 0, posts: 0 });
+
+  // A continuation: its committed payment request reads discovery again, and the refetched document omits the pin.
+  const outcome = {};
+  const { s, node } = await committedRequests(t, async (seller, flowWorld) => {
+    const listing = flowWorld.p.get().state.protocol.listing;
+    outcome.reads = announce(t, flowWorld.w, listing.seller.publicEndpoint, { ...flowWorld.p.get().terms.listing, contentHash: 'f'.repeat(64) }).reads;
+    outcome.payment = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
+  });
+  assert.ok(refused('discovery_listing_missing')(outcome.payment.error), String(outcome.payment.error));
+  assert.deepEqual({ refetches: outcome.reads.length, keyCalls: s.w.state.signs.length, payments: sentTo(s, PATHS.payments).length }, { refetches: 1, keyCalls: 0, payments: 0 });
+  // The purchase's chain readback is untouched by the discovery refusal: the same offered receipt still authenticates on chain.
+  const p = s.p.get().state.protocol, now = () => s.w.state.time;
+  const reader = createCommitmentReceiptReader({ chainReadback: createBuyerChainReadback({ sourceCapability: node.sourceCapability, now }), sourceCapability: node.sourceCapability, now,
+    purchase: { agreement: p.agreement.artifact, listing: p.listing, seller: s.w.seller.claim, jobId: JOB, signedProjection: node.projection } });
+  assert.equal(await reader(await node.offer(), { chainIdentity: s.w.binding.profile.chainIdentity, substrate: 'demos' }), 'valid');
+});
+
+test('ready false and an ended Listing window do not cancel an authenticated committed continuation', async (t) => {
+  const { s } = await sellerFlow(t, 'payment', (flowWorld) => { moveTo(flowWorld, AFTER_WINDOW); flowWorld.w.state.discoveryReady = false; }, { listingValidity: endedWindow() });
+  const { listing, sessionDelegation } = s.p.get().state.protocol;
+  assert.ok(s.w.state.time > listing.validity.notAfter, 'the continuation runs after the retained Listing window ended');
+  assert.ok(s.w.state.time < sessionDelegation.payload.expiresAt, 'and before its session delegation expires');
+  assert.deepEqual(committedCounts(s), { reads: 1, listingReads: 0, keyCalls: 1, posts: 1 });
+  assert.equal(sentTo(s, PATHS.payments).length, 1, 'the payment request was signed and sent under the ready false proof');
+  assert.notEqual(s.record(PATHS.payments).lastClass, 'unknown', 'and its answer was recorded');
+});
+
+test('an expired proof is refetched once at signing and after a restart the proof is fetched again before the next request', async (t) => {
+  let atRefetch;
+  const flow = await sellerFlow(t, 'payment', (flowWorld) => {
+    flowWorld.w.state.discoveryAge = SHORT_LIVED_AGE;
+    let armed = true;
+    // The signing pass's final authority read names the buyer and the seller: the proof's window ends while it runs.
+    flowWorld.w.state.gate = async (scope) => { if (armed && scope.participants.length === 2) { armed = false; flowWorld.w.state.time += EXPIRY_STEP; } };
+    flowWorld.w.state.discoveryGate = () => { if (flowWorld.p.discovery.reads.length === 2) atRefetch = committedCounts(flowWorld); };
+  });
+  const { s } = flow;
+  assert.deepEqual({ keyCalls: atRefetch.keyCalls, posts: atRefetch.posts }, { keyCalls: 0, posts: 0 }, 'the refused pass made no key call and no POST');
+  assert.deepEqual(committedCounts(s), { reads: 2, listingReads: 0, keyCalls: 1, posts: 1 }, 'one refetch, then one signature and one POST');
+
+  // After a clean restart the next committed request reads discovery before it is signed.
+  s.w.state.gate = null;
+  s.restart();
+  const before = committedCounts(s);
+  let signedBeforeRead;
+  s.w.state.discoveryGate = () => { signedBeforeRead ??= s.w.state.signs.length > before.keyCalls; };
+  await flow.rebuild().recheck(s.p.get(), PAYMENT_RECHECK);
+  assert.equal(signedBeforeRead, false, 'discovery was read before the request was signed');
+  assert.deepEqual(committedCounts(s), { ...before, reads: before.reads + 1, keyCalls: before.keyCalls + 1, posts: before.posts + 1 });
+
+  await t.test('two consecutive committed requests in one process each read discovery for their own request', async (t) => {
+    const reads = [];
+    await committedRequests(t, async (seller, flowWorld) => {
+      for (let n = 0; n < 2; n++) { await readState(seller, flowWorld); reads.push(flowWorld.p.discovery.reads.length); }
+    });
+    assert.deepEqual(reads, [1, 2], 'no committed session was kept for the next request');
+  });
+
+  await t.test('a second proof expiry refuses with no further refetch, key call or POST', async (t) => {
+    const { s: expired } = await sellerFlow(t, 'payment', (flowWorld) => {
+      flowWorld.w.state.discoveryAge = SHORT_LIVED_AGE;
+      flowWorld.w.state.gate = async (scope) => { if (scope.participants.length === 2) flowWorld.w.state.time += EXPIRY_STEP; };
+    });
+    assert.deepEqual(committedCounts(expired), { reads: 2, listingReads: 0, keyCalls: 0, posts: 0 });
+    assert.equal(expired.record(PATHS.payments), undefined, 'nothing was reserved');
+  });
+});
+
+test('state and buyer-copy reads of a committed purchase carry its commitment evidence and answer after Listing expiry, a later revocation and ready false', async (t) => {
+  const outcomes = [];
+  let directoryReads = 0;
+  const { s } = await committedRequests(t, async (seller, flowWorld) => {
+    moveTo(flowWorld, AFTER_WINDOW);
+    // The Directory now refuses the Listing, and the seller says it is not ready.
+    flowWorld.p.factory.listingVerifier.verify = async () => { directoryReads++; throw Object.assign(new Error('TEST revoked Listing'), { code: 'listing_revoked' }); };
+    flowWorld.w.state.discoveryReady = false;
+    for (const [path, read] of [[PATHS.state, () => readState(seller, flowWorld)], [PATHS.bundleBuyerCopy, () => seller.confirmBuyerCopy(JOB)]]) {
+      const reads = flowWorld.p.discovery.reads.length, from = flowWorld.node.trace.length;
+      outcomes.push({ path, ...(await settled(read())), discovery: flowWorld.p.discovery.reads.length - reads, receiptChecks: receiptChecks(flowWorld.node, from) });
+    }
+  }, { listingValidity: endedWindow() });
+  assert.ok(s.w.state.time > s.p.get().state.protocol.listing.validity.notAfter);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.error, undefined, `${outcome.path}: ${outcome.error}`);
+    assert.equal(outcome.discovery, 1, `${outcome.path} read its own proof`);
+    assert.ok(outcome.receiptChecks >= 2, `${outcome.path} authenticated the commitment receipt at proof acquisition and again at signing`);
+  }
+  assert.deepEqual({ state: sentTo(s, PATHS.state).length, buyerCopy: sentTo(s, PATHS.bundleBuyerCopy).length, directoryReads, listingReads: s.p.factory.listingVerifier.queries.length },
+    { state: 1, buyerCopy: 1, directoryReads: 0, listingReads: 0 });
+});
+
+test('after a restart a committed purchase takes its endpoint and pin from the retained Listing, obtains production proof with the previewed current request and receipt reader, makes no new Directory verdict and calls the supplied eligibility reader zero times; the first wire request and a competing reservation\'s winner request each equal the four proof-request members', async (t) => {
+  let flowState;
+  const flow = await sellerFlow(t, 'payment', (_s, state) => { flowState = state; });
+  const { s, node } = flow;
+  s.restart();
+  const prepared = recordPreparations(flowState), before = committedCounts(s), from = node.trace.length;
+  await flow.rebuild().recheck(s.p.get(), PAYMENT_RECHECK);
+  const { listing } = s.p.get().state.protocol;
+  assert.equal(s.p.discovery.reads.at(-1).origin, listing.seller.publicEndpoint, 'discovery is read at the retained Listing endpoint');
+  assert.deepEqual(prepared, [{ path: PATHS.payments, request: requestOf(s, PATHS.payments), expired: false }], 'one proof acquisition for the previewed request');
+  assert.ok(receiptChecks(node, from) >= 2, 'the receipt reader authenticated the offered commitment on the node');
+  const readSites = node.trace.slice(from).filter((name) => name !== 'binding');
+  assert.ok(['storage', 'getTxByHash', 'getBlockByNumber'].every((site) => readSites.includes(site)), 'the receipt reader completed its source reads on the production node owner');
+  const after = committedCounts(s);
+  assert.deepEqual({ reads: after.reads - before.reads, listingReads: after.listingReads, keyCalls: after.keyCalls - before.keyCalls, posts: after.posts - before.posts },
+    { reads: 1, listingReads: 0, keyCalls: 1, posts: 1 });
+  assert.deepEqual(requestMembers(nonce(sentTo(s, PATHS.payments).at(-1))), requestOf(s, PATHS.payments), 'the first wire request names the proof request');
+
+  await t.test('a competing reservation\'s winner is prepared for its own request and signed once more', async (t) => {
+    let winnerState;
+    const competing = await sellerFlow(t, 'payment', (_s, state) => { winnerState = state; });
+    const cs = competing.s, preparations = recordPreparations(winnerState), start = committedCounts(cs);
+    let armed = true;
+    // While the first pass signs, another request moves the purchase row on, so its reservation meets the row's newer revision.
+    cs.w.state.gate = async (scope) => { if (armed && scope.participants.length === 2) { armed = false; competingWrite(cs); } };
+    await competing.rebuild().recheck(cs.p.get(), PAYMENT_RECHECK);
+    assert.deepEqual(preparations, [{ path: PATHS.payments, request: requestOf(cs, PATHS.payments), expired: false }, { path: PATHS.payments, request: requestOf(cs, PATHS.payments), expired: false }]);
+    const end = committedCounts(cs);
+    assert.deepEqual({ reads: end.reads - start.reads, keyCalls: end.keyCalls - start.keyCalls, posts: end.posts - start.posts, listingReads: end.listingReads }, { reads: 2, keyCalls: 2, posts: 1, listingReads: 0 });
+    assert.deepEqual(requestMembers(nonce(sentTo(cs, PATHS.payments).at(-1))), requestOf(cs, PATHS.payments), 'the winner request names its proof request');
+  });
 });
