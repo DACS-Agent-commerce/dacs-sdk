@@ -23,6 +23,7 @@ const READY_BODY_MAX_BYTES = 1_024;
 const STDOUT_LINE_MAX_BYTES = 4_096;
 const STDOUT_MAX_BYTES = 65_536;
 const STOP_GRACE_MS = START_DRAIN_DEADLINE_MS + 10_000;
+const KILL_WAIT_MS = 5_000;
 const PUBLIC_ORIGIN = 'https://seller.example.invalid';
 const realClock = Object.freeze({ now: () => Date.now(), setTimer: setTimeout, clearTimer: clearTimeout });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -334,6 +335,93 @@ test('a child that exits before both lines refuses `seller_start_failed`; one th
   assert.ok(attempts.length >= 20, `the 500 ms retry runs each attempt: ${attempts.length}`);
   assert.equal(attempts[1] - attempts[0], 2_500, 'a 2 s attempt bound then a 500 ms retry');
   assert.throws(() => fstatSync(fd), { code: 'EBADF' });
+});
+
+test('a silent child that never reports both startup lines refuses `seller_start_failed` at 60 seconds, reaping it and closing the stderr fd; no readiness request is made', { timeout: 30_000 }, async (t) => {
+  const clock = testClock();
+  let child, fd, fetches = 0;
+  const { input } = processInput(t, temporary(t, 'seller-silent'), {
+    clock,
+    spawnImpl: (_executable, _argv, options) => {
+      fd = options.stdio[2];
+      child = fakeChild({ onKill: (signal) => { if (signal === 'SIGTERM') { child.emitExit(0, null); child.stdout.end(); } } });
+      return child;
+    },
+    fetchImpl: () => { fetches += 1; return Promise.resolve({ status: 200 }); },
+  });
+  const settled = startSellerProcess(input).then(() => null, (error) => error);
+  await flush();
+  clock.advance(61_000);
+  await flush();
+  assert.deepEqual(child.signals, ['SIGTERM'], 'the startup deadline reaps the child');
+  const refusal = await settled;
+  assert.ok(refusal !== null);
+  assertSettledRefusal(refusal, 'seller_start_failed');
+  assert.equal(fetches, 0, 'no readiness request is made');
+  assert.equal(child.exited, true);
+  assert.throws(() => fstatSync(fd), { code: 'EBADF' }, 'the stderr fd is closed before the rejection');
+});
+
+test('two concurrent stops share one termination: one SIGTERM, then one SIGKILL, and the same settled outcome', { timeout: 30_000 }, async (t) => {
+  const clock = testClock();
+  let child;
+  const { input } = processInput(t, temporary(t, 'seller-concurrent-stop'), {
+    clock,
+    fetchImpl: () => Promise.resolve({ status: 200 }),
+    spawnImpl: () => {
+      child = fakeChild();
+      child.stdout.write(`listening: http://127.0.0.1:41234\npublic origin: ${PUBLIC_ORIGIN}\n`);
+      return child;
+    },
+  });
+  const seller = await startSellerProcess(input);
+  const first = seller.stop(), second = seller.stop();
+  await flush();
+  assert.deepEqual(child.signals, ['SIGTERM'], 'only one termination reaches the child');
+  clock.advance(STOP_GRACE_MS);
+  await flush();
+  assert.deepEqual(child.signals, ['SIGTERM', 'SIGKILL'], 'only one escalation reaches the child');
+  child.emitExit(null, 'SIGKILL');
+  const [one, two] = await Promise.all([first, second]);
+  assert.deepEqual(one, two);
+  assert.deepEqual({ ...one }, { exitCode: null, signal: 'SIGKILL', code: 'seller_stop_timeout' });
+});
+
+test('after SIGKILL, stop settles only once the child has exited', { timeout: 30_000 }, async (t) => {
+  const clock = testClock();
+  let child;
+  const { input } = processInput(t, temporary(t, 'seller-settled-stop'), {
+    clock,
+    fetchImpl: () => Promise.resolve({ status: 200 }),
+    spawnImpl: () => {
+      child = fakeChild();
+      child.stdout.write(`listening: http://127.0.0.1:41234\npublic origin: ${PUBLIC_ORIGIN}\n`);
+      return child;
+    },
+  });
+  const seller = await startSellerProcess(input);
+  let settled = false;
+  const stopping = seller.stop().finally(() => { settled = true; });
+  await flush();
+  clock.advance(STOP_GRACE_MS);
+  await flush();
+  assert.deepEqual(child.signals, ['SIGTERM', 'SIGKILL']);
+  clock.advance(KILL_WAIT_MS);
+  await flush();
+  assert.equal(settled, false, 'stop waits for the child exit after SIGKILL');
+  child.emitExit(null, 'SIGKILL');
+  const stopped = await stopping;
+  assert.deepEqual({ ...stopped }, { exitCode: null, signal: 'SIGKILL', code: 'seller_stop_timeout' });
+});
+
+test('a 204 or 205 readiness answer resolves with that status and no body rather than failing to build the response', { timeout: 30_000 }, async (t) => {
+  const options = { method: 'GET', headers: { host: PUBLIC_ORIGIN.slice('https://'.length) }, redirect: 'error' };
+  for (const status of [204, 205]) {
+    const stub = await readyStub(t, (_request, response) => { response.writeHead(status).end(); });
+    const answer = await fetchSellerReady(stub, options);
+    assert.equal(answer.status, status);
+    assert.equal(await answer.text(), '');
+  }
 });
 
 test('a stdout line over 4 KiB or stream over 64 KiB, non-loopback listening URL, or malformed public origin refuses only after child exit and stderr-fd closure, carrying `{ code, exitCode, signal }`; an ignored SIGTERM leads to SIGKILL after `START_DRAIN_DEADLINE_MS + 10_000` and reports `seller_stop_timeout`; stderr stays in a 0600 file and is never printed', { timeout: 60_000 }, async (t) => {
