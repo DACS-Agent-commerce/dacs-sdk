@@ -2147,15 +2147,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
       save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
       revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
-      // The latest complete answer a delegated seller session saved on the proposals route. A repeat or restart finds the
-      // seller's proposal already present and publishes nothing, so the durable answer stands for this exchange's.
-      storedAnswer: async () => {
-        const { row } = read(), p = row.state.protocol;
-        if (!p.sessionBegin?.scope) return null;
-        const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals).filter(([, entry]) => entry.answer && !entry.refusal);
-        if (!latest) return null;
-        try { const answer = savedAnswer(latest[1]); return answer?.disposition === 'complete' ? answer : null; } catch { return null; }
-      },
     };
   }
   async function continueWalletAgreement(operation) {
