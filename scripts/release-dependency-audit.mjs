@@ -24,7 +24,7 @@ import {
 import {
   advisoryId, advisoryUrlId, AUDIT_REPORT_FIELDS, auditAdvisories, directAdvisoryIds, expectedAuditExitCode, NPM_ADVISORY_SEMVER, npmModule,
 } from "./registry-container-disposition.mjs";
-import { packages, RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL } from "./release-checks.mjs";
+import { packages, RELEASE_PACKAGE_LABELS } from "./release-checks.mjs";
 import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
 import { consumerPackages } from "./release-consumer-commands.mjs";
 import { finalInstallRecipe } from "./release-install-recipe.mjs";
@@ -62,10 +62,10 @@ const tupleKey = (record) => JSON.stringify(TUPLE_KEYS.map((key) => record[key])
 // The packages each strict-consume phase installs, by name in policy order.
 const phaseReleases = (phase) => consumerPackages(POLICY_NAMES.map((name) => ({ manifest: { name } })), phase).map(({ manifest }) => manifest.name);
 
-// The dependency classes npm left uninstalled in `graph`: every graph omits dev, and both strict-consume phases and
-// the SBOM consumers of the packages in SBOM_OMITS_OPTIONAL also omit optional.
+// The dependency classes npm leaves uninstalled in `graph`: every graph omits dev. Both strict-consume phases omit
+// optional, and so does core's SBOM consumer; the other four SBOM consumers install and audit their optional packages.
 function omissionsOf(graph) {
-  const optional = graph.startsWith("consume:") || SBOM_OMITS_OPTIONAL.has(RELEASE_PACKAGE_LABELS[graph.slice("sbom:".length)]);
+  const optional = graph.startsWith("consume:") || RELEASE_PACKAGE_LABELS[graph.slice("sbom:".length)] === "core";
   return new Set(optional ? ["dev", "optional"] : ["dev"]);
 }
 
@@ -301,6 +301,9 @@ const RECEIPT_KEYS = ["node", "npm", "platform", "arch", "artifacts", "resolved"
 const SBOM_RECORD_FIELDS = ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"];
 const MANIFEST_EDGE_FIELDS = ROOT_EDGE_FIELDS.map(([field]) => field);
 const LOCK_LOCATION = /^node_modules\/(?:@[^/]+\/)?[^/@][^/]*(?:\/node_modules\/(?:@[^/]+\/)?[^/@][^/]*)*$/;
+// A lock location below `node_modules/`, with no `.` or `..` component: those name the parent, not an installed package.
+const isLockLocation = (location) => LOCK_LOCATION.test(location) &&
+  location.split("/").every((part) => part !== "." && part !== "..");
 const INPUT_INVALID = "audit_input_invalid";
 const UNREADABLE = "audit_evidence_unreadable";
 const MISMATCH = "audit_evidence_mismatch";
@@ -351,7 +354,7 @@ export function readAssessmentRecords(jsonBytes, documentBytes) {
     ids.add(record.id);
     for (const item of record.affected) {
       if (!hasKeys(item, AFFECTED_KEYS) || !AUDITED_GRAPHS.includes(item.graph) || !POLICY_NAMES.includes(item.package) || typeof item.location !== "string"
-          || !LOCK_LOCATION.test(item.location) || typeof item.version !== "string" || semver.valid(item.version, NPM_ADVISORY_SEMVER) === null) {
+          || !isLockLocation(item.location) || typeof item.version !== "string" || semver.valid(item.version, NPM_ADVISORY_SEMVER) === null) {
         malformed(`hold a malformed affected combination in ${record.id}`);
       }
       const tuple = { id: record.id, graph: item.graph, releasePackage: item.package, location: item.location, version: item.version, assessment: record.section };
@@ -379,10 +382,12 @@ export function assertSevenGraphResults(results) {
   }
 }
 
-// The five archives of the release set in `directory`, each bound to the provenance and, when given, the admitted manifest.
+// The five archives of the release set in `directory`, bound to the provenance and, when a manifest is given, to that
+// manifest and to a provenance that strict admission produced.
 async function readReleaseArchives(directory, provenance, manifest) {
   const held = provenance?.schema === "dacs-release-set/v1" && isRecord(provenance.packages) ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance.packages, name)) : [];
-  const bound = manifest === undefined || (["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
+  const bound = manifest === undefined || (provenance?.admission === "strict-five" && provenance?.source?.clean === true
+    && ["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
     && ["node", "npm"].every((key) => provenance?.toolchain?.[key] === manifest.toolchain[key]));
   if (held.length === 0 || !bound) refuse(MISMATCH, "the provenance is not the admitted release set that holds its archives");
   const names = manifest === undefined ? held : POLICY_NAMES;

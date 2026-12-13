@@ -307,7 +307,7 @@ test("an installed non-optional peer of the released package counts as direct; a
     "node_modules/other": { version: "1.0.0", dependencies: { "peer-opt": "^1.0.0" } },
     "node_modules/other/node_modules/peer-opt": { version: "1.0.0" },
     [`${clientAt}/node_modules/opt-dep`]: { version: "1.0.0", optional: true },
-    [`${clientAt}/node_modules/peer-anc`]: { version: "2.0.0", optional: true },
+    [`${clientAt}/node_modules/peer-anc`]: { version: "2.0.0", dev: true },
     "node_modules/peer-anc": { version: "1.0.0", peer: true },
   };
   const decide = ({ advisories, assessments = [], change = () => {}, expectedGraphIdentity }) => {
@@ -324,9 +324,11 @@ test("an installed non-optional peer of the released package counts as direct; a
   assert.equal(peerDecision.passed, false);
 
   const optionalPeer = decide({ advisories: [high("peer-opt"), high("opt-dep")] });
-  assert.deepEqual(optionalPeer.affected, []);
-  assert.deepEqual(optionalPeer.directAdvisories, []);
-  assert.equal(optionalPeer.passed, true);
+  const installedOptional = [tuple(graph, CLIENT, `${clientAt}/node_modules/opt-dep`, "1.0.0")];
+  assert.deepEqual(optionalPeer.affected, installedOptional);
+  assert.deepEqual(optionalPeer.uncovered, installedOptional);
+  assert.deepEqual(optionalPeer.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
+  assert.equal(optionalPeer.passed, false);
 
   const ancestor = [tuple(graph, CLIENT, "node_modules/peer-anc", "1.0.0")];
   const ancestorDecision = decide({ advisories: [high("peer-anc", "<3.0.0")], assessments: assessed(ancestor) });
@@ -538,6 +540,9 @@ test("an unreferenced assessment heading or a record without its heading is refu
     ["a version npm's semver does not read", { json: edited((json) => { first(json).affected[0].version = "1.0"; }) }],
     ["a numeric version", { json: edited((json) => { first(json).affected[0].version = 1; }) }],
     ["a location outside node_modules", { json: edited((json) => { first(json).affected[0].location = "lib/vuln"; }) }],
+    ["a location with a parent component", { json: edited((json) => { first(json).affected[0].location = "node_modules/.."; }) }],
+    ["a location with a current component", { json: edited((json) => { first(json).affected[0].location = "node_modules/."; }) }],
+    ["a nested location with a parent component", { json: edited((json) => { first(json).affected[0].location = "node_modules/vuln/node_modules/.."; }) }],
     ["an empty section", { json: edited((json) => { first(json).section = " "; }) }],
     ["JSON that does not parse", { json: "{" }],
     ["a record whose heading is missing", { document: valid.document.replace(`## Assessment of ${ADVISORY}\n`, "") }],
@@ -724,6 +729,21 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
   const passed = cli(clean, strictArgs(clean));
   assert.equal(passed.status, 0, passed.stderr);
   assert.equal(passed.stdout, "dependency audit passed: 7 graphs\n");
+});
+
+test("a release set that strict admission did not produce refuses the strict and observation audits before any npm command", async () => {
+  const rows = [
+    ["a preparation admission", (value) => { value.admission = "preparation"; }],
+    ["a dirty source", (value) => { value.source.clean = false; }],
+  ];
+  for (const [label, change] of rows) {
+    for (const mode of ["strict", "observation"]) {
+      const run = setUp();
+      rewriteJson(join(run.world.releaseSet, "release-provenance.json"), change);
+      await assert.rejects(audit(run, { mode }), { code: "audit_evidence_mismatch" }, `${label} in ${mode}`);
+      assert.equal(audits(run).length, 0, `${label} in ${mode} ran npm`);
+    }
+  }
 });
 
 // The strict command run with the audit admission hook's `plan`. Returns its result, the hook's events (with the number of npm
