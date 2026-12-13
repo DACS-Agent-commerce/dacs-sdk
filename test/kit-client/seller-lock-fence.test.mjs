@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
 import { PUBLIC_ORIGIN } from './disposition-world.mjs';
@@ -49,6 +49,12 @@ async function assertFencedFirstHolder(cut) {
   assert.equal(route.publicOrigin, listing.seller.publicEndpoint);
   assert.equal(credit.balanceOs, credit.creditDem * OS_PER_DEM, 'the node reads back exactly the credited balance');
   assert.equal(cut.opened.buyerAddress, buyerIdentity.address, 'the buyer world signs with the derived identity');
+
+  const { requests } = await world.buyer.call({ type: 'requests' });
+  for (const path of [DACS_SELLER_SESSION_PATHS.begin, DACS_SELLER_SESSION_PATHS.bootstrap, DACS_SELLER_SESSION_PATHS.identity]) {
+    assert.ok(requests.some((entry) => entry.route === path), `the buyer used ${path}`);
+  }
+  assert.ok(requests.filter((entry) => entry.route === PAYMENTS_PATH).every((entry) => entry.request.header === null && JSON.parse(entry.request.body).body.route === PAYMENTS_PATH), 'payments used delegated commands');
 
   // The pause was reached by the seller's own nonce read, after the job's session held its delivery intent.
   assert.equal(cut.prepared?.type, 'prepared', JSON.stringify(cut.prepared));

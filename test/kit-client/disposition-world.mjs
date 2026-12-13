@@ -277,7 +277,8 @@ function startDispositionBuyer({ work, loader, init }) {
  * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
  * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
  * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
- * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's).
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's). Both seller and buyer use
+ * delegated sessions.
  */
 export async function openRejectionWorld({ close, beforeReply }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
