@@ -59,6 +59,10 @@ test("the release inventory names all five packages and the next planned version
   assert.equal(plannedVersion, "0.1.0-alpha.1");
 });
 
+test("only the core SBOM consumer omits optional packages", () => {
+  assert.deepEqual([...releaseChecks.SBOM_OMITS_OPTIONAL].sort(), ["core"]);
+});
+
 test("private packages, empty exports and removed public paths fail closed", () => {
   assert.throws(() => validateManifest({ ...manifest(), private: true }, core), /private/);
   assert.throws(() => validateManifest({ ...manifest(), exports: {} }, core), /export/);

@@ -52,8 +52,9 @@ function canonicalValue(bytes) {
  *   the context this capability presented, and session_agreement_mismatch (409) for a proposal of another Agreement than the bound
  *   one; `afterEffect` binds the proposal's Agreement to the capability once the Base answered it complete and retains that same
  *   Agreement, and resolves with the outcome and the bound `agreementHash`; any other outcome passes unchanged.
- * - `commitment` and `payment`, each `{ precheck }`, which refuses session_agreement_unbound (409) while no Agreement is bound and
- *   session_agreement_mismatch (409) when the agent retains no Agreement or another one.
+ * - `commitment`, `commitmentSignature` and `payment`, each `{ precheck }`, which refuses session_agreement_unbound (409) while no
+ *   Agreement is bound and session_agreement_mismatch (409) when the agent retains no Agreement or another one. The host mounts
+ *   `commitmentSignature` only where it has the signature commitment row.
  * Throws a TypeError when an argument is missing or the context route does not serve the two context paths.
  */
 export function createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease, admissionRecord, endpointProof }) {
@@ -128,5 +129,5 @@ export function createContextCommandRows({ context, wire, agent, listing, sessio
   };
 
   return Object.freeze({ contextChallenge, context: contextStep, proposal: Object.freeze({ precheck: proposalGate, afterEffect: bindOnComplete }),
-    commitment: Object.freeze({ precheck: boundAgreement }), payment: Object.freeze({ precheck: boundAgreement }) });
+    commitment: Object.freeze({ precheck: boundAgreement }), commitmentSignature: Object.freeze({ precheck: boundAgreement }), payment: Object.freeze({ precheck: boundAgreement }) });
 }

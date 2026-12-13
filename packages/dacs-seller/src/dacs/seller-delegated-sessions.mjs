@@ -16,7 +16,7 @@ import { addressForClaim } from './demos-claims.mjs';
 import { purchaseSupport, verifyComponent } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { bundleAuthentic, scopeTermsProblem } from './seller-context-route.mjs';
-import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
+import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
@@ -137,9 +137,12 @@ function refusalBinding(path, requestBytes) {
  * (its `challengeOnWire`) and capability store (`sellerCapabilityStore(internals)`). Returns the frozen
  * `{ handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
- * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID.
+ * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID. The identity step mints
+ * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
+ * `commitOnSignature` throws a TypeError.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore }) {
+export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false }) {
+  const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
   const inFlight = new Set();
   const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals, store, lease: hostLease, wire, publicEndpoint, path, requestId, requestBytes, now });
@@ -362,7 +365,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     assertOpen(signal);
     try {
       const minted = capabilityStore.mintCapability({ store, jobId: identity.jobId, nonce: body.sessionNonce, presentationHash: sha256Hex(presentation),
-        presentationBytes: Buffer.from(presentation, 'utf8'), scope: { ...identity, allowedRoutes: DELEGATED_COMMAND_ROUTES, expiresAt: frozen.expiresAt },
+        presentationBytes: Buffer.from(presentation, 'utf8'), scope: { ...identity, allowedRoutes, expiresAt: frozen.expiresAt },
         verifiedEndpoint: publicEndpoint, requestId: body.requestId, request, expectedRevision: row.revision, lease: hostLease });
       // The staged answer carries the bearer; the completion reads it from the store, so this copy is cleared.
       minted.bodyBytes.fill(0);

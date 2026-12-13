@@ -115,14 +115,19 @@ start_registry() {
   docker buildx version >/dev/null || return
   registry_image=verdaccio/verdaccio@sha256:fcb86134563534e2f634752e6c6c3edcdb78242ec16578c73ce39d1dadbaa801
   consumer_image=node:22.22.2-bookworm-slim@sha256:f3a68cf41a855d227d1b0ab832bed9749469ef38cf4f58182fb8c893bc462383
+  # The builder container is created from this image when it first boots; pull it with the bounded retry here so the image
+  # build boots from the local copy instead of fetching it under its own single deadline.
+  buildkit_image=moby/buildkit:buildx-stable-1
   run_logged "$registry_log" pull_bounded --quiet "$registry_image" || return
   run_logged "$registry_log" pull_bounded --quiet "$consumer_image" || return
+  run_logged "$registry_log" pull_bounded --quiet "$buildkit_image" || return
   network_started=1
   docker network create "$registry_network" >/dev/null || return
   registry_builder="$registry_network"
   builder_started=1
   docker buildx create --name "$registry_builder" --driver docker-container \
     --driver-opt "network=$registry_network" \
+    --driver-opt "image=$buildkit_image" \
     --buildkitd-flags '--allow-insecure-entitlement network.host' >/dev/null || return
   registry_started=1
   docker run --detach \

@@ -45,10 +45,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// The SBOM consumers that name the external peers of the release packages they include. The client and seller archives
-// reach the SDK's optional peer graph through the demos stack, whose tree can satisfy a peer range with an incompatible
-// version; naming the peers pins the versions their manifests declare.
-const SBOM_NAMES_EXTERNAL_PEERS = new Set(["client", "seller"]);
+const SBOM_NAMES_EXTERNAL_PEERS = new Set(["core", "client", "seller"]);
+// Core's SBOM consumer omits optional packages. Client and seller include them, while all three name external peers
+// explicitly so npm resolves the same peer graph as their packed manifests.
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
 // The largest SBOM written, in bytes: release admission reads each SBOM whole up to this size.
