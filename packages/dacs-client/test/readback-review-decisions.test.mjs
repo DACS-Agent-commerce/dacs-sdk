@@ -36,7 +36,9 @@ const journal={get:async()=>null,put:async()=>{throw Error('not used');},entries
 const sourceCapability=createDevnetSettlementTransport({ boundary: readOnlyBoundary,settlementPublication:{policy:DEVNET_SETTLEMENT_POLICY,artifactKind:'SettlementEvidence',phase:'pay-dem',railId:'demos-native:DEM',phaseIndex:2,authority:'TEST-review'},expected:{network:'testnet',chainIdentity:CHAIN,pinVersion:'TEST-1',endpoint:'https://rpc.invalid/',transportAuthority:'TEST-owner'},transportOwner:{getContext(){throw Error('offline');},acquireConnectionFence(){throw Error('offline');}},journal});
 const authority='TEST-RUN-review0000';
 const commitment=createDevnetNativeCommitmentCapability({authority,anchor:{authority,readRetained(){throw Error('not used');},verifyReceipt(){throw Error('not used');}}});
-const listing={listingId:'TEST',listingVersion:1,seller:{identity:{presentedBy:SELLER}},offering:{title:'TEST'}};
+// The retained Listing's endpoint is the only seller target; these committed purchases read no discovery and no Listing.
+const listing={listingId:'TEST',listingVersion:1,seller:{identity:{presentedBy:SELLER},publicEndpoint:'https://seller.invalid'},offering:{title:'TEST'}};
+const listingVerifier={verify:async()=>{throw new Error('TEST no Listing read');}};
 const pin={listingId:'TEST',version:1,contentHash:contentHash(listing)};
 const agreement={jobId:JOB,parties:[{role:'buyer',primaryClaim:'did:demos:agent:'+'e'.repeat(64)},{role:'seller',primaryClaim:SELLER}],listingRef:pin,
   terms:{price:{amount:'2.5',currency:'DEM'},deadline:Date.now()+3600000,payoutBindings:[{payeeAddress:SELLER,phaseIndex:2,railId:'demos-native:DEM'}]}};
@@ -100,7 +102,7 @@ function coordinator(t, { status='settled_verified', stage='delivered', retained
    ...(retainedDelivery?{delivery:{...delivery,report},nativeEvidence:{status:'verified'},paymentEvidence:{ref:{contentHash:'d'.repeat(64)}}}:{}),...protocolPatch};
  const op=ops.createIdempotent({accountId:'TEST-buyer',kind:'purchase',idempotencyKey:'TEST',request:{},status,terms,termsHash:CHAIN,state:{protocol},expiresAt:new Date(Date.now()+3600000).toISOString()}).operation;
  const nativeEvidence=createNativePaymentEvidenceConsumer({rpcUrl:sourceCapability.pins.endpoint,sourceCapability});
- const service=createProtocolPurchases({db,ops,coordinates:{unresolvedForSender:()=>[]},dacsProtocol:{walletAgreement:walletConfig,nativeSellerCommitment:commitment,nativeAgreementPayment:sourceCapability,nativePaymentEvidence:nativeEvidence,sellerTransport,sellerEndpoint:()=> 'https://seller.invalid'},store,buyerAccess,feeCeilingOs:'50000000000',chain:{getTransactionFees:async()=>1n},receiptFeeCeilings:{payFeeCeilingOs:'1000',anchorFeeCeilingOs:'2000'},buyerMandateCapOs:'100000000000'});
+ const service=createProtocolPurchases({db,ops,coordinates:{unresolvedForSender:()=>[]},dacsProtocol:{walletAgreement:walletConfig,nativeSellerCommitment:commitment,nativeAgreementPayment:sourceCapability,nativePaymentEvidence:nativeEvidence,sellerTransport},listingVerifier,service:{kind:'fixed-text'},store,buyerAccess,feeCeilingOs:'50000000000',chain:{getTransactionFees:async()=>1n},receiptFeeCeilings:{payFeeCeilingOs:'1000',anchorFeeCeilingOs:'2000'},buyerMandateCapOs:'100000000000'});
  state.commitmentReadback=protocolPatch.commitment?async()=>({status:'verified',...protocolPatch.commitment}):undefined;
  return {op,ops,service};
 }
@@ -255,4 +257,33 @@ test('a seeded commitment the chain no longer confirms is refused before any pay
  assert.equal(stored.status,'settled_verified');
  const last=ops.history(op.id).filter(event=>event.type==='protocol_native-evidence').at(-1);
  assert.deepEqual({outcome:last.data.outcome,code:last.data.code},{outcome:'held',code:'commitment_unverified'});
+});
+
+// The retained Agreement CREATE intent a resumed purchase keeps; the wallet bridge's resume answers each case.
+const retainedCreate={logicalAddress,artifact:agreement,writer:'did:demos:agent:'+'e'.repeat(64),artifactKind:'Agreement',jobId:JOB,receiptContentHash:agreementHash};
+const bridgeRefusals=[['an unmarked invalid',()=>new DemosSr2Error('invalid','node bytes did not authenticate'),'indeterminate'],['a foreign invalid',()=>Object.assign(Error('foreign'),{code:'invalid'}),'indeterminate'],
+ ['an unavailable read',()=>new DemosSr2Error('indeterminate','source read failed'),'indeterminate'],['a marked contradiction',()=>demosSr2Contradiction('authenticated different CREATE'),'rejected'],['a wallet refusal',()=>new DemosSr2Error('wrong-writer','another wallet'),'rejected']];
+test('`continueWalletAgreement` and committed `readCommitment` retain the original CREATE and payment evidence on foreign faults, while a failed fresh receipt reauthentication evicts the prior commitment cache entry',async t=>{
+ const bridgeFor=walletConfig.bridgeFor;t.after(()=>{walletConfig.bridgeFor=bridgeFor;delete state.exchange;});
+ for(const [label,refusal,disposition] of bridgeRefusals)await t.test(`wallet anchor resume: ${label}`,async t=>{
+  const calls=[];walletConfig.bridgeFor=()=>({resume:async()=>{calls.push('resume');throw refusal();},anchor:async()=>{calls.push('anchor');throw Error('TEST no new wallet send');}});
+  let answer;state.exchange=async({anchorAdapter})=>{answer=await anchorAdapter.anchorAgreement({artifact:agreement,agreementHash,logicalAddress});return {disposition:'indeterminate',stage:'agreement-anchor',reason:'TEST-retained'};};
+  const {op,ops,service}=coordinator(t,{status:'agreement_pending',stage:'agreement-anchored',retainedDelivery:false,protocolPatch:{walletAnchor:retainedCreate,chainReadback:{[evidenceAddress]:paymentProjection}}});
+  await service.submitAgreement(op);
+  assert.equal(answer.disposition,disposition);
+  assert.deepEqual(calls,['resume'],'no new wallet send');
+  const stored=ops.get(op.accountId,op.id).state.protocol;
+  assert.deepEqual(stored.walletAnchor,retainedCreate,'the retained CREATE intent is kept');
+  assert.deepEqual(stored.chainReadback,{[evidenceAddress]:paymentProjection},'the retained payment evidence CREATE is kept');
+ });
+ await t.test('committed readCommitment on a foreign fault',async()=>{
+  let reads=0;const signedProjection={hash:txHash,content:{from:'0x'+sellerKeys.hex,to:'stor-test',data:['storageProgram',{metadata:{logicalAddress:finalityCommitmentAddress(JOB),artifactKind:'FinalityCommitmentRecord'}}]},signature:{type:'ed25519',data:'00'}};
+  const chain=createBuyerChainReadback({sourceCapability,reader:{read:async()=>{reads++;throw Error('TEST foreign fault');},verifyReceipt:async()=> 'valid'}});
+  for(const fresh of [true,false,false]){
+   const result=await chain.readCommitment({agreement,listing,seller:SELLER,signedProjection,fresh});
+   assert.equal(result.status,'indeterminate');assert.equal(result.authenticated,undefined);
+  }
+  assert.equal(reads,3,'a failed read leaves no cache entry to answer from');
+  assert.equal(signedProjection.hash,txHash,'the retained CREATE bytes are not consumed');
+ });
 });
