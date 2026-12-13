@@ -276,11 +276,10 @@ function startDispositionBuyer({ work, loader, init }) {
  * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
  * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
  * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
- * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's). `delegatedSessions` (true by
- * default) starts the seller with delegated sessions and opens the buyer's world on the delegated command path; false starts both
- * on the older session-signer transport.
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's). Both seller and buyer use
+ * delegated sessions.
  */
-export async function openRejectionWorld({ close, beforeReply, delegatedSessions = true }) {
+export async function openRejectionWorld({ close, beforeReply }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
   chmodSync(directory, 0o700);
   close('directory', () => rmSync(directory, { recursive: true, force: true }));
@@ -306,7 +305,7 @@ export async function openRejectionWorld({ close, beforeReply, delegatedSessions
   const startWork = privateDirectory(directory, 'start');
   const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
   const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader,
-    ...(delegatedSessions ? { delegatedPreload: DELEGATED_START_PRELOAD } : {}) });
+    delegatedPreload: DELEGATED_START_PRELOAD });
   close('seller', () => seller.close());
   const route = { url: `http://${startConfig.config.listener.host}:${startConfig.config.listener.port}`, publicOrigin: startConfig.config.publicOrigin };
   const ready = await readyAnswer(route.url);
@@ -325,7 +324,7 @@ export async function openRejectionWorld({ close, beforeReply, delegatedSessions
   const signerLoader = cliFixtureLoader({ app, work: signerWork, allowedPorts: [nodePort], nodeCa: node.caFile });
   const sellerAuthority = `TEST-RUN-installed-seller-${buyerIdentity.address.slice(2, 10)}`;
   const fixture = { listing, listingPin: listingPin(listing), sellerClaim, sellerPublicEndpoint: startConfig.config.publicOrigin, buyerClaim: buyerIdentity.claim };
-  const init = { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route, fixture, delegatedSessions, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') };
+  const init = { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route, fixture, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') };
   // A new buyer process over the same paths, buyer phrase and seller authority, registered for closing under `name`.
   const startBuyer = (name) => {
     const started = startDispositionBuyer({ work: buyerWork, loader: buyerLoader, init });
