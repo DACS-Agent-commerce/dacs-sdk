@@ -224,7 +224,8 @@ export async function runDispositionChild(input, output) {
         'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
-        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
+        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, delegatedSessions: init.delegatedSessions ?? true, sessionWallet,
+        ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
       recorders.set(world, recorded);
       return { buyerAddress: world.wallet.getPublicAccount().address, sentAtOpen: recorded.length - sent };
     },
