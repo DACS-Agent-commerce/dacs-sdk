@@ -114,7 +114,6 @@ export async function startDispositionChild({ unitText, app, work, dataDirectory
   const preloads = [faultPreload, delegatedPreload].filter((path) => path !== undefined).map((path) => ` --import=${pathToFileURL(path).href}`).join('');
   const env = preloads === '' ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS}${preloads}`,
     ...(faultReportPath === undefined ? {} : { [FAULT_REPORT_VARIABLE]: faultReportPath }) };
-  if (process.env.DACS_TEST_SANDBOX_PRELOAD !== undefined) env.NODE_OPTIONS = `--require=${process.env.DACS_TEST_SANDBOX_PRELOAD} ${env.NODE_OPTIONS}`;
   const running = await startFromUnit({ unitText, app, work, dataDirectory, loader: { ...loader, env } });
   const close = async () => { if (running.child.exitCode === null && running.child.signalCode === null) running.signal('SIGTERM'); return running.exited; };
   const installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
