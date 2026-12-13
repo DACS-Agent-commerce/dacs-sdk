@@ -29,10 +29,12 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listing.mjs';
-import { EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
+import { obtainEndpointProof } from './endpoint-proof.mjs';
+import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
-import { DemosSr2Error } from './demos-sr2-adapter.mjs';
+import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
   boundTermsMismatch,
@@ -60,7 +62,7 @@ import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, usesNativePayment
 import { assertRetainedProofUnchanged, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { sourceDemoSellerTransportConfig } from './source-demo-seller-transport.mjs';
 import { isKeylessBoundary } from './keyless-brands.mjs';
-import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, isPublicEndpoint, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { createSellerSessionCommandClient } from './seller-session-command-client.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
@@ -540,6 +542,36 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   }
   const attemptFor = (path, text, newPurchase, finish) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
     check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path, JSON.parse(text)); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
+  // The read-only part of an attempt on `row`: the purchase still authorizes the request, and the exact bytes it would store.
+  function draft(row, path, body) {
+    assertAuthorizes(row, path, body);
+    const policy = SELLER_REQUEST_POLICY[path];
+    if (!policy) throw new OperationError('seller_request_unknown_route', 'unknown seller route');
+    let proposed;
+    try {
+      proposed = requestBody(JSON.stringify(body, (key, value) => { if (value === undefined) throw new Error(`undefined JSON member ${key}`); return value; }));
+      if (proposed.canonical !== canonicalize(body)) throw new Error('lossy JSON');
+    } catch { throw new OperationError('seller_request_invalid', 'the seller request is not lossless bounded JSON'); }
+    // A session request is keyed by its request ID, so its stored bytes are found and checked by `startSession`, not by path.
+    if (policy.session) return { policy, canonical: proposed.canonical };
+    if (!policy.durable) return { policy, text: proposed.text };
+    const prior = row.state.protocol.sellerRequests?.[path];
+    const text = prior ? storedText(row, path, prior, body) : proposed.text;
+    if (prior && !readbackReplay) assertResolved(path, prior);
+    return { policy, prior, text };
+  }
+  // Writes the attempt `draft` described against the same row; a route that is not durable writes nothing.
+  function record(row, path, { policy, prior, text }) {
+    if (!policy.durable) return { row, attempt: attemptFor(path, text, false, () => {}) };
+    const protocol = row.state.protocol;
+    const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
+    // Read from the row this attempt is written against, so of two concurrent first requests only the winner is new.
+    const newPurchase = policy.bootstrap && protocol.planned === undefined && attempts === clearAttempts;
+    const saved = write(row, path, { path, stage: prior?.stage ?? protocol.stage, bodyB64: Buffer.from(text).toString('base64url'), bodyHash: sha256Hex(text),
+      attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
+    const finish = (answerClass, cause) => (answerClass === SELLER_ANSWER_CLASS.SUSPENDED ? recordSuspension(cause ?? answerClass, path, { attemptId }) : finishAttempt(path, attemptId, answerClass));
+    return { row: saved, attempt: attemptFor(path, text, newPurchase, finish) };
+  }
   // Stores an authenticated answer for the attempt that is still the record's unresolved one; a snapshot over the
   // session byte bound is not stored and leaves the request unanswered.
   function finishSession(key, path, attemptId, answerClass, snapshot) {
@@ -581,6 +613,9 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     };
     return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null } };
   }
+  const previewOf = (row, path, body) => ({ text: draft(row, path, body).text, revision: row.state.protocol.revision ?? 0, refused: (error) => noteRefusal(path, error) });
+  // One transaction on the reloaded row; a re-hold or host stop refusal records the suspension.
+  const onRow = (path, work) => suspendOnHold(path, () => transaction(db, () => work(reload())));
   return {
     /**
      * Clears the suspension named `id` and nothing newer; throws StaleProtocolCheck when the row moved on or holds another id.
@@ -607,31 +642,28 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     /** Reads the host stop for the wire signer and records a suspension when it refuses; throws the stop's OperationError. */
     assertNotStopped: (path) => suspendOnHold(path, () => hostStop.assert()),
     start(path, body) {
-      const result = suspendOnHold(path, () => transaction(db, () => {
-        const row = reload();
-        assertAuthorizes(row, path, body);
-        const policy = SELLER_REQUEST_POLICY[path];
-        if (!policy) throw new OperationError('seller_request_unknown_route', 'unknown seller route');
-        let proposed;
-        try {
-          proposed = requestBody(JSON.stringify(body, (key, value) => { if (value === undefined) throw new Error(`undefined JSON member ${key}`); return value; }));
-          if (proposed.canonical !== canonicalize(body)) throw new Error('lossy JSON');
-        } catch { throw new OperationError('seller_request_invalid', 'the seller request is not lossless bounded JSON'); }
-        if (policy.session) return startSession(row, path, body, proposed.canonical);
-        if (!policy.durable) return { row, attempt: attemptFor(path, proposed.text, false, () => {}) };
-        const protocol = row.state.protocol, prior = protocol.sellerRequests?.[path];
-        const text = prior ? storedText(row, path, prior, body) : proposed.text;
-        if (prior && !readbackReplay) assertResolved(path, prior);
-        const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
-        // Read from the row this attempt is written against, so of two concurrent first requests only the winner is new.
-        const newPurchase = policy.bootstrap && protocol.planned === undefined && attempts === clearAttempts;
-        const saved = write(row, path, { path, stage: prior?.stage ?? protocol.stage, bodyB64: Buffer.from(text).toString('base64url'), bodyHash: sha256Hex(text),
-          attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
-        const finish = (answerClass, cause) => (answerClass === SELLER_ANSWER_CLASS.SUSPENDED ? recordSuspension(cause ?? answerClass, path, { attemptId }) : finishAttempt(path, attemptId, answerClass));
-        return { row: saved, attempt: attemptFor(path, text, newPurchase, finish) };
-      }));
+      const result = onRow(path, (row) => {
+        const drafted = draft(row, path, body);
+        return drafted.policy.session ? startSession(row, path, body, drafted.canonical) : record(row, path, drafted);
+      });
       holder.set(result.row);
       return result.attempt;
+    },
+    /** The checks of `start` with no write: returns `{text, revision, refused(error)}`, the bytes `start` would store now, the row's revision, and the suspension handoff for a stop or re-hold raised before the attempt exists. Throws as `start` does. */
+    preview: (path, body) => onRow(path, (row) => previewOf(row, path, body)),
+    /**
+     * Writes the attempt for a `preview` taken earlier, as `start` would, only while the row is still at the preview's revision
+     * with the same bytes; a route that is not durable writes nothing. Returns the attempt, or `{conflict: true, winner}` with
+     * nothing written when the row moved on, where `winner` is a new preview of that row. Throws as `start` does.
+     */
+    reserve(path, body, preview) {
+      const result = onRow(path, (row) => {
+        const drafted = draft(row, path, body);
+        if (drafted.policy.durable && ((row.state.protocol.revision ?? 0) !== preview.revision || drafted.text !== preview.text)) return { row, conflict: true, winner: previewOf(row, path, body) };
+        return record(row, path, drafted);
+      });
+      holder.set(result.row);
+      return result.conflict ? { conflict: true, winner: result.winner } : result.attempt;
     },
     failure(error) { ops.record(holder.get().id, 'seller_request_failed', { code: error instanceof OperationError ? error.code : 'seller_unavailable', ...(Object.values(SELLER_ANSWER_CLASS).includes(error?.answerClass) ? { answerClass: error.answerClass } : {}), ...(sellerFailureCause(error?.causeCode) ? { causeCode: error.causeCode } : {}) }); },
   };
@@ -676,12 +708,17 @@ function closedResumeWindow(head) {
 // `feeCeilingOs` is the host's per-write fee ceiling and `chain.getTransactionFees()` reads the fee it is compared with;
 // a missing ceiling or fee refuses the buyer's Agreement write.
 // `receiptFeeCeilings` and `buyerMandateCapOs` are the host's explicit seller receipt inputs; a native payment composition needs both.
-export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fetchImpl = globalThis.fetch, now = () => Date.now(), deliveryDeadlineWatch = null, readbackCache = null, store, buyerAccess = null, admission, stopped, chain, feeCeilingOs, receiptFeeCeilings, buyerMandateCapOs }) {
+// `listingVerifier` is the host's trusted `createListingVerifier` instance, the one its prepare uses, and `service` its local TP-1
+// service declaration: with the wallet bridge, both are needed for protocol purchases. The seller is reached only at the verified
+// chain Listing's `publicEndpoint`, where its signed discovery document is read and verified before the first wallet message.
+export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fetchImpl = globalThis.fetch, now = () => Date.now(), deliveryDeadlineWatch = null, readbackCache = null, store, buyerAccess = null, admission, stopped, chain, feeCeilingOs, receiptFeeCeilings, buyerMandateCapOs, listingVerifier, service }) {
   const hostStop = createHostStop(stopped);
   const assertPurchaseOpen = () => { assertPurchaseActionsAdmitted(); hostStop.assert(); };
   const { transaction } = purchaseStore(store);
   if (deliveryDeadlineWatch !== null) throw new TypeError('deliveryDeadlineWatch is not wired; invoke the separate watch.observe method explicitly');
   if (dacsProtocol?.buyerAccess !== undefined) throw new TypeError('buyerAccess moved to the top-level createProtocolPurchases option');
+  if (dacsProtocol?.sellerEndpoint !== undefined) throw new TypeError('sellerEndpoint is no longer accepted');
+  const readListingEligibility = listingVerifier && service ? createListingEligibilityReader({ verifier: listingVerifier, service }) : null;
   if (buyerAccess !== null && (typeof buyerAccess?.assertWallet !== 'function' || Object.prototype.toString.call(buyerAccess.assertWallet) === '[object AsyncFunction]')) throw new NotWiredError('buyer-access-not-wired');
   const commitOnSignature = commitOnSignatureConfig(dacsProtocol?.commitOnSignature);
   const assertBuyerAccess = (wallet, operation = null) => {
@@ -703,7 +740,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   if(sourceCapability && !isDevnetAgreementTransport(sourceCapability)) throw new TypeError('opaque Agreement source capability required');
   const sourceTerms = (op) => Boolean(sourceCapability && canonicalize(op.terms.protocol.transportBinding) === canonicalize(sourceCapability.transportBinding));
   const walletBridge = walletConfig && !walletConfig.bridgeFor ? createDemosSr2WalletBridge({ ...walletConfig, fetchImpl, now }) : null;
-  const walletAvailable = Boolean((walletBridge || typeof walletConfig?.bridgeFor === 'function') && typeof dacsProtocol.sellerEndpoint === 'function');
+  const walletAvailable = Boolean((walletBridge || typeof walletConfig?.bridgeFor === 'function') && readListingEligibility);
   const available = Boolean(walletAvailable && sourceCapability);
   const supportsMode = (mode) => mode === OFFLINE_AGREEMENT_MODE && available;
   // Optional operator configuration only (agreement-context-consumer.mjs).
@@ -774,11 +811,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // failure members are the seller client's, for the Agreement exchange's notes. Its commitment, payment and bundle methods take the
   // Base seller client's arguments and answer its unwrapped answers; so does `commitOnSignature`, present when the purchase commits
   // on signature.
-  function delegatedCommands(holder, readback = false) {
+  function delegatedCommands(holder) {
     const operation = holder.get(), { endpoint } = checkedDelegatedEndpoint(operation), p = operation.state.protocol;
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', 'this purchase has no saved seller capability; nothing was sent');
     if (restoreResumeSuspension(holder)) throw withheldPaymentError();
-    const { client, requestRecords } = delegatedClientOf(holder, endpoint), pipe = { holder, client, requestRecords, failures: commandFailures(), readback };
+    const { client, requestRecords } = delegatedClientOf(holder, endpoint), pipe = { holder, client, requestRecords, failures: commandFailures() };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
@@ -905,15 +942,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     });
   }
   // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
-  // An outcome the seller did not establish (a 5xx or a held answer) is answered to an ordinary call and sent again by a readback
-  // step, which is the only caller that can recover it. A verified answer, or a definite signed refusal, is saved on the entry (with
+  // A saved answer, whether verified or an outcome the seller did not establish, is final on the entry: a repeat answers it and sends
+  // nothing. A verified answer, or a definite signed refusal, is saved on the entry (with
   // a proposal's Agreement binding after it) before the request records store the answer; a saved refusal is thrown as OperationError
   // with the seller's code, message and status. The seller's withheld payment suspends the purchase and is thrown as that
   // suspension, also when it is answered from the entry.
-  async function runCommand({ holder, client, requestRecords, failures, readback = false }, requestId, timeoutMs) {
+  async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer && !(retryableCommandAnswer(entry) && readback)) return savedAnswer(entry);
+    if (entry.answer) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
@@ -1009,16 +1046,62 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return scope;
     };
   }
-  // A readback step builds its seller with `readback`: a delegated command whose saved answer the seller did not establish may then
-  // be sent again under its saved ID. Every other caller replays the saved answer.
+  // The purchases' discovery proof sessions by purchase id, in this process only: a restart reads discovery again. A session
+  // serves only the actor connection, seller, endpoint and Listing pin it was read for, and only while its purchase is stored,
+  // not ended and not committed; expired sessions are dropped at every lookup.
+  const proofSessions = new Map();
+  const proofScope = (operation) => ({ seller: operation.terms.seller.claim, publicEndpoint: operation.state.protocol.listing?.seller?.publicEndpoint, listingPin: listingPinFor(operation) });
+  const sessionKey = (operation) => canonicalize({ ...proofScope(operation), local: admission.currentLocal() });
+  function retainedSession(operation) {
+    for (const [id, kept] of proofSessions) if (!(kept.session.proof.payload.expiresAt > now())) proofSessions.delete(id);
+    const kept = proofSessions.get(operation.id), stored = ops.get(operation.accountId, operation.id);
+    if (kept && stored && !ENDED_STATUSES.has(stored.status) && !stored.state.protocol.commitment && kept.key === sessionKey(stored)) return kept.session;
+    proofSessions.delete(operation.id);
+    return null;
+  }
+  // The purchase's retained session, or one newly read from discovery; given `expired`, its refresh replaces it. Under `signal`
+  // the read is abandoned when the signal aborts, and a proof that arrives later never enters the map.
+  async function proofSessionFor(operation, { signal, expired } = {}) {
+    const retained = expired ? null : retainedSession(operation);
+    if (retained) return retained;
+    const key = sessionKey(operation);
+    const reading = expired ? expired.refresh() : obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now, readListingEligibility });
+    const session = await (signal ? settleOnAbort(reading, signal) : reading);
+    proofSessions.set(operation.id, { session, key });
+    return session;
+  }
+  // Before a wallet message or the delegation's acceptance: a ready proof inside its window and a fresh Listing read. Every
+  // session is checked the same way, because a proof can expire during the Listing read that verified it; a session that is not
+  // ready is read again first, so a seller that became ready is seen.
+  // The wire reads its authority with no deadline of its own, so the whole check ends at the seller request timeout.
+  async function readyProofSession(operation) {
+    const signal = AbortSignal.timeout(sellerRequestTimeoutMs);
+    try {
+      const retained = retainedSession(operation);
+      let session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
+      if (session.proof.ready) {
+        try {
+          await settleOnAbort(session.assertCurrent(), signal);
+        } catch (error) {
+          // The proof can expire during the fresh Listing read this check makes; one fresh discovery read then replaces it.
+          if (error?.code !== 'discovery_expired') throw error;
+          session = await proofSessionFor(operation, { signal, expired: session });
+          // The replacement proof is checked the same way under the same deadline; when it expired during its own Listing
+          // read it is refused here, and there is no second read.
+          if (session.proof.ready) await settleOnAbort(session.assertCurrent(), signal);
+        }
+      }
+      if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
+    } catch (error) {
+      throw signal.aborted && error === signal.reason ? sellerAuthorityTimeout(error) : error;
+    }
+  }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
-  function sellerFor(holder, readback = false) {
+  function sellerFor(holder) {
     const operation = holder.get();
     // Seller requests are authenticated only through the declared seller transport; without one nothing can be sent.
     if (!assertSellerDeclaration(operation)) throw new OperationError('seller_agent_unavailable', 'this purchase declares no seller transport to authenticate seller requests; nothing was sent to the seller');
-    if (isDelegated(operation)) return delegatedCommands(holder, readback);
-    const url = dacsProtocol.sellerEndpoint(operation.terms.seller.claim);
-    if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
+    if (isDelegated(operation)) return delegatedCommands(holder);
     throw new OperationError('seller_agent_unavailable', 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller');
   }
   // fresh: skip any reused native readback (payment-path gates).
@@ -1035,25 +1118,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // Terms + initial state for prepare (the caller already verified the Listing
   // and bound the network domain). The job id is added by the create path.
-  // Repeat only TLS admission after an asynchronous funds read. Static
-  // protocol/listing refusals retain their original order in prepareTerms.
-  function assertSellerAdmission(sellerClaim) {
-    try { return dacsProtocol.sellerEndpoint(sellerClaim, { newPurchase: true }); }
-    catch (error) {
-      if (error instanceof SellerTlsUnusableError) throw new OperationError(error.code, error.message);
-      throw error;
-    }
-  }
-
-  function prepareTerms({ verification, domain, sellerClaim, mode = OFFLINE_AGREEMENT_MODE }) {
+  // Nothing here reaches the seller: its endpoint is the verified Listing's, read at Start.
+  function prepareTerms({ verification, domain, mode = OFFLINE_AGREEMENT_MODE }) {
     assertPurchaseOpen();
     if (!supportsMode(mode)) throw unavailable();
     if(sourceCapability && (mode!==OFFLINE_AGREEMENT_MODE || domain.mode!=='public-chain-read' || domain.network!==sourceCapability.pins.network || domain.chainIdentity!==sourceCapability.pins.chainIdentity)) throw new OperationError('network_identity_mismatch','the separate source capability admits only newly bound native Agreement terms');
     if (!sourceCapability || domain.mode !== 'public-chain-read' || domain.chainIdentity !== sourceCapability.pins.chainIdentity || domain.network !== sourceCapability.pins.network) throw new OperationError('network_identity_mismatch', 'native purchase requires its source-bound chain domain');
     const support = protocolSupport(verification.listing);
     if (!support.supported) throw new OperationError('listing_not_dacs_protocol', `this Listing is not the supported fixed-price pay-dem pipeline: ${support.reasons.join('; ')}`);
-    const url = assertSellerAdmission(sellerClaim);
-    if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was prepared');
+    const url = verification.listing?.seller?.publicEndpoint;
+    if (!isPublicEndpoint(url)) throw new OperationError('seller_agent_unavailable', 'no public seller agent endpoint is known for this Listing; nothing was prepared');
     if (mode === OFFLINE_AGREEMENT_MODE && domain.network !== walletConfig.network) throw new OperationError('network_identity_mismatch', 'the injected wallet bridge is not bound to the prepared fixture network');
     if (!nativeSellerCommitment) throw new OperationError('seller_commitment_unavailable', 'native seller commitment capability required');
     // A seller endpoint is always a public https origin, and the seller client sends only with the wire authentication
@@ -1207,6 +1281,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   const buyerClaim = (operation) => claimForAddress(operation.terms.buyer.wallet);
   // The wire reads its authority with no deadline of its own: stop waiting for a read after the seller request timeout.
+  const sellerAuthorityTimeout = (cause) => new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause });
   const withinSellerDeadline = (pending) => settleOnAbort(pending, AbortSignal.timeout(sellerRequestTimeoutMs))
     .catch((error) => { throw error?.name === 'TimeoutError' ? new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause: error }) : error; });
   function requireDelegationMargin(operation, step) {
@@ -1219,14 +1294,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned, and a repeat or restart returns the saved bytes.
-  // Step 1 returns only the delegation message.
+  // Step 1 returns only the delegation message, and only once the seller's discovery proof is verified, ready and current.
   async function identityRequest(operation, address) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
+    assertStartable(operation, address);
+    // Outside the stale-state retries, so a retry reads discovery no second time.
+    await readyProofSession(operation);
     return fromStoredOnStale(operation, (current) => identityRequestOnce(current, address));
   }
 
-  async function identityRequestOnce(operation, address) {
+  function assertStartable(operation, address) {
     requireBootstrapOpen(operation);
     assertSellerDeclaration(operation);
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
@@ -1235,6 +1313,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     requireSellerChallenge(operation);
     const delegated = isDelegated(operation);
     if (delegated && !operation.state.protocol.sessionBegin?.claim) throw new OperationError('invalid_state', 'complete the begin exchange first');
+    return delegated;
+  }
+
+  async function identityRequestOnce(operation, address) {
+    assertStartable(operation, address);
     let current = operation;
     if (!current.state.protocol.sessionDelegation) {
       // A payload another request saved meanwhile is adopted: the host's expiry policy is asked only for one this request can save.
@@ -1262,6 +1345,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function agreementDelegation(operation, delegationSignature) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
+    // The proof is checked again before the buyer's signature is accepted or the seller is asked; a saved answer is returned as it is.
+    if (operation.status === 'agreement_pending' && !operation.state.protocol.identity) await readyProofSession(operation);
     return fromStoredOnStale(operation, (current) => agreementDelegationOnce(current, delegationSignature));
   }
 
@@ -1511,21 +1596,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // The seller's context, accepted with the saved capability once its challenge is saved: the context command is sent and the
-  // seller's authenticated answer is checked and saved with its result, which the plan step reads. No provider is asked. A readback
-  // call may send an outcome the seller did not establish again under the same bytes.
-  async function sessionContextAccept(operation, readback = false) {
+  // seller's authenticated answer is checked and saved with its result, which the plan step reads. No provider is asked.
+  async function sessionContextAccept(operation) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
-    return fromStoredOnStale(operation, (current) => sessionContextAcceptOnce(current, readback));
+    return fromStoredOnStale(operation, (current) => sessionContextAcceptOnce(current));
   }
 
-  async function sessionContextAcceptOnce(operation, readback = false) {
+  async function sessionContextAcceptOnce(operation) {
     const p = requireDelegatedSession(operation);
     if (!usesAgreementContext(operation)) throw new OperationError('invalid_state', 'this purchase has no seller context step; nothing was sent');
     if (!p.contextChallenge?.answer || !p.buyerBundle) throw new OperationError('invalid_state', 'accept the identity presentation first; nothing was sent');
     if (p.contextAcceptance?.resolved) return { operation };
     requireDelegationMargin(operation, 'the Agreement context');
-    const holder = holderOf(operation), seller = sellerFor(holder, readback), read = { operation, listing: p.listing, buyerBundle: p.buyerBundle, generatedAt: p.challengeScope.generatedAt };
+    const holder = holderOf(operation), seller = sellerFor(holder), read = { operation, listing: p.listing, buyerBundle: p.buyerBundle, generatedAt: p.challengeScope.generatedAt };
     let answer = null, resolved;
     if (usesDemDeliveryContext(operation)) {
       // The resolver turns a seller error into a held context; the error is thrown again instead, so nothing is saved and the next call resends.
@@ -1666,12 +1750,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const writable = writableCheck(operation);
     if (!usesAgreementContext(operation)) return savePlan(operation, buyerBundle, planAgreement({ jobId: operation.terms.protocol.jobId, listing: p.listing, buyerBundle, generatedAt }));
     // A route capability's context request, through this plan step's own seller session: its request records advance `operation`.
-    // After an unknown context outcome this plan step is its readback: it sends the stored scope again, and the seller answers
-    // from what it already wrote.
-    const route = (body) => {
-      const readback = operation.state.protocol.sellerRequests?.[DACS_SELLER_HTTP_PATHS.context]?.lastClass === SELLER_ANSWER_CLASS.UNKNOWN;
-      return sellerFor({ get: () => operation, set: (next) => { operation = next; } }, readback).request(DACS_SELLER_HTTP_PATHS.context, body);
-    };
+    const route = (body) => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
     let resolved;
     if (isDelegated(operation)) {
       const accepted = await acceptedSellerContext(operation);
@@ -1722,7 +1801,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   // A definite signed refusal of the seller context command kept on its handoff entry, in the shape the context answer has, or
   // null. The seller's catalogue code and HTTP status are kept, so the bootstrap outcome is classified as the same answer would be;
-  // an outcome the seller did not establish (a 5xx) is answered by a readback instead.
+  // an outcome the seller did not establish (a 5xx) is answered from the entry, with nothing sent.
   function contextCommandRefusal(entry) {
     const refusal = entry?.refusal;
     if (!refusal || !Number.isInteger(refusal.status) || refusal.status < 400 || refusal.status >= 500) return null;
@@ -1730,7 +1809,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // A delegated purchase plans from the seller context its context step saved. A definite signed refusal of that command is
   // classified here as the same answer would be, so a failed bootstrap ends the purchase on this explicit plan step. An outcome the
-  // seller did not establish (a 5xx) is the command's readback: the stored command is sent again and the seller answers its work.
+  // seller did not establish (a 5xx) is reused from the entry, with nothing sent.
   async function acceptedSellerContext(operation) {
     const stored = operation.state.protocol.contextAcceptance?.resolved;
     if (stored) return { operation, resolved: stored };
@@ -1739,7 +1818,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const refused = contextCommandRefusal(entry);
     if (refused) return { operation, resolved: refused };
     if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    const accepted = await sessionContextAccept(operation, true), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
+    const accepted = await sessionContextAccept(operation), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     return { operation: accepted.operation, resolved };
   }
@@ -1795,7 +1874,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // ---- DACS-3 exchange, anchor, commitment readback ----
-  async function submitAgreement(operation, { agreementSignature, anchorSignature, readback = false } = {}) {
+  async function submitAgreement(operation, { agreementSignature, anchorSignature } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
     assertSellerDeclaration(operation);
@@ -1804,14 +1883,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const work = () => walletConfig.journal.withWalletLock(`plugin/agreement/${operation.id}`, () => {
         const current = ops.get(operation.accountId, operation.id);
         if (nativePayment) nativePayment.unresolved(current);
-        return submitAgreementCore(current, { agreementSignature, anchorSignature, readback });
+        return submitAgreementCore(current, { agreementSignature, anchorSignature });
       });
       return nativePayment ? nativePayment.withWorkflow(operation, work) : work();
     }
-    return submitAgreementCore(operation, { agreementSignature, anchorSignature, readback });
+    return submitAgreementCore(operation, { agreementSignature, anchorSignature });
   }
 
-  async function submitAgreementCore(operation, { agreementSignature, anchorSignature, readback = false } = {}) {
+  async function submitAgreementCore(operation, { agreementSignature, anchorSignature } = {}) {
     if (!available) throw unavailable();
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     // Until a CREATE intent is retained this submission can issue the buyer's Agreement CREATE, a paid write whose network
@@ -1830,10 +1909,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     requireStage(current, 'agreement-signing', 'agreement-anchored');
     if (!current.state.protocol.signatures) throw new OperationError('invalid_state', 'sign the Agreement first');
-    return continueAgreement(current, readback);
+    return continueAgreement(current);
   }
 
-  const continueAgreement = (operation, readback = false) => continueWalletAgreement(operation, readback);
+  const continueAgreement = (operation) => continueWalletAgreement(operation);
 
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
@@ -1848,7 +1927,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Native receipt contract for the bounded offline mode. Retain the exact
   // SDK-produced artifact before wallet approval. An intent with no surviving
   // handoff stays indeterminate; re-entry never substitutes a new send.
-  async function continueWalletAgreement(operation, readback = false) {
+  async function continueWalletAgreement(operation) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
     const walletBridgeForOperation = walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge;
@@ -1863,7 +1942,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const sameRetainedScope = (retained) => retained?.artifactKind === 'Agreement' && retained.jobId === jobId && retained.artifact?.jobId === jobId
       && retained.writer === writer && retained.logicalAddress === logicalAddress && retained.receiptContentHash === agreementHash
       && !boundTermsMismatch(current, retained.artifact) && contentHash(retained.artifact) === agreementHash;
-    const bridgeError = (error) => ({ disposition: ['invalid', 'wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
+    // Rejected only for the adapter's authenticated contradiction or the bridge's own wallet refusals; an unmarked
+    // `invalid` (bytes or a node answer that did not authenticate, or local input) proves nothing.
+    const bridgeError = (error) => ({ disposition: isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
       reason: `wallet anchor: ${error?.code ?? 'unavailable'}: ${String(error?.message ?? error).slice(0, 180)}` });
     // The bridge proves no wallet handoff was issued, so nothing was signed or sent: drop the retained intent, and the next
     // submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE that never existed.
@@ -1915,7 +1996,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         return walletBridgeForOperation.verifyReceipt({ receipt, logicalAddress, artifact: retained.artifact, expectedWriter: writer, artifactKind: 'Agreement' });
       },
     };
-    const seller = sellerFor({ get: () => current, set: (next) => { current = next; } }, readback);
+    const seller = sellerFor({ get: () => current, set: (next) => { current = next; } });
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
@@ -1925,7 +2006,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (boundTermsMismatch(current, agreement)) return note(current, 'agreement', 'rejected', 'native anchored Agreement differs from prepared terms', { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     const anchored = note(current, 'agreement', 'anchored', null, { stage: 'agreement-anchored', agreement: { artifact: agreement, hash: progress.result.agreementHash,
       ref: plainJson(progress.result.agreementRef), anchorReceipt: plainJson(progress.result.anchorReceipt), terms: agreementTerms(agreement) } });
-    return usesSellerSr2Commitment(anchored) ? continueSellerSr2Commitment(anchored, readback) : anchored;
+    return usesSellerSr2Commitment(anchored) ? continueSellerSr2Commitment(anchored) : anchored;
   }
 
   // Runs once the buyer's native SR-2 Agreement is anchored, for every purchase
@@ -1937,7 +2018,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // purchase to awaiting_approval. An authenticated rejection moves it to
   // agreement_rejected. Any other answer records the attempt and leaves the
   // purchase where it was, with payment held.
-  async function continueSellerSr2Commitment(operation, readback = false) {
+  async function continueSellerSr2Commitment(operation) {
     let current = operation, commitAnswer;
     try {
       let signedProjection;
@@ -1961,7 +2042,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           current = save(current, { agreement: { ...p.agreement, signedProjection } }, { event: 'protocol_agreement_public_projection_retained' });
         }
       }
-      commitAnswer = await sellerFor({ get: () => current, set: (next) => { current = next; } }, readback).commit(current.terms.protocol.jobId, signedProjection === undefined ? {} : { signedProjection });
+      commitAnswer = await sellerFor({ get: () => current, set: (next) => { current = next; } }).commit(current.terms.protocol.jobId, signedProjection === undefined ? {} : { signedProjection });
     } catch (error) {
       if (error instanceof StaleProtocolCheck) throw error;
       current = note(current, 'commit-request', error instanceof SellerRefusedError ? 'refused' : 'unavailable', error.message, {}, sellerFailureAttempt(error));
@@ -2069,7 +2150,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // only for chain pointers a final row lacks (counted in chainPointerAsks);
   // sellerProblem, why the seller's own answer was not used; sellerGone, the
   // seller session key is retired, so no later ask can obtain a pointer.
-  async function advanceNativeEvidence(operation, coords, { retained = null, pointerAsk = false, sellerProblem = null, sellerGone = false, readback = false } = {}) {
+  async function advanceNativeEvidence(operation, coords, { retained = null, pointerAsk = false, sellerProblem = null, sellerGone = false } = {}) {
     // A failed current read downgrades a previously delivered view, but an
     // initial ambiguous delivery has no stale proof to revoke and retains its
     // existing payment-observed/held vocabulary.
@@ -2139,7 +2220,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // pointers that did authenticate, kept then).
     const withoutSeller = (problem, creates = null) => {
       const fallback = retained ? null : retainedSellerAnswer(operation);
-      return fallback ? advanceNativeEvidence(operation, coords, { retained: fallback, pointerAsk, sellerProblem: problem, readback }) : keepVerified(problem, creates);
+      return fallback ? advanceNativeEvidence(operation, coords, { retained: fallback, pointerAsk, sellerProblem: problem }) : keepVerified(problem, creates);
     };
     // Why a rejected Deliverable or delivery evidence read of a holding row
     // rejects only what the seller offered, or null. fresh: the answer this
@@ -2169,7 +2250,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     let answer, asking = false;
     try {
-      const seller = retained ? null : sellerFor({ get: () => operation, set: (next) => { operation = next; } }, readback);
+      const seller = retained ? null : sellerFor({ get: () => operation, set: (next) => { operation = next; } });
       // After payment: the purchase's own verified proof may be reused.
       await nativePayment.verifyAgreement(operation, { reuseVerified: true });
       asking = !retained;
@@ -2179,7 +2260,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // A deleted or lost session key never ends the readback: re-read the retained
       // pointer instead, so delivery stays current only on a fresh read.
       const pointer = !retained && error?.code === 'seller_session_retired' ? retainedSellerAnswer(operation) : null;
-      if (pointer) return advanceNativeEvidence(operation, coords, { retained: pointer, ...({ pointerAsk, sellerProblem: 'the seller session key is retired', sellerGone: true }), readback });
+      if (pointer) return advanceNativeEvidence(operation, coords, { retained: pointer, ...({ pointerAsk, sellerProblem: 'the seller session key is retired', sellerGone: true }) });
       if (holding && asking) return withoutSeller(`the seller ${error instanceof SellerRefusedError ? 'refused' : 'could not be asked'} (${String(error?.message ?? error).slice(0, 120)})`);
       // An Agreement readback that is not a definite rejection is indeterminate.
       if (holding && !(error?.code === 'agreement_unverified' && error.readbackDisposition === 'rejected' && error.readbackAuthenticated === true)) return keepVerified(`the Agreement did not read back (${String(error?.message ?? error).slice(0, 120)})`);
@@ -2197,8 +2278,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const paymentRetained = (more) => read?.disposition === 'present' && read.signedProjection ? { [read.ref.anchor.locator]: signedCreateBytes(read.signedProjection), ...more } : more;
     try {
       read = await nativeEvidence.readEvidence({ agreement: operation.state.protocol.agreement.artifact, writer: operation.terms.seller.claim,
-        txHash: coords.reportedTxHash, blockNumber: coords.observation.observation.blockNumber, committedAt: operation.state.protocol.commitment.committedAt, ...(signedProjection ? { signedProjection } : {}),
-         });
+        txHash: coords.reportedTxHash, blockNumber: coords.observation.observation.blockNumber, committedAt: operation.state.protocol.commitment.committedAt,
+        ...(signedProjection ? { signedProjection, projectionAttribution: ownPayment ? 'retained-payment-projection' : 'seller-answer' } : {}) });
     } catch (error) {
       if (holding) return keepVerified(`the payment evidence read failed (${String(error?.message ?? error).slice(0, 120)})`);
       return settle('native-evidence', 'held', error.message, { stage: unavailableStage(), delivery: null, ...marked });
@@ -2257,13 +2338,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // with explicit_resume_unavailable, or the state read's own error (StaleProtocolCheck when `holder`'s row is not the stored one),
   // before the suspension is cleared, so nothing is cleared or sent. A delegated purchase's read passes `stateRead`, the adapter's
   // `{resumeSuspensionId, room}`.
-  async function withheldResumeScope(holder, stored, path, stateRead, readback = false) {
+  async function withheldResumeScope(holder, stored, path, stateRead) {
     const plan = stored.state.protocol.planned?.plan, identity = stored.state.protocol.agreementTransportIdentity;
     const expected = { jobId: stored.terms.protocol.jobId, planHash: plan?.planHash, agreementHash: plan?.agreementHash, buyer: buyerClaim(stored), seller: stored.terms.seller.claim };
     if (!hasExactly(identity, TRANSPORT_IDENTITY_NAMES) || !AGREEMENT_HASH_TEXT.test(identity.proposalHash) || Object.entries(expected).some(([name, value]) => identity[name] !== value)) {
       throw withheldResumeRefusal('the purchase holds no Agreement proposal identity of its own');
     }
-    const hint = (await sellerFor(holder, readback).agreementState(identity, stateRead)).resumeHint;
+    const hint = (await sellerFor(holder).agreementState(identity, stateRead)).resumeHint;
     if (!hasExactly(hint, RESUME_HINT_NAMES) || hint.path !== path || !EFFECT_ROUTE_PATHS.has(path) || typeof hint.operationId !== 'string' || !hint.operationId
       || typeof hint.lane !== 'string' || !hint.lane || !AGREEMENT_HASH_TEXT.test(hint.hash)) throw withheldResumeRefusal('the seller reports no retained CREATE for this route');
     return Object.freeze({ operationId: hint.operationId, lane: hint.lane, hash: hint.hash });
@@ -2300,7 +2381,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // entry, in one write with the suspension's clear and the mark. Refuses before anything is cleared or sent: with
   // explicit_resume_unavailable once the window closed or after a broadcast whose answer was lost, and with seller_request_limit
   // when the state read and the resume do not both fit.
-  async function resumeWithheldPayment(holder, records, suspension, resume, readback = false) {
+  async function resumeWithheldPayment(holder, records, suspension, resume) {
     await readBackResume(holder);
     const p = holder.get().state.protocol, [headId, head] = resumeHead(p) ?? [];
     if (resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
@@ -2314,7 +2395,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     let scope;
     try {
       scope = await withheldResumeScope(holder, holder.get(), suspension.path,
-        { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) }, readback);
+        { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) });
     } catch (error) {
       // The window can close while the state read is in flight, and the seller then refuses it unsigned: the buyer is told the window closed.
       if (!(error instanceof StaleProtocolCheck) && resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
@@ -2326,12 +2407,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // A suspended purchase continues only on an explicit request naming its suspension, after admission and buyer access are checked again.
-  // The whole recheck is a readback step: a seller command whose saved outcome was not established is sent again under its saved ID.
+  // A saved seller command answer is reused as it is; only a command with no saved answer is sent.
   function recheck(operation, coords, options = {}) {
     const resume = options.resumeSuspensionId ? { path: null, scope: null } : null;
-    return explicitResumeScope.run(resume, () => recheckOnce(operation, coords, options, resume, true));
+    return explicitResumeScope.run(resume, () => recheckOnce(operation, coords, options, resume));
   }
-  async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null, readback = false) {
+  async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
     assertPurchaseOpen();
     try{assertBuyerAccess(operation.terms.buyer.wallet, operation);}
     catch(error){
@@ -2355,9 +2436,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const withheld = proofSigned && suspension?.id === resumeSuspensionId && [EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED].includes(suspension.cause);
       const records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
       // A delegated payment the seller withheld resumes as a new payment command, admitted with the suspension's clear.
-      if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, records, suspension, resume, readback);
+      if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, records, suspension, resume);
       else {
-        const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path, undefined, readback) : null;
+        const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path, undefined) : null;
         records.resume(resumeSuspensionId);
         if (scope) Object.assign(resume, { path: suspension.path, scope });
       }
@@ -2381,9 +2462,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         // from its retained answer only.
         const final = deliveryIsFinal(current.state.protocol), kept = final ? retainedSellerAnswer(current, { derive: false }) : null;
         const pointerAsk = Boolean(kept && missingChainPointers(current).length && chainPointerAskDue(current.state.protocol, now()));
-        return advanceNativeEvidence(current, coords, { retained: pointerAsk ? null : kept, ...(pointerAsk ? { pointerAsk } : {}), readback });
+        return advanceNativeEvidence(current, coords, { retained: pointerAsk ? null : kept, ...(pointerAsk ? { pointerAsk } : {}) });
       }
-      if (operation.status === 'agreement_pending' && ['agreement-signing', 'agreement-anchored'].includes(stage) && operation.state.protocol.signatures) return submitAgreement(operation, { readback });
+      if (operation.status === 'agreement_pending' && ['agreement-signing', 'agreement-anchored'].includes(stage) && operation.state.protocol.signatures) return submitAgreement(operation);
       if (operation.status === 'agreement_pending' && stage === 'identity') return readBackAgreementContext(operation);
       return operation;
     }
@@ -2431,7 +2512,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     assertBuyerAccess,
     supportsMode,
     prepareTerms,
-    assertSellerAdmission,
     sessionBeginRequest,
     sessionBeginAccept,
     identityRequest,
