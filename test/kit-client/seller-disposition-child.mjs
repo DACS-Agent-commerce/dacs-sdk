@@ -209,8 +209,6 @@ export async function runDispositionChild(input, output) {
   const next = async () => { const { value, done } = await lines.next(); return done ? null : JSON.parse(value); };
   const init = await next(), mnemonic = new Uint8Array(Buffer.from(init.mnemonic, 'base64'));
   const recorded = [], changes = [];
-  // One seller session key for every open: the purchase's saved session approval names it, so a reopened world must hold the same key.
-  const sessionWallet = createEphemeralWallet();
   let world = null, drive = null, releaseHeld = () => {}, noReader = false;
   const control = { next: (route) => (route === PAYMENTS_PATH ? changes.shift() ?? null : null),
     verified: async (entry) => (await verifyCommandAnswer(world, { derived: entry.response.derived, ...entry.response })).verified };
@@ -240,7 +238,7 @@ export async function runDispositionChild(input, output) {
         'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
-        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, delegatedSessions: init.delegatedSessions ?? true, sessionWallet,
+        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess,
         ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
       recorders.set(world, recorded);
       noReader = access === 'no-reader';

@@ -43,7 +43,6 @@ import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-en
 import { withSeller } from '../../packages/dacs-client/test/helpers/seller-stand-in.mjs';
 import { forwardDiscovery } from '../../packages/dacs-client/test/helpers/discovery-connector-loader.mjs';
 import { bindFixture, createAuthorityFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
-import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { NOW, buyer, seller, RECEIPT_FEE_CEILINGS } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { signedBuyerClient } from '../../packages/dacs-seller/test/helpers/signed-buyer-driver.mjs';
 import { clientAuthFor } from './kit-host.mjs';
@@ -89,7 +88,7 @@ export function sellerRoutesOf(seen) {
 }
 
 /** The purchase world: the public service, the stores it writes and a count of everything it sends or does. */
-export async function purchaseWorld(t, { host, listing, delegatedSessions = true }) {
+export async function purchaseWorld(t, { host, listing }) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile.
   const authority = createAuthorityFixture();
@@ -132,11 +131,8 @@ export async function purchaseWorld(t, { host, listing, delegatedSessions = true
   // stops before any payment evidence read, so the evidence source never runs.
   const unused = (what) => () => { throw new Error(`TEST ${what} not in scope`); };
   const proof = await kitEndpointProof({ binding, local: currentLocal(), listingPin: host.listingPin, now: NOW });
-  // A delegated session start reads its seller commands over the session capability; any other purchase signs with the session key.
-  const session = createEphemeralWallet();
   const sellerTransport = createSourceDemoSellerTransport({ authority: COMMITMENT_AUTHORITY,
-    ...(delegatedSessions ? { delegatedCommandsFor: () => ({ endpoint: listing.seller.publicEndpoint }) }
-      : { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }) }),
+    delegatedCommandsFor: () => ({ endpoint: listing.seller.publicEndpoint }),
     sessionPolicyFor: () => ({ expiresAt: NOW + 1_800_000 }), endpointProofFor: () => proof, effectBoundary: requestBoundary(t, { binding, currentLocal }).boundary });
   // The service's own seller requests, answered by the host.
   const reachHost = async (url, init) => {
@@ -167,7 +163,7 @@ export async function purchaseWorld(t, { host, listing, delegatedSessions = true
     challenges: {}, config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.example.invalid' }, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, feeCeilingOs, admission });
   const prepare = () => service.prepare({ accountId: ACCOUNT_ID, listingId: listing.listingId, version: listing.listingVersion, seller: seller.claim,
     idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.address, protocol: OFFLINE_AGREEMENT_MODE });
-  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain, discovery, delegatedSessions };
+  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain, discovery };
 }
 
 /**
@@ -180,18 +176,12 @@ export async function drivePurchase(world) {
   const { operation } = await world.prepare();
   const token = world.ops.handoffTokenFor(operation.id), request = { operationId: operation.id, token };
   const signText = (text) => `0x${buyer.signBytes(Buffer.from(text, 'utf8')).toString('hex')}`;
-  let identity, presentation;
-  if (world.delegatedSessions) {
-    const begin = await world.service.agreementBeginRequest({ ...request, address: buyer.address });
-    await world.service.agreementBeginAccept({ ...request, buyerProofSignature: signText(begin.message) });
-    identity = await world.service.agreementIdentity({ ...request, address: buyer.address });
-    presentation = await world.service.agreementDelegation({ ...request, delegationSignature: signText(identity.delegation.message) });
-    await world.service.agreementIdentityAccept({ ...request, presentationSignature: signText(presentation.message) });
-    await world.service.agreementContextAccept(request);
-  } else {
-    identity = await world.service.agreementIdentity({ ...request, address: buyer.address });
-    presentation = await world.service.agreementDelegation({ ...request, delegationSignature: signText(identity.delegation.message) });
-  }
+  const begin = await world.service.agreementBeginRequest({ ...request, address: buyer.address });
+  await world.service.agreementBeginAccept({ ...request, buyerProofSignature: signText(begin.message) });
+  const identity = await world.service.agreementIdentity({ ...request, address: buyer.address });
+  const presentation = await world.service.agreementDelegation({ ...request, delegationSignature: signText(identity.delegation.message) });
+  await world.service.agreementIdentityAccept({ ...request, presentationSignature: signText(presentation.message) });
+  await world.service.agreementContextAccept(request);
   const failure = await world.service.agreementPlan({ ...request, signature: signText(presentation.message) })
     .then(() => null, (error) => ({ step: 'plan', error }));
   return { operation, identity, presentation, retained: world.ops.get(ACCOUNT_ID, operation.id), failure };
@@ -581,7 +571,7 @@ function recordingSeller({ reach, node, address, requests }) {
     const entry = { path: new URL(url).pathname, url: String(url), init };
     requests.push(entry);
     const response = await reach(url, init);
-    Object.assign(entry, { status: response.status, signed: response.headers.has(DACS_SELLER_HTTP_HEADER), text: await response.clone().text() });
+    Object.assign(entry, { status: response.status, signed: response.headers.has(DACS_SELLER_HTTP_HEADER), text: await response.clone().text(), derived: response.headers.get('x-dacs-derived-request') });
     return response;
   };
 }
@@ -593,16 +583,14 @@ function recordingSeller({ reach, node, address, requests }) {
  * `node` is a `sharedPurchaseNode()`; `sellerAuthority` is its seller's TEST-RUN- or approved TP-1 label; `onClose` (an array) receives
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
- * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
- * first world's key so the purchases it saved still name the session key it holds. `delegatedSessions` (true by default) sends the
- * seller commands over the purchase's session capability; set false for the older session signer.
+ * Seller commands use the purchase's saved session capability and wallet delegation, including when its files are reopened.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    delegatedSessions = true, sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
@@ -641,10 +629,9 @@ export async function openCompletedBuyerWorld(options) {
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
     // A node whose seller has no endpoint signer can sign no discovery document, so no seller request of this world could be proved.
     if (node && proof === null) throw new TypeError(NO_SELLER_SIGNER);
-    const session = sessionWallet, endpointProofCalls = { count: 0 };
-    // The client signs each request with a proof it reads from the seller's discovery document; the transport still takes this option.
-    const seller = { ...(delegatedSessions ? { delegatedCommandsFor: () => ({ endpoint: fixture.sellerPublicEndpoint }) }
-      : { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }) }),
+    const endpointProofCalls = { count: 0 };
+    // The seller derives signed requests from the purchase's delegated commands.
+    const seller = { delegatedCommandsFor: () => ({ endpoint: fixture.sellerPublicEndpoint }),
       sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
       endpointProofFor: (operation) => {
         endpointProofCalls.count++;
@@ -679,7 +666,7 @@ export async function openCompletedBuyerWorld(options) {
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN }, now, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, feeCeilingOs, admission });
     node?.buyerEnrollment.entries.set(walletClaim, [enrolled(walletClaim)]);
     if (scanEvents(buyerEventsPath).corrupt) throw new TypeError(CORRUPT_EVENTS);
-    const world = { service, protocol, ops, coordinates, wallet: composition.wallet, journal, node, approver, delegatedSessions, events: { append: (input) => appendEvent(buyerEventsPath, input) } };
+    const world = { service, protocol, ops, coordinates, wallet: composition.wallet, journal, node, approver, events: { append: (input) => appendEvent(buyerEventsPath, input) } };
     world.close = async () => {
       worlds.delete(world);
       receipts.clear();
@@ -724,18 +711,12 @@ export async function beginCompletedPurchase(world, { onPrepared } = {}) {
     idempotencyKey: PURCHASE_KEY, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   const operationId = operation.id, token = ops.handoffTokenFor(operationId), request = { operationId, token };
   onPrepared?.({ operationId, token });
-  let identity, presentation;
-  if (world.delegatedSessions) {
-    const begin = await service.agreementBeginRequest({ ...request, address });
-    await service.agreementBeginAccept({ ...request, buyerProofSignature: signAsBuyer(world, begin.message) });
-    identity = await service.agreementIdentity({ ...request, address });
-    presentation = await service.agreementDelegation({ ...request, delegationSignature: signAsBuyer(world, identity.delegation.message) });
-    await service.agreementIdentityAccept({ ...request, presentationSignature: signAsBuyer(world, presentation.message) });
-    await service.agreementContextAccept(request);
-  } else {
-    identity = await service.agreementIdentity({ ...request, address });
-    presentation = await service.agreementDelegation({ ...request, delegationSignature: signAsBuyer(world, identity.delegation.message) });
-  }
+  const begin = await service.agreementBeginRequest({ ...request, address });
+  await service.agreementBeginAccept({ ...request, buyerProofSignature: signAsBuyer(world, begin.message) });
+  const identity = await service.agreementIdentity({ ...request, address });
+  const presentation = await service.agreementDelegation({ ...request, delegationSignature: signAsBuyer(world, identity.delegation.message) });
+  await service.agreementIdentityAccept({ ...request, presentationSignature: signAsBuyer(world, presentation.message) });
+  await service.agreementContextAccept(request);
   const planned = await service.agreementPlan({ ...request, signature: signAsBuyer(world, presentation.message) });
   return { operationId, token, accountId: own.accountId, jobId: operation.terms.protocol.jobId, agreementHash: planned.operation.state.protocol.planned.plan.agreementHash, planned };
 }
@@ -850,7 +831,7 @@ export function committedKitReads(world, { beforeReads, beforePayment }) {
         const buyerCopy = await settle(client.confirmBuyerCopy(jobId));
         await beforePayment?.();
         delete globalThis[SELLER_CLIENT_TAP];
-        resolve({ at, state, buyerCopy, requests: own.sellerRequests.slice(requestsBefore).filter((entry) => READ_PATHS.has(entry.path)), discoveryReads: own.discovery.reads.length - readsBefore });
+        resolve({ at, state, buyerCopy, requests: own.sellerRequests.slice(requestsBefore).filter((entry) => READ_PATHS.has(sellerRoutesOf([entry])[0])), discoveryReads: own.discovery.reads.length - readsBefore });
       }
       return submitPayment(body);
     };
