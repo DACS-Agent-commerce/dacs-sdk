@@ -15,15 +15,18 @@ the qualification scripts write.
 
 ## The node record
 
-The node record says which reviewed node build the testnet node reported when the release was qualified. It
-does not measure the binary the node runs. Make it once per evidence directory, after `npm run build`:
+The node record names the one reviewed node build that both the testnet node's reported version and the
+packaged deployment record matched when the release was qualified. The node reports only its version; the build
+digest comes from the packaged deployment record it is matched against. The record does not measure the binary
+the node runs. Make it once per evidence directory, after `npm run build`:
 
 ```sh
 node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> --rpc-url <node-root> --seller-claim <claim>
 ```
 
-- `--rpc-url` is the node's root URL: `https://host/`, or `http://host/` only for the approved TP-1 testnet. A
-  URL with a path is refused. `--seller-claim` names the seller whose read-only connection is used. No key,
+- `--rpc-url` is the node's root URL. The command records only the endpoint named in the packaged deployment
+  record: any other root is refused as `node_record_invalid`, including a plain `http://` root of the same host.
+  A URL with a path is refused. `--seller-claim` names the seller whose read-only connection is used. No key,
   wallet or signature is involved.
 - The command reads the node once. It binds the approved TP-1 profile, reads the node's reported version on
   that connection, and checks the seller package's signed deployment record. The observation must be live,
@@ -50,7 +53,8 @@ node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> -
 
 ## Leftover staging files
 
-A producer that dies can leave `.staging-<id>-<n>` files in `index/` or `manifests/`. The scripts never read,
+A producer that dies can leave `.staging-<id>-<n>` files in `index/`, in `manifests/`, or in the evidence
+directory itself, where the node record command stages `node-record.json`. The scripts never read,
 link or remove a staging file that another run created, because it may belong to a producer that is still
 running. Remove leftover `.staging-*` files by hand, and only when no producer or qualification command is
 running.
