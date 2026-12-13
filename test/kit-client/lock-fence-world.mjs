@@ -103,7 +103,7 @@ export async function runFenceCut(t) {
   const closers = [], pause = createNoncePause();
   t.after(() => disposeInReverse(closers));
   closers.push({ name: 'pause', close: () => pause.disarm() });
-  const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }), beforeReply: pause.beforeReply });
+  const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }), beforeReply: pause.beforeReply, delegatedSessions: false });
   const { buyer, node, install } = world, dataDirectory = install.dataDirectory, sellerAddress = addressForClaim(world.sellerClaim);
   const ledgerPath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), read = () => sellerReads({ dataDirectory, node, ledgerPath, sellerAddress });
   const counts = () => dispositionCounts({ node, sellerLedgerPath: ledgerPath, buyerEventsPath: world.paths.buyerEventsPath });

@@ -40,13 +40,17 @@ const routesOfHost = (seen) => sellerRoutesOf(seen).map((route, index) => ({ ...
 const buyerTransfers = (node, buyerAddress) => node.broadcasts.filter((tx) => tx.content.type === 'native' && tx.content.from === buyerAddress);
 const paymentQuestions = (world) => world.approver.contents.filter((content) => content?.action === 'native DEM transfer');
 
-test('a purchase through the public entries on the Base stand-in world still stops at its first incompatibility with no downstream request or effect', async (t) => {
+test('the composed kit host reaches discovery and preserves the existing purchase assertions', async (t) => {
   // One clock for both sides: the client's portal capability also reads the real clock.
   t.mock.method(Date, 'now', () => NOW);
   const { fixture, host } = await composedKitHost(t, { delegatedSessions: true });
   const world = await purchaseWorld(t, { host, listing: fixture.listing });
   const sellerSignaturesBefore = fixture.signed.length;
   const { operation, identity, presentation, retained, failure } = await drivePurchase(world);
+
+  // Active control: the Start read the host's own signed discovery document at the Listing's endpoint, apart from the seller POSTs.
+  assert.deepEqual(world.discovery.reads.map(({ method, path, origin }) => ({ method, path, origin })), [{ method: 'GET', path: '/.well-known/dacs-seller.json', origin: fixture.listing.seller.publicEndpoint }]);
+  assert.ok(discoverySignatures(fixture).some((payload) => payload.ready === true), 'the host signed a ready discovery document');
 
   // Control: the delegation and challenge steps ran for real. The wallet signed the returned delegation, the kit host issued the
   // challenge, and the presentation the wallet signed carries the kit's nonce.
