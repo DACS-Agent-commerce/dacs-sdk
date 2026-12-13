@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
+import { DELEGATED_COMMAND_ROUTES, delegatedCommandRoutes, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { openDelegatedCustody, sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
 import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/challenge-route-fixture.mjs';
@@ -941,7 +941,7 @@ test('a mint naming a stale or malformed identity row revision is refused before
 test('a mint scope with a member removed, null, malformed or changed, an extra member or an endpoint is refused before any write', async (t) => {
   const w = await storeWorld(t), { input } = identityJob(w), { scope } = input;
   const malformed = { buyer: 'TEST-not-a-claim', seller: 'TEST-not-a-claim', jobId: 'TEST-not-a-job', listingPin: 'TEST-pin', contextScopeHash: 'TEST-hash',
-    allowedRoutes: [...NINE_ROUTES, '/dacs/v1/commitments/signature'], expiresAt: 'TEST' };
+    allowedRoutes: [...NINE_ROUTES, '/dacs/v1/unknown'], expiresAt: 'TEST' };
   for (const key of Object.keys(scope)) {
     for (const bad of [without(scope, key), { ...scope, [key]: null }, { ...scope, [key]: malformed[key] }]) unchanged(w, () => mint(w, { ...input, scope: bad }), INVALID);
   }
@@ -999,6 +999,17 @@ test('the command gate refuses a wrong route, request ID, body hash, bearer, del
     writeSql(w, sql, restore);
   }
   assert.equal(call().generation, 1);
+});
+
+test('a capability minted with the signature commitment route allows it at the gate, and one minted with the nine routes does not', async (t) => {
+  const w = await storeWorld(t), ten = delegatedCommandRoutes(true), signature = ten.at(-1);
+  const signatureGate = ({ boot }, minted) => w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot, { route: signature }));
+  const first = identityJob(w, 1), withSignature = mint(w, { ...first.input, scope: { ...first.input.scope, allowedRoutes: [...ten] } });
+  assert.deepEqual(JSON.parse(withSignature.bodyBytes).scope.allowedRoutes, ten, 'the minted answer names the ten routes');
+  assert.deepEqual(JSON.parse(tables(w).capabilities[0].scope).allowedRoutes, ten, 'the capability stores the ten routes');
+  assert.equal(signatureGate(first, withSignature).jobId, first.job.jobId, 'its gate admits the signature commitment route');
+  const second = identityJob(w, 2), nine = mint(w, second.input);
+  unchanged(w, () => signatureGate(second, nine), CONFLICT);
 });
 
 test('the command gate and the Agreement bind refuse a capability once its own or its delegation expiry passes by the handle clock, whatever now the caller passes', async (t) => {

@@ -24,7 +24,7 @@ import {
 import {
   advisoryId, advisoryUrlId, AUDIT_REPORT_FIELDS, auditAdvisories, directAdvisoryIds, expectedAuditExitCode, NPM_ADVISORY_SEMVER, npmModule,
 } from "./registry-container-disposition.mjs";
-import { packages, RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL } from "./release-checks.mjs";
+import { packages, RELEASE_PACKAGE_LABELS } from "./release-checks.mjs";
 import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
 import { consumerPackages } from "./release-consumer-commands.mjs";
 import { finalInstallRecipe } from "./release-install-recipe.mjs";
@@ -62,10 +62,10 @@ const tupleKey = (record) => JSON.stringify(TUPLE_KEYS.map((key) => record[key])
 // The packages each strict-consume phase installs, by name in policy order.
 const phaseReleases = (phase) => consumerPackages(POLICY_NAMES.map((name) => ({ manifest: { name } })), phase).map(({ manifest }) => manifest.name);
 
-// The dependency classes npm left uninstalled in `graph`: every graph omits dev, and both strict-consume phases and
-// the SBOM consumers of the packages in SBOM_OMITS_OPTIONAL also omit optional.
+// The dependency classes npm leaves uninstalled in `graph`: every graph omits dev. Both strict-consume phases omit
+// optional, and so does core's SBOM consumer; the other four SBOM consumers install and audit their optional packages.
 function omissionsOf(graph) {
-  const optional = graph.startsWith("consume:") || SBOM_OMITS_OPTIONAL.has(RELEASE_PACKAGE_LABELS[graph.slice("sbom:".length)]);
+  const optional = graph.startsWith("consume:") || RELEASE_PACKAGE_LABELS[graph.slice("sbom:".length)] === "core";
   return new Set(optional ? ["dev", "optional"] : ["dev"]);
 }
 
@@ -301,6 +301,9 @@ const RECEIPT_KEYS = ["node", "npm", "platform", "arch", "artifacts", "resolved"
 const SBOM_RECORD_FIELDS = ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"];
 const MANIFEST_EDGE_FIELDS = ROOT_EDGE_FIELDS.map(([field]) => field);
 const LOCK_LOCATION = /^node_modules\/(?:@[^/]+\/)?[^/@][^/]*(?:\/node_modules\/(?:@[^/]+\/)?[^/@][^/]*)*$/;
+// A lock location below `node_modules/`, with no `.` or `..` component: those name the parent, not an installed package.
+const isLockLocation = (location) => LOCK_LOCATION.test(location) &&
+  location.split("/").every((part) => part !== "." && part !== "..");
 const INPUT_INVALID = "audit_input_invalid";
 const UNREADABLE = "audit_evidence_unreadable";
 const MISMATCH = "audit_evidence_mismatch";
@@ -331,10 +334,32 @@ async function readEvidenceJson(path, maxBytes) {
   }
 }
 
+// The `## <section>` headings of a Markdown document, ignoring any `##` line inside a fenced code block. Line endings are
+// read as Markdown reads them, so a heading ending in a carriage return keeps only its text.
+function markdownHeadings(lines) {
+  const headings = [];
+  let fence;
+  for (const line of lines) {
+    if (fence !== undefined) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close !== null && close[1][0] === fence[0] && close[1].length >= fence.length) fence = undefined;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open !== null) {
+        if (open[1][0] !== "`" || !open[2].includes("`")) fence = open[1];
+      } else {
+        const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line);
+        if (match !== null) headings.push(match[1] ?? "");
+      }
+    }
+  }
+  return headings;
+}
+
 /**
  * Reads the release advisory assessments: `jsonBytes` holds `{schema, assessments: [{id, section, affected: [{graph,
  * package, location, version}]}]}`, `package` naming a released package, and `documentBytes` the Markdown document with
- * one `## <section>` heading per record and no other `##` heading. Returns the affected combinations as
+ * one `## <section>` heading per record and no other `##` heading outside fenced code blocks. Returns the affected combinations as
  * `{id, graph, releasePackage, location, version, assessment}` (assessment: the section), sorted. Throws
  * QualificationManifestError `audit_assessments_malformed` for oversized, unknown, missing, repeated or malformed entries.
  */
@@ -351,7 +376,7 @@ export function readAssessmentRecords(jsonBytes, documentBytes) {
     ids.add(record.id);
     for (const item of record.affected) {
       if (!hasKeys(item, AFFECTED_KEYS) || !AUDITED_GRAPHS.includes(item.graph) || !POLICY_NAMES.includes(item.package) || typeof item.location !== "string"
-          || !LOCK_LOCATION.test(item.location) || typeof item.version !== "string" || semver.valid(item.version, NPM_ADVISORY_SEMVER) === null) {
+          || !isLockLocation(item.location) || typeof item.version !== "string" || semver.valid(item.version, NPM_ADVISORY_SEMVER) === null) {
         malformed(`hold a malformed affected combination in ${record.id}`);
       }
       const tuple = { id: record.id, graph: item.graph, releasePackage: item.package, location: item.location, version: item.version, assessment: record.section };
@@ -359,9 +384,9 @@ export function readAssessmentRecords(jsonBytes, documentBytes) {
       tuples.set(tupleKey(tuple), tuple);
     }
   }
-  const lines = Buffer.from(documentBytes).toString("utf8").split("\n");
+  const lines = Buffer.from(documentBytes).toString("utf8").replace(/\r\n?/g, "\n").split("\n");
   if (lines.length > DOCUMENT_MAX_LINES) malformed(`document is over ${DOCUMENT_MAX_LINES} lines`);
-  const headings = tallies(lines.flatMap((line) => { const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line); return match === null ? [] : [match[1] ?? ""]; }));
+  const headings = tallies(markdownHeadings(lines));
   const sections = tallies(json.assessments.map(({ section }) => section));
   if ([...sections.keys()].some((section) => headings.get(section) !== 1) || [...headings].some(([heading, count]) => count !== 1 || sections.get(heading) !== 1)) {
     malformed("document must hold exactly one `## <section>` heading per record and no other");
@@ -379,10 +404,12 @@ export function assertSevenGraphResults(results) {
   }
 }
 
-// The five archives of the release set in `directory`, each bound to the provenance and, when given, the admitted manifest.
+// The five archives of the release set in `directory`, bound to the provenance and, when a manifest is given, to that
+// manifest and to a provenance that strict admission produced.
 async function readReleaseArchives(directory, provenance, manifest) {
   const held = provenance?.schema === "dacs-release-set/v1" && isRecord(provenance.packages) ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance.packages, name)) : [];
-  const bound = manifest === undefined || (["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
+  const bound = manifest === undefined || (provenance?.admission === "strict-five" && provenance?.source?.clean === true
+    && ["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
     && ["node", "npm"].every((key) => provenance?.toolchain?.[key] === manifest.toolchain[key]));
   if (held.length === 0 || !bound) refuse(MISMATCH, "the provenance is not the admitted release set that holds its archives");
   const names = manifest === undefined ? held : POLICY_NAMES;
@@ -499,7 +526,12 @@ async function auditAndEvaluate(admitted, context) {
   const decision = evaluateReleaseGraph({ graph, lock, audit: report, admittedArchives: context.admittedArchives, releases,
     assessments: context.assessments, mode: context.mode, expectedGraphIdentity });
   const expected = expectedAuditExitCode(report.metadata.vulnerabilities);
-  if (result.exitCode !== expected) refuse("audit_exit_mismatch", `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
+  // Preparation reports npm failures as warnings, so an exit code that disagrees with the report is a command failure
+  // there; a release audit refuses it.
+  if (result.exitCode !== expected) {
+    refuse(context.mode === "preparation" ? COMMAND_FAILED : "audit_exit_mismatch",
+      `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
+  }
   return decision;
 }
 
@@ -577,9 +609,21 @@ async function auditPreparation(releaseSetDirectory, run) {
     warnings: [...warnings, ...results.flatMap((result) => result.warnings)] };
 }
 
+// Runs `operation` under the run's deadline. The refusal names the audit budget, so a stalled admission or evidence read
+// cannot outlast the release job's own timeout.
+function withinAuditBudget(deadline, operation) {
+  let timer;
+  const expired = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new QualificationManifestError(COMMAND_FAILED, "the audit budget ran out before the run finished",
+      { cause: Object.assign(new Error("ETIMEDOUT audit budget"), { code: "ETIMEDOUT" }) })), Math.max(0, deadline - Date.now()));
+  });
+  return Promise.race([operation, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Audits the qualified SDK dependency graphs of the release set in `releaseSetDirectory` with `npm audit` against
- * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials.
+ * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials. The whole run, its
+ * admission and evidence reads included, is bounded by the mode's budget.
  * - `strict`: awaits the admitted manifest in `env` and consumed-graph admission of `receiptsDirectory`, binds all seven
  *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every graph
  *   passes and the assessment records match the affected combinations exactly.
@@ -591,7 +635,8 @@ export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receipts
   if (!MODES.includes(mode)) refuse(INPUT_INVALID, `unknown mode ${JSON.stringify(mode)}`);
   if (registry !== DEFAULT_REGISTRY && !LOOPBACK_REGISTRY.test(registry)) refuse("audit_registry_refused", `the audit registry must be ${DEFAULT_REGISTRY} or a loopback test registry`);
   const run = { registry, env, deadline: Date.now() + AUDIT_BUDGET_SECONDS[mode] * 1000 };
-  return mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
+  const operation = mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
+  return withinAuditBudget(run.deadline, operation);
 }
 
 async function main(args, env) {

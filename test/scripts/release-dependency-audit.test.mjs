@@ -307,6 +307,7 @@ test("an installed non-optional peer of the released package counts as direct; a
     "node_modules/other": { version: "1.0.0", dependencies: { "peer-opt": "^1.0.0" } },
     "node_modules/other/node_modules/peer-opt": { version: "1.0.0" },
     [`${clientAt}/node_modules/opt-dep`]: { version: "1.0.0", optional: true },
+    [`${clientAt}/node_modules/peer-anc`]: { version: "2.0.0", dev: true },
     "node_modules/peer-anc": { version: "1.0.0", peer: true },
   };
   const decide = ({ advisories, assessments = [], change = () => {}, expectedGraphIdentity }) => {
@@ -322,17 +323,12 @@ test("an installed non-optional peer of the released package counts as direct; a
   assert.deepEqual(peerDecision.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
   assert.equal(peerDecision.passed, false);
 
-  const absentOptionalPeer = decide({ advisories: [high("peer-opt")] });
-  assert.deepEqual(absentOptionalPeer.affected, []);
-  assert.deepEqual(absentOptionalPeer.directAdvisories, []);
-  assert.equal(absentOptionalPeer.passed, true);
-
-  // A client SBOM consumer keeps optional packages, so an installed optional dependency is affected and direct.
-  const optionalDependency = [tuple(graph, CLIENT, `${clientAt}/node_modules/opt-dep`, "1.0.0")];
-  const optionalDependencyDecision = decide({ advisories: [high("opt-dep")] });
-  assert.deepEqual(optionalDependencyDecision.affected, optionalDependency);
-  assert.deepEqual(optionalDependencyDecision.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
-  assert.equal(optionalDependencyDecision.passed, false);
+  const optionalPeer = decide({ advisories: [high("peer-opt"), high("opt-dep")] });
+  const installedOptional = [tuple(graph, CLIENT, `${clientAt}/node_modules/opt-dep`, "1.0.0")];
+  assert.deepEqual(optionalPeer.affected, installedOptional);
+  assert.deepEqual(optionalPeer.uncovered, installedOptional);
+  assert.deepEqual(optionalPeer.directAdvisories, [{ releasePackage: CLIENT, id: ADVISORY }]);
+  assert.equal(optionalPeer.passed, false);
 
   const ancestor = [tuple(graph, CLIENT, "node_modules/peer-anc", "1.0.0")];
   const ancestorDecision = decide({ advisories: [high("peer-anc", "<3.0.0")], assessments: assessed(ancestor) });
@@ -455,6 +451,7 @@ test("an assessed high advisory on a released archive installed directly at the 
 // fixture reports; the assessment files are read from the working directory, as from the checkout in the workflow.
 const AUDIT_SCRIPT = new URL("../../scripts/release-dependency-audit.mjs", import.meta.url).pathname;
 const HOOK_REGISTER = new URL("./helpers/audit-admission-hook-register.mjs", import.meta.url).pathname;
+const BUDGET_DRIVER = new URL("./helpers/audit-budget-driver.mjs", import.meta.url).pathname;
 const ASSESSMENTS_FILE = "scripts/release-advisory-assessments.json";
 const DOCUMENT_FILE = "docs/release-advisory-assessments.md";
 const ASSESSMENT_SCHEMA = "dacs-release-advisory-assessments/v1";
@@ -493,6 +490,19 @@ async function audit({ world, env }, { mode = "strict", registry, environment = 
   try {
     return await auditQualifiedGraphs({ mode, releaseSetDirectory: world.releaseSet, receiptsDirectory: world.receipts, registry, env: environment });
   } finally { process.chdir(previous); }
+}
+
+for (const mode of ["strict", "observation", "preparation"]) {
+  test(`the ${mode} audit keeps its fixed budget when an extra budget option is supplied`, async () => {
+    const run = setUp();
+    const previous = process.cwd();
+    process.chdir(run.world.root);
+    try {
+      const result = await auditQualifiedGraphs({ mode, releaseSetDirectory: run.world.releaseSet,
+        receiptsDirectory: run.world.receipts, env: run.env, budgetMs: 0 });
+      assert.equal(result.passed, mode === "strict");
+    } finally { process.chdir(previous); }
+  });
 }
 
 function cli({ world, env }, args, environment = env) {
@@ -544,6 +554,9 @@ test("an unreferenced assessment heading or a record without its heading is refu
     ["a version npm's semver does not read", { json: edited((json) => { first(json).affected[0].version = "1.0"; }) }],
     ["a numeric version", { json: edited((json) => { first(json).affected[0].version = 1; }) }],
     ["a location outside node_modules", { json: edited((json) => { first(json).affected[0].location = "lib/vuln"; }) }],
+    ["a location with a parent component", { json: edited((json) => { first(json).affected[0].location = "node_modules/.."; }) }],
+    ["a location with a current component", { json: edited((json) => { first(json).affected[0].location = "node_modules/."; }) }],
+    ["a nested location with a parent component", { json: edited((json) => { first(json).affected[0].location = "node_modules/vuln/node_modules/.."; }) }],
     ["an empty section", { json: edited((json) => { first(json).section = " "; }) }],
     ["JSON that does not parse", { json: "{" }],
     ["a record whose heading is missing", { document: valid.document.replace(`## Assessment of ${ADVISORY}\n`, "") }],
@@ -558,6 +571,22 @@ test("an unreferenced assessment heading or a record without its heading is refu
   for (const [label, change] of rows) assert.throws(() => read(change), { code: "audit_assessments_malformed" }, label);
   assert.throws(() => readAssessmentRecords(Buffer.alloc(256 * 1024 + 1, " "), Buffer.from(valid.document)), { code: "audit_assessments_malformed" });
   assert.throws(() => readAssessmentRecords(Buffer.from(JSON.stringify(valid.json)), Buffer.alloc(1024 * 1024 + 1, "\n")), { code: "audit_assessments_malformed" });
+});
+
+test("a document's CRLF line endings and fenced code blocks do not change which headings are read", () => {
+  const tuples = [affectedTuple(ADVISORY, `sbom:${CORE}`, CORE), affectedTuple(OTHER_ADVISORY, "consume:with-native", SELLER)];
+  const valid = assessmentFiles(tuples);
+  const expected = [
+    { ...tuples[0], assessment: `Assessment of ${ADVISORY}` },
+    { ...tuples[1], assessment: `Assessment of ${OTHER_ADVISORY}` },
+  ];
+  const read = (document) => readAssessmentRecords(Buffer.from(JSON.stringify(valid.json)), Buffer.from(document));
+  assert.deepEqual(read(valid.document.replace(/\n/g, "\r\n")), expected, "CRLF headings");
+  assert.deepEqual(read(`${valid.document}\n\`\`\`\n## not a heading\n\`\`\`\n`), expected, "backtick fence");
+  assert.deepEqual(read(`${valid.document}\n~~~\n## not a heading\n~~~\n`), expected, "tilde fence");
+  const fenced = valid.document.replace(`## Assessment of ${OTHER_ADVISORY}`, `\`\`\`\n## not a heading\n\`\`\`\n## Assessment of ${OTHER_ADVISORY}`);
+  assert.deepEqual(read(fenced), expected, "fence between headings");
+  assert.throws(() => read(`${valid.document}\n\`\`\`\n## not a heading\n\`\`\`\n## Assessment of nothing recorded\n`), { code: "audit_assessments_malformed" });
 });
 
 test("malformed audit JSON, or an audit that cannot evaluate a range, refuses with its cause", async () => {
@@ -732,6 +761,21 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
   assert.equal(passed.stdout, "dependency audit passed: 7 graphs\n");
 });
 
+test("a release set that strict admission did not produce refuses the strict and observation audits before any npm command", async () => {
+  const rows = [
+    ["a preparation admission", (value) => { value.admission = "preparation"; }],
+    ["a dirty source", (value) => { value.source.clean = false; }],
+  ];
+  for (const [label, change] of rows) {
+    for (const mode of ["strict", "observation"]) {
+      const run = setUp();
+      rewriteJson(join(run.world.releaseSet, "release-provenance.json"), change);
+      await assert.rejects(audit(run, { mode }), { code: "audit_evidence_mismatch" }, `${label} in ${mode}`);
+      assert.equal(audits(run).length, 0, `${label} in ${mode} ran npm`);
+    }
+  }
+});
+
 // The strict command run with the audit admission hook's `plan`. Returns its result, the hook's events (with the number of npm
 // calls made when each happened) and the hook's own log of them.
 function hooked(run, plan) {
@@ -743,6 +787,17 @@ function hooked(run, plan) {
 }
 const eventsOf = (list) => list.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`);
 
+// The audit run with a shortened test-process timer, in a command that calls `auditQualifiedGraphs` directly; the
+// admission hook's plan applies as it does in `hooked`.
+function hookedWithin(run, plan, timerMs) {
+  const log = join(run.world.root, "hook.log"), planPath = join(run.world.root, "hook-plan.json");
+  writeFileSync(log, "");
+  writeFileSync(planPath, JSON.stringify({ manifest: "real", graphs: "real", ...plan, log, npmLog: join(run.world.root, "npm-calls.jsonl") }));
+  const result = spawnSync(process.execPath, [BUDGET_DRIVER, "strict", run.world.releaseSet, run.world.receipts, String(timerMs)], {
+    cwd: run.world.root, env: { ...run.env, NODE_OPTIONS: `--import ${HOOK_REGISTER}`, DACS_AUDIT_HOOK_PLAN: planPath }, encoding: "utf8" });
+  return { ...result, events: readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
 test("consumed-graph admission that never settles or answers another identity stops the audit before any npm command, and the evaluator is given the awaited identity", () => {
   const delayed = setUp();
   const late = hooked(delayed, { manifest: { delay: 300 }, graphs: { delay: 300 } });
@@ -751,9 +806,10 @@ test("consumed-graph admission that never settles or answers another identity st
   assert.equal(audits(delayed).length, 7);
 
   const unresolved = setUp();
-  const stuck = hooked(unresolved, { graphs: "unresolved" });
-  assert.notEqual(stuck.status, 0);
+  const stuck = hookedWithin(unresolved, { graphs: "unresolved" }, 300);
+  assert.equal(stuck.status, 1, stuck.stderr);
   assert.doesNotMatch(stuck.stdout, /passed/);
+  assert.equal(JSON.parse(stuck.stdout).cause, "ETIMEDOUT");
   assert.deepEqual(eventsOf(stuck.events), ["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls"]);
   assert.equal(audits(unresolved).length, 0);
 
@@ -776,7 +832,20 @@ test("consumed-graph admission that never settles or answers another identity st
   assert.equal(audits(changed).length, 0);
 });
 
-test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {
+test("a stalled admitted-manifest read or consumed-graph admission is bounded by the audit budget and refuses with its timeout cause", () => {
+  for (const [label, plan] of [["the admitted manifest", { manifest: "unresolved" }], ["consumed-graph admission", { graphs: "unresolved" }]]) {
+    const run = setUp();
+    const stuck = hookedWithin(run, plan, 300);
+    assert.equal(stuck.status, 1, `${label}: ${stuck.stderr}`);
+    const refused = JSON.parse(stuck.stdout);
+    assert.equal(refused.code, "audit_command_failed", label);
+    assert.equal(refused.cause, "ETIMEDOUT", label);
+    assert.match(refused.message, /the audit budget ran out before the run finished/, label);
+    assert.equal(audits(run).length, 0, label);
+  }
+});
+
+test('table-driven audit reports for a one-package high advisory that an assessment covers: `isDirect` missing, undefined, null, the string "true" and the number 1 each refuse as a malformed report before classification, with no passing record, through the audit check and the final disposition; with `isDirect` an explicit boolean the same report is classified, and `isDirect: false` on an advisory covering a direct version of the released package still refuses', async () => {
   assert.throws(() => disposition.auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
     { message: "npm audit directness must be an explicit boolean" });
   const malformed = [["missing", (entry) => { delete entry.isDirect; }], ["null", (entry) => { entry.isDirect = null; }],
@@ -851,6 +920,13 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const warned = prepare(failing);
   assert.equal(warned.status, 0, warned.stderr);
   assert.match(warned.stderr, /^warning: sbom:@kynesyslabs\/dacs: /m);
+  // An npm that writes a clean report and exits 1 is a command failure in preparation: it warns with the exit code and
+  // stderr and audits the remaining graphs, where a release audit refuses the same reply.
+  const mismatched = setUp({ replies: { default: { ...CLEAN, exitCode: 1, stderr: "npm error REAL_CAUSE" } }, assessed: false });
+  const warnedMismatch = prepare(mismatched);
+  assert.equal(warnedMismatch.status, 0, warnedMismatch.stderr);
+  assert.match(warnedMismatch.stderr, /^warning: sbom:@kynesyslabs\/dacs: npm audit of sbom:@kynesyslabs\/dacs exited 1, not 0 for its report: npm error REAL_CAUSE$/m);
+  assert.equal(audits(mismatched).length, 5, "preparation audits every graph after an exit/report mismatch");
   const finding = prepare(setUp({ replies: { default: vulnReply() }, assessed: false }));
   assert.equal(finding.status, 0, finding.stderr);
   assert.match(finding.stderr, /^warning: GHSA-2222-3333-4444 affects @kynesyslabs\/dacs at node_modules\/vuln@1.0.0 in sbom:@kynesyslabs\/dacs and is not assessed$/m);

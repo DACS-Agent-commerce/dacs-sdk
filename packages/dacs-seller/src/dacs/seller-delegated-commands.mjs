@@ -57,12 +57,13 @@ function writableAnswer(result, freshPass) {
  * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, explicitResumeScope) }`: the first refuses a Base path
  * unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
- * pointer, or null). Throws a TypeError for a malformed `delegatedCommands`.
+ * pointer, or null). `routes` (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may
+ * dispatch to. Throws a TypeError for a malformed `delegatedCommands`.
  */
-export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned }) {
+export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes = DELEGATED_COMMAND_ROUTES }) {
   const { command, handlers: given } = exactKeys(delegatedCommands, ['command', 'handlers']) ? delegatedCommands : {};
   if ((command !== null && typeof command !== 'function') || !isPlainObject(given)
-    || !Object.entries(given).every(([path, handler]) => DELEGATED_COMMAND_ROUTES.includes(path) && typeof handler === 'function')) {
+    || !Object.entries(given).every(([path, handler]) => routes.includes(path) && typeof handler === 'function')) {
     throw new TypeError('delegatedCommands is { command, handlers }: command null or a function, handlers a plain record of delegated Base paths to functions');
   }
   const handlers = Object.freeze(Object.assign(Object.create(null), given));
@@ -72,7 +73,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
 
   const admitDelegatedBasePath = ({ path, dispatch }) => { if (!spentGrants.has(dispatch) || dispatch.path !== path) identityRequired(); };
   const openCommandDispatch = ({ path, jobId, requestId }) => {
-    if (!DELEGATED_COMMAND_ROUTES.includes(path)) identityRequired();
+    if (!routes.includes(path)) identityRequired();
     const grant = Object.freeze(Object.create(null));
     grants.set(grant, { path, jobId, requestId, spent: false });
     return grant;

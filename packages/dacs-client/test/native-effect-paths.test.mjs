@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil } from './helpers/effect-boundary-fixture.mjs';
+import { boundaryWorld, createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil, signedBytes } from './helpers/effect-boundary-fixture.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { NetworkBindingError } = await import('../src/dacs/network-binding.mjs');
@@ -385,6 +385,55 @@ const CHANGES = [['a stop', 'writes_stopped', w => { w.stopped = true; }],
   ['a re-hold', 'profile_not_admitted', () => setPurchaseAdmission('held')],
   ['a reconnect behind the fence', 'tp1_local_binding_changed', w => { w.bound.current.connectionId = 'TEST-reconnected'; }]];
 const NOTHING_SENT = { confirmTx: 1, broadcastTx: 1 };
+const settled = promise => promise.then(value => ({ value }), error => ({ error }));
+
+// Makes `target.stopped` a counted stop read that answers false; read number `changeAt` first moves the live connection.
+function changeConnectionAtRead(target, bound, changeAt) {
+  const reads = { count: 0 };
+  Object.defineProperty(target, 'stopped', { configurable: true, set() {},
+    get() { if (++reads.count === changeAt) bound.current.connectionId = 'TEST-reconnected'; return false; } });
+  return reads;
+}
+
+// A boundary bound by the approved record whose signer counts its calls; `readsAtSign` is the stop read count when the signer ran.
+async function countingSigner(t, changeAt) {
+  const b = await boundaryWorld(t), reads = { count: 0 }, counts = { signatures: 0, readsAtSign: null };
+  b.resetBoundary({ stopped: async () => { if (++reads.count === changeAt) b.current.connectionId = 'TEST-reconnected'; return false; } });
+  const sign = () => b.boundary.signPass(b.op, () => { counts.readsAtSign ??= reads.count; counts.signatures++; return signedBytes; });
+  return { sign, counts };
+}
+
+// Each send runs on approved retained bytes; `changeAt` moves the live connection at that stop read. Each returns the send's
+// transmission count, the stop read count when it reached the node, and the outcome.
+const SENDS = [
+  ['initial confirmation', async (t, changeAt) => {
+    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
+    w.open({});
+    await w.lease();
+    const tx = w.signedTransfer(1), atNode = { value: null };
+    // The node reads its confirmation gate once per confirmation it receives.
+    Object.defineProperty(w.node, 'confirmGate', { get() { atNode.value ??= reads.count; return null; } });
+    const outcome = await settled(w.confirm(tx));
+    assert.ok(states(await w.records(tx)).includes('signed'), 'the approved signed bytes are retained');
+    return { outcome, sent: w.node.confirms, atNode: atNode.value };
+  }],
+  ['initial broadcast', async (t, changeAt) => {
+    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
+    w.open({});
+    const lease = await w.lease(), tx = w.signedTransfer(1), confirmation = await w.confirm(tx);
+    await w.prepareBroadcast(lease.leaseId, tx.hash);
+    const atNode = { value: null }, applied = w.node.applied, set = applied.set.bind(applied);
+    applied.set = (key, value) => { atNode.value ??= reads.count; return set(key, value); };
+    const outcome = await settled(w.broadcast(confirmation));
+    return { outcome, sent: w.node.broadcasts.length, atNode: atNode.value };
+  }],
+  ['recovery resend', async (t, changeAt) => {
+    const c = await boundedCreateWorld(t), reads = changeConnectionAtRead(c, c.bound, changeAt), { tx } = await c.send(JOB_IDS[0], 1), atNode = { value: null };
+    c.nodeHook = message => { if (message === 'broadcastTx') atNode.value ??= reads.count; };
+    const outcome = await settled(c.world.recover(tx));
+    return { outcome, sent: c.calls.broadcastTx - 1, atNode: atNode.value };
+  }],
+];
 
 test('native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record', async t => {
   const w = world(t), c = await boundedCreateWorld(t);
@@ -396,6 +445,24 @@ test('native payment, storage CREATE, confirmation, broadcast and recovery sign 
   assert.equal(w.fence.acquired, 0);
   assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
   assert.equal(c.owner.events.length, 0);
+
+  // A boundary built over the approved record: the live connection changes after construction, at the last stop read before the
+  // signer, so only the final synchronous check stands between it and the signer. The unchanged control signs once.
+  const control = await countingSigner(t, null);
+  await control.sign();
+  assert.equal(control.counts.signatures, 1, 'the unchanged control signs once');
+  const changed = await countingSigner(t, control.counts.readsAtSign);
+  await assert.rejects(changed.sign(), { code: 'tp1_local_binding_changed' });
+  assert.equal(changed.counts.signatures, 0, 'inner signatures after the connection changed at the final check');
+
+  // The same change at the last stop read before each send: the unchanged control transmits once, the changed run never.
+  for (const [name, run] of SENDS) {
+    const sent = await run(t, null);
+    assert.equal(sent.sent, 1, `${name}: the unchanged control transmits once`);
+    assert.equal(sent.outcome.error, undefined, `${name}: the unchanged control succeeds`);
+    const refused = await run(t, sent.atNode);
+    assert.equal(refused.sent, 0, `${name}: transmissions after the connection changed at the final check`);
+  }
 });
 
 test('the approved record signs and transmits once on each native path', async t => {
@@ -873,4 +940,51 @@ test('a wallet request whose answer is lost after the node took the CREATE is re
   w = await w.restart();
   await bridge().anchor(input);
   assert.equal(w.node.broadcasts.length, 1, 'the issued plan reconciles without another CREATE');
+});
+
+const { canonicalize } = await import('@kynesyslabs/dacs');
+const { signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+
+// A send whose confirmation was acknowledged and whose process died before its broadcast intent was written, restarted once
+// over the same journal under the approved record, with its retained operation registered for one explicit reopen. Stop reads
+// are counted from the reopen on; `replaceAt` replaces the live connection at that read.
+async function retainedReopenWorld(t, replaceAt) {
+  let cut = true;
+  const first = await finalizedWorld(t, { journalWrap: journal => ({ ...journal, appendUnderLock: async (lane, key, record) => {
+    if (cut && record.state === 'dispatch-started') { cut = false; throw new Error('TEST-before-broadcast-intent'); }
+    return journal.appendUnderLock(lane, key, record);
+  } }) });
+  await first.build(); await first.send();
+  assert.equal(first.node.broadcasts.length, 0);
+  const next = await first.restart(), records = await next.records();
+  const signed = records.find(record => record.state === 'signed' && record.bytes), restored = records.find(record => record.state === 'confirm-acknowledged');
+  const tx = JSON.parse(Buffer.from(signed.bytes, 'base64').toString()), wallet = await signingWallet(next);
+  const reads = { counting: false, count: 0, beforeBroadcast: null };
+  next.state.onStop = () => { if (reads.counting && ++reads.count === replaceAt) next.owner.replaceConnection(); };
+  next.node.intercept = row => { if (row.body?.params?.[0]?.extra === 'broadcastTx') reads.beforeBroadcast ??= reads.count; };
+  const capability = next.session.withheldReopen.register({ operationId: signed.operationId, lane: signed.lane, hash: tx.hash, operationClass: 'job-resume', currentAuthorization: () => true });
+  const reopen = () => { reads.counting = true; return settled(next.session.withheldReopen.reopen({ capability, signRpc: async message => wallet.signBytes(Buffer.from(message)).toString('hex') })); };
+  return { next, signed, restored, tx, reads, reopen, confirms: next.node.confirms.length };
+}
+
+test('the explicit withheld reopen refuses a changed live connection after restart with retained bytes and zero transmissions', async t => {
+  // The control: the same cut, restart and entry with no replacement sends the retained bytes once, answered from the retained confirmation.
+  const control = await retainedReopenWorld(t, null), sent = await control.reopen();
+  assert.equal(sent.error, undefined, 'the unchanged control is sent');
+  assert.equal(control.next.node.broadcasts.length, 1, 'the unchanged control broadcasts once');
+  assert.equal(control.next.node.confirms.length, control.confirms, 'the retained confirmation answers it; the node is not asked again');
+  assert.equal(canonicalize(control.next.node.applied.get(control.tx.hash)), canonicalize(control.restored.confirmation.response.data.transaction));
+  assert.notEqual(control.reads.beforeBroadcast, null);
+
+  // The live connection is replaced at the last stop read before the broadcast, after the session was built over the approved record.
+  const w = await retainedReopenWorld(t, control.reads.beforeBroadcast), refused = await w.reopen();
+  assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');
+  assert.equal(refused.error?.code, 'tp1_local_binding_changed', 'the reopen was invoked and refused at its final check');
+  assert.equal(w.reads.count >= control.reads.beforeBroadcast, true, 'the replacement happened at the last send check');
+  assert.equal(w.next.node.confirms.length, w.confirms, 'the reopen asked the node for no confirmation');
+  const records = await w.next.records();
+  assert.equal(records.find(record => record.state === 'signed' && record.bytes).bytes, w.signed.bytes, 'the retained signed bytes are unchanged');
+  assert.ok(records.some(record => record.state === 'dispatch-started'), 'the reopen started its dispatch');
+  assert.ok(records.some(record => record.state === 'dispatch-withheld'), 'the dispatch is recorded withheld');
+  assert.deepEqual(w.next.node.broadcasts, []);
 });

@@ -1,7 +1,7 @@
 // A module hook for the dependency audit tests. It changes two imports of `scripts/release-dependency-audit.mjs` and nothing
 // else: `readAdmittedManifestFromEnvironment` and `admitConsumedGraphs` from the qualification module. A JSON plan file, named
 // by DACS_AUDIT_HOOK_PLAN, picks each replacement:
-//   manifest: "real" or {"delay": <ms>} (the real reader, answering that much later);
+//   manifest: "real", "unresolved" (a promise that never settles) or {"delay": <ms>} (the real reader, answering that much later);
 //   graphs: "real", {"delay": <ms>}, "unresolved" (a promise that never settles), {"other": <graph>} (the real admission, but
 //   answering another identity for that graph) or "manifest" (answers the manifest's own identity for both consume graphs,
 //   without reading any lock).
@@ -44,6 +44,7 @@ function record(phase, event) {
 export async function replacedManifest(real, env) {
   record("manifest", "start");
   const { manifest } = plan();
+  if (manifest === "unresolved") return new Promise(() => {});
   if (manifest?.delay !== undefined) await wait(manifest.delay);
   const admitted = await real.readAdmittedManifestFromEnvironment(env);
   record("manifest", "resolved");

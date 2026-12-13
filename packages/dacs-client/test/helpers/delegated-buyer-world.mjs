@@ -25,7 +25,8 @@ const { purchaseSupport } = await import('../../../dacs-seller/src/dacs/listing.
 const { listingPin } = await import('../../../dacs-seller/src/dacs/purchase-protocol.mjs');
 const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtocolPurchases, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore,
   OperationError, PAID_WRITE_FEE_CEILING_OS } = await import('../../src/index.mjs');
-const { createProtocolPurchases: createInternalProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
+const { createProtocolPurchases: createInternalProtocolPurchases, createSellerRequestRecords, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
+const { bindHostStop } = await import('../../src/host-stop.mjs');
 const { createSellerHttpsConnector } = await import('../../src/dacs/seller-https-connector.mjs');
 const { createNativePaymentEvidenceConsumer, createPurchaseChallenges } = await import('../../src/index.mjs');
 const { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -96,11 +97,15 @@ function agreementReceipt(node, signed, { logicalAddress, writer, receiptContent
  * is the number of seller commands so far. Returns the buyer's Agreement source and the read-only evidence source (each closed after
  * the test), `sourceBinding` (the network, chain and transport binding the host's CREATEs must bind), the `dacsProtocol` members of a
  * paid purchase, the service's `chain`, the refused calls `anchorCalls` (commitment anchor) and `deliveryCalls` (delivery capability),
- * and the timed binding edit:
- * `editBindingAfterAnchor(id, patch)`, `transitioned(id, write)` for the store and `edits` (`{ fired, at }`).
+ * `holdAgreementWrite()` (the world member of that name), and the timed binding edit:
+ * `editBindingAfterAnchor(id, patch)`, `transitioned(id, write)` for the store and `edits` (`{ fired, at }`). `stallNode(on)` makes
+ * each later node read of the buyer's sources wait, unanswered, until its own signal aborts. `chainReadTimeoutMs`, when given, is
+ * the Agreement source's own read deadline.
  */
-function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
-  const nodeOf = () => nativeOf().node, fetchImpl = (...args) => nodeOf().fetchImpl(...args);
+function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }) {
+  let stalled = false;
+  const nodeOf = () => nativeOf().node, fetchImpl = (url, options = {}) => (stalled
+    ? new Promise((_resolve, reject) => options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true })) : nodeOf().fetchImpl(url, options));
   const expected = { network: 'testnet', chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, pinVersion: 'TEST-pin', endpoint: PAID_RPC, transportAuthority: 'TEST-owner' };
   const context = { network: expected.network, endpoint: PAID_RPC, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), locks = new Map();
@@ -116,7 +121,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
     } };
   // Both sources observe the node's chain under the same read connection; neither signs or sends anything.
   const transportOwner = { getContext: () => ({ ...context }), acquireConnectionFence: async () => ({ context: { ...context }, release() {} }) };
-  const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now, fetchImpl, transportOwner });
+  const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now, fetchImpl, transportOwner, ...(chainReadTimeoutMs ? { timeoutMs: chainReadTimeoutMs } : {}) });
   t.after(() => source.close());
   const sourceBinding = { network: expected.network, chainIdentity: expected.chainIdentity, transportBinding: source.transportBinding };
   const evidenceJournal = { get: async () => null, entries: async () => [], put: async () => { throw new Error('TEST the evidence source writes nothing'); }, withWalletLock: (_key, work) => work() };
@@ -160,6 +165,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
   // The buyer's CREATE binds the source as the shipped artifact anchor binds a CREATE.
   const writeAgreement = async (id, wanted) => {
     await takeIn(id, wanted);
+    await heldAnchor(wanted);
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
     node.apply(signed);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
@@ -169,6 +175,23 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
   const anchored = async (id, wanted) => {
     if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted));
     return structuredClone(answers.get(wanted.logicalAddress));
+  };
+  // The armed hold of the next Agreement write: it waits after the seller's intake and before the node write, until released.
+  let anchorHold = null;
+  const holdAgreementWrite = () => {
+    if (anchorHold !== null) throw new Error('TEST an Agreement write hold is already armed');
+    let reach, release;
+    const reached = new Promise((resolve) => { reach = resolve; }), released = new Promise((resolve) => { release = resolve; });
+    anchorHold = { reach, released };
+    return { reached, release: (error) => release(error) };
+  };
+  const heldAnchor = async (wanted) => {
+    const hold = anchorHold;
+    if (hold === null) return;
+    anchorHold = null;
+    hold.reach(wanted);
+    const error = await hold.released;
+    if (error !== undefined) throw error;
   };
   const bridgeFor = (operation) => ({ anchor: (wanted) => anchored(operation.id, wanted), resume: (wanted) => anchored(operation.id, wanted),
     verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') });
@@ -181,7 +204,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
   const dacsProtocol = { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: PAID_RPC, journal: walletJournal, bridgeFor },
     nativeSellerCommitment: commitment, nativeAgreementPayment: source, nativeDemDelivery: delivery,
     nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: PAID_RPC, sourceCapability: evidenceSource, fetchImpl, now }) };
-  return { source, sourceBinding, dacsProtocol, chain, anchorCalls, deliveryCalls, editBindingAfterAnchor, transitioned, edits };
+  return { source, sourceBinding, dacsProtocol, chain, anchorCalls, deliveryCalls, editBindingAfterAnchor, transitioned, edits, holdAgreementWrite, stallNode: (on) => { stalled = on; } };
 }
 
 /**
@@ -263,14 +286,25 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
- * - `connector`: the buyer's pinned connector, through the front.
+ * - `connector`: the buyer's pinned connector, through the front;
+ * - `secondService()`: `{ service, protocolRechecks() }`, the purchase service of a second connection to the same store and the
+ *   number of its protocol's rechecks;
+ * - `requestRecords(id)`: the real request records of purchase `id` over its stored row, which test calls may fill;
+ * - `whenWritten(match)`: a promise of the first store write after the call, a transition `{ kind: 'transition', state, event, data }`
+ *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
+ * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
  * which leaves the row in `payment_handoff`), `buyerPays(p)` (the wallet's transfer on the node; its hash), `coordinates(id)`,
  * `anchorCalls` and `deliveryCalls` (the refused calls of the commitment capability's anchor and of the delivery capability, which
- * the buyer never needs because it reads both from the chain) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
+ * the buyer never needs because it reads both from the chain), `chainSource` (the buyer's Agreement source, which reads the node),
+ * `stallNode(on)` (while on, each node read of the buyer's sources waits unanswered until its signal aborts; `chainReadTimeoutMs`,
+ * when given, is that source's own read deadline), `holdAgreementWrite()` (the next Agreement write of the buyer's wallet waits after
+ * the seller took the buyer and the Agreement in and before the node write; returns `{ reached, release(error?) }`: `reached` resolves with the anchor's
+ * input, whose `artifact` is the Agreement the purchase anchors, `release()` lets it run and `release(error)` makes it reject with
+ * `error`; a second arm before the first is reached throws) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
  * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
  * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired, and `sellerCommandRows()`, the
  * host's delegated command rows, read only.
@@ -281,8 +315,12 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * `fixtureReceipts` (default `paid`) marks both protocols' buyer chain readers with the fixture receipt read profile, again at each
  * `restart()`: the host writes its Deliverable through the seller's fixture adapter, whose receipts carry fixture labels where the
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
+ * `paidHost` is spread into the paid host world's options (`{ commitOnSignature: true }` composes its host with commitment on
+ * signature). `configure(dacsProtocol)` is called once with the composed `dacsProtocol`, and its result is the one both protocols get
+ * at every open, restarts included.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl } = {}) {
+export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
+  configure = (composed) => composed } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -290,12 +328,12 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   // A paid buyer's sources come first, so the host's CREATEs bind the source the buyer verifies them with.
   let native = null;
   const now = () => native.clock();
-  const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length }) : null;
+  const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length, chainReadTimeoutMs }) : null;
   // The send control: the host's Deliverable goes through the send wallet, whose send approvals the test decides through `approval`.
   const approval = sendControl ? recordingApproval({ manual: true }) : null;
   const wallet = sendControl ? sendWallet(t, { get native() { return native; } }, approval, paidSide.sourceBinding) : null;
   const transform = sendControl?.capabilities ?? ((built) => built);
-  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', sourceBinding: paidSide?.sourceBinding ?? null,
+  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
     ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
   const { listing, buyerKey } = native;
@@ -366,22 +404,28 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
   const context = operatorContext ? { agreementContext: operatorContext } : { demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: 'TEST-delegated-buyer-context' }) };
-  const dacsProtocol = { ...(paidSide?.dacsProtocol ?? { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal,
-    bridgeFor: () => agreementWallet } }), sellerTransport: transport, ...context };
+  const dacsProtocol = configure({ ...(paidSide?.dacsProtocol ?? { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal,
+    bridgeFor: () => agreementWallet } }), sellerTransport: transport, ...context });
   const isStopped = () => stopped;
 
   // The store: one file, opened again by each restart; the operation store's reads and writes are counted.
   const dir = mkdtempSync(join(tmpdir(), 'TEST-delegated-buyer-')), file = join(dir, 'state.sqlite'), connections = [], calls = { reads: 0, writes: 0 };
   let writeFault = null;
+  // The waits of `whenWritten`, each resolved by the first later transition or record its `match` takes.
+  const writeWaits = new Set();
+  const written = (write) => { for (const wait of writeWaits) if (wait.match(write)) { writeWaits.delete(wait); wait.resolve(write); } };
   const counted = (ops) => ({ ...ops, get: (...args) => { calls.reads++; return ops.get(...args); }, getByHandoff: (...args) => { calls.reads++; return ops.getByHandoff(...args); },
     ...Object.fromEntries(['transition', 'record', 'appendEvent'].map((name) => [name, (...args) => {
       if (name === 'transition' && writeFault?.(args[3])) throw new Error('TEST the process stops at this store write');
       calls.writes++;
-      const written = ops[name](...args);
+      const result = ops[name](...args);
       if (name === 'transition') paidSide?.transitioned(args[0], args[3]);
-      return written;
+      if (name === 'transition') written({ kind: name, ...args[3] });
+      if (name === 'record') written({ kind: name, event: args[1], data: args[2] });
+      return result;
     }])) });
-  const open = () => {
+  // `serviceProtocol(protocol)` is the protocol the purchase service is built over.
+  const open = (serviceProtocol = (built) => built) => {
     const db = openDatabase(file), store = createSqlitePurchaseStore(), raw = createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now }), ops = counted(raw);
     connections.push(db);
     const coordinates = createCoordinateStore({ db, now });
@@ -393,7 +437,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     const approval = paid ? { verifier: { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: listingPin(listing).contentHash, checks: [],
       evidence: { chainMode: 'public-chain-read' } }) }, challenges: createPurchaseChallenges({ db, store, origin: PUBLIC_ORIGIN, purpose: APPROVE_PURPOSE, ttlMs: APPROVAL_TTL_MS, now }) }
       : { verifier: { verify: async () => { throw new Error('TEST no Listing is verified'); } }, challenges: { issue: () => { throw new Error('TEST no approval challenge'); } } };
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyerKey.address }] }, chain, protocol, admission, ...approval,
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyerKey.address }] }, chain, protocol: serviceProtocol(protocol), admission, ...approval,
       config: { demAmountEncoding: 'os-string', publicOrigin: PUBLIC_ORIGIN, purchaseLimits: PURCHASE_LIMITS }, now, purposes: { APPROVE_PURCHASE: APPROVE_PURPOSE }, stopped: isStopped,
       feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
     return { db, raw, service, protocol, internalProtocol, coordinates };
@@ -450,7 +494,19 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
       coordinates: (id) => current.coordinates.get(id),
       // The buyer's wallet makes the handoff's transfer on the node and returns its hash, which the purchase learns only when it is reported.
       buyerPays: (p) => { const { from, target, amountOs } = current.coordinates.get(p.id); return native.node.pay({ from, to: target, amountOs }); },
-      sellerCommandRows: () => commandRows({ path: transportPath(native.dataDirectory) }) } : {}),
+      sellerCommandRows: () => commandRows({ path: transportPath(native.dataDirectory) }), chainSource: paidSide.source, stallNode: paidSide.stallNode,
+      holdAgreementWrite: paidSide.holdAgreementWrite } : {}),
+    whenWritten: (match) => new Promise((resolve) => { writeWaits.add({ match, resolve }); }),
+    // One raw SQL write on the buyer's store, as no public call would make it.
+    writeStore: (sql, ...args) => current.db.prepare(sql).run(...args),
+    // A purchase service over a second connection to the same store, counting its protocol's rechecks.
+    secondService: () => {
+      let rechecks = 0;
+      const counting = (built) => bindHostStop({ ...built, recheck: (...args) => { rechecks++; return built.recheck(...args); } }, isStopped);
+      return { service: open(counting).service, protocolRechecks: () => rechecks };
+    },
+    // The real request records of purchase `id`, over its stored row on the current connection.
+    requestRecords: (id) => createSellerRequestRecords({ db: current.db, ops: current.raw, transaction: createSqlitePurchaseStore().transaction, holder: { get: () => stored(id), set() {} }, now }),
     ...(sendControl ? { approval, withheldScope: wallet.withheldScope } : {}),
     connector,
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
