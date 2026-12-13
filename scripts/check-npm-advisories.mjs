@@ -300,7 +300,8 @@ function sleep(milliseconds) {
 export async function requestBulkAdvisories(
   versions,
   {
-    registry = process.env.npm_config_registry || DEFAULT_REGISTRY,
+    // The public registry unless the caller names one; an inherited npm_config_registry is never used.
+    registry = DEFAULT_REGISTRY,
     attempts = DEFAULT_ATTEMPTS,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     maximumResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
@@ -450,7 +451,7 @@ function parseArguments(argumentsList) {
     scope: undefined,
     omit: [],
     threshold: undefined,
-    registry: process.env.npm_config_registry || DEFAULT_REGISTRY,
+    registry: DEFAULT_REGISTRY,
     summary: false,
   };
   for (let index = 0; index < argumentsList.length; index += 1) {
