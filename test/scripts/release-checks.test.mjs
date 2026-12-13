@@ -43,6 +43,7 @@ test("the external peers of the release manifests are named, and internal releas
   const internalNames = packages.map((p) => p.name);
   const peers = externalPeers([
     { manifest: { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": plannedVersion, viem: "^2.55.19" } } },
+    // The internal peer is in the set, so it is resolved from the consumer's own archives rather than named as external.
     { manifest: { name: packages[1].name } },
     { manifest: { name: client.name, peerDependencies: { "@kynesyslabs/dacs": plannedVersion, "@x402/core": "^2.15.0" } } },
   ], internalNames);
@@ -56,6 +57,10 @@ test("the release inventory names all five packages and the next planned version
     "@kynesyslabs/dacs-seller", "create-dacs-agent",
   ]);
   assert.equal(plannedVersion, "0.1.0-alpha.1");
+});
+
+test("only the core SBOM consumer omits optional packages", () => {
+  assert.deepEqual([...releaseChecks.SBOM_OMITS_OPTIONAL].sort(), ["core"]);
 });
 
 test("private packages, empty exports and removed public paths fail closed", () => {
