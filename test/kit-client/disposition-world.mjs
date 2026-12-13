@@ -114,6 +114,7 @@ export async function startDispositionChild({ unitText, app, work, dataDirectory
   const preloads = [faultPreload, delegatedPreload].filter((path) => path !== undefined).map((path) => ` --import=${pathToFileURL(path).href}`).join('');
   const env = preloads === '' ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS}${preloads}`,
     ...(faultReportPath === undefined ? {} : { [FAULT_REPORT_VARIABLE]: faultReportPath }) };
+  if (process.env.DACS_TEST_SANDBOX_PRELOAD !== undefined) env.NODE_OPTIONS = `--require=${process.env.DACS_TEST_SANDBOX_PRELOAD} ${env.NODE_OPTIONS}`;
   const running = await startFromUnit({ unitText, app, work, dataDirectory, loader: { ...loader, env } });
   const close = async () => { if (running.child.exitCode === null && running.child.signalCode === null) running.signal('SIGTERM'); return running.exited; };
   const installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
@@ -276,9 +277,11 @@ function startDispositionBuyer({ work, loader, init }) {
  * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
  * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
  * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
- * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's).
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's). `delegatedSessions` (true by
+ * default) starts the seller with delegated sessions and opens the buyer's world on the delegated command path; false starts both
+ * on the older session-signer transport.
  */
-export async function openRejectionWorld({ close, beforeReply }) {
+export async function openRejectionWorld({ close, beforeReply, delegatedSessions = true }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
   chmodSync(directory, 0o700);
   close('directory', () => rmSync(directory, { recursive: true, force: true }));
@@ -304,7 +307,7 @@ export async function openRejectionWorld({ close, beforeReply }) {
   const startWork = privateDirectory(directory, 'start');
   const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
   const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader,
-    delegatedPreload: DELEGATED_START_PRELOAD });
+    ...(delegatedSessions ? { delegatedPreload: DELEGATED_START_PRELOAD } : {}) });
   close('seller', () => seller.close());
   const route = { url: `http://${startConfig.config.listener.host}:${startConfig.config.listener.port}`, publicOrigin: startConfig.config.publicOrigin };
   const ready = await readyAnswer(route.url);
@@ -323,7 +326,7 @@ export async function openRejectionWorld({ close, beforeReply }) {
   const signerLoader = cliFixtureLoader({ app, work: signerWork, allowedPorts: [nodePort], nodeCa: node.caFile });
   const sellerAuthority = `TEST-RUN-installed-seller-${buyerIdentity.address.slice(2, 10)}`;
   const fixture = { listing, listingPin: listingPin(listing), sellerClaim, sellerPublicEndpoint: startConfig.config.publicOrigin, buyerClaim: buyerIdentity.claim };
-  const init = { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route, fixture, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') };
+  const init = { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route, fixture, delegatedSessions, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') };
   // A new buyer process over the same paths, buyer phrase and seller authority, registered for closing under `name`.
   const startBuyer = (name) => {
     const started = startDispositionBuyer({ work: buyerWork, loader: buyerLoader, init });
