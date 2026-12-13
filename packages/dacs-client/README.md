@@ -89,7 +89,7 @@ The Agreement CREATE reserve and the anchor write record:
 
 ### createProtocolPurchases
 
-Active: `holdChainReadback`, `prepareTerms`, `assertSellerAdmission`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 
