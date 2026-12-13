@@ -13,6 +13,58 @@ the qualification scripts write.
 - Every file is written to a temporary name, synchronized to disk, and then linked to its final name. A
   final name is never replaced, and a crash leaves either the whole file or nothing under that name.
 
+## Before you run a command
+
+Run `npm run build` first: the scripts read the core package's built output. Run every command from the
+repository root. The graph and manifest commands below print one line on success. A refusal goes to
+standard error as one JSON line with a `code` and a `message`, and the exit code is 1. A mistake in the
+command line prints the usage and exits with 2 before any file is read. No workflow runs these commands.
+
+## Layout of the evidence directory
+
+- `results/` holds one file per required result kind, named by the percent-encoded kind and `.json`. Each
+  holds canonical JSON (sorted keys, no spaces, no final newline) with status `passed` and authority
+  `production`.
+- `runs/<run-id>/` holds the records of one qualification run. A run id has 1 to 64 characters from
+  `A-Z a-z 0-9 . _ -` and is not `.` or `..`. Copy the records you select into `results/` before you
+  produce the manifest.
+- `graphs/plugin-<name>/` holds the `package.json` and `package-lock.json` of a plugin's candidate install.
+- `node-record.json` is the node record written by the node recording command.
+
+## Record a plugin's dependency graph
+
+```sh
+npm run release:qualification:run -- record-plugin-graph --evidence <dir> --plugin <http-mcp|stdio> --tree <dir> --provenance <file>
+```
+
+`--tree` is the root of the plugin's candidate install. `--provenance` is the `release-provenance.json`
+written by `npm run release:set:verify -- --output-dir <new-directory> --strict`. The command reads
+`package.json` (at most 256 KiB) and `package-lock.json` (at most 1 MiB) from the tree, publishes those
+exact bytes under `graphs/plugin-<name>/`, and prints `{"plugin":"<name>","graphIdentity":"<64 hex>"}`
+once both files are on disk. A lock larger than 1 MiB is refused. The command does not check that the tree
+matches the source.
+
+Running it again with the same files is a repeat. Other bytes under the same name are refused with
+`graph_receipt_conflict`, and the existing file stays. After a crash, run it again with the same files to
+complete the receipt. Different files need a new evidence directory.
+
+## Produce the manifest
+
+```sh
+node scripts/produce-qualification-manifest.mjs --evidence <dir> --provenance <file> --receipts <dir> --node-record <file> \
+  --plugin-revision http-mcp=<40 hex> --plugin-revision stdio=<40 hex>
+```
+
+`--receipts` is the output directory of the strict consume run: it holds `without-native/` and
+`with-native/`, each with its `package-lock.json`. Run this command last. It prints
+`<sha256>  <manifest path>` only after the manifest is published and read back. Give the manifest bytes and
+that digest to the release owner.
+
+The producer re-checks no recorded test run, so it cannot admit a result of a test-run kind.
+
+No trusted source of production authority is installed, so after its checks it refuses every result set
+with `production_proof_required` and writes nothing. It cannot qualify a release.
+
 ## The node record
 
 The node record says which reviewed node build the testnet node reported when the release was qualified. It
@@ -50,7 +102,8 @@ node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> -
 
 ## Leftover staging files
 
-A producer that dies can leave `.staging-<id>-<n>` files in `index/` or `manifests/`. The scripts never read,
+A command that dies can leave `.staging-<id>-<n>` files in `index/`, `manifests/`, `graphs/plugin-<name>/`
+or `runs/<run-id>/`. The scripts never read,
 link or remove a staging file that another run created, because it may belong to a producer that is still
 running. Remove leftover `.staging-*` files by hand, and only when no producer or qualification command is
 running.

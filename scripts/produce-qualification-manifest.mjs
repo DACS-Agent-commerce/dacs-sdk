@@ -6,10 +6,13 @@
 // directory's parent is synchronized after the directory is ensured.
 //
 // This module imports Node built-ins only, so it loads without the built SDK; publishing a run record
-// loads the canonical encoder when it is called.
+// loads the canonical encoder when it is called. Run directly, it is the qualification runner's
+// `produce-manifest` command.
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const STAGING_PREFIX = ".staging-";
 const INDEX_DIRECTORY = "index";
@@ -31,8 +34,9 @@ export const resultFileName = (kind) => `${encodeURIComponent(kind)}.json`;
 
 /** A refused publication or qualification input. `code` is the refusal code: `result_content_changed`,
  * `evidence_sync_failed`, `evidence_write_failed`, `run_id_invalid`, `run_record_invalid` and
- * `run_record_conflict` here, and the readers' and producer's own codes; `cause` holds the underlying
- * error when there is one. */
+ * `run_record_conflict` here; `qualification_usage`, `plugin_graph_input_invalid` and
+ * `graph_receipt_conflict` in the qualification commands; and the readers' and producer's own codes.
+ * `cause` holds the underlying error when there is one. */
 export class QualificationEvidenceError extends Error {
   constructor(code, message, options) {
     super(message, options);
@@ -247,4 +251,12 @@ function parseIndexEntry(bytes) {
     const entry = JSON.parse(bytes.toString("utf8"));
     return typeof entry?.id === "string" && SHA256_HEX.test(entry.contentSha256) ? entry : undefined;
   } catch { return undefined; }
+}
+
+// The runner imports this module, so it is imported lazily and not awaited here: a module-level await
+// on a module that imports this one would never settle.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  import("./run-qualification.mjs")
+    .then(({ main }) => main(["produce-manifest", ...process.argv.slice(2)]))
+    .then((code) => { process.exitCode = code; }, (error) => { console.error(error); process.exitCode = 1; });
 }

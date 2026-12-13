@@ -156,6 +156,7 @@
     "release:set:verify": "node scripts/verify-release-set.mjs",
     "release:dependency-audit": "node scripts/release-dependency-audit.mjs",
     "release:check": "node scripts/check-release-packages.mjs",
+    "release:qualification:run": "node scripts/run-qualification.mjs",
     "release:dry-run": "node scripts/release-dry-run.mjs",
     "release:test:native": "DACS_RELEASE_NATIVE_INTEGRATION=1 node --test --test-concurrency=1 --test-name-pattern=\"native sqlite integration\" test/scripts/release-checks.test.mjs",
     "ci:test": "node --test test/scripts/ci-shards.test.mjs",
