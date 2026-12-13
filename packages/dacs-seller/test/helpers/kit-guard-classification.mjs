@@ -69,7 +69,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/bootstrap-scope.mjs': { effect: {}, pure: ['createBootstrapScopes'] },
   'src/dacs/bounded-call.mjs': { effect: {  }, pure: ['boundedCall', 'isBoundedCallTimeout'] },
   'src/dacs/bounded-reads.mjs': { effect: {  }, pure: ['readFailureCode', 'readRetainedBounded'] },
-  'src/dacs/commit-on-signature.mjs': { effect: { signatureCommitmentAnchor: ['signatureCommitmentAnchor'] }, pure: ['commitOnSignatureConfig', 'verifyAgreementCreateAuthorization', 'verifySignatureAgreement'] },
+  'src/dacs/commit-on-signature.mjs': { effect: { signatureCommitmentAnchor: ['signatureCommitmentAnchor'] }, pure: ['commitOnSignatureConfig', 'signedProjectionOfText', 'verifyAgreementCreateAuthorization', 'verifySignatureAgreement'] },
   'src/dacs/closed-bootstrap-gate.mjs': { effect: {  }, pure: ['createClosedBootstrapGate'] },
   'src/dacs/compensation-proof.mjs': { effect: {  }, pure: ['classifyAddress', 'compensationProof', 'createContextEffectEvidence'] },
   'src/dacs/context-work-registry.mjs': { effect: {  }, pure: ['createContextWorkRegistry'] },
@@ -124,7 +124,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   // The custody signs only through its returned handle's guarded signer.
   'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe', 'sellerSessionStore', 'validateDelegatedSessions'] },
-  'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['sellerCapabilityStore'] },
+  'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['delegatedCommandRoutes', 'sellerCapabilityStore'] },
   // A session answer is signed only by the read-only role of the wire its caller passes in.
   'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
   // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
@@ -379,7 +379,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // Each context handler runs its Base context route once through the mount's runner, which reaches that route's guarded entries;
   // the other members read the stores and the agent, or bind the Agreement through the capability store, and sign nothing.
   'src/dacs/seller-delegated-context.mjs#createContextCommandRows': { role: [], effect: { 'contextChallenge.handler': ['issue'], 'context.handler': PROVIDER_CALLS },
-    pure: ['commitment.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
+    pure: ['commitment.precheck', 'commitmentSignature.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
       'payment.precheck', 'proposal.afterEffect', 'proposal.precheck'] },
   // Each effect handler runs its Base effect route once through the mount's runner, which reaches the guarded entries a direct
   // request of that route reaches; the rebuilds read the agent and the signed CREATE additions read the seller's own anchor.

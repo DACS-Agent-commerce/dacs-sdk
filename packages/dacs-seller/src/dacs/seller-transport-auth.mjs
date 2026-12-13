@@ -90,11 +90,15 @@ export function validateBody(p, body, { retainedCommitmentWork = false } = {}) {
   // A body that names its job twice names the signed one both times, whichever field a consumer reads.
   const namedJobs = [identity?.jobId, body.jobId].filter((named) => named !== undefined);
   if (namedJobs.length === 0 || namedJobs.some((named) => named !== p.jobId)) fail('peer_job_mismatch', 409);
-  // The early signature route carries exactly the job, the Agreement and the buyer's signed CREATE. A body that does not is
-  // refused here, before the transport reserves an effect, so every send of it is answered the same way, a repeat included.
+  // The early signature route carries exactly the job, the Agreement and the buyer's signed CREATE, as an object projection or as
+  // the JSON text a delegated command carries it in (the route parses that text before it reserves anything). A body that does not
+  // is refused here, before the transport reserves an effect, so every send of it is answered the same way, a repeat included.
   // A job that retains early commitment work keeps it: the request reaches recovery, which reconciles that work first.
-  if (!retainedCommitmentWork && p.path === PATHS.commitmentSignature &&
-      (!keys(body, ['agreement', 'jobId', 'signedProjection']) || !record(body.agreement))) fail('signature_agreement_invalid', 422);
+  if (!retainedCommitmentWork && p.path === PATHS.commitmentSignature) {
+    const projection = Object.hasOwn(body, 'signedProjection'), text = Object.hasOwn(body, 'signedProjectionText');
+    if (projection && text) fail('bad_request', 400);
+    if (!keys(body, ['agreement', 'jobId', projection ? 'signedProjection' : 'signedProjectionText']) || !record(body.agreement)) fail('signature_agreement_invalid', 422);
+  }
   if (p.path === PROPOSAL || p.path === STATE) {
     if (!record(identity) || identity.buyer !== p.buyer || identity.seller !== p.seller || identity.agreementHash !== p.agreementHash) fail('peer_agreement_mismatch', 409);
   }
