@@ -679,7 +679,7 @@ export async function startSellerHost(options) {
     const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
     const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore });
+      capabilityStore, commitOnSignature });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
@@ -704,7 +704,7 @@ export async function startSellerHost(options) {
     let delegatedCommands = null;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
-        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates }));
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
         sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };

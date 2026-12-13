@@ -3,7 +3,9 @@
 // index.mjs, and it takes no endpoint, connector or proof option. Nothing here is saved: the proof
 // exists only in the returned session, in this process.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, WireError, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { OperationError } from '../client-errors.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 
 /** The whole discovery read, from before DNS to the last body byte. */
@@ -37,6 +39,16 @@ function assertSignable(proof, pass, newPurchase, time) {
   if (newPurchase && !(decision && decision.notBefore <= time && decision.expiresAt >= time)) throw new WireError('listing_unsupported', 500);
 }
 
+// The actor connection, read again right before the key call, must still be the one this signing pass captured. A connection that
+// cannot be read or canonicalized cannot authorize a signature either.
+function assertSameConnection(currentLocal, localDigest) {
+  let current;
+  try { current = canonicalize(currentLocal()); } catch (cause) {
+    throw new OperationError('tp1_local_binding_changed', 'the actor connection could not be read before signing', undefined, { cause });
+  }
+  if (current !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
+}
+
 /**
  * Reads the seller's discovery document at `listing.publicEndpoint`, the verified chain Listing's exact
  * string, and verifies the received bytes with the wire's `verifyEndpointProof`. `listing` is
@@ -46,9 +58,11 @@ function assertSignable(proof, pass, newPurchase, time) {
  * continuation inputs. Returns the purchase's proof session:
  * - `proof`, the wire's opaque proof (`ready` may be false), and `readListingEligibility`, the reader it keeps;
  * - `runSign(work)` runs one signing pass with its own record of the Listing decision the wire reads in it;
- * - `guardSigner(inner, {newPurchase})` returns a signer that, immediately before `inner.sign`, refuses
- *   WireError `discovery_expired` (503) outside the proof's window and, when `newPurchase` is true,
- *   `listing_unsupported` (500) unless this pass read a decision whose window holds now;
+ * - `guardSigner(inner, {newPurchase, currentLocal, localDigest})` returns a signer with `inner.claim` that, immediately
+ *   before `inner.sign`, refuses WireError `discovery_expired` (503) outside the proof's window; when `newPurchase` is true,
+ *   `listing_unsupported` (500) unless this pass read a decision whose window holds now; and last, with no await before the
+ *   key call, OperationError `tp1_local_binding_changed` unless `canonicalize(currentLocal())` is still `localDigest`, the
+ *   canonical connection the signing pass captured (a failed read is kept as the refusal's `cause`);
  * - `assertCurrent()` reads the Listing decision again and makes the same checks with no key call;
  * - `refresh()` reads and verifies discovery again and returns a new session; this one is unchanged.
  * Throws the connector's SellerHttpsConnectorError (timeout, address, TLS, network, oversized), WireError
@@ -70,8 +84,9 @@ export async function obtainEndpointProof(options) {
   const runSign = (work) => passes.run({ decision: null }, work);
   return Object.freeze({
     proof, readListingEligibility, runSign,
-    guardSigner: (inner, { newPurchase }) => ({ claim: inner.claim, sign(...args) {
+    guardSigner: (inner, { newPurchase, currentLocal, localDigest }) => ({ claim: inner.claim, sign(...args) {
       assertSignable(proof, passes.getStore(), newPurchase, now());
+      assertSameConnection(currentLocal, localDigest);
       return inner.sign(...args);
     } }),
     assertCurrent: () => runSign(async () => {

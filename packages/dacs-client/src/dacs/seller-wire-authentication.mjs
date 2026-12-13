@@ -48,8 +48,9 @@ const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbid
  * refreshed session in its place. Only with it does the authentication have `prepareRoute(path, {signal, checkDeadline, request,
  * expired})`, which makes that selection under the hold, the host stop and the caller's deadline; the caller hands its result to
  * `request` as `route`. Without it every route is signed with `endpointProof`. A route with a session is signed in one `runSign`
- * pass through the session's guard, right before the key call; a `discovery_expired` refusal refreshes the session once and signs
- * one new pass, and no other refusal does.
+ * pass through the session's guard, right before the key call; the guard refuses OperationError(tp1_local_binding_changed) when
+ * the connection is no longer the one the pass read at its start. A `discovery_expired` refusal refreshes the session once and
+ * signs one new pass, which reads the connection again; no other refusal does.
  * `committedRoute(path)` (optional, with `proofForRoute`) answers whether the purchase signs `path` as a committed request. Only with
  * both does the authentication have the committed request path: `committedRequest(path, text)` returns the `{path, jobId,
  * agreementHash, buyer}` the request's proof is verified for (it rejects `peer_job_mismatch` for another job), and
@@ -74,8 +75,9 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   // A caller's deadline stops the signer from being called, and a signature that arrives after it is dropped.
   // A keyless boundary takes only a signer the wire branded over a key of its own guarded registry.
   const branded = (signer) => (keyless ? brandWireWrapper(signer, sessionSigner) : signer);
-  // A discovery session's guard is the last step before the key call: no await separates them. A committed request's guard checks
-  // the proof's window only (`newPurchase: false`): its Listing was decided when the purchase committed.
+  // A discovery session's guard is the last step before the key call: no await separates them. It checks the connection again
+  // against this signing pass's `localDigest`, after the checks above. A committed request's guard checks the proof's window
+  // without a Listing decision (`newPurchase: false`): its Listing was decided when the purchase committed.
   const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline, session, newPurchase = true }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
     signal?.throwIfAborted(); checkDeadline();
     assertPurchaseActionsAdmitted();
@@ -83,7 +85,7 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
     if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
     if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
     signal?.throwIfAborted(); checkDeadline();
-    const keySigner = session ? session.guardSigner(sessionSigner, { newPurchase }) : sessionSigner;
+    const keySigner = session ? session.guardSigner(sessionSigner, { newPurchase, currentLocal, localDigest }) : sessionSigner;
     const signature = await keySigner.sign(bytes);
     signal?.throwIfAborted(); checkDeadline();
     return signature;
