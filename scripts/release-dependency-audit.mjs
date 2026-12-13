@@ -623,7 +623,7 @@ function withinAuditBudget(deadline, operation) {
 /**
  * Audits the qualified SDK dependency graphs of the release set in `releaseSetDirectory` with `npm audit` against
  * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials. The whole run, its
- * admission and evidence reads included, is bounded by the mode's budget, or by `budgetMs` when a caller sets one.
+ * admission and evidence reads included, is bounded by the mode's budget.
  * - `strict`: awaits the admitted manifest in `env` and consumed-graph admission of `receiptsDirectory`, binds all seven
  *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every graph
  *   passes and the assessment records match the affected combinations exactly.
@@ -631,10 +631,10 @@ function withinAuditBudget(deadline, operation) {
  * - `preparation`: the release set's SBOM consumers against its provenance; npm failures become `warnings`; never passes.
  * Rejects QualificationManifestError (`audit_*`, the admission codes) or the evaluator's "advisory applicability unevaluated" error.
  */
-export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env, budgetMs }) {
+export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env }) {
   if (!MODES.includes(mode)) refuse(INPUT_INVALID, `unknown mode ${JSON.stringify(mode)}`);
   if (registry !== DEFAULT_REGISTRY && !LOOPBACK_REGISTRY.test(registry)) refuse("audit_registry_refused", `the audit registry must be ${DEFAULT_REGISTRY} or a loopback test registry`);
-  const run = { registry, env, deadline: Date.now() + (budgetMs ?? AUDIT_BUDGET_SECONDS[mode] * 1000) };
+  const run = { registry, env, deadline: Date.now() + AUDIT_BUDGET_SECONDS[mode] * 1000 };
   const operation = mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
   return withinAuditBudget(run.deadline, operation);
 }

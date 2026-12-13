@@ -492,6 +492,19 @@ async function audit({ world, env }, { mode = "strict", registry, environment = 
   } finally { process.chdir(previous); }
 }
 
+for (const mode of ["strict", "observation", "preparation"]) {
+  test(`the ${mode} audit keeps its fixed budget when an extra budget option is supplied`, async () => {
+    const run = setUp();
+    const previous = process.cwd();
+    process.chdir(run.world.root);
+    try {
+      const result = await auditQualifiedGraphs({ mode, releaseSetDirectory: run.world.releaseSet,
+        receiptsDirectory: run.world.receipts, env: run.env, budgetMs: 0 });
+      assert.equal(result.passed, mode === "strict");
+    } finally { process.chdir(previous); }
+  });
+}
+
 function cli({ world, env }, args, environment = env) {
   const { status, stdout, stderr } = spawnSync(process.execPath, [AUDIT_SCRIPT, ...args], { cwd: world.root, env: { TMPDIR: tmpdir(), ...environment }, encoding: "utf8" });
   return { status, stdout, stderr };
@@ -774,13 +787,13 @@ function hooked(run, plan) {
 }
 const eventsOf = (list) => list.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`);
 
-// The audit run under an explicit budget, in a command that calls `auditQualifiedGraphs` directly; the admission hook's
-// plan applies as it does in `hooked`.
-function hookedWithin(run, plan, budgetMs) {
+// The audit run with a shortened test-process timer, in a command that calls `auditQualifiedGraphs` directly; the
+// admission hook's plan applies as it does in `hooked`.
+function hookedWithin(run, plan, timerMs) {
   const log = join(run.world.root, "hook.log"), planPath = join(run.world.root, "hook-plan.json");
   writeFileSync(log, "");
   writeFileSync(planPath, JSON.stringify({ manifest: "real", graphs: "real", ...plan, log, npmLog: join(run.world.root, "npm-calls.jsonl") }));
-  const result = spawnSync(process.execPath, [BUDGET_DRIVER, "strict", run.world.releaseSet, run.world.receipts, String(budgetMs)], {
+  const result = spawnSync(process.execPath, [BUDGET_DRIVER, "strict", run.world.releaseSet, run.world.receipts, String(timerMs)], {
     cwd: run.world.root, env: { ...run.env, NODE_OPTIONS: `--import ${HOOK_REGISTER}`, DACS_AUDIT_HOOK_PLAN: planPath }, encoding: "utf8" });
   return { ...result, events: readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
 }
