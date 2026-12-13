@@ -451,6 +451,7 @@ test("an assessed high advisory on a released archive installed directly at the 
 // fixture reports; the assessment files are read from the working directory, as from the checkout in the workflow.
 const AUDIT_SCRIPT = new URL("../../scripts/release-dependency-audit.mjs", import.meta.url).pathname;
 const HOOK_REGISTER = new URL("./helpers/audit-admission-hook-register.mjs", import.meta.url).pathname;
+const BUDGET_DRIVER = new URL("./helpers/audit-budget-driver.mjs", import.meta.url).pathname;
 const ASSESSMENTS_FILE = "scripts/release-advisory-assessments.json";
 const DOCUMENT_FILE = "docs/release-advisory-assessments.md";
 const ASSESSMENT_SCHEMA = "dacs-release-advisory-assessments/v1";
@@ -557,6 +558,22 @@ test("an unreferenced assessment heading or a record without its heading is refu
   for (const [label, change] of rows) assert.throws(() => read(change), { code: "audit_assessments_malformed" }, label);
   assert.throws(() => readAssessmentRecords(Buffer.alloc(256 * 1024 + 1, " "), Buffer.from(valid.document)), { code: "audit_assessments_malformed" });
   assert.throws(() => readAssessmentRecords(Buffer.from(JSON.stringify(valid.json)), Buffer.alloc(1024 * 1024 + 1, "\n")), { code: "audit_assessments_malformed" });
+});
+
+test("a document's CRLF line endings and fenced code blocks do not change which headings are read", () => {
+  const tuples = [affectedTuple(ADVISORY, `sbom:${CORE}`, CORE), affectedTuple(OTHER_ADVISORY, "consume:with-native", SELLER)];
+  const valid = assessmentFiles(tuples);
+  const expected = [
+    { ...tuples[0], assessment: `Assessment of ${ADVISORY}` },
+    { ...tuples[1], assessment: `Assessment of ${OTHER_ADVISORY}` },
+  ];
+  const read = (document) => readAssessmentRecords(Buffer.from(JSON.stringify(valid.json)), Buffer.from(document));
+  assert.deepEqual(read(valid.document.replace(/\n/g, "\r\n")), expected, "CRLF headings");
+  assert.deepEqual(read(`${valid.document}\n\`\`\`\n## not a heading\n\`\`\`\n`), expected, "backtick fence");
+  assert.deepEqual(read(`${valid.document}\n~~~\n## not a heading\n~~~\n`), expected, "tilde fence");
+  const fenced = valid.document.replace(`## Assessment of ${OTHER_ADVISORY}`, `\`\`\`\n## not a heading\n\`\`\`\n## Assessment of ${OTHER_ADVISORY}`);
+  assert.deepEqual(read(fenced), expected, "fence between headings");
+  assert.throws(() => read(`${valid.document}\n\`\`\`\n## not a heading\n\`\`\`\n## Assessment of nothing recorded\n`), { code: "audit_assessments_malformed" });
 });
 
 test("malformed audit JSON, or an audit that cannot evaluate a range, refuses with its cause", async () => {
@@ -757,6 +774,17 @@ function hooked(run, plan) {
 }
 const eventsOf = (list) => list.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`);
 
+// The audit run under an explicit budget, in a command that calls `auditQualifiedGraphs` directly; the admission hook's
+// plan applies as it does in `hooked`.
+function hookedWithin(run, plan, budgetMs) {
+  const log = join(run.world.root, "hook.log"), planPath = join(run.world.root, "hook-plan.json");
+  writeFileSync(log, "");
+  writeFileSync(planPath, JSON.stringify({ manifest: "real", graphs: "real", ...plan, log, npmLog: join(run.world.root, "npm-calls.jsonl") }));
+  const result = spawnSync(process.execPath, [BUDGET_DRIVER, "strict", run.world.releaseSet, run.world.receipts, String(budgetMs)], {
+    cwd: run.world.root, env: { ...run.env, NODE_OPTIONS: `--import ${HOOK_REGISTER}`, DACS_AUDIT_HOOK_PLAN: planPath }, encoding: "utf8" });
+  return { ...result, events: readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
 test("consumed-graph admission that never settles or answers another identity stops the audit before any npm command, and the evaluator is given the awaited identity", () => {
   const delayed = setUp();
   const late = hooked(delayed, { manifest: { delay: 300 }, graphs: { delay: 300 } });
@@ -765,9 +793,10 @@ test("consumed-graph admission that never settles or answers another identity st
   assert.equal(audits(delayed).length, 7);
 
   const unresolved = setUp();
-  const stuck = hooked(unresolved, { graphs: "unresolved" });
-  assert.notEqual(stuck.status, 0);
+  const stuck = hookedWithin(unresolved, { graphs: "unresolved" }, 300);
+  assert.equal(stuck.status, 1, stuck.stderr);
   assert.doesNotMatch(stuck.stdout, /passed/);
+  assert.equal(JSON.parse(stuck.stdout).cause, "ETIMEDOUT");
   assert.deepEqual(eventsOf(stuck.events), ["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls"]);
   assert.equal(audits(unresolved).length, 0);
 
@@ -788,6 +817,19 @@ test("consumed-graph admission that never settles or answers another identity st
   assert.equal(trusting.status, 1, trusting.stderr);
   assert.match(trusting.stderr, /^dependency audit refused: audit_graph_mismatch: the consume:with-native lock is not the admitted graph/m);
   assert.equal(audits(changed).length, 0);
+});
+
+test("a stalled admitted-manifest read or consumed-graph admission is bounded by the audit budget and refuses with its timeout cause", () => {
+  for (const [label, plan] of [["the admitted manifest", { manifest: "unresolved" }], ["consumed-graph admission", { graphs: "unresolved" }]]) {
+    const run = setUp();
+    const stuck = hookedWithin(run, plan, 300);
+    assert.equal(stuck.status, 1, `${label}: ${stuck.stderr}`);
+    const refused = JSON.parse(stuck.stdout);
+    assert.equal(refused.code, "audit_command_failed", label);
+    assert.equal(refused.cause, "ETIMEDOUT", label);
+    assert.match(refused.message, /the audit budget ran out before the run finished/, label);
+    assert.equal(audits(run).length, 0, label);
+  }
 });
 
 test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {

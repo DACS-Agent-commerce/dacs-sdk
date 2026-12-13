@@ -334,10 +334,32 @@ async function readEvidenceJson(path, maxBytes) {
   }
 }
 
+// The `## <section>` headings of a Markdown document, ignoring any `##` line inside a fenced code block. Line endings are
+// read as Markdown reads them, so a heading ending in a carriage return keeps only its text.
+function markdownHeadings(lines) {
+  const headings = [];
+  let fence;
+  for (const line of lines) {
+    if (fence !== undefined) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close !== null && close[1][0] === fence[0] && close[1].length >= fence.length) fence = undefined;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open !== null) {
+        if (open[1][0] !== "`" || !open[2].includes("`")) fence = open[1];
+      } else {
+        const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line);
+        if (match !== null) headings.push(match[1] ?? "");
+      }
+    }
+  }
+  return headings;
+}
+
 /**
  * Reads the release advisory assessments: `jsonBytes` holds `{schema, assessments: [{id, section, affected: [{graph,
  * package, location, version}]}]}`, `package` naming a released package, and `documentBytes` the Markdown document with
- * one `## <section>` heading per record and no other `##` heading. Returns the affected combinations as
+ * one `## <section>` heading per record and no other `##` heading outside fenced code blocks. Returns the affected combinations as
  * `{id, graph, releasePackage, location, version, assessment}` (assessment: the section), sorted. Throws
  * QualificationManifestError `audit_assessments_malformed` for oversized, unknown, missing, repeated or malformed entries.
  */
@@ -362,9 +384,9 @@ export function readAssessmentRecords(jsonBytes, documentBytes) {
       tuples.set(tupleKey(tuple), tuple);
     }
   }
-  const lines = Buffer.from(documentBytes).toString("utf8").split("\n");
+  const lines = Buffer.from(documentBytes).toString("utf8").replace(/\r\n?/g, "\n").split("\n");
   if (lines.length > DOCUMENT_MAX_LINES) malformed(`document is over ${DOCUMENT_MAX_LINES} lines`);
-  const headings = tallies(lines.flatMap((line) => { const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line); return match === null ? [] : [match[1] ?? ""]; }));
+  const headings = tallies(markdownHeadings(lines));
   const sections = tallies(json.assessments.map(({ section }) => section));
   if ([...sections.keys()].some((section) => headings.get(section) !== 1) || [...headings].some(([heading, count]) => count !== 1 || sections.get(heading) !== 1)) {
     malformed("document must hold exactly one `## <section>` heading per record and no other");
@@ -587,9 +609,21 @@ async function auditPreparation(releaseSetDirectory, run) {
     warnings: [...warnings, ...results.flatMap((result) => result.warnings)] };
 }
 
+// Runs `operation` under the run's deadline. The refusal names the audit budget, so a stalled admission or evidence read
+// cannot outlast the release job's own timeout.
+function withinAuditBudget(deadline, operation) {
+  let timer;
+  const expired = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new QualificationManifestError(COMMAND_FAILED, "the audit budget ran out before the run finished",
+      { cause: Object.assign(new Error("ETIMEDOUT audit budget"), { code: "ETIMEDOUT" }) })), Math.max(0, deadline - Date.now()));
+  });
+  return Promise.race([operation, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Audits the qualified SDK dependency graphs of the release set in `releaseSetDirectory` with `npm audit` against
- * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials.
+ * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials. The whole run, its
+ * admission and evidence reads included, is bounded by the mode's budget, or by `budgetMs` when a caller sets one.
  * - `strict`: awaits the admitted manifest in `env` and consumed-graph admission of `receiptsDirectory`, binds all seven
  *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every graph
  *   passes and the assessment records match the affected combinations exactly.
@@ -597,11 +631,12 @@ async function auditPreparation(releaseSetDirectory, run) {
  * - `preparation`: the release set's SBOM consumers against its provenance; npm failures become `warnings`; never passes.
  * Rejects QualificationManifestError (`audit_*`, the admission codes) or the evaluator's "advisory applicability unevaluated" error.
  */
-export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env }) {
+export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env, budgetMs }) {
   if (!MODES.includes(mode)) refuse(INPUT_INVALID, `unknown mode ${JSON.stringify(mode)}`);
   if (registry !== DEFAULT_REGISTRY && !LOOPBACK_REGISTRY.test(registry)) refuse("audit_registry_refused", `the audit registry must be ${DEFAULT_REGISTRY} or a loopback test registry`);
-  const run = { registry, env, deadline: Date.now() + AUDIT_BUDGET_SECONDS[mode] * 1000 };
-  return mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
+  const run = { registry, env, deadline: Date.now() + (budgetMs ?? AUDIT_BUDGET_SECONDS[mode] * 1000) };
+  const operation = mode === "preparation" ? auditPreparation(releaseSetDirectory, run) : auditAdmitted(mode, releaseSetDirectory, receiptsDirectory, run);
+  return withinAuditBudget(run.deadline, operation);
 }
 
 async function main(args, env) {
