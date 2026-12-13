@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+  RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
 import { externalPeers, runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
@@ -45,10 +45,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
-// every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
-// optional tree of the demos stack.
-const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
+// The SBOM consumers `SBOM_OMITS_OPTIONAL` names are installed the same way the strict consumer does: optional packages
+// left out and every external peer named, so the client and kit archives see a peer graph from their manifests, not
+// from the optional tree of the demos stack.
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
 // The largest SBOM written, in bytes: release admission reads each SBOM whole up to this size.
