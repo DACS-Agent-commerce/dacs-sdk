@@ -8,12 +8,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { ADMITTED_DECLARATION, HELD_DECLARATION, admitPurchases } from './purchase-admission-hook.mjs';
+import { ADMITTED_DECLARATION, HELD_DECLARATION, admitPurchases, tapDelegatedClient } from './purchase-admission-hook.mjs';
+import { runInNewContext } from 'node:vm';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
 const CLIENT_ADMISSION_STATE = new URL('../../packages/dacs-client/src/dacs/purchase-admission-state.mjs', import.meta.url);
 const CHILD_DEADLINE_MS = 60_000;
+
+test('the delegated client tap observes the real adapter and preserves its read and payment methods', () => {
+  const adapter = { agreementState: () => 'state', confirmBuyerCopy: () => 'copy', submitPayment: () => 'payment' };
+  const source = 'if (isDelegated(operation)) return delegatedCommands(holder);';
+  const script = `(function () { ${tapDelegatedClient(source)} })()`;
+  const context = { isDelegated: () => true, operation: {}, holder: {}, delegatedCommands: () => adapter };
+  assert.equal(runInNewContext(script, context), adapter, 'without a tap the same adapter returns');
+  let observed;
+  context[Symbol.for('TEST-seller-client-tap')] = (client) => { observed = client; return client; };
+  assert.equal(runInNewContext(script, context), adapter);
+  assert.equal(observed, adapter);
+  assert.deepEqual([observed.agreementState(), observed.confirmBuyerCopy(), observed.submitPayment()], ['state', 'copy', 'payment']);
+  for (const changed of ['', source + source]) assert.throws(() => tapDelegatedClient(changed), /cannot find the one delegated client return/);
+});
 
 const repositoryFile = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
 const packageFiles = (path) => JSON.parse(repositoryFile(path)).files;
