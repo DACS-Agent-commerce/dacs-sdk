@@ -3,7 +3,7 @@
 // incompatibility, as the index's current observation records; the completed world runs a purchase to a verified Deliverable.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -379,3 +379,34 @@ async function payAndRecheck(world, purchase) {
   await world.service.reportWalletResult({ ...request, txHash: sent.data.hash }).catch(() => null);
   for (let attempt = 0; attempt < 3; attempt++) await world.service.protocolRecheck(request).catch(() => null);
 }
+
+// The seller's signatures over discovery documents, in the order it made them.
+const discoverySignatures = (fixture) => fixture.signed.filter((text) => text.startsWith(DACS_SELLER_HTTP_DOMAINS.discovery)).map((text) => JSON.parse(text.slice(DACS_SELLER_HTTP_DOMAINS.discovery.length)));
+
+test('a seller readiness change gives the next discovery GET newly signed `ready` bytes and refuses a new purchase before signing when false', async (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const { fixture, host, dataDirectory } = await composedKitHost(t, { delegatedSessions: true });
+  // Each buyer world prepares one purchase and runs its delegated begin; the identity step then reads discovery.
+  const start = async (world) => {
+    const { operation } = await world.prepare();
+    const token = world.ops.handoffTokenFor(operation.id), request = { operationId: operation.id, token };
+    const signText = (text) => `0x${rawSeedBuyer.signBytes(Buffer.from(text, 'utf8')).toString('hex')}`;
+    const begin = await world.service.agreementBeginRequest({ ...request, address: rawSeedBuyer.address });
+    await world.service.agreementBeginAccept({ ...request, buyerProofSignature: signText(begin.message) });
+    return { world, operation, request };
+  };
+  const identity = (started) => started.world.service.agreementIdentity({ ...started.request, address: rawSeedBuyer.address })
+    .then(() => undefined, (refusal) => refusal);
+  const first = await purchaseWorld(t, { host, listing: fixture.listing });
+  const firstStarted = await start(first);
+  assert.equal(await identity(firstStarted), undefined, 'a ready seller: the purchase reaches its delegation message');
+  const next = await purchaseWorld(t, { host, listing: fixture.listing });
+  const nextStarted = await start(next);
+  // The operator's stop file holds the host's readiness, so its next discovery document is signed again with ready false.
+  writeFileSync(join(dataDirectory, 'KILL'), '');
+  const refused = await identity(nextStarted);
+  assert.equal(refused?.code, 'seller_not_ready');
+  assert.deepEqual([first.discovery.reads.length, next.discovery.reads.length], [1, 1]);
+  assert.deepEqual(discoverySignatures(fixture).map((payload) => payload.ready), [true, false], 'the next read carries newly signed ready:false bytes');
+  assert.equal(next.ops.get('TEST-buyer', nextStarted.operation.id).state.protocol.delegationMessage, undefined, 'no wallet delegation message for the refused purchase');
+});
