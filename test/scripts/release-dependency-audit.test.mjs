@@ -865,6 +865,13 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const warned = prepare(failing);
   assert.equal(warned.status, 0, warned.stderr);
   assert.match(warned.stderr, /^warning: sbom:@kynesyslabs\/dacs: /m);
+  // An npm that writes a clean report and exits 1 is a command failure in preparation: it warns with the exit code and
+  // stderr and audits the remaining graphs, where a release audit refuses the same reply.
+  const mismatched = setUp({ replies: { default: { ...CLEAN, exitCode: 1, stderr: "npm error REAL_CAUSE" } }, assessed: false });
+  const warnedMismatch = prepare(mismatched);
+  assert.equal(warnedMismatch.status, 0, warnedMismatch.stderr);
+  assert.match(warnedMismatch.stderr, /^warning: sbom:@kynesyslabs\/dacs: npm audit of sbom:@kynesyslabs\/dacs exited 1, not 0 for its report: npm error REAL_CAUSE$/m);
+  assert.equal(audits(mismatched).length, 5, "preparation audits every graph after an exit/report mismatch");
   const finding = prepare(setUp({ replies: { default: vulnReply() }, assessed: false }));
   assert.equal(finding.status, 0, finding.stderr);
   assert.match(finding.stderr, /^warning: GHSA-2222-3333-4444 affects @kynesyslabs\/dacs at node_modules\/vuln@1.0.0 in sbom:@kynesyslabs\/dacs and is not assessed$/m);

@@ -504,7 +504,12 @@ async function auditAndEvaluate(admitted, context) {
   const decision = evaluateReleaseGraph({ graph, lock, audit: report, admittedArchives: context.admittedArchives, releases,
     assessments: context.assessments, mode: context.mode, expectedGraphIdentity });
   const expected = expectedAuditExitCode(report.metadata.vulnerabilities);
-  if (result.exitCode !== expected) refuse("audit_exit_mismatch", `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
+  // Preparation reports npm failures as warnings, so an exit code that disagrees with the report is a command failure
+  // there; a release audit refuses it.
+  if (result.exitCode !== expected) {
+    refuse(context.mode === "preparation" ? COMMAND_FAILED : "audit_exit_mismatch",
+      `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
+  }
   return decision;
 }
 
