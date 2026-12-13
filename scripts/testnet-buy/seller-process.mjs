@@ -151,7 +151,7 @@ function terminate(state) {
 // Reads the startup lines until both are seen, the child exits or the deadline passes; then drains later output silently.
 function watchStartup(stream, state, deadline) {
   return new Promise((resolve, reject) => {
-    let settled = false, total = 0, pending = '', listening, publicOrigin, timer;
+    let settled = false, consumed = 0, pending = '', listening, publicOrigin, timer;
     const decoding = new TextDecoder();
     const settle = (finish, value) => {
       if (settled) return;
@@ -166,20 +166,23 @@ function watchStartup(stream, state, deadline) {
         for await (const chunk of stream) {
           if (listening !== undefined && publicOrigin !== undefined) continue;
           const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-          total += bytes.length;
-          if (total > STDOUT_MAX_BYTES) { fail(refusal('seller_output_invalid', 'the seller output is over its byte limit')); return; }
           pending += decoding.decode(bytes, { stream: true });
           let newline;
           while ((newline = pending.indexOf('\n')) >= 0 && (listening === undefined || publicOrigin === undefined)) {
             const line = pending.slice(0, newline);
             pending = pending.slice(newline + 1);
-            if (Buffer.byteLength(line, 'utf8') > STDOUT_LINE_MAX_BYTES) { fail(refusal('seller_output_invalid', 'a seller output line is over its byte limit')); return; }
+            const lineBytes = Buffer.byteLength(line, 'utf8');
+            consumed += lineBytes + 1;
+            if (lineBytes > STDOUT_LINE_MAX_BYTES) { fail(refusal('seller_output_invalid', 'a seller output line is over its byte limit')); return; }
+            if (consumed > STDOUT_MAX_BYTES) { fail(refusal('seller_output_invalid', 'the seller output is over its byte limit')); return; }
             const listenMatch = /^listening: (\S+)$/.exec(line), originMatch = /^public origin: (\S+)$/.exec(line);
             if (listenMatch && listening === undefined) listening = listenMatch[1];
             if (originMatch && publicOrigin === undefined) publicOrigin = originMatch[1];
           }
+          // The startup stream ends at the second line: later bytes are drained, never counted or line-checked.
+          if (listening !== undefined && publicOrigin !== undefined) { settle(resolve, { listening, publicOrigin }); continue; }
+          if (consumed + Buffer.byteLength(pending, 'utf8') > STDOUT_MAX_BYTES) { fail(refusal('seller_output_invalid', 'the seller output is over its byte limit')); return; }
           if (Buffer.byteLength(pending, 'utf8') > STDOUT_LINE_MAX_BYTES) { fail(refusal('seller_output_invalid', 'a seller output line is over its byte limit')); return; }
-          if (listening !== undefined && publicOrigin !== undefined) settle(resolve, { listening, publicOrigin });
         }
         if (!settled) settle(reject, refusal('seller_start_failed', 'the seller stopped before it reported its listener'));
       } catch (cause) { fail(typeof cause?.code === 'string' ? cause : refusal('seller_start_failed', 'the seller output could not be read', cause)); }

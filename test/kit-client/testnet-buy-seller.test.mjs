@@ -424,6 +424,31 @@ test('a 204 or 205 readiness answer resolves with that status and no body rather
   }
 });
 
+// Starts the seller from one stdout chunk holding both startup lines and `trailing` bytes after them.
+async function startWithTrailingOutput(t, trailing) {
+  const { input } = processInput(t, temporary(t, 'seller-trailing-output'), {
+    clock: testClock(),
+    fetchImpl: () => Promise.resolve({ status: 200 }),
+    spawnImpl: () => {
+      const child = exitingChild();
+      child.stdout.write(`listening: http://127.0.0.1:41234\npublic origin: ${PUBLIC_ORIGIN}\n${trailing}`);
+      return child;
+    },
+  });
+  const seller = await startSellerProcess(input);
+  assert.equal(seller.publicOrigin, PUBLIC_ORIGIN);
+  const stopped = await seller.stop();
+  assert.equal(stopped.exitCode, 0);
+}
+
+test('startup lines followed in one stdout chunk by output over the stream bound start the seller; the bytes after the second line are discarded', { timeout: 30_000 }, async (t) => {
+  await startWithTrailingOutput(t, 'x'.repeat(STDOUT_MAX_BYTES + 1));
+});
+
+test('startup lines followed in one stdout chunk by a line over the line bound start the seller; the bytes after the second line are never line-checked', { timeout: 30_000 }, async (t) => {
+  await startWithTrailingOutput(t, 'x'.repeat(STDOUT_LINE_MAX_BYTES + 1));
+});
+
 test('a stdout line over 4 KiB or stream over 64 KiB, non-loopback listening URL, or malformed public origin refuses only after child exit and stderr-fd closure, carrying `{ code, exitCode, signal }`; an ignored SIGTERM leads to SIGKILL after `START_DRAIN_DEADLINE_MS + 10_000` and reports `seller_stop_timeout`; stderr stays in a 0600 file and is never printed', { timeout: 60_000 }, async (t) => {
   const stateDirectory = (label) => {
     const sellerDataDir = temporary(t, label), stateDir = join(sellerDataDir, 'state');
