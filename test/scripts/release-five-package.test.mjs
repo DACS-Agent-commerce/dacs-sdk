@@ -227,7 +227,7 @@ process.exit(result.status ?? 1);
   return directory;
 }
 
-test("the core, client and kit SBOM consumers leave out optional packages, as every consumer install does", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, () => {
+test("only the core SBOM consumer omits optional packages during install and SBOM generation", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, () => {
   const log = join(tempDirectory("dacs-npm-log-"), "calls.jsonl");
   const run = releaseSet(releaseFixture(), { strict: true, pathPrefix: recordingNpm(log) });
   assert.equal(run.status, 0, run.output);
@@ -237,7 +237,7 @@ test("the core, client and kit SBOM consumers leave out optional packages, as ev
     for (const command of [["install", "--package-lock-only"], ["sbom", "--package-lock-only"]]) {
       const [call] = own.filter((item) => item.args[0] === command[0] && item.args.includes(command[1]));
       assert.ok(call, `${label} runs npm ${command[0]}`);
-      assert.ok(call.args.includes("--omit=optional"), `${label}: npm ${command[0]} omits optional packages`);
+      assert.equal(call.args.includes("--omit=optional"), label === "core", `${label}: npm ${command[0]} optional scope`);
     }
   }
 });

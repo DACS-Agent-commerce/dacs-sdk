@@ -845,7 +845,7 @@ test("a stalled admitted-manifest read or consumed-graph admission is bounded by
   }
 });
 
-test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {
+test('table-driven audit reports for a one-package high advisory that an assessment covers: `isDirect` missing, undefined, null, the string "true" and the number 1 each refuse as a malformed report before classification, with no passing record, through the audit check and the final disposition; with `isDirect` an explicit boolean the same report is classified, and `isDirect: false` on an advisory covering a direct version of the released package still refuses', async () => {
   assert.throws(() => disposition.auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
     { message: "npm audit directness must be an explicit boolean" });
   const malformed = [["missing", (entry) => { delete entry.isDirect; }], ["null", (entry) => { entry.isDirect = null; }],
