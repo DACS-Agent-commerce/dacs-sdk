@@ -29,6 +29,8 @@ const BODYLESS_STATUSES = new Set([204, 205]);
 // The stop's bound before SIGKILL, on the supplied clock.
 const STOP_DEADLINE_MS = START_DRAIN_DEADLINE_MS + 10_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
+// URL hostnames retain IPv6 brackets; socket addresses and the loopback set use bare addresses.
+const socketHostname = (url) => url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
 const PROXY_LISTENER = 'proxy';
 const TLS_LISTENER = 'tls';
 const POLICY_APPROVAL = 'policy';
@@ -80,7 +82,8 @@ export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = 
   return new Promise((resolve, reject) => {
     let url;
     try { url = new URL(listeningReadyUrl); } catch (cause) { reject(refusal('seller_not_ready', 'the readiness URL is malformed', cause)); return; }
-    if (url.protocol !== 'http:' || !LOOPBACK_HOSTS.has(url.hostname)) { reject(refusal('seller_not_ready', 'readiness is read only from the loopback listener')); return; }
+    const hostname = socketHostname(url);
+    if (url.protocol !== 'http:' || !LOOPBACK_HOSTS.has(hostname)) { reject(refusal('seller_not_ready', 'readiness is read only from the loopback listener')); return; }
     let settled = false, timer;
     const finish = (settle, value) => {
       if (settled) return;
@@ -91,7 +94,7 @@ export function fetchSellerReady(listeningReadyUrl, { method = 'GET', headers = 
     };
     const abort = (message, cause) => { request.destroy(); finish(reject, refusal('seller_not_ready', message, cause)); };
     const onAbort = () => abort('the readiness read was aborted');
-    const request = httpRequest({ hostname: url.hostname, port: url.port, path: `${url.pathname}${url.search}`, method, headers, signal: undefined },
+    const request = httpRequest({ hostname, port: url.port, path: `${url.pathname}${url.search}`, method, headers, signal: undefined },
       (response) => {
         const status = response.statusCode ?? 0;
         if (status >= 300 && status < 400) { response.resume(); abort('the readiness read was redirected'); return; }
@@ -195,7 +198,7 @@ function checkReportedUrls(listening, publicOrigin) {
   let listener;
   try { listener = new URL(listening); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed listening URL', cause); }
   if (listener.protocol !== 'http:') throw refusal('seller_listener_mode_unsupported', 'the seller reported a TLS listener');
-  if (!LOOPBACK_HOSTS.has(listener.hostname)) throw refusal('seller_listener_not_loopback', 'the seller listener is not on loopback');
+  if (!LOOPBACK_HOSTS.has(socketHostname(listener))) throw refusal('seller_listener_not_loopback', 'the seller listener is not on loopback');
   let origin;
   try { origin = new URL(publicOrigin); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed public origin', cause); }
   if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
