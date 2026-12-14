@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, realpath, cp, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1364,7 +1365,8 @@ function recordingExecute() {
 test("loadPolicy returns the validated policy of the root it is given, the repository's checked-in policy included, and refuses a missing, symlinked, oversize, unparsable or invalid policy file with its cause before any pack", () => fixture(async root => {
   assert.deepEqual(repositoryPolicy.packages.map(definition => definition.name), packages.map(definition => definition.name));
   assert.ok(definitionOf(repositoryPolicy, seller.name).packedContent.forbidden.includes("test/**/*"));
-  for (const definition of repositoryPolicy.packages) assert.match(definition.preparationManifestSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(repositoryPolicy.packages.filter(definition => definition.preparationManifestSha256 !== undefined).map(definition => definition.name), [client.name]);
+  assert.match(definitionOf(repositoryPolicy, client.name).preparationManifestSha256, /^[a-f0-9]{64}$/);
   assert.doesNotMatch(JSON.stringify(repositoryPolicy), /"preparation(?!ManifestSha256")/);
   await writePolicy(root, fixturePolicy());
   assert.deepEqual(await loadPolicy(root), fixturePolicy());
@@ -1531,15 +1533,15 @@ test("source and packed manifests independently refuse a missing publishConfig o
 test("each pinned preparation manifest hash matches its package's current manifest", async () => {
   for (const definition of repositoryPolicy.packages) {
     if (definition.preparationManifestSha256 === undefined) continue;
-    const bytes = await readFile(join(repositoryRoot, definition.directory, "package.json"));
-    assert.equal(definition.preparationManifestSha256, createHash("sha256").update(bytes).digest("hex"), definition.name);
+    const manifest = JSON.parse(await readFile(join(repositoryRoot, definition.directory, "package.json"), "utf8"));
+    assert.equal(definition.preparationManifestSha256, sha256Hex(canonicalize(manifest)), definition.name);
   }
 });
 
 test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", async () => {
   for (const definition of repositoryPolicy.packages) {
-    const bytes = await readFile(join(repositoryRoot, definition.directory, "package.json"));
-    if (JSON.parse(bytes).private === true) assert.equal(definition.preparationManifestSha256, createHash("sha256").update(bytes).digest("hex"), definition.name);
+    const manifest = JSON.parse(await readFile(join(repositoryRoot, definition.directory, "package.json"), "utf8"));
+    if (manifest.private === true) assert.equal(definition.preparationManifestSha256, sha256Hex(canonicalize(manifest)), definition.name);
   }
 });
 
