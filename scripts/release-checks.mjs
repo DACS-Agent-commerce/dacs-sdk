@@ -405,8 +405,8 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       }
     };
     try {
-      let source;
-      try { source = JSON.parse(await readFile(join(dir, "package.json"), "utf8")); }
+      let source, sourceBytes;
+      try { sourceBytes = await readFile(join(dir, "package.json")); source = JSON.parse(sourceBytes); }
       catch (error) {
         if (error.code !== "ENOENT") throw error;
         notReady.push(`${definition.name}: missing package manifest`);
@@ -419,6 +419,10 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       }
       version ??= source.version;
       const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
+        () => {
+          if (definition.preparationManifestSha256 !== undefined &&
+              createHash("sha256").update(sourceBytes).digest("hex") !== definition.preparationManifestSha256) fail("preparation manifest hash differs from policy");
+        },
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
       ])];

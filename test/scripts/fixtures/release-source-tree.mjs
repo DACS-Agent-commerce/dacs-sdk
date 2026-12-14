@@ -24,6 +24,7 @@ const INSTALL_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund", "--omit=op
 export function fixturePolicy(edit = () => {}) {
   const policy = structuredClone(repositoryPolicy);
   delete policy.packages[0].packedContent;
+  for (const definition of policy.packages) delete definition.preparationManifestSha256;
   edit(policy);
   return policy;
 }
