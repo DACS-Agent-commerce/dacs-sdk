@@ -1,19 +1,20 @@
 // Seller process control: the handoff to the retained-Listing fixture chain, the owned installed-child preparation and its HTTPS
 // relay, the production Host-aware readiness adapter, and every refusal and cleanup path of startSellerProcess. The installed
-// child runs with no test preload: the packaged seller ships its testnet guard itself.
+// child uses purchaseWorld with current signed evidence and no test preload; startWorld is checked separately by the handoff test.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { fstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, ed25519Verify, publicKeyFromRaw, sha256Hex } from '@kynesyslabs/dacs';
 import { startWorld } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
 import { purchaseWorld } from '../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs';
 import { readListingPublication } from '../../packages/dacs-seller/src/cli/listing-publication-record.mjs';
+import { buildUnsignedIdentityBundle, listingSigningMessage } from '../../packages/dacs-seller/src/dacs/listing.mjs';
 import { START_DRAIN_DEADLINE_MS } from '../../packages/dacs-seller/src/cli/start.mjs';
 import { fetchSellerReady, startSellerProcess } from '../../scripts/testnet-buy/seller-process.mjs';
 import { assertSellerChainHandoff, prepareSellerChild } from './seller-child.mjs';
@@ -173,13 +174,13 @@ test('before installed-copy preparation or spawn, the fixture handoff exposes th
   await assert.rejects(assertSellerChainHandoff({ ...world, config: { ...world.config, listing: { ...world.config.listing, listingId: 'TEST-other-listing' } } }, node));
 });
 
-test('the owned `prepareSellerChild` helper uses the prepared installed consumer and the retained-Listing fixture chain; the real child makes a fresh Listing read through the HTTPS relay\'s storage-program GET against that same chain before readiness; the recorded native address, exact Listing bytes, applied CREATE and receipt match the stage-5 reference; the copy has fixture-signed deployment and rail records, matching pins and fixture CA; its `childEnv.NODE_OPTIONS` has no `--import`, and the copy\'s guard source holds P35e\'s shipped `testnet-tp1` line; the child exposes live async-iterable stdout before exit; the adapter checks exact production executable, argv and stdio, then verifies the running child\'s prepared bin bytes and environment, observes both startup lines while it runs; call `startSellerProcess` without a `fetchImpl`: the production `fetchSellerReady` sends the required public-origin `Host` to loopback `/ready` and returns 200, a plain loopback Host returns 421; an unrelated relay path refuses', { timeout: 900_000 }, async (t) => {
+test('the owned `prepareSellerChild` helper uses the prepared installed consumer and the purchaseWorld retained-Listing fixture chain; the real child makes a fresh Listing read through the HTTPS relay\'s storage-program GET against that same chain before readiness; the recorded native address, exact Listing bytes, applied CREATE and receipt match the stage-5 reference; the copy has fixture-signed deployment and rail records, matching pins and fixture CA; its `childEnv.NODE_OPTIONS` has no `--import`, and the copy\'s guard source holds the shipped `testnet-tp1` line; the child exposes live async-iterable stdout before exit; the adapter checks exact production executable, argv and stdio, then verifies the running child\'s prepared bin bytes and environment, observes both startup lines while it runs; call `startSellerProcess` without a `fetchImpl`: the production `fetchSellerReady` sends the required public-origin `Host` to loopback `/ready` and returns 200, a plain loopback Host returns 421; an unrelated relay path refuses', { timeout: 900_000 }, async (t) => {
   const world = await purchaseWorld(t);
+  const prepared = await prepareSellerChild(t, world);
   const stages = await readListingPublication(world.dataDirectory, world.config.listing.listingId);
   const stage5 = stages.at(-1);
   assert.equal(stage5.stage, 5, 'the retained Listing publication is at stage 5');
 
-  const prepared = await prepareSellerChild(t, world);
   const packageRoot = packageRootOf(prepared.preparedBin), records = join(packageRoot, 'vectors', 'testnet-records');
   const composition = readFileSync(join(packageRoot, 'src/cli/seller-composition.mjs'), 'utf8');
   const qualification = readFileSync(join(packageRoot, 'src/devnet-demo/deployment-qualification.mjs'), 'utf8');
@@ -235,6 +236,104 @@ test('the owned `prepareSellerChild` helper uses the prepared installed consumer
     assert.equal(typeof stopped.exitCode, 'number');
     await prepared.dispose();
   }
+});
+
+test('installed-child fixture evidence uses the current window and retains a matching Listing CREATE', async (t) => {
+  const world = await purchaseWorld(t);
+  const node = world.node;
+  const original = await assertSellerChainHandoff(world, node);
+  const before = Date.now();
+  const prepared = await prepareSellerChild(t, world);
+  const after = Date.now();
+  const current = await assertSellerChainHandoff(world, node);
+  assert.ok(current.listing.validity.notBefore <= before);
+  assert.ok(current.listing.validity.notAfter > after, 'the Listing is current without changing the child clock');
+  assert.ok(current.listing.seller.identity.presentedAt >= before - 60_000);
+  assert.notEqual(current.reference.transactionRef.value, original.reference.transactionRef.value);
+  const tx = node.applied.get(current.reference.transactionRef.value);
+  assert.equal(canonicalize(tx.content.data[1].data), canonicalize(current.listing));
+  assert.equal(tx.hash, sha256Hex(JSON.stringify(tx.content)));
+  const key = publicKeyFromRaw(Buffer.from(world.signer.address.slice(2), 'hex'));
+  assert.ok(ed25519Verify(Buffer.from(tx.hash), Buffer.from(tx.signature.data.slice(2), 'hex'), key));
+  const draft = structuredClone(current.listing);
+  delete draft.signature;
+  assert.ok(ed25519Verify(Buffer.from(listingSigningMessage(draft)), Buffer.from(current.listing.signature.value, 'base64url'), key));
+  const identity = current.listing.seller.identity;
+  const unsigned = buildUnsignedIdentityBundle({ address: world.signer.address, presentedAt: identity.presentedAt, sessionNonce: identity.sessionNonce });
+  assert.ok(ed25519Verify(Buffer.from(unsigned.message), Buffer.from(identity.presentation.signatures[0].signature, 'base64url'), key));
+  const deployment = JSON.parse(readFileSync(join(packageRootOf(prepared.preparedBin), 'vectors/testnet-records/deployment-record.json')));
+  assert.ok(deployment.payload.observedAt >= before && deployment.payload.observedAt <= after);
+});
+
+test('installed-child environment needs no fixture clock preload', async (t) => {
+  const prepared = await prepareSellerChild(t, await purchaseWorld(t));
+  assert.doesNotMatch(prepared.childEnv.NODE_OPTIONS, /seller-clock-preload|--require/);
+  assert.equal(prepared.childEnv.DACS_SELLER_TEST_NOW_MS, undefined);
+});
+
+test('installed-child disposal keeps its relay and copy until exit after the kill deadline, sharing concurrent cleanup', async (t) => {
+  const prepared = await prepareSellerChild(t, await purchaseWorld(t));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = [];
+  let exit;
+  prepared.spawnImpl.lastChild = { exitCode: null, signalCode: null, kill: (signal) => signals.push(signal) };
+  prepared.spawnImpl.lastExit = new Promise((resolve) => { exit = resolve; });
+  const close = t.mock.method(prepared.fixtureNode, 'close');
+  let settled = false;
+  const disposing = prepared.dispose().then(() => { settled = true; });
+  const repeated = prepared.dispose();
+  let repeatedSettled = false;
+  repeated.then(() => { repeatedSettled = true; });
+  try {
+    await flush();
+    assert.deepEqual(signals, ['SIGTERM']);
+    assert.equal(close.mock.callCount(), 0, 'relay stays open while the child can still use it');
+    t.mock.timers.tick(10_000);
+    await flush();
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+    t.mock.timers.tick(10_000);
+    await flush();
+    assert.equal(settled, false, 'a kill timer is not an exit acknowledgement');
+    assert.equal(repeatedSettled, false, 'concurrent cleanup also waits for exit');
+    assert.equal(close.mock.callCount(), 0);
+    assert.ok(existsSync(prepared.preparedBin), 'the installed copy survives until exit');
+  } finally {
+    exit();
+    await Promise.all([disposing, repeated]);
+  }
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(existsSync(prepared.preparedBin), false);
+  await prepared.dispose();
+  assert.equal(close.mock.callCount(), 1);
+});
+
+test('installed-child disposal clears its kill timer when graceful exit completes', async (t) => {
+  const prepared = await prepareSellerChild(t, await purchaseWorld(t));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = [];
+  let exit;
+  prepared.spawnImpl.lastExit = new Promise((resolve) => { exit = resolve; });
+  prepared.spawnImpl.lastChild = { exitCode: null, signalCode: null, kill: (signal) => { signals.push(signal); exit(); } };
+  await prepared.dispose();
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(signals, ['SIGTERM']);
+  assert.equal(existsSync(prepared.preparedBin), false);
+});
+
+test('installed-child disposal closes resources without signalling an already exited child', async (t) => {
+  const prepared = await prepareSellerChild(t, await purchaseWorld(t));
+  const signals = [];
+  prepared.spawnImpl.lastChild = { exitCode: 0, signalCode: null, kill: (signal) => signals.push(signal) };
+  prepared.spawnImpl.lastExit = Promise.resolve();
+  await prepared.dispose();
+  assert.deepEqual(signals, []);
+  assert.equal(existsSync(prepared.preparedBin), false);
+});
+
+test('installed-child disposal closes resources when no child was spawned', async (t) => {
+  const prepared = await prepareSellerChild(t, await purchaseWorld(t));
+  await prepared.dispose();
+  assert.equal(existsSync(prepared.preparedBin), false);
 });
 
 test('an explicit manual mode refuses `seller_manual_mode_unsupported` before spawn; TLS listener mode and non-loopback listener each refuse before a readiness request', async (t) => {
