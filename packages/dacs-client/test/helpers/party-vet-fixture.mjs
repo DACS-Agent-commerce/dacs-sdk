@@ -23,6 +23,7 @@ import { createDevnetDemoListingPublisher } from '../../src/devnet-demo/listing.
 import { createDevnetDemoAgreementContextProvider } from '../../src/devnet-demo/agreement-context.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
 import { createDemDeliveryContext, resolveDemDeliveryBuyerContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
+import { presentReadBack } from './dem-delivery-readback-stub.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { DEM_RAIL } from '../../src/dacs/listing.mjs';
 
@@ -103,7 +104,7 @@ export async function setupPartyVet(t, { durable = false, journalOptions = {}, s
   } }); };
   const build = (hooks = {}) => createDevnetDemoAgreementContextProvider({ anchor: wrap(anchor), store: counted(hooks.store ?? store, hooks), listing: published.listing, buyerAccess, log: (line) => ctl.writerLog.push(line),
     wallet: { claim: seller.signer.claim, signBytes: async (b) => { await ctl.onSign?.(ctl.recordSignatures + 1); ctl.recordSignatures += 1; const signature = hooks.signBytes ? await hooks.signBytes(b) : seller.signer.signBytes(b); ctl.signed.push({ bytes: Buffer.from(b).toString('hex'), signature: Buffer.from(signature).toString('hex') }); return signature; } } });
-  const capabilityFor = (built) => createDemDeliveryContext({ authority: 'TEST-single-vet', resolveBuyer: built.resolveBuyer, resolveSeller: built.resolveSeller, release: built.release, usage: built.usage });
+  const capabilityFor = (built) => createDemDeliveryContext({ authority: 'TEST-single-vet', resolveBuyer: built.resolveBuyer, resolveSeller: built.resolveSeller, release: built.release, usage: built.usage, readBack: presentReadBack });
   let provider = build(), capability = capabilityFor(provider);
   const restart = () => {
     if (dir) { journal = openJournal('open'); anchor = makeAnchor(journal); store = openStore(); }
