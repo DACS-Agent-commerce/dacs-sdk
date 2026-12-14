@@ -10,6 +10,7 @@ import {
   QUALIFICATION_MANIFEST_SCHEMA, QualificationManifestError, validateQualificationManifest,
 } from "./qualification-manifest.mjs";
 import { readNoFollowEvidence, readResultRecords } from "./qualification-result-records.mjs";
+import { recheckTestRunRecord } from "./qualification-test-run-files.mjs";
 import { packages } from "./release-checks.mjs";
 
 const PROVENANCE_MAX_BYTES = 8 * 1024 * 1024;
@@ -202,11 +203,6 @@ async function recheckAndPublish({ manifest, bytes }, { evidenceDirectory }, { f
   return { manifestSha256: sha256Hex(published), manifestPath, outcome };
 }
 
-// The default test-run re-check: a test-run result never passes unchecked.
-async function refuseUncheckedTestRun(kind) {
-  throw refusal("result_test_run_incomplete", `the ${kind} test run has no re-check of its report`);
-}
-
 /** Checks the manifest of `{evidenceDirectory, provenancePath, receiptsDirectory, pluginRevisions, nodeRecordPath}`
  * (identities, every staged result's authority, status, scope, nine graph claims and bindings, the shared validator),
  * writing nothing, then throws `production_proof_required`: no observed-run proof re-checks test-run results yet. */
@@ -216,10 +212,11 @@ export async function produceQualificationManifest(inputs, { fs = nodeEvidenceFs
 }
 
 /** The producer without its gate, over an injected `fs` (never the process's own): after the same checks it awaits
- * `recheckTestRun(kind, record, evidenceDirectory, fs)` per test-run result (default: refuse `result_test_run_incomplete`),
- * publishes the index entries and `manifests/<sha256>.json`, and reads it back. Resolves `{manifestSha256, manifestPath,
- * outcome}`. Throws `test_entry_requires_injected_fs` first, `manifest_content_conflict`, the hook's and publisher's errors. */
-export async function produceQualificationManifestForTests(inputs, { fs, invocationId, recheckTestRun = refuseUncheckedTestRun } = {}) {
+ * `recheckTestRun(kind, record, evidenceDirectory, fs)` per test-run result (default: `recheckTestRunRecord`, which reads
+ * the retained suite and report through `fs`), publishes the index entries and `manifests/<sha256>.json`, and reads it back.
+ * Resolves `{manifestSha256, manifestPath, outcome}`. Throws `test_entry_requires_injected_fs` first,
+ * `manifest_content_conflict`, the hook's and publisher's errors. */
+export async function produceQualificationManifestForTests(inputs, { fs, invocationId, recheckTestRun = recheckTestRunRecord } = {}) {
   if (fs === undefined || fs === nodeEvidenceFs) throw refusal("test_entry_requires_injected_fs", "the test entry needs an injected file system");
   return recheckAndPublish(await admittedManifest(inputs, fs), inputs, { fs, invocationId, recheckTestRun });
 }
