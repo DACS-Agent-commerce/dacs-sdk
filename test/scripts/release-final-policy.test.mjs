@@ -19,11 +19,10 @@ import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 const CLIENT_EXPORTS = [
   ".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
   "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts",
-  "./listing/read-only", "./effect-boundary", "./effect-sources",
+  "./listing/read-only", "./effect-sources",
 ];
 const CLIENT_TARGETS = {
   "./purchase/evidence-recorder": "./src/passive-evidence-recorder.mjs",
-  "./effect-boundary": "./src/wallet/keyless-effect-boundary.mjs",
   "./effect-sources": "./src/wallet/keyless-effect-sources.mjs",
 };
 const CORE_RELEASE_DOCUMENTS = ["docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "conformance/tp1-register.json"];
@@ -56,7 +55,7 @@ test("core's packed archive contains both TP-1 documents and the register, byte-
   await checkPackedContent(core, files, packageRoot);
 });
 
-test("the kit's packed archive contains no operator-custody.mjs and no module that switches off the operation guard", { timeout: 120_000 }, async () => {
+test("the kit's packed archive contains no operator-custody.mjs and no guard-bypass module", { timeout: 120_000 }, async () => {
   const seller = definitionOf("@kynesyslabs/dacs-seller");
   const { files, packageRoot } = packed(seller);
   assert.ok(files.includes("src/kit-operation-guard.mjs"), "the shipped guard module is packed");
@@ -195,6 +194,23 @@ test("one table-driven missing-evidence matrix runs validateManifest exports, ch
     assert.deepEqual(result.installCalls, [], `${label}: no install`);
     assert.doesNotMatch(result.output, /all five packages are at/, label);
   }
+});
+
+test("validateExactExports names every required export as missing when a manifest has no export map", () => {
+  const client = definitionOf("@kynesyslabs/dacs-client");
+  const missing = `export keys differ from the policy: missing [${client.requiredExports.join(", ")}], unlisted []`;
+  for (const exports of [undefined, null, [], "./src/index.mjs", 7]) {
+    assert.throws(() => validateExactExports(client, { exports }), error => error.message === missing, JSON.stringify(exports));
+  }
+  assert.throws(() => validateExactExports(client, {}), { message: missing });
+});
+
+test("validateExactExports names an export key that is not a subpath as unlisted", () => {
+  const client = definitionOf("@kynesyslabs/dacs-client"), manifest = manifestOf(client);
+  const missing = `export keys differ from the policy: missing [${client.requiredExports.join(", ")}], unlisted [bad]`;
+  assert.throws(() => validateExactExports(client, { exports: { bad: "./index.mjs" } }), { message: missing });
+  assert.throws(() => validateExactExports(client, { exports: { ...manifest.exports, bad: "./index.mjs" } }),
+    { message: "export keys differ from the policy: missing [], unlisted [bad]" });
 });
 
 test("workflow tarball names follow package.json, so a version change edits no workflow", () => {

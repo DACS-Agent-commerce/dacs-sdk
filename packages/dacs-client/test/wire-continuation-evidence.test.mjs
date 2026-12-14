@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, generateCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS as PATHS, retainedPurchaseContinuation } from '@kynesyslabs/dacs/wire';
 import { CONTINUING_PATHS } from '../../../dist/wire/discovery.js';
 import { world, purchase, party, validReceipt, setPurchaseAdmission, PUBLIC_ENDPOINT, T0, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import { fetchClient } from './helpers/seller-https-rig.mjs';
 // The fixture installs the admission double, so the modules that read admission state load after it.
-const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
+const { createSellerHttpsClient, RETAINED_ROUTES } = await import('../src/dacs/seller-http.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 const { purchaseStore, createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
@@ -291,5 +291,16 @@ test('a failing evidence readback, or admission re-held while it is awaited, giv
     return verifiedReadback(s)();
   };
   await refuses(s, sign(rowAuth(s, reheld), PATHS.payments), 'profile_not_admitted');
+});
+
+test('the retained routes accept a wire capability and the payment route refuses it', async (t) => {
+  const w = await world(t), seller = party(2), buyer = party(1);
+  const scope = (path) => ({ seller: seller.claim, publicEndpoint: PUBLIC_ENDPOINT, listingPin: w.pin, buyer: buyer.claim, jobId: JOB, path, bodyHash: 'a'.repeat(64), kind: 'retry' });
+  // Every route the wire mints a capability for is one of the client's retained routes, and no other route is.
+  const accepted = Object.values(PATHS).filter((path) => {
+    try { retainedPurchaseContinuation(w.binding, scope(path)); return true; } catch (error) { assert.equal(error.code, 'wire_input_invalid', path); return false; }
+  });
+  assert.deepEqual(accepted.sort(), [...RETAINED_ROUTES].sort());
+  assert.throws(() => retainedPurchaseContinuation(w.binding, scope(PATHS.payments)), { code: 'wire_input_invalid' });
 });
 

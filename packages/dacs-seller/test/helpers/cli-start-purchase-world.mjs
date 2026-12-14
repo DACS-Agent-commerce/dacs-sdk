@@ -181,14 +181,14 @@ function transferReads(node) {
   return { include };
 }
 
-// The buyer's jobs on `started` (a host the world started), signed on `clock` (the fixture time T0 by default). `newJobId()`
+// The buyer's jobs on `started` (a host the world started), signed on `clock` (the fixture time T0 plus the world's `wall.offsetMs` by default). `newJobId()`
 // makes a canonical job id; `admit(jobId)` sends the
 // challenge and the context request; `agree(jobId)` admits, proposes, finalizes the Agreement and serves its buyer-signed CREATE
 // on the node; `commit(jobId)` sends the commit request with that CREATE, which `signCommit(jobId)` resolves signed anew
 // (`{ payload, header, text }`) for a host to be sent; `pay(jobId, { txHash })` includes one transfer for the job (or names the
 // transfer `txHash`, one already included) and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
 // ... }`, the others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
-export async function buyerDriver(world, started, { clock = () => T0 } = {}) {
+export async function buyerDriver(world, started, { clock = () => T0 + world.wall.offsetMs } = {}) {
   const { host, walletSession } = started, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
@@ -313,7 +313,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
-    manual: { asked: [], answer: () => true } };
+    manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
@@ -322,7 +322,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
     standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
-    const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0,
+    const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
       railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;

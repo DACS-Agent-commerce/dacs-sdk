@@ -52,7 +52,7 @@ async function sellerRun(t, kind, keys, beforeRun = () => {}) {
   const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
   const proof = {};
   // The flow's world, with its endpoint proof and its effect boundary, exists only once the flow starts.
-  const effectBoundary = { signerFor: (...args) => proof.boundary.signerFor(...args) };
+  const effectBoundary = { signerFor: (...args) => proof.boundary.signerFor(...args), holdFence: (...args) => proof.boundary.holdFence(...args) };
   const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: (operation) => keys.signerFor(operation), sessionPolicyFor: () => ({ expiresAt: T0 + 1800000 }), endpointProofFor: () => proof.value, effectBoundary });
   const seen = {};
   const run = sellerFlow(t, kind, async (s, state, service) => { proof.value = s.w.endpointProof; proof.boundary = s.w.options.effectBoundary; seen.s = s; seen.service = service; await beforeRun(s, service); }, { sellerTransport });
@@ -94,7 +94,7 @@ test('session_gone_reapprove from the commit and replayed-commit paths, which pr
     noSellerTraffic(seen.s);
   }
   const source = readFileSync(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), 'utf8');
-  assert.equal(source.match(/\bsellerFor\(/g).length, 8, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
+  assert.equal(source.match(/\bsellerFor\(/g).length, 10, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
 });
 
 test('session_gone_reapprove from a plan step\'s DEM context route after a restart is rethrown unchanged and records no note, attempt or seller request', async (t) => {
@@ -346,7 +346,7 @@ test('no renewed delegation is saved without a verified buyer signature, and not
   const files = readdirSync(srcDir, { recursive: true }).filter((name) => name.endsWith('.mjs'));
   const callers = (pattern) => files.filter((name) => pattern.test(readFileSync(join(srcDir, name), 'utf8'))).map((name) => name.replaceAll('\\', '/')).sort();
   assert.deepEqual(callers(/\bsessionRenewalAccept\(/), ['dacs/protocol-purchases.mjs', 'purchases.mjs']);
-  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs', 'index.mjs']);
+  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs']);
 });
 
 test('while purchase actions are held, both renewal methods reject profile_not_admitted before any read', async (t) => {

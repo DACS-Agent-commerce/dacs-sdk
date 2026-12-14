@@ -28,9 +28,12 @@ async function readInto(handle, buffer) {
 
 /** Reads the regular file `path` through one handle opened without following a link, at most `maxBytes + 1` bytes; it
  * must keep its device, inode, size and modification time until a second `lstat`. Returns the bytes. Throws
- * `evidence_unsafe` (not a regular file, replaced or changed), `evidence_oversized`, or `evidence_unreadable` (cause kept). */
+ * `evidence_unsafe` (not a regular file, replaced or changed), `evidence_oversized`, or `evidence_unreadable` (cause
+ * kept); a failed `close` is `evidence_unreadable` unless an earlier refusal already stands. */
 export async function readNoFollowEvidence(fs, path, maxBytes) {
   let handle;
+  let refused;
+  let bytes;
   try {
     const leaf = await fs.lstat(path);
     if (!leaf.isFile()) throw refusal("evidence_unsafe", `${path} is not a regular file`);
@@ -42,12 +45,20 @@ export async function readNoFollowEvidence(fs, path, maxBytes) {
     if (length > maxBytes) throw refusal("evidence_oversized", `${path} is over ${maxBytes} bytes`);
     const read = await handle.stat(), after = await fs.lstat(path);
     if (length !== opened.size || !unchanged(opened, read, after)) throw refusal("evidence_unsafe", `${path} changed while it was read`);
-    return buffer.subarray(0, length);
+    bytes = buffer.subarray(0, length);
   } catch (error) {
-    if (error instanceof QualificationEvidenceError) throw error;
-    if (error?.code === "ELOOP") throw refusal("evidence_unsafe", `${path} is a symbolic link`, error);
-    throw refusal("evidence_unreadable", `${path} cannot be read: ${error?.message}`, error);
-  } finally { await handle?.close(); }
+    if (error instanceof QualificationEvidenceError) refused = error;
+    else if (error?.code === "ELOOP") refused = refusal("evidence_unsafe", `${path} is a symbolic link`, error);
+    else refused = refusal("evidence_unreadable", `${path} cannot be read: ${error?.message}`, error);
+  }
+  // The close runs outside the catch, so a failed close is translated rather than raised from a `finally`.
+  let closeFailure;
+  if (handle !== undefined) {
+    try { await handle.close(); } catch (cause) { closeFailure = cause; }
+  }
+  if (refused !== undefined) throw refused;
+  if (closeFailure !== undefined) throw refusal("evidence_unreadable", `${path} cannot be closed: ${closeFailure?.message}`, closeFailure);
+  return bytes;
 }
 
 /** The required result kind whose record file is exactly `name`, or undefined for any other name. */

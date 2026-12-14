@@ -2,8 +2,8 @@
 // directory (no registry, no source-tree import). `copyWithAdmission` packs a temporary,
 // never committed copy of the client whose hold constant is set to a state the test names.
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -67,21 +67,48 @@ export function copyWithAdmission(t, state) {
   return directory;
 }
 
-/** Installs three archives offline; installedDependencyGraph selects npm's installed lock (including CI's --no-save demosdk version). Returns app, runner and node archive URL. */
-export function installPackedPair(t, { clientDir = packageDir, installedDependencyGraph = false } = {}) {
+// What the composition world needs besides the installed package.
+const COMPOSITION_FILES = ['test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
+  'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs',
+  'test/fixtures/tp1-authority-reader.mjs', 'test/helpers/discovery-connector-loader.mjs'];
+
+/** Copies the composition world's files, and any `extra` test files, into the empty `app`. The helpers reach the package as ../../src; here that is the installed copy. */
+export function copyCompositionFiles(app, extra = []) {
+  for (const path of [...COMPOSITION_FILES, ...extra]) {
+    mkdirSync(dirname(join(app, path)), { recursive: true });
+    cpSync(join(packageDir, path), join(app, path));
+  }
+  symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
+}
+
+/**
+ * Installs three archives offline; installedDependencyGraph selects npm's installed lock (including CI's --no-save demosdk version). Returns app, runner and node archive URL.
+ * `stepTimeoutMs`, when given, kills any spawned step (SIGKILL) that runs longer, during the install and in the returned runner.
+ * `installDeadlineMs`, when given, bounds the whole install: a step that would start at or after it fails without spawning, and each
+ * step's timeout is cut to the time left. Without them no step is timed, as `spawnSync` itself has no timeout.
+ */
+export function installPackedPair(t, { clientDir = packageDir, installedDependencyGraph = false, stepTimeoutMs, installDeadlineMs } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-consumer-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const run = (command, args, cwd, env = {}) => {
+  const spawnStep = (command, args, cwd, env, timeout) => {
     // A nested `node --test` must not inherit this runner's test context, or it reports nothing.
     const childEnv = { ...process.env, ...env, npm_config_cache: join(directory, '.npm-cache') };
     delete childEnv.NODE_TEST_CONTEXT;
-    const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 4 << 20, env: childEnv });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 4 << 20, env: childEnv, ...(timeout === undefined ? {} : { timeout, killSignal: 'SIGKILL' }) });
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}${result.signal ? `\nsignal: ${result.signal}` : ''}${result.error?.code ? `\nerror: ${result.error.code}` : ''}`);
     return result.stdout;
   };
-  const core = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], sdkDir))[0];
-  const client = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], clientDir))[0];
-  const node = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], nodeDir))[0];
+  const run = (command, args, cwd, env = {}) => spawnStep(command, args, cwd, env, stepTimeoutMs);
+  const deadline = installDeadlineMs === undefined ? undefined : Date.now() + installDeadlineMs;
+  const installStep = (command, args, cwd) => {
+    if (deadline === undefined) return run(command, args, cwd);
+    const left = deadline - Date.now();
+    if (left <= 0) assert.fail(`install deadline passed before ${command} ${args.join(' ')}`);
+    return spawnStep(command, args, cwd, {}, Math.min(stepTimeoutMs ?? Infinity, left));
+  };
+  const core = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], sdkDir))[0];
+  const client = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], clientDir))[0];
+  const node = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], nodeDir))[0];
   const app = join(directory, 'app');
   mkdirSync(app);
   const dependencies = { '@kynesyslabs/dacs': 'file:' + join(directory, core.filename),
@@ -106,7 +133,7 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
     assert.equal(canonicalVersion(installedVersion), canonicalVersion(entry.version), path);
     entry.version = installedVersion;
     const artifact = join(dependencyArtifacts, String(Object.keys(lock.packages).indexOf(path)) + '.tgz');
-    run('tar', ['-czf', artifact, '--exclude=./node_modules', '--transform=s,^.,package,', '-C', installed, '.'], directory);
+    installStep('tar', ['-czf', artifact, '--exclude=./node_modules', '--transform=s,^.,package,', '-C', installed, '.'], directory);
     entry.resolved = 'file:' + artifact;
     entry.integrity = 'sha512-' + createHash('sha512').update(readFileSync(artifact)).digest('base64');
   }
@@ -121,13 +148,13 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
   if (installedDependencyGraph) {
     // Recompute flags after removing workspace roots, so the seller's mandatory
     // SQLite dependency does not survive as a required dependency of this app.
-    run('npm', ['install', '--package-lock-only', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
+    installStep('npm', ['install', '--package-lock-only', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
     // That step does not keep entries for optional packages absent from this machine, so drop the names that point at them.
     const recomputed = JSON.parse(readFileSync(join(app, 'package-lock.json')));
     dropUninstalledOptionalNames(recomputed);
     writeFileSync(join(app, 'package-lock.json'), JSON.stringify(recomputed));
   }
   assert.deepEqual(lockMissingEntries(JSON.parse(readFileSync(join(app, 'package-lock.json')))), []);
-  run('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
+  installStep('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
   return { app, run, nodeArchive: dependencies['@kynesyslabs/dacs-node'] };
 }

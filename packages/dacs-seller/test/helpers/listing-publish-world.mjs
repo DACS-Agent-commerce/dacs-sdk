@@ -60,17 +60,18 @@ export async function sellerDataDirectory(t) {
 
 /**
  * The four signed stage inputs and the signed Listing of `version`, built with the kit's own Listing builders from `config`'s
- * terms (with `listing`'s changes) and signed by `signer` (the seller by default), its identity presented at `presentedAt`:
- * `{ intent, presentationSignature, draft, signature, listing }`, where
- * `intent` holds stage 1's fields.
+ * terms (with `listing`'s changes) and signed by `signer` (the seller by default), its identity presented at `presentedAt` and
+ * valid from `notBefore` to `notAfter`: `{ intent, presentationSignature, draft, signature, listing }`, where `intent` holds stage
+ * 1's fields. `alter(draft)`, when given, changes the built draft before it is signed.
  */
-export function signedListing(config, { version = 1, signer = seller, presentedAt = NOW - 1000, listing: changes = {} } = {}) {
-  const notBefore = NOW - 60_000, notAfter = NOW + 7 * 24 * 3600_000;
+export function signedListing(config, { version = 1, signer = seller, presentedAt = NOW - 1000, listing: changes = {}, notBefore = NOW - 60_000,
+  notAfter = NOW + 7 * 24 * 3600_000, alter = () => {} } = {}) {
   const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt, sessionNonce: SESSION_NONCE });
   const presentationSignature = signer.signBytes(Buffer.from(unsigned.message)).toString('base64url');
   const identityBundle = attachIdentityPresentation(unsigned, presentationSignature);
   const terms = { ...config.listing, ...changes };
   const draft = buildListingDraft({ ...terms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
+  alter(draft);
   const listing = attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
   const intent = { listingVersion: version, terms: listingTermsFromConfig({ ...config, listing: terms }, signer.claim),
     presentedAt, notBefore, notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash, message: unsigned.message };

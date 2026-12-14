@@ -11,45 +11,40 @@ const { SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
 const { buildUnsignedIdentityBundle, attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
 const { planAgreement, exchangeAgreement } = await import('../src/dacs/purchase-protocol.mjs');
+const { acceptingProposalResultGate } = await import('./helpers/accepting-proposal-result-gate.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const P = PATHS.proposals;
 const recordOf = (row) => row.state.protocol.sellerRequests?.[P];
 const protocolOf = (s) => s.p.get().state.protocol;
 
-// A stop check that answers `false` until the purchase row holds a request record for the proposal route.
-const stopsOnceRecorded = (flow, { falseReadsAfterRecord = 0 } = {}) => {
+// A stop check that answers `false` for its first `falseReads` reads, then `true`.
+const stopsAfterReads = (falseReads = 0) => {
   let reads = 0;
-  return () => {
-    if (!flow.s || !recordOf(flow.s.p.get())) return false;
-    return ++reads > falseReadsAfterRecord;
-  };
+  return () => ++reads > falseReads;
 };
 const rememberFlow = (flow) => (s) => { flow.s = s; };
 const isStopRefusal = (error) => error instanceof OperationError && error.code === 'writes_stopped' && error.message === 'host stop refused: writes_stopped'
   && !(error instanceof SellerUnavailableError) && error.answerClass === undefined;
 
-function assertRefusedAtTheWire(flow) {
-  const { s } = flow;
+// A committed request is written down only once it is signed, so a stop before the signature leaves no request record.
+function assertRefusedAtTheWire({ s }) {
   assert.equal(s.w.state.signs.length, 0);
   assert.equal(s.fetches.length, 0);
-  const record = recordOf(s.p.get());
-  assert.equal(record.lastClass, 'not-sent');
-  assert.equal(record.attempts, 1);
-  assert.equal(record.clearAttempts, 1);
+  assert.equal(recordOf(s.p.get()), undefined);
   assert.equal(protocolOf(s).sellerSuspension.cause, 'writes_stopped');
 }
 // Clears the purchase's suspension, as an explicit resume does, so the next call can be sent.
 const resume = (s) => s.records().resume(protocolOf(s).sellerSuspension.id);
 
-test('stopped at request entry: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times, nothing is fetched, and the attempt of the proposal route is finished not sent', async (t) => {
+test('stopped at request entry: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times, nothing is fetched, and no request is recorded', async (t) => {
   const flow = {};
-  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsOnceRecorded(flow) }), isStopRefusal);
+  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsAfterReads(1) }), isStopRefusal);
   assertRefusedAtTheWire(flow);
 });
 
-test('stopped between the authority read of the wire and the signature: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times and the attempt is finished not sent', async (t) => {
+test('stopped between the authority read of the wire and the signature: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times and no request is recorded', async (t) => {
   const flow = {};
-  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsOnceRecorded(flow, { falseReadsAfterRecord: 1 }) }), isStopRefusal);
+  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsAfterReads(3) }), isStopRefusal);
   assertRefusedAtTheWire(flow);
 });
 
@@ -118,8 +113,9 @@ test('a stop that turns on inside the agreement exchange signs nothing, fetches 
       const unsigned = buildUnsignedIdentityBundle({ address: wallet.address, presentedAt: T0, sessionNonce: 'e'.repeat(64) });
       const buyerBundle = attachIdentityPresentation(unsigned, wallet.signHex(unsigned.message));
       const planned = planAgreement({ jobId: JOB, listing, buyerBundle, generatedAt: T0 });
+      const agreementSignature = wallet.signHex(planned.agreementMessage);
       return exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: wallet.claim, buyerBundle,
-        agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter, retainTransportIdentity });
+        agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }) });
     };
   };
   const { s, result } = await sellerFlow(t, 'agreement', beforeRun, {}, { stopped: () => stop.on });
