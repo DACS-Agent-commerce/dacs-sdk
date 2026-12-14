@@ -10,7 +10,4 @@ const app = process.env.DACS_SELLER_APP;
 if (typeof app !== 'string' || app.length === 0) throw new Error('TEST-delegated-seller-start:app');
 const installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'src');
 const start = pathToFileURL(realpathSync(join(installed, 'cli', 'start.mjs'))).href;
-const sessionAnswer = pathToFileURL(realpathSync(join(installed, 'dacs', 'seller-session-answer.mjs'))).href;
-const sellerKey = pathToFileURL(realpathSync(join(installed, 'seller-key.mjs'))).href;
-const adapter = pathToFileURL(realpathSync(join(installed, 'dacs', 'demos-sr2-adapter.mjs'))).href;
-register('./delegated-seller-start-hook.mjs', import.meta.url, { data: { start, sessionAnswer, sellerKey, adapter } });
+register('./delegated-seller-start-hook.mjs', import.meta.url, { data: { start } });
