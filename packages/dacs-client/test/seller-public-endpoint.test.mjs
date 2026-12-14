@@ -1,10 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase, JOB, T0, setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
-import { fetchClient } from './helpers/seller-https-rig.mjs';
+import { fetchClient, connectorFromFetch } from './helpers/seller-https-rig.mjs';
+
+// Before any client source loads: the connector the public seller client builds answers from the test's `fetch`.
+const PUBLIC_CLIENT_CONNECTOR = Symbol.for('TEST-public-seller-client-connector');
+registerHooks({ resolve(specifier, context, next) {
+  if (!context.parentURL?.endsWith('/src/dacs/seller-http.mjs') || !specifier.endsWith('/seller-https-connector.mjs')) return next(specifier, context);
+  const actual = JSON.stringify(new URL(specifier, context.parentURL).href);
+  const text = `export * from ${actual};
+    import { createSellerHttpsConnector as actual } from ${actual};
+    export const createSellerHttpsConnector = (...args) => globalThis[Symbol.for('TEST-public-seller-client-connector')] ?? actual(...args);`;
+  return { url: `data:text/javascript,${encodeURIComponent(text)}`, shortCircuit: true };
+} });
+const { world, purchase, JOB, T0, setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
+const { createPublicSellerClient } = await import('../src/index.mjs');
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
@@ -38,7 +51,8 @@ test('a public endpoint written with a trailing slash is reached at the same add
 test('preparing a purchase keeps the public https origin of a seller whose transport is declared', async (t) => {
   const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
   const p = await purchase(t, w, { paid: true });
-  const listing = fixtureListing(w.seller, { now: T0 });
+  // The seller agent origin is the verified Listing's own endpoint.
+  const listing = fixtureListing(w.seller, { now: T0, publicEndpoint: SELLER_ORIGIN });
   const { terms } = await p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
   assert.equal(terms.sellerAgent, SELLER_ORIGIN);
   assert.deepEqual(terms.sellerTransport, p.transport.declaration);
@@ -49,7 +63,7 @@ for (const missing of ['sellerTransport', 'nativePaymentEvidence']) {
   test(`preparing a payable purchase at a public https seller without ${missing} is refused before anything is signed`, async (t) => {
     const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
     const p = await purchase(t, w, { paid: true });
-    const listing = fixtureListing(w.seller, { now: T0 });
+    const listing = fixtureListing(w.seller, { now: T0, publicEndpoint: SELLER_ORIGIN });
     const prepare = () => p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
     assert.equal((await prepare()).terms.sellerAgent, SELLER_ORIGIN);
     delete p.config[missing];
@@ -122,4 +136,16 @@ test('a public endpoint request is refused while purchase actions are held, befo
   await assert.rejects(client.agreementState({ jobId: JOB }), (error) => error.code === 'seller_unavailable' && error.answerClass === SELLER_ANSWER_CLASS.NOT_SENT);
   assert.equal(w.state.signs.length, 0);
   assert.deepEqual(calls, []);
+});
+
+// Regression coverage: the public seller client's authentication has no route preparation, so its path is unchanged.
+test('public createPublicSellerClient with authentication exposing only request and verifyResponse signs and sends through the unchanged path through the existing start/finish path', async (t) => {
+  const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
+  const sent = [];
+  globalThis[PUBLIC_CLIENT_CONNECTOR] = connectorFromFetch(async (url) => { sent.push(url); throw new Error('seller unreachable'); });
+  t.after(() => { delete globalThis[PUBLIC_CLIENT_CONNECTOR]; });
+  const authentication = { request: w.auth.request, verifyResponse: w.auth.verifyResponse };
+  const client = createPublicSellerClient({ admission: w.admission, publicEndpoint: SELLER_ORIGIN, authentication });
+  await assert.rejects(client.agreementState({ jobId: JOB }), (error) => error.code === 'seller_unavailable');
+  assert.deepEqual({ sent, signs: w.state.signs.length }, { sent: [`${SELLER_ORIGIN}${wire.DACS_SELLER_HTTP_PATHS.state}`], signs: 1 });
 });

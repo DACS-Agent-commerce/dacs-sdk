@@ -10,7 +10,7 @@
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { isDacsPublicAddressV1, resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
-import { findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS, findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 
 /** The most DNS answers one lookup may return; the list is checked before it is processed. */
 const MAX_SELLER_DNS_ANSWERS = 64;
@@ -21,6 +21,9 @@ const MIN_STATUS = 200;
 const MAX_STATUS = 599;
 const USER_AGENT = 'dacs-seller-https/v1';
 const ALLOWED_REQUEST_HEADERS = new Set(['accept', 'content-type', 'x-dacs-seller-peer', 'x-dacs-seller-resume']);
+// The header a delegated buyer's payment command carries to name the withheld seller CREATE it resumes: sent on the session
+// commands path only, at most the seller's header limit long.
+const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 // Before `transmit` nothing has been written, so a failure there proves nothing was sent.
 const PHASES_BEFORE_TRANSMIT = new Set(['resolve', 'admit', 'connect', 'tls', 'prepare']);
 const DEFAULT_DEPENDENCIES = Object.freeze({ resolveHost: resolveDacsPublicHostV1, request: https.request });
@@ -95,12 +98,16 @@ class Attempt {
   }
 }
 
-function requestHeaders(headers) {
+// The scope header is admitted only on the commands path and only within the seller's header limit.
+const headerAllowed = (key, value, path) => (key === EXPLICIT_RESUME_SCOPE_HEADER
+  ? path === DACS_SELLER_SESSION_PATHS.commands && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength : ALLOWED_REQUEST_HEADERS.has(key));
+
+function requestHeaders(headers, path) {
   if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) throw invalidRequest('request headers must be an object');
   const checked = { 'accept-encoding': 'identity', 'user-agent': USER_AGENT };
   for (const [name, value] of Object.entries(headers)) {
     const key = name.toLowerCase();
-    if (!ALLOWED_REQUEST_HEADERS.has(key) || typeof value !== 'string' || Object.hasOwn(checked, key)) throw invalidRequest('request header is not allowed');
+    if (typeof value !== 'string' || !headerAllowed(key, value, path) || Object.hasOwn(checked, key)) throw invalidRequest('request header is not allowed');
     checked[key] = value;
   }
   return checked;
@@ -112,9 +119,11 @@ function checkCall(options) {
   const route = findDacsSellerHttpRoute(method, path);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');
+  // Only the session routes carry their own body cap; the signed routes are bounded by their callers.
+  if (route.maxRequestBodyBytes !== undefined && body.byteLength > route.maxRequestBodyBytes) throw invalidRequest('request body exceeds the route limit');
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > MAX_DEADLINE_MS) throw invalidRequest('deadlineMs is not a usable timer');
   if (![maxResponseBytes, maxResponseHeaderBytes].every((bound) => Number.isSafeInteger(bound) && bound > 0)) throw invalidRequest('response bounds must be positive integers');
-  return { url: new URL(origin), path, method, headers: requestHeaders(headers), body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit };
+  return { url: new URL(origin), path, method, headers: requestHeaders(headers, path), body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit };
 }
 
 async function lookupAnswers(resolveHost, hostname) {

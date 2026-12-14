@@ -6,7 +6,7 @@
 import http from 'node:http';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, verifyEndpointProof, verifyWireResponse,
   wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { agreementTerms } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
@@ -19,6 +19,7 @@ import { beginCompletedPurchase, driveCompletedPurchase, openCompletedBuyerWorld
 // The discovery read's deadline: the world's open fails when the seller does not serve its document in time.
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
+const HELD_REPLY_ATTEMPTS = 3;
 // The recorder of each open world: every seller request it sent, in order.
 const recorders = new WeakMap();
 const b64 = (bytes) => (bytes === null ? null : Buffer.from(bytes).toString('base64'));
@@ -58,16 +59,12 @@ async function verifyAnswer(world, payload, { header, status, body }) {
   } catch (error) { return { verified: false, code: error?.code ?? null }; }
 }
 
-// A promise that rejects with `signal`'s reason once it aborts, and otherwise never settles.
-const abortOf = (signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) reject(signal.reason);
-  else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-});
-
 // A `fetchAsHost` that records each request in `recorded` as `{ path, port, host, request: { headers, header, body }, response:
 // { status, header, body }, verified }`, `verified` being `control.verified(entry)` for a signed request as the answer arrives
-// (null for an unsigned one). `control.next(path)` may give, for that request, `{ reply }` (answer these bytes instead of the
-// seller's) or `{ held }` (keep the seller's own reply until the `held` promise resolves; the caller's abort ends the wait).
+// (null for an unsigned one). `control.next(path)` is asked when the request arrives, so a slow seller answer cannot outlast the
+// buyer's deadline before the change is taken; it may give, for that request, `{ reply }` (answer these bytes instead of the
+// seller's) or `{ held }` (keep the seller's own reply until the `held` promise resolves; the connector the buyer sends through ends
+// its wait at the buyer's own request deadline).
 function recordingFetchAsHost(recorded, control) {
   return ({ authority }) => {
     const send = fetchAsHost({ authority });
@@ -76,11 +73,11 @@ function recordingFetchAsHost(recorded, control) {
       const entry = { path: target.pathname, port: Number(target.port), host: authority, request: { headers, header: headers[DACS_SELLER_HTTP_HEADER.toLowerCase()] ?? null,
         body: init.body ?? null }, response: null };
       recorded.push(entry);
+      const change = control.next(entry.path);
       const response = await send(url, init);
       entry.response = { status: response.status, header: response.headers.get(DACS_SELLER_HTTP_HEADER), body: new Uint8Array(await response.arrayBuffer()) };
       entry.verified = entry.request.header === null ? null : await control.verified(entry);
-      const change = control.next(entry.path);
-      if (change?.held) await Promise.race([change.held, abortOf(init.signal)]);
+      if (change?.held) await change.held;
       const reply = change?.reply ?? entry.response;
       return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...(reply.header === null ? {} : { [DACS_SELLER_HTTP_HEADER]: reply.header }) } });
     };
@@ -91,14 +88,15 @@ function recordingFetchAsHost(recorded, control) {
  * Drives one purchase of `world` (opened by this module) through the public entries to the seller's first payments answer:
  * `beginCompletedPurchase`, then `beforeFirstCreate({ operationId, jobId, railId, phaseIndex, terms })` (the planned Agreement's
  * job, rail, payment phase and terms) before the Agreement is signed, `submitCompletedAgreement`, `payCompletedPurchase` (one
- * `sendNativePayment`) and one `reportWalletResult`. Resolves `{ operationId, token, jobId, agreementHash, paymentHash, httpStatus,
+ * `sendNativePayment`), `beforeReport({ operationId, jobId })` once the payment is issued, and one `reportWalletResult`. Resolves
+ * `{ operationId, token, jobId, agreementHash, paymentHash, httpStatus,
  * answer, wire: { payload, request: { header, body }, header, status, body }, verified, receipt, paymentsRequests }` for the first
  * payments request the report sent; `verified` is true only when `verifyWireResponse` over those bytes resolved, and
  * `paymentsRequests` counts the payments requests the report sent. Throws `driver-agreement-mismatch` before `beforeFirstCreate`
  * when the planned Agreement is not the purchase's, and `TEST-no-payments-request:<the saved protocol state as JSON>` when the
  * report sent none.
  */
-export async function driveRejectedPurchase(world, { beforeFirstCreate }) {
+export async function driveRejectedPurchase(world, { beforeFirstCreate, beforeReport }) {
   const recorded = recorders.get(world);
   const purchase = await beginCompletedPurchase(world), { operationId, token } = purchase, operation = purchase.planned.operation;
   const agreement = operation.state.protocol.planned.draft, terms = agreementTerms(agreement);
@@ -108,6 +106,7 @@ export async function driveRejectedPurchase(world, { beforeFirstCreate }) {
   await submitCompletedAgreement(world, purchase);
   const { sent } = await payCompletedPurchase(world, purchase, { hooks: {} });
   const from = recorded.length;
+  await beforeReport?.({ operationId, jobId: agreement.jobId });
   const report = await world.service.reportWalletResult({ operationId, token, txHash: sent.data.hash });
   const payments = recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH);
   if (payments.length === 0) throw new Error(`TEST-no-payments-request:${JSON.stringify(report.operation.state.protocol)}`);
@@ -136,6 +135,17 @@ function resignedHeader(header) {
 const answerVariants = (genuine) => ({ unsigned: { ...genuine, header: null }, resigned: { ...genuine, header: resignedHeader(genuine.header) },
   altered: { ...genuine, body: alteredBody(genuine.body) } });
 
+// Drops the purchase's retained commitment CREATE from its saved row, so its own receipt reader answers indeterminate before any
+// source read: the state of a purchase with no usable kept commitment bytes.
+function dropRetainedCommitment(world, operationId, address) {
+  const saved = savedOperation(world, operationId), retained = saved.state.protocol.chainReadback ?? {};
+  if (!Object.hasOwn(retained, address)) throw new Error('TEST-no-reader:no-retained-commitment-create');
+  const kept = { ...retained };
+  delete kept[address];
+  world.ops.transition(operationId, saved.status, saved.status, { state: { protocol: { ...saved.state.protocol, chainReadback: kept } },
+    event: 'protocol_chain_readback_cleared' });
+}
+
 // The purchase state a passive read leaves: the public status's protocol part and the saved row's status and stage.
 function purchaseState(world, { operationId, token }) {
   const protocol = protocolStatus(world, { operationId, token }), saved = savedOperation(world, operationId);
@@ -153,12 +163,15 @@ async function outcomeOf(call) {
  * The child's program. `input` gives the `init` line `{ dbPath, journalPath, buyerEventsPath, buyerRpcEndpoint, sellerAuthority,
  * route, fixture: { listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim }, mnemonic }` (the buyer phrase as base64
  * UTF-8), then one command per line; each gets one JSON answer line on `output`, `{ type: <command>, ... }` or `{ type: 'failed',
- * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader');
+ * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader';
+ * 'no-reader' drops the purchase's retained commitment CREATE before its payments report, so its own receipt reader cannot
+ * authenticate the offered commitment);
  * `drive` (driveRejectedPurchase, reporting `{ type: 'identifiers', ... }` at its seed point and waiting for `seeded` or `stop`);
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
- * 'altered' or 'held'); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }` (driveCompletedPurchase with that option,
- * reporting `{ type: 'prepared', operationId, token }` right after prepare); `resume { operationId, token }`; `close`. `state` reads the
- * purchase `drive` made, or the one its `{ operationId, token }` name. Resolves 0 after
+ * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
+ * (driveCompletedPurchase with that option, reporting `{ type: 'prepared', operationId, token }` right after prepare);
+ * `resume { operationId, token }`; `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
+ * Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
 export async function runDispositionChild(input, output) {
@@ -169,7 +182,9 @@ export async function runDispositionChild(input, output) {
   const next = async () => { const { value, done } = await lines.next(); return done ? null : JSON.parse(value); };
   const init = await next(), mnemonic = new Uint8Array(Buffer.from(init.mnemonic, 'base64'));
   const recorded = [], changes = [];
-  let world = null, drive = null, releaseHeld = () => {};
+  // One seller session key for every open: the purchase's saved session approval names it, so a reopened world must hold the same key.
+  const sessionWallet = createEphemeralWallet();
+  let world = null, drive = null, releaseHeld = () => {}, noReader = false;
   const control = { next: (path) => (path === PAYMENTS_PATH ? changes.shift() ?? null : null),
     verified: async (entry) => (await verifyAnswer(world, payloadOf(entry.request.header), entry.response)).verified };
   // A recorded exchange with whether its answer verified when it arrived (null for an unsigned request or no answer).
@@ -186,14 +201,17 @@ export async function runDispositionChild(input, output) {
         'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
-        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
+        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, sessionWallet, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
       recorders.set(world, recorded);
+      noReader = access === 'no-reader';
       return { buyerAddress: world.wallet.getPublicAccount().address, sentAtOpen: recorded.length - sent };
     },
     async drive() {
       drive = await driveRejectedPurchase(world, { beforeFirstCreate: async (identifiers) => {
         say({ type: 'identifiers', ...identifiers });
         if ((await next())?.type !== 'seeded') throw new Error('TEST-drive-stopped');
+      }, beforeReport: async ({ operationId, jobId }) => {
+        if (noReader) dropRetainedCommitment(world, operationId, finalityCommitmentAddress(jobId));
       } });
       return { ...drive, wire: { ...drive.wire, body: b64(drive.wire.body) } };
     },
@@ -213,11 +231,17 @@ export async function runDispositionChild(input, output) {
       return { codes };
     },
     async recheck({ variant }) {
-      if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }) });
-      else if (variant !== undefined) changes.push({ reply: answerVariants(drive.wire)[variant] });
       const from = recorded.length, { operationId, token } = drive;
-      const outcome = await outcomeOf(async () => { const result = await world.service.protocolRecheck({ operationId, token }); return { status: result.operation.status }; });
-      const unserved = changes.splice(0).length;
+      let outcome = null, unserved = 0;
+      // The buyer's whole request budget (one second for a held reply) also covers its storage reads and signing. On a slow host it can
+      // run out before the request is dispatched; that attempt sends nothing and the change is unserved, so the recheck is made again.
+      for (let tries = 0; tries < HELD_REPLY_ATTEMPTS; tries += 1) {
+        if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }) });
+        else if (variant !== undefined) changes.push({ reply: answerVariants(drive.wire)[variant] });
+        outcome = await outcomeOf(async () => { const result = await world.service.protocolRecheck({ operationId, token }); return { status: result.operation.status, attempt: result.operation.state.protocol.attempts?.at(-1) ?? null }; });
+        unserved = changes.splice(0).length;
+        if (variant !== 'held' || unserved === 0 || outcome.result?.attempt?.dispatched !== false) break;
+      }
       return { outcome, paymentsRequests: recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH).length, unserved, state: purchaseState(world, drive) };
     },
     async release() { releaseHeld(); await new Promise((resolve) => { setImmediate(resolve); }); return { state: purchaseState(world, drive) }; },
@@ -244,6 +268,7 @@ export async function runDispositionChild(input, output) {
     }
     return 0;
   } finally {
+    releaseHeld();
     await world?.close();
     mnemonic.fill(0);
     say({ type: 'closed' });

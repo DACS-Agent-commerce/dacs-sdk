@@ -45,7 +45,7 @@ export async function startRestartableContextHarness({ chain, now, agreementCont
     DACS_LOG_LEVEL: 'debug', DACS_EMBEDDED_WALLET_WRITES: 'simulated-loopback', ...env });
   const logs = [];
   const build = (provider) => createApp({ config, logger: createLogger({ level: 'debug', sink: (line) => logs.push(line) }),
-    dacsProtocol: { anchorUrl: anchors.url, sellerEndpoint: (claim) => endpoints.get(claim) ?? null, browserAgreement: { journal: store.journal },
+    dacsProtocol: { anchorUrl: anchors.url, browserAgreement: { journal: store.journal },
       ...(provider ? { agreementContext: provider } : {}) }, ...(now ? { now } : {}) });
   const h = { origin, mcpUrl: `${origin}/mcp`, chain, directory, anchors, endpoints, config, logs, store, restarts: 0 };
   h.app = await build(agreementContext);

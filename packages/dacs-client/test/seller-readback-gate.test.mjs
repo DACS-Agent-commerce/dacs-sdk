@@ -127,7 +127,7 @@ test('a held commit request is settled by recheck: a verified readback after the
       state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 || readback === 'indeterminate' ? world.reply(init, 503, { error: 'seller_effect_pending' }) : world.reply(init); };
     });
     assert.deepEqual([result.state.protocol.stage, s.record(PATHS.commitments).lastClass], ['agreement-anchored', 'unknown'], readback);
-    if (readback === 'verified') flowState().chain.readCommitment = async () => ({ status: 'verified', ...s.made.summary, anchored: s.made.anchored });
+    if (readback === 'verified') flowState().readCommitment = async () => ({ status: 'verified', ...s.made.summary, anchored: s.made.anchored });
     await service.recheck(s.p.get());
     assert.equal(s.fetches.length, 2, readback); sameBodies(s.fetches);
     const after = s.p.get().state.protocol;
@@ -175,7 +175,7 @@ test('a held commit request is settled by the real readback: a matching record m
       state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 || lastClass === 'unknown' ? world.reply(init, 503, { error: 'seller_effect_pending' }) : world.reply(init); };
     });
     const [record, options] = make(s), read = readbackOf(s, record, options);
-    flowState().chain.readCommitment = read;
+    flowState().readCommitment = read;
     const probe = await read({ agreement: s.made.agreement, listing: s.made.listing, seller: seller.claim });
     assert.equal(probe.status, stage === 'seller-committed' ? 'verified' : stage === 'agreement-rejected' ? 'rejected' : 'indeterminate', `${name}: ${JSON.stringify(probe)}`);
     assert.equal(probe.authenticated === true, stage === 'agreement-rejected', name);

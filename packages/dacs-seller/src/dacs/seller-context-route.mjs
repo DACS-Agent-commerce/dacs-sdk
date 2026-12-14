@@ -88,7 +88,8 @@ async function admittedUnlessStopped(admission, stopped) {
   }
 }
 
-function bundleAuthentic(bundle) {
+/** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
+export function bundleAuthentic(bundle) {
   try {
     if (!isIdentityBundle(bundle) || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
@@ -104,7 +105,7 @@ const VET_FAILURE_CLASSES = ['counterparty', 'permanent'];
  * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support` and the `now` clock). With a `bundleHash`
  * the scope must also carry it: the challenge scope has none. Returns the refusal code, or null when the scope is admissible.
  */
-function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
+export function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
   let wallet = null;
   try { wallet = addressForClaim(scope.buyer); } catch { /* refused below */ }
   if (scope.source !== AGREEMENT_CONTEXT_SOURCE || scope.wallet !== wallet || scope.seller !== seller || !same(scope.listingPin, pin)
@@ -160,10 +161,11 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
      * The challenge route on the wire (K1 issue steps 1-17, K2 for `contextChallenge`). `wire` is a `createWireContext` context
      * with its stop check; `input` is the raw request: `header`, `method`, `path`, the exact `rawBody` and its parsed `body`, and
      * `onOpened(request)`, called once the envelope is verified so that later refusals can be signed. No Agreement is needed and
-     * the wire journal is never written: the ledger's insert is the only write. Returns `{ sessionNonce, expiresAt }`. Throws the
+     * the wire journal is never written: the ledger's insert is the only write. An optional `onIssueWithin(answer, db)` runs inside
+     * the ledger's issue transaction, as the ledger's `issue` describes. Returns `{ sessionNonce, expiresAt }`. Throws the
      * refusal, a SellerTransportError or the wire's WireError, with its code, status and cause.
      */
-    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened }) => {
+    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened, onIssueWithin }) => {
       const opened = await openWireRequest(wire, header, onOpened);
       const request = opened.payload;
       // K2 compares its route with the signed path as a fault of the host (`wire_input_invalid` 500): a request signed for another path is the peer's.
@@ -186,7 +188,7 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
         const current = await admittedUnlessStopped(admit(), wire.stopped);
-        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
+        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt), onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }

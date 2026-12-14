@@ -4,6 +4,18 @@ import { deriveStorageAddress } from './wallet-transactions.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 const plainJson = value => JSON.parse(canonicalize(value));
 
+/**
+ * The buyer's signed CREATE a signature commitment carries as `signedProjectionText`, the JSON text of the CREATE as the wallet
+ * built it. It is parsed with its key order kept, because the CREATE's hash covers that order. Returns the plain object, or
+ * undefined when `text` is not a string or does not parse to a plain object.
+ */
+export function signedProjectionOfText(text) {
+  if (typeof text !== 'string') return undefined;
+  let value;
+  try { value = JSON.parse(text); } catch { return undefined; }
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
 /** Validates the commitOnSignature switch; returns it unchanged. */
 export function commitOnSignatureConfig(value = false) {
   if (typeof value !== 'boolean') throw new TypeError('commitOnSignature must be boolean');

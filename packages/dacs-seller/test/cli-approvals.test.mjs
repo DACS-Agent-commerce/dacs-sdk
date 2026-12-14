@@ -161,6 +161,21 @@ test('a decision arriving after stop, after cancellation or after compensation o
   }
 });
 
+test('a seller stop or the manual approver\'s own stop during an open ask, with the channel and the approver on one stop signal as start builds them, ends the ask operator_closing with detail stopped in manual and in policy mode', async (t) => {
+  const endings = [['a seller stop', (world) => world.lifecycle.abort()], ['the approver stopped', (world) => world.manual.stop()]];
+  for (const [mode, request] of [['manual', () => requestFor({ artifactKind: 'Deliverable' })], ['policy', commitment]]) {
+    for (const [ending, end] of endings) {
+      const world = await channelWorld(t), job = jobOperation(world.channel.endSignal), known = world.pendingIds();
+      const answer = watched(job.run(() => world.composed(mode)(request())));
+      await world.nextAsk(known);
+      await end(world);
+      await answer.done;
+      assert.deepEqual([answer.error?.code, answer.error?.detail], [OPERATOR_CLOSING, 'stopped'], `${mode}, ${ending}: ${answer.error?.message}`);
+      assert.deepEqual([signLines(world).length, answersOf(world, 'approved').length], [0, 0], `${mode}, ${ending}: nothing was granted or recorded`);
+    }
+  }
+});
+
 test('a crash during decision or abort publication leaves only an unpublished temporary never read as authority; a crash after synchronous acceptance but before signature never replays that approval; an abort call repeated before removal remains idempotent', async (t) => {
   const world = await channelWorld(t);
   const ask = await heldAsk(world), record = decisionRecord({ approvalId: ask.approvalId, approvalHash: ask.summary.approvalHash, decision: 'approve', decidedAt: world.clock.wallMs });
@@ -453,6 +468,29 @@ test('after an ahead answer the anchor reacquires its locks and compares the sto
   assert.equal(passes.includes(first), false, 'the changed write never reached a pass');
 });
 
+test('a job whose authorization ended while its operator answered, or whose check does not answer true, is refused after the answer before any pass starts, signs nothing and keeps the intent askable', async () => {
+  for (const [label, ended, code] of [['a check that throws', () => { throw new Error('TEST job released'); }, 'not-authorized'], ['a check that throws with its own code', () => { throw Object.assign(new Error('TEST job released'), { code: 'TEST-own-code' }); }, 'TEST-own-code'], ['a check that answers false', () => false, 'not-authorized']]) {
+    const w = await anchorFixture(), job = JOBS[0], passes = [], signed = [];
+    let current = () => true, answerJob;
+    const answered = new Promise((resolve) => { answerJob = resolve; });
+    w.controls.runCreate = async (input, work) => { passes.push(input.operationId); return work({}); };
+    w.controls.request = async (params) => { signed.push(params.jobId); return { success: false, error: { code: 'TEST-unsigned' } }; };
+    w.controls.approval = async () => { await answered; };
+    const outcome = watched(w.open().publish({ logicalAddress: finalityCommitmentAddress(job), artifact: await w.artifact(job), artifactKind: 'FinalityCommitmentRecord',
+      operationClass: 'job-create', currentAuthorization: () => current() }));
+    await until(() => w.captured.length === 1, `${label}: the ask`);
+    // The job's authorization ends after the question and before the operator's yes.
+    current = ended;
+    answerJob();
+    await outcome.done;
+    assert.ok(outcome.error, `${label}: the write is refused`);
+    if (code) assert.equal(outcome.error.code, code, `${label}: ${outcome.error.message}`);
+    assert.deepEqual([passes, signed], [[], []], `${label}: no pass started and nothing was signed`);
+    const [row] = [...w.journal.rows.values()].filter((value) => value?.input?.logicalAddress === finalityCommitmentAddress(job));
+    assert.equal(row?.stage, 'intent', `${label}: the intent stays askable`);
+  }
+});
+
 test('an ahead operation with no approvalRef remains open while its job authorization is current; a null, changed or consumed hold revision at the later pass refuses before signature', async () => {
   const job = { held: true };
   const currentAuthorization = () => { if (!job.held) throw new Error('TEST released'); return true; };
@@ -470,7 +508,8 @@ test('an ahead operation with no approvalRef remains open while its job authoriz
 });
 
 // A Listing CREATE withheld at its first broadcast over the real wallet session, dispatch history and node (seller-withheld-world.mjs),
-// whose resumes ask the operator through a real approval channel (a channelWorld in its own directory). `stop.on` is the seller's
+// whose resumes ask the operator through a real approval channel (a channelWorld in its own directory). The manual approval and the
+// channel share one stop signal (the channel world's current lifecycle), as `start` builds them. `stop.on` is the seller's
 // stop check, and `cw.afterAnswer`, when set, runs once the channel answered and before the wallet takes the answer. `settlements`
 // lists each settlement the wallet makes of an approval it holds ('released', 'spent' or 'unknown') and `releases` each release
 // of the recorded request's unsent sign lines. `resume(check, extra)` resumes with `check` as the current authorization,
@@ -483,7 +522,7 @@ async function channelResumeWorld(t) {
     await cw.afterAnswer?.(answer, ask);
     return answer;
   };
-  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator });
+  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator, signal: () => cw.lifecycle.signal });
   const retained = await assertWithheld(w, await w.withhold());
   route.toChannel = true;
   const approve = w.world.options.approve, { settle, releaseUnsent } = approve, settlements = [], releases = [];
@@ -530,7 +569,7 @@ test('a retained resume asks with no lock held: another write reaches its own pr
   assert.deepEqual([r.w.node.broadcasts.length, r.releases.length, r.cw.pendingIds()], [1, 1, []], 'the retry released, asked and sent nothing');
 });
 
-test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger or node qualification that cannot be read keeps approval_bytes_mismatch or deployment_unqualified with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
+test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization (withdrawn by an answer or by a throw) or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger or node qualification that cannot be read keeps approval_bytes_mismatch or deployment_unqualified with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
   const r = await channelResumeWorld(t), journal = r.w.session.artifactJournal, auth = { ok: true }, readFailure = new Error('TEST the approval ledger cannot be read'), historyFailure = new Error('TEST the dispatch history cannot be read');
   const changeRow = (test, change) => async () => {
     const [key, row] = (await journal.entries()).find(test);
@@ -544,6 +583,7 @@ test('after the operator answers, a retained resume repeats its checks under its
     ['the signed projection', changeRow(([key]) => key.startsWith('demo/wallet/'), (row) => ({ ...row, signedTransaction: { ...row.signedTransaction, signature: { ...row.signedTransaction.signature, data: `0x${'0'.repeat(128)}` } } }))],
     ['the recorded approval', replaceRead((own) => async (scope) => (await own(scope)).map((approved) => ({ ...approved, approvalHash: 'f'.repeat(64) })))],
     ['current authorization withdrawn after the answer', afterAnswer(() => { auth.ok = false; })],
+    ['current authorization withdrawn by a throw after the answer', afterAnswer(() => { auth.throws = true; })],
     ['a hold revoked after acceptance', afterAnswer(() => { r.stop.on = true; })],
     ['an unreadable approval ledger', replaceRead(() => async () => { throw readFailure; }), 'approval_bytes_mismatch'],
     ['an unreadable node qualification', () => { r.w.controls.evidenceUnavailable = true; return () => { r.w.controls.evidenceUnavailable = false; }; }, 'deployment_unqualified'],
@@ -561,9 +601,9 @@ test('after the operator answers, a retained resume repeats its checks under its
     }],
   ];
   for (const [label, change, code = 'approval_request_changed'] of cases) {
-    Object.assign(auth, { ok: true });
+    Object.assign(auth, { ok: true, throws: false });
     r.stop.on = false;
-    const outcome = r.resume(() => auth.ok), ask = await outcome.ask(), earlier = r.settlements.length;
+    const outcome = r.resume(() => { if (auth.throws) throw new Error('TEST the route withdrew its authorization'); return auth.ok; }), ask = await outcome.ask(), earlier = r.settlements.length;
     const restore = await change();
     await r.answer(ask, outcome);
     await restore();
@@ -684,7 +724,19 @@ test('a job-route resume whose job Agreement binding changes while the operator 
   const outcome = w.resume(), ask = await outcome.ask();
   w.afterAnswer = async () => { w.afterAnswer = null; await r.world.replaceSignedJobRevision(jobId, 'commitment'); };
   const answer = await w.answer(ask, outcome);
-  await assertRefusedBeforeRegister(r, jobId, answer, 'job_revision_changed', before);
+  await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
+  assert.equal(answer.body.cause, 'approval_request_changed');
+  assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
+  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
+});
+
+test('a job-route resume whose buyer is no longer admitted while the operator answers refuses approval_request_changed, sends and signs nothing and leaves no sign line open, spent or held', { timeout: 300_000 }, async (t) => {
+  const w = await jobResumeWorld(t, 64), { r, jobId } = w, signatures = r.signatures(jobId).total, before = r.effects();
+  const outcome = w.resume(), ask = await outcome.ask();
+  w.afterAnswer = async () => { w.afterAnswer = null; r.world.withdrawBuyer(); };
+  const answer = await w.answer(ask, outcome);
+  r.world.withdrawBuyer(false);
+  await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
   assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
   assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
 });

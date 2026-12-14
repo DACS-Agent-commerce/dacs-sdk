@@ -21,7 +21,7 @@ import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
-import { createDemosSr2Adapter, demosSr2Contradiction, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -153,6 +153,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     },
   };
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability, fetchImpl, now });
+  const receiptCheck = (receipt, input) => verifyReceiptWithCause(adapter, { receipt, logicalAddress: input.logicalAddress, artifact: input.artifact,
+    expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding: input.deliveryBinding });
   const wallet = walletFactory({ anchorJournal: walletJournal });
   if (!wallet || ['request', 'getPublicAccount', 'getWriteProfile'].some((k) => typeof wallet[k] !== 'function')) fail('wallet-required', 'the packaged wallet contract is unavailable');
   const paidApprovalView = typeof wallet.preparePaidWrite === 'function' && typeof wallet.authorizePaidWrite === 'function';
@@ -181,9 +183,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       // adapter finds contradicted, is a contradiction; anything else not
       // reauthenticated is refused unmarked (the source change).
       if (readback.status === 'present' && (readback.receipt.contentHash !== input.receiptContentHash || sha256Hex(canonicalize(readback.artifact)) !== sha256Hex(canonicalize(input.artifact)))) throw demosSr2Contradiction('verified anchor content changed');
-      const verdict = readback.status === 'present' ? await adapter.verifyReceipt({ receipt: readback.receipt, logicalAddress: input.logicalAddress, artifact: input.artifact, expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding:input.deliveryBinding }) : null;
-      if (verdict === 'invalid') throw demosSr2Contradiction('verified anchor receipt is contradicted');
-      if (verdict !== 'valid') fail('invalid', 'verified anchor content changed or is not reauthenticated');
+      const checked = readback.status === 'present' ? await receiptCheck(readback.receipt, input) : null;
+      if (checked?.verdict === 'invalid') throw demosSr2Contradiction('verified anchor receipt is contradicted');
+      if (checked?.verdict !== 'valid') fail('invalid', 'verified anchor content changed or is not reauthenticated', checked?.cause === undefined ? undefined : { cause: checked.cause });
       return result(visible, { plan, ...readback });
     }
     await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record });
@@ -196,9 +198,11 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     // Independent observations can have different observedAt values. Verify
     // each portable receipt against current inclusion/native facts instead of
     // treating equal wall-clock observations as a finality condition.
-    if (readback.status !== 'present'
-      || await adapter.verifyReceipt({ receipt, logicalAddress: input.logicalAddress, artifact: input.artifact, expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding:input.deliveryBinding }) !== 'valid'
-      || await adapter.verifyReceipt({ receipt: readback.receipt, logicalAddress: input.logicalAddress, artifact: input.artifact, expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding:input.deliveryBinding }) !== 'valid') fail('indeterminate', 'independent native receipt readback is not established');
+    if (readback.status !== 'present') fail('indeterminate', 'independent native receipt readback is not established');
+    for (const observed of [receipt, readback.receipt]) {
+      const { verdict, cause } = await receiptCheck(observed, input);
+      if (verdict !== 'valid') fail('indeterminate', 'independent native receipt readback is not established', cause === undefined ? undefined : { cause });
+    }
     await journal.withWalletLock(key, async () => {
       const current = await journal.get(key);
       if (current?.hash !== record.hash || canonicalize(current.signedTransaction) !== canonicalize(record.signedTransaction)) fail('journal-error', 'the wallet lane changed during receipt readback');
@@ -214,19 +218,23 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   // the source change: a readback refusal is rejected only for the adapter's authenticated
   // contradiction or the wallet lane's own refusals. A node answer that does
   // not authenticate (unmarked invalid), another chain identity or any other
-  // fault is indeterminate and stays readback-only.
+  // fault is indeterminate and stays readback-only. An indeterminate result
+  // keeps the error a failed source read threw as `cause`, and names the
+  // retained wallet plan as the CREATE it read back.
   function observationError(error, plan) {
-    return result(isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'authorization-required'].includes(error?.code) ? 'rejected' : 'indeterminate',
-      { code: error?.code ?? 'observation-error', ...(plan ? { plan } : {}) });
+    const status = isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'authorization-required'].includes(error?.code) ? 'rejected' : 'indeterminate';
+    const cause = status === 'indeterminate' ? demosSr2LookupCause(error) ?? (error instanceof DemosSr2BridgeError ? error.cause : undefined) : undefined;
+    return result(status, { code: error?.code ?? 'observation-error', ...(plan ? { plan, projectionAttribution: 'retained-wallet-plan' } : {}), ...(cause === undefined ? {} : { cause }) });
   }
 
   // the source change: with no plan retained (the first anchor, or recovery after the
   // adapter's plan is lost), planWrite reads the logical address. Its `invalid`
-  // follows the readback rule above: rejected only for a marked contradiction,
-  // otherwise indeterminate. Its other refusals still throw to the caller.
+  // and a failed source read follow the readback rule above: rejected only for
+  // a marked contradiction, otherwise indeterminate. Its other refusals still
+  // throw to the caller.
   async function planned(input) {
     try { return { plan: await adapter.planWrite(input) }; }
-    catch (error) { if (error?.code === 'invalid') return { refused: observationError(error) }; throw error; }
+    catch (error) { if (error?.code === 'invalid' || demosSr2LookupCause(error) !== undefined) return { refused: observationError(error) }; throw error; }
   }
 
   const sendRequest = (input, kind, handoff) => ({ method: 'sendTransaction', params: [{ kind, profile, network, owner: input.writer,

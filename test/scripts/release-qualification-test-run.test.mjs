@@ -354,7 +354,37 @@ test("a run ended before the runner's summary leaves a report with no summary li
     error instanceof QualificationEvidenceError && ["report-missing", "report-malformed"].includes(error.reason));
 });
 
-test("the summary's counts equal the counts of its own lines", RUNNER_TEST_OPTIONS, async () => {
+test("a runner that sends no summary events ends the report at its run-level plan", async () => {
+  const { default: reporter } = await import(REPORTER);
+  const dir = join(REPOSITORY, "test/scripts/fixtures/qualification-suites");
+  const [good, bad, killed] = ["good", "bad", "killed"].map((name) => join(dir, `${name}.fixture-suite.mjs`));
+  const event = (type, data) => ({ type, data: { nesting: 0, ...data } });
+  const events = [
+    event("test:start", { name: "works", file: good }),
+    event("test:pass", { name: "works", file: good, details: { type: "test" } }),
+    event("test:start", { name: "breaks", file: bad }),
+    event("test:fail", { name: "breaks", file: bad, details: { type: "test", error: { failureType: "testCodeFailure" } } }),
+    event("test:fail", { name: killed, file: killed, details: { type: "suite", error: { failureType: "testCodeFailure", signal: "SIGKILL" } } }),
+  ];
+  const collect = async (source) => {
+    const lines = [];
+    for await (const text of reporter(source)) lines.push(JSON.parse(text));
+    return lines;
+  };
+  const stream = async function* (items) { yield* items; };
+  const relative = (file) => file.slice(REPOSITORY.length + 1);
+  const finished = await collect(stream([...events, event("test:plan", { count: 3 })]));
+  assert.deepEqual(finished.slice(-4), [
+    { file: relative(good), exitCode: 0, signal: null },
+    { file: relative(bad), exitCode: null, signal: null },
+    { file: relative(killed), exitCode: null, signal: "SIGKILL" },
+    { schema: QUALIFICATION_TEST_REPORT_SCHEMA, summary: { files: 3, tests: 2, passed: 1, failed: 1, cancelled: 0, skipped: 0, todo: 0 } },
+  ]);
+  const unfinished = await collect(stream(events));
+  assert.ok(unfinished.every((line) => !("summary" in line) && !("exitCode" in line)), "no file lines or summary before the plan");
+});
+
+test("the summary's counts equal the counts of its own lines",RUNNER_TEST_OPTIONS, async () => {
   const run = await runWithReporter(["nested", "outcomes", "killed"]);
   const report = parseTestReport(run.reportBytes);
   const count = (outcome) => report.tests.filter((line) => line.outcome === outcome).length;
