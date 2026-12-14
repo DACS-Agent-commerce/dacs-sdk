@@ -42,3 +42,21 @@ test('wire authentication refuses another job before signing', async (t) => {
   await assert.rejects(w.auth.request(DACS_SELLER_HTTP_PATHS.state, { jobId: 'other-job' }, '{"jobId":"other-job"}'), { code: 'peer_job_mismatch' });
   assert.equal(w.state.signs.length, 0);
 });
+
+test('ready retained routes skip capability decisions and still check the current request', async (t) => {
+  const w = await world(t);
+  const { context, proposals, commitments, commitmentSignature } = DACS_SELLER_HTTP_PATHS;
+  for (const path of [context, proposals, commitments, commitmentSignature]) {
+    const body = { jobId: w.job.jobId, scope: { jobId: w.job.jobId } };
+    const text = JSON.stringify(body);
+    let decisions = 0, checks = 0;
+    const retained = { decide: async () => { decisions += 1; return null; }, authorizeCurrent: () => { checks += 1; } };
+    const signed = await w.auth.request(path, body, text, { retained });
+    assert.equal(signed.continuation, null, path);
+    assert.deepEqual({ decisions, checks }, { decisions: 0, checks: 1 }, path);
+    const signs = w.state.signs.length, cause = new Error('TEST request changed');
+    retained.authorizeCurrent = () => { throw cause; };
+    await assert.rejects(w.auth.request(path, body, text, { retained }), (error) => error === cause, path);
+    assert.equal(w.state.signs.length, signs, path);
+  }
+});

@@ -93,7 +93,7 @@ test('a lost commitment answer with possible dispatch is retried with the stored
   assert.equal(world.s.fetches.at(-1).body, sent);
 });
 
-test('proposals after the verified accepted context, and commitments and commitments/signature after the persisted verified proposal result, are signed with next-stage capabilities, in both commitment modes', async (t) => {
+test('proposals after verified context and commitments after a verified saved result use next-stage capabilities in both commitment modes', async (t) => {
   for (const mode of MODES) {
     // A proposal never sent is the next stage of the verified context.
     const fresh = await drainedWithContext(t, demContext(), { commitOnSignature: mode.commitOnSignature });
@@ -703,6 +703,7 @@ test('after all ready:true proposal answers are lost with room in the log, the r
     await world.recheck();
     assert.equal(world.s.fetches[from.sent].body, stored, mode.name);
     assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry'], `${mode.name}: a ready proof carries the retry capability too`);
+    assert.ok(world.signed.slice(from.signed).filter(({ path }) => path !== PATHS.proposals).every(({ kind }) => kind === null), 'other ready routes stay ordinary');
     assert.deepEqual(anchorEffects(world), ANCHORED(mode), mode.name);
     assert.ok(world.anchors[0].resultSaved, `${mode.name}: the result is saved before the anchor`);
   }
@@ -864,4 +865,29 @@ test('a proposal answer is checked against the seller state contribution the coo
   assert.match((await check(contribution, null)).refusal, /not the seller's complete contribution/, 'the coordinator before any state contribution');
   assert.match((await check(contribution, forged)).refusal, /not the seller's complete contribution/, 'the coordinator with another state contribution');
   assert.match((await check(forged, undefined)).refusal, /does not finalize the planned Agreement/, 'a replay whose seller signature does not verify');
+});
+
+test('ready context and commitment retries carry no capability after restart', async (t) => {
+  for (const path of [PATHS.context, PATHS.commitments, PATHS.commitmentSignature]) {
+    const world = await retainedWorld(t);
+    world.answer[path] = LOST_ANSWER;
+    const first = await attempt(world, send(path));
+    assert.equal(first.answerClass, 'unknown', path);
+    const stored = world.s.fetches.at(-1).body;
+    delete world.answer[path];
+    world.restart();
+    const from = mark(world);
+    assert.equal(await attempt(world, send(path), { recheck: true }), 'sent', path);
+    assert.equal(world.s.fetches[from.sent].body, stored, path);
+    assert.deepEqual(kindsSince(world, from, path), [null], path);
+  }
+});
+
+test('a ready proposal replay keeps a continuation refusal pending without signing', async (t) => {
+  const { world } = await lostProposal(t);
+  world.s.patch({ agreementContext: { source: AGREEMENT_CONTEXT_SOURCE, authority: 'TEST-operator-context', scopeHash: 'c'.repeat(64), resolvedAt: new Date(0).toISOString() } });
+  const counts = world.counts();
+  await world.recheck();
+  assertPending(world, /operator_context_drain_refused/);
+  assert.deepEqual(world.counts(), counts);
 });

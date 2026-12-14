@@ -1201,18 +1201,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
     // A retained route's pass over `preview`: the capability the stored row grants, and a fresh preview right before the key call.
-    // Under a ready proof a request needs no capability, so a purchase the records grant none refuses nothing there.
     const retainedRequest = (path, body, preview) => ({
-      decide: async ({ binding, endpoint, ready }) => {
+      decide: async ({ binding, endpoint }) => {
         const row = holder.get();
-        try {
-          return await retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
-            readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
-            savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
-        } catch (error) {
-          if (ready && error instanceof OperationError) return null;
-          throw error;
-        }
+        return retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
+          readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
+          savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
       },
       authorizeCurrent: () => {
         const current = requestRecords.preview(path, body);
@@ -2176,7 +2170,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const history = readSellerWireDispatch({ operation: row, path, storedRequest: record });
       const unregistered = history.full && !history.rows.some((entry) => entry.attemptId === record.attemptId);
       if (history.classification.status !== 'earlier-possible' && !unregistered) return {};
-      const answer = await seller.propose(JSON.parse(text), { ordinaryOnly: unregistered });
+      const answer = await seller.propose(JSON.parse(text), { ordinaryOnly: unregistered, retryWhileReady: !unregistered });
       if (answer.disposition === 'rejected') return {};
       if (answer.disposition !== 'complete') return { pending: `the seller answered ${answer.disposition}` };
       const verified = await proposalResultGate.verify({ answer });
