@@ -1086,6 +1086,20 @@ test('the buyer accepts a delegated seller context through two commands', async 
     }
   });
 
+  for (const restart of [false, true]) await t.test(`planning retries an unsettled context command with its saved bytes${restart ? ' after a restart' : ''}`, async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
+    const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
+    b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
+    await refusal(p.call('agreementContextAccept'), pending.error, 'the context command');
+    const requestId = protocolOf(b, p).contextAcceptance.requestId;
+    const [first] = commandsTo(b, CONTEXT, requestId).map(bodyOf);
+    if (restart) b.restart();
+    await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    assert.deepEqual(commandsTo(b, CONTEXT, requestId).map(bodyOf), [first, first], 'readback repeats the stored command');
+    assert.ok(protocolOf(b, p).contextAcceptance.resolved, 'the new seller answer resolves the context');
+    assert.ok(protocolOf(b, p).planned, 'planning continues after readback');
+  });
+
   await t.test('a saved context refusal ends the plan step as the same failed bootstrap', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
     b.changeNext(CONTEXT, signedRefusalAnswer(b, CLOSED_JOB, 409));
