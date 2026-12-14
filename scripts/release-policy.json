@@ -4,6 +4,7 @@
   "packages": [
     {
       "name": "@kynesyslabs/dacs", "directory": ".",
+      "preparationManifestSha256": "8a0a910a2daadbc12b8cb6593c2ae5b50ce2cd71d750c78462fb9dc929dc2cfd",
       "requiredExports": [".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"],
       "allow": [
         "package.json", "README.md", "LICENSE", "SECURITY.md",
@@ -25,11 +26,13 @@
     },
     {
       "name": "@kynesyslabs/dacs-node", "directory": "packages/dacs-node",
+      "preparationManifestSha256": "bb6b927cf57556c5effdacc44efe92adb2d8e5db145e82b5618725db65c78b78",
       "requiredExports": [".", "./transport", "./sqlite", "./public-fetch", "./public-json", "./secrets", "./demos-loader", "./vectors/dacs-http-envelope-v1.json"],
       "allow": ["package.json", "README.md", "LICENSE", "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map", "vectors/dacs-http-envelope-v1.json"]
     },
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
+      "preparationManifestSha256": "6bd0807d8fd2a5ce3dfde34def3b584b8b97746b12170aaaa8865f1829108aae",
       "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
         "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
         "./effect-sources"],
@@ -39,6 +42,7 @@
     },
     {
       "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
+      "preparationManifestSha256": "890bfb640b5882c470ba2e35aa71b8d8920a3db49b92575f0f5905d0ff97ab70",
       "requiredExports": [".", "./package.json", "./PROFILE.json"],
       "exactExports": true,
       "packedContent": {
@@ -51,6 +55,7 @@
     },
     {
       "name": "create-dacs-agent", "directory": "packages/create-dacs-agent",
+      "preparationManifestSha256": "2ed6f02a74dce0d3098ebb4ca748cf15518e78c2ad216fb922d983d19a0111a9",
       "requiredExports": ["."],
       "allow": ["package.json", "README.md", "LICENSE", "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map"]
     }
