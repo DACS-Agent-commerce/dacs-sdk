@@ -277,8 +277,7 @@ export function commitmentReader(anchors, orchestrator) {
 // six-member proposal identity before each proposal publish or Agreement state
 // read that names it; it saves the identity with the purchase, and a throw or
 // rejection refuses that call, which then sends nothing.
-// `proposalResultGate` `{verify, save, revalidate}` (required): the anchor, and so commitments/signature, runs only on a
-// saved proposal result that verifies again, or on this exchange's own complete answer once it verified and was saved.
+// `proposalResultGate` verifies and saves complete proposal answers before either anchor mode; saved results are revalidated.
 export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate, commitOnSignature = false, workerId = 'plugin-buyer' }) {
   assertPurchaseActionsAdmitted();
   if (!anchorAdapter) throw new TypeError('native Agreement anchor adapter is required');
@@ -293,12 +292,10 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
     if (party !== buyerClaim || !planned.equals(Buffer.from(bytes))) throw new Error('the wallet signed only the planned Agreement bytes');
     return signature;
   };
-  // This exchange's wire-verified complete proposal answer and the contribution the seller's state read returned.
   let completeAnswer = null, stateContribution = null;
   const anchorRefusal = async (anchorInput) => {
     const saved = await proposalResultGate.revalidate({ anchorInput });
     if (saved.result) return null;
-    if (!completeAnswer) return `no verified proposal result is saved: ${saved.refusal}`;
     const verified = await proposalResultGate.verify({ answer: completeAnswer, stateContribution, anchorInput });
     return verified.refusal ?? (await proposalResultGate.save({ result: verified.result })).refusal ?? null;
   };
@@ -352,17 +349,12 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
           }
         },
       },
-      // The gate runs before the wallet anchor and commitments/signature, in both commitment modes.
       anchor: { ...signatureAnchor, anchorAgreement: gated(signatureAnchor.anchorAgreement), reconcileAgreementAnchor: gated(signatureAnchor.reconcileAgreementAnchor) },
     },
   );
 }
 
-const PROPOSAL_ANSWER_MEMBERS = 'contribution,disposition';
 const proposalAnswerHash = (contribution) => sha256Hex(canonicalize({ disposition: 'complete', contribution }));
-
-// `result` with the buyer's saved signature finalizes, under the client's verifier (which checks both signatures over the
-// planned bytes), into the planned Agreement, and into `anchorInput`'s hash and artifact when given. `{result}` or `{refusal}`.
 async function finalizedResult({ plan, buyerSignature, result, anchorInput }) {
   const party = plan.requiredSigners.find((entry) => entry.role === 'buyer')?.party;
   let agreement;
@@ -385,16 +377,13 @@ async function finalizedResult({ plan, buyerSignature, result, anchorInput }) {
  */
 export async function verifyProposalResult({ plan, buyerSignature, storedProposalText, answer, stateContribution, anchorInput }) {
   const otherState = stateContribution !== undefined && canonicalize(stateContribution) !== canonicalize(answer?.contribution ?? null);
-  if (typeof storedProposalText !== 'string' || !answer || typeof answer !== 'object' || Object.keys(answer).sort().join() !== PROPOSAL_ANSWER_MEMBERS
+  if (typeof storedProposalText !== 'string' || !answer || typeof answer !== 'object' || Object.keys(answer).sort().join() !== 'contribution,disposition'
     || answer.disposition !== 'complete' || otherState) return { refusal: 'the proposal answer is not the seller\'s complete contribution for the stored proposal' };
   return finalizedResult({ plan, buyerSignature, anchorInput,
     result: { acceptedRequestHash: sha256Hex(storedProposalText), answerBodyHash: proposalAnswerHash(answer.contribution), sellerContribution: answer.contribution } });
 }
 
-/**
- * Checks `row`'s saved proposal result again: both hashes against the stored proposal bytes and its own contribution, then
- * the contribution against the row's plan and saved buyer signature. Resolves `{result}` or `{refusal}`.
- */
+/** Revalidates a saved result's request and answer hashes and both signatures against the plan and optional anchor input. */
 export async function revalidateProposalResult({ row, storedProposalText, anchorInput }) {
   const p = row.state.protocol, result = p.proposalResult;
   if (!result) return { refusal: 'no proposal result is saved' };

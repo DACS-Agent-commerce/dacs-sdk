@@ -439,8 +439,7 @@ function requestBody(text) {
   return { text, canonical };
 }
 
-// The checked stored bytes of the purchase's proposals request, or null when there is none or they fail their checks.
-// A delegated purchase sends its proposal as a seller session command; the latest one is the proposal the exchange published.
+// Checked proposal bytes (the latest command for a delegated purchase), or null if absent or corrupt.
 function storedProposalTextOf(row) {
   const p = row.state.protocol, record = p.sellerRequests?.[DACS_SELLER_HTTP_PATHS.proposals];
   if (record !== undefined) {
@@ -2133,8 +2132,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Native receipt contract for the bounded offline mode. Retain the exact
   // SDK-produced artifact before wallet approval. An intent with no surviving
   // handoff stays indeterminate; re-entry never substitutes a new send.
-  // Saves `result` by compare-and-set: only while the stored row keeps `operation`'s status, `expectedRevision` and the saved
-  // result `expectedPrior` (null for none), so a result is replaced only by naming it. `{saved}` (also set on `holder`) or `{refusal}`.
+  // Save by status, revision and prior-result CAS; return {saved} and advance the holder, or {refusal}.
   async function saveProposalResult({ holder, operation, result, expectedRevision, expectedPrior }) {
     try {
       holder.set(transaction(db, () => {
@@ -2146,11 +2144,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return { saved: holder.get() };
     } catch (error) { return { refusal: `the proposal result was not saved: ${cutText(String(error?.message ?? error), 160)}` }; }
   }
-  // One Agreement exchange's proposal result gate: each member reads the flow holder's current row.
   function proposalResultGateFor(holder) {
     const read = () => { const row = holder.get(); return { row, p: row.state.protocol, storedProposalText: storedProposalTextOf(row) }; };
     return {
-      verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
+      verify: ({ answer, stateContribution, anchorInput }) => {
+        const { row, p, storedProposalText } = read();
+        // Delegated reconciliation can recover the complete answer before the coordinator decides whether to publish.
+        if (!answer && isDelegated(row)) {
+          const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals);
+          if (latest?.[1].stage === 'answered' && !latest[1].refusal) answer = savedAnswer(latest[1]);
+        }
+        return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput });
+      },
       save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
       revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
     };
