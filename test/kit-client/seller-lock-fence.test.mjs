@@ -18,7 +18,7 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// The seller's fixed answer to a payments request whose effect it could not finish, and to a retry while that attempt stays open.
+// The original command stays uncertain; a fresh command for the same payment sees the live attempt and stays pending.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
 const PENDING_ANSWER = Object.freeze({ status: 503, error: 'seller_effect_pending', delivery: false });
 const RECHECKS = 2;
@@ -37,6 +37,8 @@ function answerOf(entry) {
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
 // The buyer's purchase state for the operation `prepared` names.
 const buyerState = async (cut) => (await cut.world.buyer.call({ type: 'state', operationId: cut.prepared.operationId, token: cut.prepared.token })).state;
+const completedPayment = (cut) => cut.completed.payments.find((entry) => entry.route === PAYMENTS_PATH);
+const derivedNonce = (entry) => JSON.parse(Buffer.from(entry.response.derived, 'base64url').toString('utf8')).envelope.payload.nonce;
 
 // The checks both tests make on the cut: the world as set up, the seller's state at the pause, and what the fenced holder left.
 async function assertFencedFirstHolder(cut) {
@@ -117,20 +119,40 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const cut = await runFenceCut(t), { world, atPause, afterAnswer, prepared } = cut;
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
-  // Each explicit recheck reaches the seller, which answers that the fenced attempt's effect is still pending, and nothing moves.
-  for (let attempt = 1; attempt <= RECHECKS; attempt++) {
-    const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
-    const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-    assert.ok(payments.length > 0, `recheck ${attempt} reached the seller`);
-    assert.deepEqual(payments.map(answerOf), payments.map(() => PENDING_ANSWER), `recheck ${attempt}`);
-    assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
-    const now = cut.read();
-    assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);
-    assert.equal(now.snapshot.creates.filter((create) => create.logicalAddress === deliverableAddress(jobId)).length, 0);
-    assert.deepEqual(now.sellerBroadcasts, atPause.sellerBroadcasts, `recheck ${attempt} added no seller broadcast`);
-    assert.deepEqual(reservations(now.decisions), reservations(atPause.decisions), `recheck ${attempt} added no sign decision`);
-    assert.deepEqual(now.holder, afterAnswer.holder, `recheck ${attempt} took no new lock row`);
-    assert.deepEqual(now.jobs.map((job) => [job.jobId, job.revision, retainedIntent(job.session)]), [[jobId, atPause.jobs[0].revision, intent]]);
-    await assertOnePaymentNoDelivery(cut);
-  }
+  const initialCommand = JSON.parse(completedPayment(cut).request.body);
+  const initialNonce = derivedNonce(completedPayment(cut));
+  const requestIds = new Set([initialCommand.requestId]), nonces = new Set([initialNonce]);
+  for (const fresh of [false, true]) await t.test(fresh ? 'a fresh command for the same payment remains pending' : 'a retained command replays without another effect', async () => {
+    for (let attempt = 1; attempt <= RECHECKS; attempt++) {
+      const { result: resumed, approved } = await world.approving(() => world.buyer.call(fresh ? { type: 'reaskPayment' }
+        : { type: 'resume', operationId: prepared.operationId, token: prepared.token }));
+      const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
+      assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
+      for (const payment of payments) {
+        assert.equal(payment.verified, true, 'the seller signed the answer');
+        const command = JSON.parse(payment.request.body), nonce = derivedNonce(payment);
+        assert.deepEqual({ ...command, requestId: initialCommand.requestId }, initialCommand, 'only the command ID may change');
+        if (fresh) {
+          assert.ok(!requestIds.has(command.requestId), 'a fresh recheck uses a new command ID');
+          assert.ok(!nonces.has(nonce), 'the seller derives a new request nonce');
+          requestIds.add(command.requestId);
+          nonces.add(nonce);
+        } else {
+          assert.equal(payment.request.body, completedPayment(cut).request.body, 'a retained retry sends the same bytes');
+          assert.equal(nonce, initialNonce, 'a retained retry uses the same derived request');
+        }
+      }
+      if (fresh) assert.deepEqual(payments.map(answerOf), payments.map(() => PENDING_ANSWER), `recheck ${attempt}`);
+      else assert.deepEqual(payments.map(answerOf), payments.map(() => UNCERTAIN_ANSWER), `recheck ${attempt}`);
+      assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
+      const now = cut.read();
+      assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);
+      assert.equal(now.snapshot.creates.filter((create) => create.logicalAddress === deliverableAddress(jobId)).length, 0);
+      assert.deepEqual(now.sellerBroadcasts, atPause.sellerBroadcasts, `recheck ${attempt} added no seller broadcast`);
+      assert.deepEqual(reservations(now.decisions), reservations(atPause.decisions), `recheck ${attempt} added no sign decision`);
+      assert.deepEqual(now.holder, afterAnswer.holder, `recheck ${attempt} took no new lock row`);
+      assert.deepEqual(now.jobs.map((job) => [job.jobId, job.revision, retainedIntent(job.session)]), [[jobId, atPause.jobs[0].revision, intent]]);
+      await assertOnePaymentNoDelivery(cut);
+    }
+  });
 });
