@@ -46,7 +46,7 @@ async function wireScenario(t, readCommitmentReceipt) {
   const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt });
   const p = await purchase(t, w, { signedListing: made.listing, protocolPatch: { stage: 'seller-committed', agreement: { artifact: made.agreement, hash: made.agreementHash }, commitment: made.summaryWithBytes } });
   const evidence = createContinuationEvidence({ readCommitment: async () => { throw new Error('TEST no readback expected'); }, keep: async () => {} });
-  const auth = w.createSellerWireAuthentication({ ...w.options, evidence: () => evidence(p.get()) });
+  const auth = w.signedPeerAuthentication({ ...w.options, evidence: () => evidence(p.get()) });
   const body = { transportIdentity: { jobId: JOB } };
   return { w, pay: () => auth.request(PATHS.payments, body, JSON.stringify(body)) };
 }
