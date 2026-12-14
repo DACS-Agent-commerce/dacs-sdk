@@ -4,6 +4,7 @@
 // one JSON line at a time. Every seller request it sends is recorded with its exact header and body bytes and the answer's, so
 // the parent can check what the seller answered without trusting the buyer's own reading of it.
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
@@ -197,7 +198,8 @@ async function outcomeOf(call) {
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
  * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
  * (driveCompletedPurchase with that option, reporting `{ type: 'prepared', operationId, token }` right after prepare);
- * `resume { operationId, token }`; `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
+ * `resume { operationId, token }` (the purchase service's retained-command retry);
+ * `reaskPayment` (the last payment's unchanged scope and payload under a new command ID); `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
  * Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
@@ -290,6 +292,14 @@ export async function runDispositionChild(input, output) {
       const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim }));
       const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.route === PAYMENTS_PATH).map(checked));
       return { mode: 'completed', payments, outcome: outcome.result ?? outcome.error };
+    },
+    async reaskPayment() {
+      const previous = recorded.findLast((entry) => entry.route === PAYMENTS_PATH), from = recorded.length;
+      const body = { ...JSON.parse(textOf(previous.request.body)), requestId: randomUUID() };
+      // A new command asks about the same payment; replaying the old ID instead reconciles its original reservation.
+      await recordingFetchAsHost(recorded, control)({ authority: new URL(init.fixture.sellerPublicEndpoint).host })(`${init.route.url}${COMMANDS_PATH}`,
+        { method: 'POST', headers: previous.request.headers, body: canonicalize(body), signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
+      return { sellerAnswers: recorded.slice(from).map(checked) };
     },
     async resume({ operationId, token }) {
       const from = recorded.length, outcome = await outcomeOf(() => world.service.protocolRecheck({ operationId, token }));
