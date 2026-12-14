@@ -405,8 +405,8 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       }
     };
     try {
-      let source, sourceBytes;
-      try { sourceBytes = await readFile(join(dir, "package.json")); source = JSON.parse(sourceBytes); }
+      let source;
+      try { source = JSON.parse(await readFile(join(dir, "package.json"), "utf8")); }
       catch (error) {
         if (error.code !== "ENOENT") throw error;
         notReady.push(`${definition.name}: missing package manifest`);
@@ -418,10 +418,10 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
         if (policy.packages.some(d => d.name === name)) log(`  ${section}: ${source.name} -> ${name} (${spec})`);
       }
       version ??= source.version;
+      const pinnedDigest = definition.preparationManifestSha256 === undefined ? undefined : await packedManifestDigest(source);
       const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
         () => {
-          if (definition.preparationManifestSha256 !== undefined &&
-              createHash("sha256").update(sourceBytes).digest("hex") !== definition.preparationManifestSha256) fail("preparation manifest hash differs from policy");
+          if (pinnedDigest !== undefined && pinnedDigest !== definition.preparationManifestSha256) fail("preparation manifest hash differs from policy");
         },
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
@@ -464,7 +464,7 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady, policy };
 }
 
-// The canonical SHA-256 digest of a packed manifest: equal manifests share it even when one carries a property, such as
+// The canonical SHA-256 digest of a manifest, packed or source: equal manifests share it even when one carries a property, such as
 // an undefined value, that JSON cannot represent. The helpers live in the built package, and a checkout imports this
 // module before its build, so they are loaded at the first comparison.
 async function packedManifestDigest(manifest) {
