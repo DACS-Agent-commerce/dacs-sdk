@@ -134,7 +134,7 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
       assert.deepEqual(stored.state.protocol.delivery, before.delivery, 'the verified delivery is kept');
       assert.deepEqual(stored.state.protocol.paymentEvidence, before.paymentEvidence, 'the verified payment state is kept');
       assert.deepEqual(stored.state.protocol.chainReadback, before.chainReadback, 'the retained payment projection is kept');
-      assert.equal(world.asked.sessionSigner + world.asked.sessionPolicy + world.asked.endpointProof, 0, 'the seller is not asked again');
+      assert.equal(world.asked.sessionPolicy + world.asked.endpointProof, 0, 'the seller is not asked again');
       assert.equal(paymentOffers, 0, 'the wallet is never asked to anchor another payment');
     } finally { node.facts.tx = restoredTx(); node.facts.block = block; node.fail('getBlockByNumber', undefined); }
   });
@@ -167,9 +167,9 @@ function designateCaller(t, { node, consumer, agreement, sellerWriter, paymentPr
     writer: seller, nonce: '1', state: 'finalized', observationDisposition: 'established', observedAt,
     blockRef: { id: 'b'.repeat(64), height: '1', timestamp: observedAt }, evidence: { kind: 'demos-bft-write-proof-v1', value: 'TEST' } };
   const chainReadback = { [evidenceAddress]: structuredClone(paymentProjection), [deliverableAddress(jobId)]: { TEST: 'retained deliverable' } };
-  const asked = { sessionSigner: 0, sessionPolicy: 0, endpointProof: 0 };
+  const asked = { sessionPolicy: 0, endpointProof: 0 };
   const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-caller',
-    sessionSignerFor: () => { asked.sessionSigner += 1; return {}; }, sessionPolicyFor: () => { asked.sessionPolicy += 1; return {}; },
+    sessionPolicyFor: () => { asked.sessionPolicy += 1; return {}; },
     endpointProofFor: () => { asked.endpointProof += 1; return {}; }, effectBoundary: readOnlyBoundary });
   const commitment = createDevnetNativeCommitmentCapability({ authority: CALLER_AUTHORITY,
     anchor: { authority: CALLER_AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });

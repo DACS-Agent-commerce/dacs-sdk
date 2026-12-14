@@ -655,7 +655,7 @@ async function treeWithRealPackage(root, definition) {
 }
 const treeWithRealClient = root => treeWithRealPackage(root, client);
 
-// A changed license is a release identity defect; a changed description is not, since no manifest hash is pinned.
+// A changed license is a release identity defect; a changed description is not, when the fixture policy has no manifest hash pin.
 async function changedRealManifest(root, definition) {
   for (const [damage, errors, count] of [[{ license: "UNLICENSED" }, [`${definition.name}: release identity or publish policy is invalid`], 4],
     [{ description: "changed description" }, [], 5]]) {
@@ -1364,7 +1364,8 @@ function recordingExecute() {
 test("loadPolicy returns the validated policy of the root it is given, the repository's checked-in policy included, and refuses a missing, symlinked, oversize, unparsable or invalid policy file with its cause before any pack", () => fixture(async root => {
   assert.deepEqual(repositoryPolicy.packages.map(definition => definition.name), packages.map(definition => definition.name));
   assert.ok(definitionOf(repositoryPolicy, seller.name).packedContent.forbidden.includes("test/**/*"));
-  assert.ok(!JSON.stringify(repositoryPolicy).includes("preparation"));
+  for (const definition of repositoryPolicy.packages) assert.match(definition.preparationManifestSha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(repositoryPolicy), /"preparation(?!ManifestSha256")/);
   await writePolicy(root, fixturePolicy());
   assert.deepEqual(await loadPolicy(root), fixturePolicy());
   const policyFile = join(root, "scripts/release-policy.json"), elsewhere = join(root, "elsewhere.json");
@@ -1528,7 +1529,7 @@ test("source and packed manifests independently refuse a missing publishConfig o
 }));
 
 test("the final policy has no preparation blockers, and strict admission fails on any blocker", { timeout: 300_000 }, () => fixture(async root => {
-  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation/);
+  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation(?!ManifestSha256")/);
   await sourceTree(root);
   const control = countingExecute();
   const valid = await prepare(root, join(root, "control"), () => {}, control.execute);
