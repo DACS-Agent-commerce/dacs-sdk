@@ -5,11 +5,13 @@
 // native delivery tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
 import { PUBLIC_ORIGIN } from './disposition-world.mjs';
+import { delegatedCommandBody } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
+import { freshPaymentCommand } from './seller-disposition-child.mjs';
 import { retainedIntent, runFenceCut } from './lock-fence-world.mjs';
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
@@ -104,6 +106,21 @@ async function assertOnePaymentNoDelivery(cut) {
   assert.equal(state.delivery, null, 'no delivery reached the buyer');
 }
 
+test('a fresh payment command retains its authorization and hashes its new request ID', () => {
+  const protocol = { sessionCommandCapability: { token: 'TEST-capability' }, sessionDelegation: { payload: { buyer: 'TEST-buyer' }, signature: 'TEST-signature' },
+    sessionBegin: { scope: { jobId: 'TEST-job', expiresAt: 12345 } }, agreementBinding: { agreementHash: sha256Hex('TEST-agreement') } };
+  const original = delegatedCommandBody(protocol, 'TEST-original', PAYMENTS_PATH, { jobId: 'TEST-job', payment: 'TEST-payment' });
+  const before = structuredClone(original), ids = new Set([original.requestId]);
+  for (let attempt = 0; attempt < RECHECKS; attempt++) {
+    const command = freshPaymentCommand(protocol, original), { bodyHash, ...unhashed } = command;
+    assert.ok(!ids.has(command.requestId));
+    ids.add(command.requestId);
+    assert.equal(bodyHash, sha256Hex(canonicalize(unhashed)));
+    assert.deepEqual({ ...command, requestId: original.requestId, bodyHash: original.bodyHash }, original);
+    assert.deepEqual(original, before, 'the retained command stays unchanged');
+  }
+});
+
 test('Policy mode: a lost job fence after the protocol signature submits no native CREATE and retains no result', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const cut = await runFenceCut(t);
   await assertFencedFirstHolder(cut);
@@ -124,14 +141,16 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const requestIds = new Set([initialCommand.requestId]), nonces = new Set([initialNonce]);
   for (const fresh of [false, true]) await t.test(fresh ? 'a fresh command for the same payment remains pending' : 'a retained command replays without another effect', async () => {
     for (let attempt = 1; attempt <= RECHECKS; attempt++) {
-      const { result: resumed, approved } = await world.approving(() => world.buyer.call(fresh ? { type: 'reaskPayment' }
+      const { result: resumed, approved } = await world.approving(() => world.buyer.call(fresh ? { type: 'reaskPayment', operationId: prepared.operationId }
         : { type: 'resume', operationId: prepared.operationId, token: prepared.token }));
       const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
       assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
       for (const payment of payments) {
         assert.equal(payment.verified, true, 'the seller signed the answer');
         const command = JSON.parse(payment.request.body), nonce = derivedNonce(payment);
-        assert.deepEqual({ ...command, requestId: initialCommand.requestId }, initialCommand, 'only the command ID may change');
+        assert.deepEqual({ ...command, requestId: initialCommand.requestId, bodyHash: initialCommand.bodyHash }, initialCommand, 'only the command ID and its hash may change');
+        const { bodyHash, ...unhashed } = command;
+        assert.equal(bodyHash, sha256Hex(canonicalize(unhashed)), 'the command hash covers its request ID');
         if (fresh) {
           assert.ok(!requestIds.has(command.requestId), 'a fresh recheck uses a new command ID');
           assert.ok(!nonces.has(nonce), 'the seller derives a new request nonce');
