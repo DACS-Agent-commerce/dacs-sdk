@@ -1,7 +1,7 @@
 // Unshipped test helper for the testnet buy driver's seller process: a retained-Listing fixture world verified member by member,
 // an HTTPS relay of that same fixture node, and a disposable copy of the prepared installed consumer whose four evidence pins
-// and record files are signed for the relay. The child runs the shipped package with no `--import` preload; a `--require` entry
-// pins Date.now() to the fixture chain's time and nothing else.
+// and record files are signed for the relay. The purchase fixture is re-signed for a current validity window; the child
+// runs the shipped package on its own clock without a test preload.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { cpSync, existsSync, fstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,10 +10,12 @@ import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { createLoopbackTestCa } from '../../packages/dacs-client/test/helpers/loopback-test-ca.mjs';
-import { readListingPublication } from '../../packages/dacs-seller/src/cli/listing-publication-record.mjs';
-import { writeConfig } from '../../packages/dacs-seller/test/helpers/listing-publish-world.mjs';
+import { readListingPublication, validateListingStageRecord } from '../../packages/dacs-seller/src/cli/listing-publication-record.mjs';
+import { adoptedStageFields, writeConfig } from '../../packages/dacs-seller/test/helpers/listing-publish-world.mjs';
+import { serveStorageProgram } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
+import { attachIdentityPresentation, attachListingSignature, buildUnsignedIdentityBundle, listingSigningMessage } from '../../packages/dacs-seller/src/dacs/listing.mjs';
 import { railSteward } from '../../packages/dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { signedDeploymentRecord, testDeployerKey } from '../../packages/dacs-seller/test/helpers/qualification-inputs.mjs';
 import { shippedBuildEvidence } from '../../packages/dacs-seller/test/helpers/shipped-build-evidence.mjs';
@@ -143,11 +145,41 @@ export async function createSellerFixtureNode(world, { key, cert } = {}) {
   return { endpoint, requests, close };
 }
 
+// Re-signs the purchase fixture's historical Listing, presentation and CREATE together for a current child clock.
+// This changes only the fresh fixture, before any child or relay uses it; the same node retains its new signed reference.
+async function refreshFixtureWindow(world, stage5, now) {
+  const { signer, node } = world;
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: now - 1000,
+    sessionNonce: stage5.listing.seller.identity.sessionNonce });
+  const identity = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
+  const draft = structuredClone(stage5.listing);
+  delete draft.signature;
+  draft.seller.identity = identity;
+  draft.validity = { notBefore: now - 60_000, notAfter: now + 7 * 24 * 3600_000 };
+  const listing = attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
+  const tx = structuredClone(node.applied.get(stage5.reference.transactionRef.value));
+  const create = tx.content.data[1];
+  create.data = listing;
+  create.metadata.contentHash = contentHash(listing);
+  create.metadata.envelopeHash = sha256Hex(canonicalize(listing));
+  tx.content.timestamp = now;
+  tx.hash = sha256Hex(JSON.stringify(tx.content));
+  tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
+  node.applied.delete(stage5.reference.transactionRef.value);
+  node.applied.set(tx.hash, tx);
+  serveStorageProgram(node, { success: true, storageAddress: tx.content.to, owner: signer.address, programName: create.programName,
+    data: listing, metadata: create.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  const published = validateListingStageRecord({ ...stage5, ...await adoptedStageFields(node, listing) });
+  writeFileSync(join(world.dataDirectory, 'listing', listing.listingId, '5-published.json'), canonicalize(published));
+  world.listing = listing;
+  world.stage5 = published;
+}
+
 /**
  * Prepares the installed seller child over `world`: verifies the retained-Listing handoff, copies the prepared consumer from
  * `DACS_SELLER_SMOKE_DIR` to a disposable directory, signs fixture deployment and rail records for the relay and rewrites the
  * copy's four pins, points seller.json at the relay with a free listener port, and strips every `--import` from the child's
- * NODE_OPTIONS while pinning its clock to the fixture time. Resolves `{ productionBin, preparedBin, childEnv, spawnImpl, fixtureNode, dispose }`; `spawnImpl` asserts the
+ * NODE_OPTIONS. The purchase fixture and deployment evidence are signed for the current time. Resolves `{ productionBin, preparedBin, childEnv, spawnImpl, fixtureNode, dispose }`; `spawnImpl` asserts the
  * production executable, argv and stdio, then runs `preparedBin` with `childEnv`. `dispose` closes the relay and removes the copy
  * only after the child exits. Throws, never skips, without a fresh prepared consumer.
  */
@@ -157,6 +189,8 @@ export async function prepareSellerChild(t, world) {
   const stale = staleSetupReason(consumer);
   if (stale !== null) throw new Error(`TEST the prepared seller consumer is not fresh: ${stale}`);
   const stage5 = await assertSellerChainHandoff(world);
+  const now = Date.now();
+  await refreshFixtureWindow(world, stage5, now);
 
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-seller-child-')));
   const copy = join(root, 'consumer');
@@ -172,10 +206,6 @@ export async function prepareSellerChild(t, world) {
   const leaf = pki.issue(Date.now() + 3_600_000, { san: 'IP:127.0.0.1' });
   const fixtureNode = await createSellerFixtureNode(world, { key: leaf.key, cert: leaf.cert });
 
-  // The child's clock sits at the start of the retained Listing's signed validity window, the fixture chain's own time.
-  const validity = stage5.listing?.validity;
-  const now = Number.isSafeInteger(validity?.notBefore) ? validity.notBefore + 1 : NaN;
-  if (!Number.isSafeInteger(now) || now <= 0) throw new Error('TEST the retained Listing has no fixture-time validity window');
   const records = join(packageRoot, RECORDS);
   const steward = railSteward(`TEST seller child ${now}`), rail = Buffer.from(canonicalize(steward.railAuthority()));
   writeFileSync(join(records, 'rail-record.json'), rail);
@@ -193,11 +223,8 @@ export async function prepareSellerChild(t, world) {
   replaceOnce(qualification, `'${PINNED_DEPLOYER_PUBLIC_KEY}'`, `'${deployer.publicKey}'`);
 
   writeConfig(world.dataDirectory, { ...world.config, rpcUrl: fixtureNode.endpoint, listener: { ...world.config.listener, port: await freePort() } });
-  // The fixture chain's Listing is signed for the fixture time, so the child's clock is pinned to it. No `--import` preload is
-  // passed: the shipped guard and purchase admission are the ones the packaged seller ships.
-  const clockPreload = fileURLToPath(new URL('./seller-clock-preload.cjs', import.meta.url));
-  const nodeOptions = [stripImports(process.env.NODE_OPTIONS), `--require ${clockPreload}`].filter(Boolean).join(' ');
-  const childEnv = { ...process.env, NODE_EXTRA_CA_CERTS: caFile, NODE_OPTIONS: nodeOptions, DACS_SELLER_TEST_NOW_MS: String(now) };
+  // The owned fixture has current signed evidence; the packaged child's clock needs no preload.
+  const childEnv = { ...process.env, NODE_EXTRA_CA_CERTS: caFile, NODE_OPTIONS: stripImports(process.env.NODE_OPTIONS) };
 
   const spawnImpl = (executable, argv, options) => {
     assert.equal(executable, process.execPath);
@@ -214,17 +241,17 @@ export async function prepareSellerChild(t, world) {
   };
   spawnImpl.preparedDigest = sha256Hex(readFileSync(preparedBin));
 
-  let disposed = false;
-  const dispose = async () => {
-    if (disposed) return;
-    disposed = true;
-    fixtureNode.close();
-    if (spawnImpl.lastChild !== undefined) {
-      if (spawnImpl.lastChild.exitCode === null && spawnImpl.lastChild.signalCode === null) spawnImpl.lastChild.kill('SIGKILL');
-      await Promise.race([spawnImpl.lastExit, new Promise((resolve) => setTimeout(resolve, DISPOSE_KILL_WAIT_MS))]);
+  let disposal;
+  const dispose = () => (disposal ??= (async () => {
+    const child = spawnImpl.lastChild;
+    if (child !== undefined && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), DISPOSE_KILL_WAIT_MS);
+      try { await spawnImpl.lastExit; } finally { clearTimeout(timer); }
     }
+    fixtureNode.close();
     rmSync(root, { recursive: true, force: true });
-  };
+  })());
   t.after(dispose);
   return { productionBin: PRODUCTION_BIN, preparedBin, childEnv, spawnImpl, fixtureNode, dispose };
 }
