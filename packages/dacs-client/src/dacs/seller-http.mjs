@@ -184,7 +184,8 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * fresh proof of the resume, signed over that scope (see `authentication.resumeProof`), in the `x-dacs-seller-resume` header.
  * No other call sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
  * first, before the attempt is started, and its refusal rejects the call as it is.
- * `retainedRequest(path, body, preview)` (optional) gives a retained route's signing pass its `{decide, authorizeCurrent}`; a
+ * `retainedRequest(path, body, preview)` (optional) gives a retained route's signing pass its `{decide, authorizeCurrent}`; `propose`
+ * given `{ordinaryOnly: true}` keeps `authorizeCurrent` and leaves out `decide`, so that pass asks for no continuation capability. A
  * registered attempt writes a dispatch start row right before the first byte (a failed write sends nothing) and one end row.
  * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` or `operation_suspended` finishes its attempt
  * with that cause, so the purchase records a withheld CREATE or a seller-held suspension; any other suspended answer, a bare
@@ -216,7 +217,7 @@ export function createSellerHttpsClient(options) {
   };
 
   // One send per call, under one absolute deadline that includes storage, authority reads, signing and transport.
-  async function post(path, body, transmit = {}) {
+  async function post(path, body, transmit = {}, ordinaryOnly = false) {
     const resumeScope = explicitResume?.(path) ?? null;
     // An authentication that signs no explicit resume refuses it here, before an attempt is written or anything is signed.
     if (resumeScope) authentication.assertResumeAllowed?.();
@@ -231,7 +232,7 @@ export function createSellerHttpsClient(options) {
     // discovery-session route only after signing. Until then the preview's `refused(error)` records a stop or re-hold.
     const staged = requestRecords && authentication.prepareRoute ? { preview: requestRecords.preview(path, body) } : { attempt: requestRecords?.start(path, body) };
     try {
-      const answer = await send(path, body, staged, deadline, transmit, resumeScope);
+      const answer = await send(path, body, staged, deadline, transmit, resumeScope, ordinaryOnly);
       staged.attempt?.finish(answer.answerClass);
       return answer.body;
     } catch (error) {
@@ -266,7 +267,7 @@ export function createSellerHttpsClient(options) {
     try { return work(); } catch (refusal) { recordRefusals.add(refusal); throw refusal; }
   }
 
-  async function send(path, requestBody, staged, deadline, { prepareTransmit, beforeTransmit }, resumeScope) {
+  async function send(path, requestBody, staged, deadline, { prepareTransmit, beforeTransmit }, resumeScope, ordinaryOnly) {
     lastFailureCause = undefined;
     lastFailureDispatched = undefined;
     let phase = 'other', signal, dispatched = false, started = false, ended = false;
@@ -321,7 +322,7 @@ export function createSellerHttpsClient(options) {
         const retainedFor = (preview) => {
           if (!retainedRequest || !route?.session || !RETAINED_ROUTES.has(path)) return undefined;
           const { decide, authorizeCurrent } = retainedRequest(path, requestBody, preview);
-          return { decide, authorizeCurrent: () => recorded(authorizeCurrent) };
+          return { ...(ordinaryOnly ? {} : { decide }), authorizeCurrent: () => recorded(authorizeCurrent) };
         };
         pass = await signPass(staged.attempt?.text ?? staged.preview?.text ?? JSON.stringify(requestBody), route, undefined, staged.attempt ? undefined : staged.preview && retainedFor(staged.preview));
         if (!staged.attempt && staged.preview) pass = await reserveSigned(pass, (winner) => signPass(winner.text, route, undefined, retainedFor(winner)));
@@ -398,7 +399,7 @@ export function createSellerHttpsClient(options) {
     // An Agreement coordinator can make several calls with this client. A
     // refusal of its last call cannot hide an earlier dispatched proposal.
     get failureDispatched() { return lastFailureDispatched === false && !hasDispatched ? false : undefined; },
-    propose: (body) => post('/dacs/v1/agreements/proposals', body),
+    propose: (body, { ordinaryOnly = false } = {}) => post('/dacs/v1/agreements/proposals', body, {}, ordinaryOnly === true),
     agreementState: (transportIdentity) => post('/dacs/v1/agreements/state', { transportIdentity }),
     // The existing authentication signs the complete serialized body, including
     // this optional public CREATE. Omission preserves legacy fixture requests.

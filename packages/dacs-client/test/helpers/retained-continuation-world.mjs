@@ -38,16 +38,18 @@ export function demContext(answer = presentReadBack) {
  * Opens the world. `commitOnSignature` runs the purchase in the commit-on-signature mode; `configPatch` adds to the protocol
  * config (a `demDeliveryContext`, say); `listingValidity` is the signed Listing's window; `factoryOptions` adds factory options.
  * Returns the stored world `s` and:
- * - `submit(drive)` / `recheck(drive)`: submits or rechecks the Agreement; its exchange runs `drive(seller, world)` with the
- *   service's own seller client (`recheck` runs as a readback, so a held route's stored bytes may be sent again);
+ * - `submit(drive)` / `recheck(drive, options)`: submits or rechecks the Agreement; its exchange runs `drive(seller, world)` with
+ *   the service's own seller client (`recheck` runs as a readback, so a held route's stored bytes may be sent again, and
+ *   `options` are the recheck's own, a `resumeSuspensionId` say);
  * - `coordinate(input => changes)`: makes the exchange the real SDK coordinator over the service's own seller client, gate and
  *   anchor adapter, with `changes(input)` merged into its input;
  * - `answer[path] = (body, signed) => answer`: the seller's answer on a route (a Response is returned as it is, and
  *   `signed(status, value)` signs one with another status);
- * - `restart()`, `drain()`, `kinds` (each signed request's continuation kind, or null), `counts()`, `row()`, `log(path)`.
+ * - `restart()`, `drain()`, `kinds` (each signed request's continuation kind, or null), `signed` (each signed request's
+ *   `{path, kind}`), `anchors` (the wallet bridge's anchor calls), `resumes` (its resume calls), `counts()`, `row()`, `log(path)`.
  */
 export async function retainedWorld(t, { commitOnSignature = false, configPatch = {}, listingValidity, factoryOptions = {} } = {}) {
-  const world = { kinds: [], answer: {}, anchors: [] };
+  const world = { kinds: [], signed: [], answer: {}, anchors: [], resumes: 0 };
   // The exchange runs the drive, or the real coordinator once `coordinate` set its input changes; as the signature flow does,
   // it returns only once a commitments/signature request the anchor fired has ended.
   let coordinated = null;
@@ -60,7 +62,9 @@ export async function retainedWorld(t, { commitOnSignature = false, configPatch 
     await world.drive(input.seller, world);
     return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-retained' };
   };
-  const bridge = { anchor: async (expected) => { world.anchors.push(expected); return { status: 'indeterminate' }; }, resume: async () => ({ status: 'indeterminate' }) };
+  // Each anchor call is kept with whether a proposal result was saved on the stored row when it ran.
+  const bridge = { anchor: async (expected) => { world.anchors.push({ ...expected, resultSaved: Boolean(world.row().state.protocol.proposalResult) }); return { status: 'indeterminate' }; },
+    resume: async () => { world.resumes += 1; return { status: 'indeterminate' }; } };
   const walletAgreement = { bridgeFor: () => bridge, ...(commitOnSignature ? { onCreateAuthorized: (_id, notify) => notify({ version: 1 }) } : {}) };
   world.drive = async () => {};
   const flow = await sellerFlow(t, 'route', (s, state) => {
@@ -69,6 +73,7 @@ export async function retainedWorld(t, { commitOnSignature = false, configPatch 
     state.authentication = (authentication) => ({ ...authentication, async request(...args) {
       const signed = await authentication.request(...args);
       world.kinds.push(signed.continuation);
+      world.signed.push({ path: args[0], kind: signed.continuation });
       return signed;
     } });
     const reply = s.reply;
@@ -83,7 +88,7 @@ export async function retainedWorld(t, { commitOnSignature = false, configPatch 
   let service = flow.service;
   return Object.assign(world, { s, flow,
     submit: (drive) => { if (drive) { world.drive = drive; coordinated = null; } return service.submitAgreement(s.p.get()); },
-    recheck: (drive) => { if (drive) { world.drive = drive; coordinated = null; } return service.recheck(s.p.get(), {}); },
+    recheck: (drive, options) => { if (drive) { world.drive = drive; coordinated = null; } return service.recheck(s.p.get(), {}, options); },
     coordinate: (changes = () => ({})) => { coordinated = changes; },
     restart: () => { s.restart(); service = flow.rebuild(); },
     drain: () => { s.w.state.discoveryReady = false; },
