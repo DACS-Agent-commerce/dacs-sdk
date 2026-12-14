@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, realpath, cp, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -656,7 +655,7 @@ async function treeWithRealPackage(root, definition) {
 }
 const treeWithRealClient = root => treeWithRealPackage(root, client);
 
-// A changed license is a release identity defect; a changed description is not, when the fixture policy has no manifest hash pin.
+// A changed license is a release identity defect; a changed description is not, since no manifest hash is pinned.
 async function changedRealManifest(root, definition) {
   for (const [damage, errors, count] of [[{ license: "UNLICENSED" }, [`${definition.name}: release identity or publish policy is invalid`], 4],
     [{ description: "changed description" }, [], 5]]) {
@@ -1365,9 +1364,7 @@ function recordingExecute() {
 test("loadPolicy returns the validated policy of the root it is given, the repository's checked-in policy included, and refuses a missing, symlinked, oversize, unparsable or invalid policy file with its cause before any pack", () => fixture(async root => {
   assert.deepEqual(repositoryPolicy.packages.map(definition => definition.name), packages.map(definition => definition.name));
   assert.ok(definitionOf(repositoryPolicy, seller.name).packedContent.forbidden.includes("test/**/*"));
-  assert.deepEqual(repositoryPolicy.packages.filter(definition => definition.preparationManifestSha256 !== undefined).map(definition => definition.name), [client.name]);
-  assert.match(definitionOf(repositoryPolicy, client.name).preparationManifestSha256, /^[a-f0-9]{64}$/);
-  assert.doesNotMatch(JSON.stringify(repositoryPolicy), /"preparation(?!ManifestSha256")/);
+  assert.ok(!JSON.stringify(repositoryPolicy).includes("preparation"));
   await writePolicy(root, fixturePolicy());
   assert.deepEqual(await loadPolicy(root), fixturePolicy());
   const policyFile = join(root, "scripts/release-policy.json"), elsewhere = join(root, "elsewhere.json");
@@ -1421,6 +1418,20 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
     assert.equal(existsSync(join(root, "scratch")), false, label);
   }
 }));
+
+test("validatePolicy refuses preparation fields at the root and on every release package", async t => {
+  for (const field of ["preparationManifestSha256", "preparationBlockers"]) {
+    for (const target of ["root", ...repositoryPolicy.packages.map(definition => definition.name)]) {
+      await t.test(`${target}: ${field}`, () => {
+        const policy = structuredClone(repositoryPolicy);
+        for (const definition of policy.packages) delete definition.preparationManifestSha256;
+        const entry = target === "root" ? policy : policy.packages.find(definition => definition.name === target);
+        entry[field] = field === "preparationManifestSha256" ? "a".repeat(64) : [];
+        assert.throws(() => validatePolicy(policy), new RegExp(`preparation field is not allowed: ${field}`));
+      });
+    }
+  }
+});
 
 test("validatePolicy names a non-array required export list and a missing or unexpected import rejection list", () => {
   const numeric = fixturePolicy(policy => { policy.packages[2].requiredExports = 7; });
@@ -1530,23 +1541,8 @@ test("source and packed manifests independently refuse a missing publishConfig o
   assert.throws(() => validateManifest({ ...manifest(), publishConfig: inherited }, core), /release identity or publish policy is invalid/);
 }));
 
-test("each pinned preparation manifest hash matches its package's current manifest", async () => {
-  for (const definition of repositoryPolicy.packages) {
-    if (definition.preparationManifestSha256 === undefined) continue;
-    const manifest = JSON.parse(await readFile(join(repositoryRoot, definition.directory, "package.json"), "utf8"));
-    assert.equal(definition.preparationManifestSha256, sha256Hex(canonicalize(manifest)), definition.name);
-  }
-});
-
-test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", async () => {
-  for (const definition of repositoryPolicy.packages) {
-    const manifest = JSON.parse(await readFile(join(repositoryRoot, definition.directory, "package.json"), "utf8"));
-    if (manifest.private === true) assert.equal(definition.preparationManifestSha256, sha256Hex(canonicalize(manifest)), definition.name);
-  }
-});
-
 test("the final policy has no preparation blockers, and strict admission fails on any blocker", { timeout: 300_000 }, () => fixture(async root => {
-  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation(?!ManifestSha256")/);
+  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation/);
   await sourceTree(root);
   const control = countingExecute();
   const valid = await prepare(root, join(root, "control"), () => {}, control.execute);

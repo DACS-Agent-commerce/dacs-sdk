@@ -1105,6 +1105,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // Seller requests are authenticated only through the declared seller transport; without one nothing can be sent.
     if (!assertSellerDeclaration(operation)) throw new OperationError('seller_agent_unavailable', 'this purchase declares no seller transport to authenticate seller requests; nothing was sent to the seller');
     if (isDelegated(operation)) return delegatedCommands(holder);
+    const url = operation.state.protocol.listing?.seller?.publicEndpoint;
+    if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
     throw new OperationError('seller_agent_unavailable', 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller');
   }
   // fresh: skip any reused native readback (payment-path gates).

@@ -73,7 +73,7 @@ test('a purchase without delegated commands saves its approval but makes no sell
   const requested = await seeded.service.identityRequest(seeded.get(), w.buyer.address);
   const signature = w.buyer.sign(Buffer.from(requested.delegation.message, 'utf8')).toString('base64url');
   const accept = () => seeded.service.agreementDelegation(seeded.get(), signature);
-  await assert.rejects(accept(), { code: 'seller_agent_unavailable' });
+  await assert.rejects(accept(), { code: 'seller_agent_unavailable', message: 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller' });
   const accepted = seeded.get().state.protocol.sessionDelegation;
   assert.equal(accepted.signature, signature);
   assert.equal(seeded.get().state.protocol.sellerRequests == null, true);
@@ -81,7 +81,7 @@ test('a purchase without delegated commands saves its approval but makes no sell
   await Promise.all([assert.rejects(accept(), { code: 'seller_agent_unavailable' }), assert.rejects(accept(), { code: 'seller_agent_unavailable' })]);
   assert.equal(JSON.stringify(seeded.get().state.protocol), before);
   seeded.reopen();
-  await assert.rejects(accept(), { code: 'seller_agent_unavailable' });
+  await assert.rejects(accept(), { code: 'seller_agent_unavailable', message: 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller' });
   assert.equal(JSON.stringify(seeded.get().state.protocol), before);
 
   const paid = await purchase(t, w, { paid: true, status: 'settled_verified', protocolPatch: { stage: 'payment-observed' } });
@@ -270,3 +270,26 @@ test('a signed suspended payment refusal resumes once for the matching buyer act
   await assert.rejects(act(later.p, laterSuspension.id), { code: 'explicit_resume_unavailable' });
   assert.deepEqual([w.sent(COMMANDS_PATH).length, suspensionOf(w, later.p).id], [laterSends, laterSuspension.id], 'the purchase stays suspended');
 });
+
+for (const [label, listing] of [
+  ['missing Listing', undefined], ['null Listing', null], ['missing seller', {}],
+  ['missing endpoint', { seller: {} }], ['empty endpoint', { seller: { publicEndpoint: '' } }]
+]) {
+  test(`a non-delegated purchase reports its ${label} before the missing channel`, async t => {
+    const w = await world(t);
+    const p = await purchase(t, w, { paid: true, status: 'settled_verified', protocolPatch: { listing, stage: 'payment-observed' } });
+    const recheck = async () => {
+      await p.service.recheck(p.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
+      const event = p.ops.history(p.op.id).filter(event => event.type === 'protocol_native-evidence').at(-1);
+      assert.equal(event.data.code, 'seller_agent_unavailable');
+      assert.equal(event.data.reason, 'no seller agent endpoint is known for this seller; nothing was signed or paid');
+      assert.equal(p.get().status, 'settled_verified');
+    };
+    await recheck();
+    await recheck();
+    p.reopen();
+    await recheck();
+    assert.equal(p.get().state.protocol.sellerRequests == null, true);
+    assert.equal(p.get().state.protocol.delegatedCommandHandoffs == null, true);
+  });
+}
