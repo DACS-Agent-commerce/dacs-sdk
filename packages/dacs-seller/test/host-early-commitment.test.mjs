@@ -115,19 +115,21 @@ test('an early commitment with changed Agreement bytes or a changed signature is
     'a changed price amount': (agreement) => { agreement.terms.price.amount = '2'; },
     'a changed first party': (agreement) => { agreement.parties[0].primaryClaim = w.f.listing.seller.identity.presentedBy; },
   };
-  // A refused request ends its attempt, and the next one on that job's early route is a read-only recovery, so each change has its own job.
+  // Each change is refused on its own job, so one refusal cannot stand in for another.
+  let job;
   for (const [index, [name, change]] of Object.entries(changes).entries()) {
-    const job = await w.agree(host, jobNumbered(index)), changed = structuredClone(job.agreement);
+    job = await w.agree(host, jobNumbered(index));
+    const changed = structuredClone(job.agreement);
     change(changed);
     // The content hash leaves signatures out, so the re-signed Agreement differs from the exact one only in its buyer signature.
     if (index === 0) assert.equal(core.contentHash(changed), core.contentHash(job.agreement));
     await assert.rejects(job.client.commitOnSignature(job.jobId, changed, job.signedCreate), INVALID_EARLY, name);
     assert.deepEqual(delta(w, before), NONE, name);
   }
-  // The store admits five challenges a buyer an hour, so the exact Agreement is sent to a host on a new data directory.
-  const exactHost = await w.start({ dataDirectory: await w.emptyDirectory(), commitOnSignature: true }), job = await w.agree(exactHost);
+  // The refusal signed and published nothing, so the proposed job still holds its exact Agreement: it is committed once on the job
+  // the last changed request named.
   assert.equal((await job.client.commitOnSignature(job.jobId, job.agreement, job.signedCreate)).status, 'commitment-held');
-  assert.deepEqual(delta(w, before), ONE_EACH, 'the exact Agreement is accepted once');
+  assert.deepEqual(delta(w, before), ONE_EACH, 'the exact Agreement is accepted once for the refused job');
 });
 
 test('a lost acknowledgement of an early commitment is reconciled by authenticated readback without a second signature or publication', HOST_TEST, async (t) => {
@@ -188,20 +190,37 @@ test('after a restart a pre-signing unknown early attempt can only be read back 
 test('a repeated malformed early request signs and publishes nothing and leaves the job unchanged across a restart', HOST_TEST, async (t) => {
   const w = await earlyHostWorld(t);
   let host = await w.start({ commitOnSignature: true });
-  const job = await w.agree(host), before = effects(w), body = { jobId: job.jobId };
+  const job = await w.agree(host);
+  // Every other malformed shape, each agreed before the clock moves to the restart below.
+  const malformed = {
+    'no signed CREATE': (other) => ({ jobId: other.jobId, agreement: other.agreement }),
+    'an extra member': (other) => ({ ...earlyBody(other), extra: true }),
+    'a null Agreement': (other) => ({ ...earlyBody(other), agreement: null }),
+  };
+  const others = [];
+  for (const [index, [name, shape]] of Object.entries(malformed).entries()) others.push({ name, shape, job: await w.agree(host, jobNumbered(index)) });
+  const before = effects(w), body = { jobId: job.jobId };
   const stateRead = () => w.clientFor(host, job).agreementState(job.request.transportIdentity);
   const state = await stateRead();
-  // The first is refused, which ends its attempt, so the repeat is first a read-only recovery of it that settles nothing and stays
-  // open. After the restart and that attempt's lease, the next repeat is the same read-only recovery.
-  const expected = [[false, 422, 'signature_agreement_invalid'], [false, 503, 'operation_uncertain'], [true, 503, 'operation_uncertain']];
-  for (const [index, [restart, status, error]] of expected.entries()) {
+  // A malformed request is refused before the transport reserves an effect, so a repeat is the same no-effect refusal, not a
+  // recovery of the refusal before it.
+  for (const { name, shape, job: other } of others) {
+    for (const send of [0, 1]) {
+      const answer = await w.rawEarly(host, other, shape(other));
+      assert.deepEqual({ status: answer.status, signed: answer.signed, error: answer.body.error }, { status: 422, signed: true, error: 'signature_agreement_invalid' }, `${name}: send ${send}`);
+      assert.deepEqual(delta(w, before), NONE, `${name}: send ${send}`);
+      assert.equal(durableSession(w.dataDirectory, other.jobId).signatureCommitmentAttempt, undefined, `${name}: send ${send}: no early attempt exists`);
+    }
+  }
+  // The same job's malformed request is refused on each send, immediately after one clean restart too.
+  const expected = [[false, 422], [false, 422], [true, 422]];
+  for (const [index, [restart, status]] of expected.entries()) {
     if (restart) {
       await host.close();
       host = await w.start({ commitOnSignature: true });
-      w.f.advance(PAST_LEASE_MS);
     }
     const answer = await w.rawEarly(host, job, body);
-    assert.deepEqual({ status: answer.status, signed: answer.signed, error: answer.body.error }, { status, signed: true, error }, `request ${index}`);
+    assert.deepEqual({ status: answer.status, signed: answer.signed, error: answer.body.error }, { status, signed: true, error: 'signature_agreement_invalid' }, `request ${index}`);
     assert.deepEqual(delta(w, before), NONE, `request ${index}`);
     assert.equal(durableSession(w.dataDirectory, job.jobId).signatureCommitmentAttempt, undefined, `request ${index}: no early attempt exists`);
     assert.deepEqual(await stateRead(), state, `request ${index}: the public Agreement state is unchanged`);

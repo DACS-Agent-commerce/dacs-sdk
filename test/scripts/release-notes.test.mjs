@@ -98,7 +98,9 @@ function pinned(name, version) {
   if (POLICY_NAMES.includes(name)) return version === undefined || version === policy.plannedVersion;
   const locked = Object.entries(lock.packages).filter(([path]) => path.endsWith(`node_modules/${name}`)).map(([, entry]) => entry.version);
   if (version === undefined ? locked.length > 0 : locked.includes(version)) return true;
-  return version !== undefined && workflowText.includes(`${name}@${version}`);
+  if (version === undefined) return false;
+  const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9._/@-])${escape(name)}@${escape(version)}(?![A-Za-z0-9.-])`).test(workflowText);
 }
 
 /**
@@ -237,6 +239,12 @@ test("a package name in any of the five reference forms must be pinned, and the 
   assert.deepEqual([...referenceFindings(notesSource + control), ...outsideGrammarFindings(notesSource + control)], []);
   assert.equal(pinned("left-pad"), false);
   assert.deepEqual(referenceFindings(`${notesSource}\n\nIt uses the \`left-pad\` package.\n`), ["unpinned package: left-pad"]);
+  const npmPin = `npm@${/(?<![A-Za-z0-9._/@-])npm@(\d+\.\d+\.\d+)/.exec(workflowText)?.[1]}`;
+  assert.equal(pinned("npm", npmPin.slice(4)), true);
+  for (const [name, version] of [["pm", npmPin.slice(4)], ["m", npmPin.slice(4)], ["npm", `${npmPin.slice(4)}0`]]) {
+    assert.equal(pinned(name, version), false, `${name}@${version}`);
+    assert.deepEqual(referenceFindings(`${notesSource}\n\nRun \`${name}@${version}\`.\n`), [`unpinned package: ${name}@${version}`]);
+  }
   for (const written of ["with `left-pad` absent", "with left-pad absent", "the leftpad package"]) {
     assert.notDeepEqual(outsideGrammarFindings(`${notesSource}\n\nIt works ${written}.\n`), [], written);
   }
@@ -435,12 +443,17 @@ async function apiContracts() {
   return contracts;
 }
 
-/** The API names of the recovery section: each inline-code span, and each plain camelCase, snake_case or UPPER_SNAKE word. */
+/**
+ * The API names of the recovery section: each inline-code span, each plain camelCase, snake_case or UPPER_SNAKE word,
+ * and each name written plainly after `Call`, so an uncited method without backticks is found too.
+ */
 function apiNames(source) {
   const text = collapse(section(source, RECOVERY)).replace(/\]\([^)]*\)/g, "] ");
   const names = [...text.matchAll(/`([^`]+)`/g)].map(([, span]) => span);
-  const plain = text.replace(/`[^`]*`/g, " ").matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g);
-  return [...names, ...[...plain].map(([word]) => word)];
+  const plainText = text.replace(/`[^`]*`/g, " ");
+  const words = plainText.matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g);
+  const called = plainText.matchAll(/\bCall ([A-Za-z][A-Za-z0-9_.-]*)/g);
+  return [...names, ...[...words].map(([word]) => word), ...[...called].map(([, name]) => name)];
 }
 
 function apiFindings(source, contracts) {
@@ -559,12 +572,13 @@ function recoveryFindings(source) {
   return findings;
 }
 
-test("every API name in the payment recovery section has a public contract, and unknown names fail", async () => {
+test("every API name in the payment recovery section has a cited public contract", async () => {
   const contracts = await apiContracts();
   assert.ok(apiNames(notesSource).length > 0);
   assert.deepEqual(apiFindings(notesSource, contracts), []);
+  assert.deepEqual(apiFindings(addToRecovery(notesSource, "Call verify_deal with the payment's hash."), contracts), []);
   for (const planted of ["Use `runSession` with a fresh id.", "The release costs `RELEASE_AMOUNT_OS`.", "Call nonexistentMethod first.",
-    "Set DACS_NONEXISTENT_PROOF to account.", "Set `DACS_NONCE_SLOT_PROOF=always`."]) {
+    "Call nonexistentmethod first.", "Set DACS_NONEXISTENT_PROOF to account.", "Set `DACS_NONCE_SLOT_PROOF=always`."]) {
     assert.notDeepEqual(apiFindings(addToRecovery(notesSource, planted), contracts), [], planted);
   }
 });
@@ -579,7 +593,7 @@ test("the payment recovery section carries no plan vocabulary", () => {
   }
 });
 
-test("the payment recovery section links to the pay-dem guide's recovery heading, and every relative link resolves", () => {
+test("the section contains a working link to the pay-dem guide's recovery heading", () => {
   assert.deepEqual(linkFindings(notesSource), []);
   assert.ok(section(notesSource, RECOVERY).includes(`](${GUIDE_LINK})`));
   assert.deepEqual(linkFindings(notesSource.replace(`](${GUIDE_LINK})`, "]")), ["missing link to the pay-dem recovery heading"]);
@@ -588,7 +602,7 @@ test("the payment recovery section links to the pay-dem guide's recovery heading
   assert.notDeepEqual(linkFindings(notesSource.replace(`](${GUIDE_LINK})`, "](pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)")), []);
 });
 
-test("the payment recovery section keeps its eight subsections in order with every rule and limit", () => {
+test("all eight recovery subsections retain their required meanings and limits", () => {
   assert.deepEqual(recoveryFindings(notesSource), []);
   assert.notDeepEqual(recoveryFindings(replaceRecovery(notesSource, "The rules for recovering a purchase after a restart, and the known limits, follow.")), []);
   const [first, second] = RECOVERY_RULES.map(([heading]) => `### ${heading}`);

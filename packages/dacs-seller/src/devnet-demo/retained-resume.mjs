@@ -19,6 +19,13 @@ const refuse = (...args) => { throw refusal(...args); };
 // The refusals for a source that could not be read, as against one that read differently. The recheck after the answer keeps these as
 // they are, with their cause, where it turns a difference into approval_request_changed.
 const unreadSources = new WeakSet();
+// The errors thrown by the checks of who may act on the job (the caller's current authorization and the anchor's buyer admission):
+// they withdraw authorization by throwing, and the recheck after the answer turns that into approval_request_changed like any
+// other withdrawal.
+const authorizationErrors = new WeakSet();
+function authorizing(check) {
+  try { return check(); } catch (error) { if (error !== null && typeof error === 'object') authorizationErrors.add(error); throw error; }
+}
 const refuseUnread = (...args) => { const error = refusal(...args); unreadSources.add(error); throw error; };
 // The kinds whose Agreement scope is not a field of the artifact: the caller's lane passes the hash it holds as `expectedAgreementHash`.
 const LANE_SCOPED_KINDS = new Set(['Deliverable', 'SettlementEvidence', 'CompositeVerificationRecord']);
@@ -51,7 +58,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  *    minutes while other writes go on. An ask that ends undecided refuses `approval_ask_expired` (it expired) or `operation_closed`
  *    (the seller stopped, or the operation closed, as when `currentAuthorization()` stops answering true while it waits).
  * 3. Under the locks again it repeats every step-1 check and requires the hold to be current and for exactly the recorded request.
- *    A refusal or a difference from what step 1 read refuses `approval_request_changed`; an approval ledger, a node qualification or a
+ *    A refusal, an authorization check that throws or a difference from what step 1 read refuses `approval_request_changed`; an approval ledger, a node qualification or a
  *    dispatch history that cannot be read keeps its own refusal and cause. Then, in one runCreate pass ('job-resume'), the wallet's reopen sends
  *    the identical retained transaction once.
  * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
@@ -128,7 +135,7 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   if (status !== 'never-transmitted') (status === 'unavailable' && cause !== undefined ? refuseUnread : refuse)('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
   const another = (other) => other.operationId !== scope.operationId && resumeRouteKinds(explicit.path).includes(other.artifactKind);
   if (action && (await withheldCreatesOf(anchor, { jobId: explicit.jobId })).some(another)) refuse('indeterminate', 'another withheld CREATE of this job and route is retained; nothing was sent');
-  if (currentAuthorization() !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
+  if (authorizing(currentAuthorization) !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
   return { retained, scope, projection, recorded, approvalHash, generation };
 }
 
@@ -150,8 +157,9 @@ async function assertUnchanged(anchor, request, action, admitted, hold) {
   if (hold.revision() === null || hold.requestText !== JSON.stringify(admitted.recorded)) changed();
   let current;
   try { current = await admittedState(anchor, request, action); } catch (error) {
-    if (error === null || typeof error !== 'object' || !GUARD_REFUSALS.has(error.code) || unreadSources.has(error)) throw error;
-    changed(error);
+    if (error === null || typeof error !== 'object' || unreadSources.has(error)) throw error;
+    if (authorizationErrors.has(error) || GUARD_REFUSALS.has(error.code)) changed(error);
+    throw error;
   }
   const compared = (state) => canonicalize({ row: ['stage', 'input', 'transaction', 'inputHash'].map((name) => state.retained[name] ?? null),
     scope: state.scope, projection: state.projection, recorded: state.recorded, approvalHash: state.approvalHash, generation: state.generation ?? null });
@@ -282,7 +290,7 @@ async function resumableRow(anchor, logicalAddress, artifactKind) {
   const retained = await anchor.journal.get(anchor.keyFor(logicalAddress));
   if (!retained) refuse('not_resumable', 'no seller-owned demo CREATE intent');
   if (retained.input?.artifactKind !== artifactKind || retained.input?.writer !== anchor.claim || retained.input?.logicalAddress !== logicalAddress) refuse('rejected', 'retained demo CREATE scope differs');
-  anchor.authorizeRetained(retained);
+  authorizing(() => anchor.authorizeRetained(retained));
   if (!anchor.retainedValidInVetMode(retained)) refuse('rejected', 'retained demo CREATE is not valid in this anchor\'s Vet mode');
   if (await anchor.signedNothing(logicalAddress, retained) || ['closing', 'denied', 'unsigned'].includes(retained.stage)) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
   if (retained.stage === 'verified') refuse('not_resumable', 'the retained CREATE is already verified; nothing was sent', { reason: 'already-verified' });

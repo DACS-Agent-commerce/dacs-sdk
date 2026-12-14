@@ -8,6 +8,7 @@ import * as wire from '@kynesyslabs/dacs/wire';
 import { CHALLENGE, buyer, seller, bootstrapThroughChallenge, bootstrapWorld, walletSign } from './helpers/kit-bootstrap-world.mjs';
 
 const { createDemDeliveryContext, DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+const { presentReadBack } = await import('./helpers/dem-delivery-readback-stub.mjs');
 const { wireBuyer } = await import('../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
@@ -33,7 +34,7 @@ async function forwardingWorld(t) {
   const scopes = [], answers = [];
   let world, purchase;
   const capability = createDemDeliveryContext({
-    authority: 'TEST-context-time',
+    authority: 'TEST-context-time', readBack: presentReadBack,
     async resolveBuyer({ scope, buyerIdentityBundle }) {
       const sellerScope = without(scope, 'account', 'operation');
       scopes.push(sellerScope);

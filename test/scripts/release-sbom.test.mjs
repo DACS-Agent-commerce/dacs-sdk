@@ -278,6 +278,8 @@ function coreSbomVariant({ label, command }, sbom, data) {
     properties: [], externalReferences: [{ type: "distribution", url: `https://registry.npmjs.org/${name}/-/${name}-1.0.0.tgz` }], ...fields });
   const reached = (component) => { sbom.components.push(component); subjectRow.dependsOn.push(component["bom-ref"]); };
   const twice = { hashes: [{ alg: "SHA-512", content: "ef".repeat(64) }], licenses: [{ license: { id: "MIT" } }] };
+  // The archive's own distribution URL, as npm writes it before normalization.
+  const archiveUrl = subject.externalReferences.find(({ type }) => type === "distribution").url;
   switch (data.variant) {
     case "no subject": sbom.components = sbom.components.filter((component) => component !== subject); break;
     case "duplicated subject": sbom.components.push({ ...subject, "bom-ref": "@kynesyslabs/dacs@TEST-copy" }); break;
@@ -308,12 +310,36 @@ function coreSbomVariant({ label, command }, sbom, data) {
       sbom.components.push(dependency("dep-twice", { ...twice, hashes: [{ alg: "SHA-512", content: "01".repeat(64) }] }));
       break;
     }
+    case "duplicate subject row": sbom.dependencies.push({ ref: subject["bom-ref"], dependsOn: [] }); break;
+    case "duplicate dependency row": {
+      reached(dependency("dep-reached"));
+      sbom.dependencies.push({ ref: "dep-reached@1.0.0", dependsOn: [] }, { ref: "dep-reached@1.0.0", dependsOn: [] });
+      break;
+    }
     case "file url": reached(dependency("dep-located", { externalReferences: [{ type: "distribution", url: "file:/tmp/TEST-unknown.tgz" }] })); break;
     case "posix url": reached(dependency("dep-located", { externalReferences: [{ type: "distribution", url: "/tmp/TEST-unknown.tgz" }] })); break;
     case "windows url": reached(dependency("dep-located", { externalReferences: [{ type: "distribution", url: "C:\\TEST\\unknown.tgz" }] })); break;
     case "posix property": reached(dependency("dep-located", { properties: [{ name: "cdx:npm:package:path", value: "/home/TEST/node_modules/dep-located" }] })); break;
     case "file purl": reached(dependency("dep-located", { purl: "pkg:npm/dep-located@1.0.0?vcs_url=file:/tmp/TEST-checkout" })); break;
     case "posix bom-ref": reached(dependency("dep-located", { "bom-ref": "/tmp/TEST/dep-located@1.0.0" })); break;
+    case "archive url in vcs reference": {
+      subject.externalReferences.find(({ type }) => type === "distribution").type = "vcs";
+      break;
+    }
+    case "archive url in property": {
+      reached(dependency("dep-located", { properties: [{ name: "cdx:npm:package:path", value: archiveUrl }] }));
+      break;
+    }
+    case "archive url in purl": {
+      reached(dependency("dep-located", { purl: `pkg:npm/dep-located@1.0.0?vcs_url=${archiveUrl}` }));
+      break;
+    }
+    case "archive url in bom-ref": {
+      const located = dependency("dep-located");
+      located["bom-ref"] = archiveUrl;
+      reached(located);
+      break;
+    }
     case "registry url and path-like prose": reached(dependency("dep-located", { description: "built under /home/TEST/work and C:\\TEST" })); break;
     case "padded subject": subject.description = "a".repeat(data.length); break;
     case "raw bytes": { const text = JSON.stringify(sbom); return text + " ".repeat(data.length - Buffer.byteLength(text)); }
@@ -352,6 +378,12 @@ test("the re-rooted SBOM keeps exactly the subject's dependency closure, and eve
   assert.deepEqual(sbom.components[1].properties, [], "the merged repeat drops its install location");
   assertRefused(coreVariant("dangling reference"), coreRefusal("sbom_malformed"), "dangling reference");
   assertRefused(coreVariant("differing repeat"), coreRefusal("sbom_malformed"), "differing repeat");
+});
+
+test("a dependency row repeated for a component listed once refuses, and only an eligible repeated component's rows unite", { timeout: MANY_RUNS_TIMEOUT_MS }, () => {
+  for (const variant of ["duplicate subject row", "duplicate dependency row"]) {
+    assertRefused(coreVariant(variant), coreRefusal("sbom_malformed"), variant);
+  }
 });
 
 test("provenance records each written SBOM's SHA-256 and its consumer's graph identity, and the consumer lock and manifest are retained under sbom-consumers/", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, async () => {
@@ -394,6 +426,17 @@ test("unknown local locations in a retained SBOM refuse normalization", { timeou
   const [located] = sbomOf(run, CORE).components;
   assert.equal(located.externalReferences[0].url, "https://registry.npmjs.org/dep-located/-/dep-located-1.0.0.tgz");
   assert.equal(located.description, "built under /home/TEST/work and C:\\TEST");
+});
+
+test("a known archive location is rewritten only in a distribution reference, and refuses in every other field", { timeout: MANY_RUNS_TIMEOUT_MS }, () => {
+  const run = controlRun();
+  assert.equal(run.status, 0, run.output);
+  const subject = sbomOf(run, CORE).metadata.component, record = run.provenance.packages[CORE];
+  assert.ok(subject.externalReferences.some(({ type, url }) => type === "distribution" && url === record.filename), "the archive's distribution URL is its file name");
+  assert.equal(subject.externalReferences.some(({ url }) => LOCAL_LOCATION.test(url)), false, "the normalized subject keeps no local URL");
+  for (const variant of ["archive url in vcs reference", "archive url in property", "archive url in purl", "archive url in bom-ref"]) {
+    assertRefused(coreVariant(variant), coreRefusal("sbom_malformed"), variant);
+  }
 });
 
 test("the release-set fixture loads the real qualification-manifest module and its full static import closure before the CLI runs", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, async () => {

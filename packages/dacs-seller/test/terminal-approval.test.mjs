@@ -302,6 +302,21 @@ test('stopping a direct Listing prompt returns false without a ledger line', { t
   assert.deepEqual(linesOf(direct.evidencePath), [], 'with no ledger line');
 });
 
+test('typing to a terminal child that has already exited is dropped and fails nothing', { timeout: CHILD_TIMEOUT_MS }, async () => {
+  const child = spawnOnTerminal(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { cwd: PACKAGE_DIRECTORY, env: process.env });
+  child.stdout.resume();
+  let exited = false;
+  child.once('exit', () => { exited = true; });
+  child.kill('SIGKILL');
+  // Between the child's death and the parent noticing it, a write meets a closed pipe. An unhandled stdin error surfaces as an
+  // uncaught exception, which fails this test.
+  for (let turn = 0; turn < 10_000 && !exited; turn += 1) {
+    child.stdin.write('APPROVE late\n');
+    await new Promise((resolve) => { setImmediate(resolve); });
+  }
+  await delay(200);
+});
+
 test('two terminal asks with one approval hash each need their own displayed answer', async () => {
   const terminal = pipeTerminal(), approvalHash = 'a'.repeat(64), clock = testClock(), timer = testTimer();
   const ask = () => watched(askTerminalApproval({ approvalHash, request: { TEST: 'the same bytes' }, operation: OPEN_OPERATION, input: terminal.input, output: terminal.output, clock, timer }));

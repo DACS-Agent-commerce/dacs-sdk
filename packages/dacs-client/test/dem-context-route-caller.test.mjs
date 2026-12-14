@@ -349,7 +349,7 @@ test('an indeterminate context answer recovers only on an explicit same-scope pl
   const sent = world.sent(CONTEXT).length;
   assert.equal(world.seller.vetWrites(), 2, 'the seller wrote its Vet records');
   world.replace = null;
-  // A passive recheck has no readback for a route capability: it reads and sends nothing, and the purchase stays pending.
+  // A route capability's readback answers indeterminate: a passive recheck reads and sends nothing, and the purchase stays pending.
   const rechecked = await world.service().recheck(flow.purchase.get(), null);
   assert.deepEqual([rechecked.status, rechecked.state.protocol.stage, world.sent(CONTEXT).length], ['agreement_pending', 'identity', sent]);
   assert.deepEqual(await readBackDemDeliveryContext(world.capability, { jobId: JOB, buyer: buyer.claim }), { disposition: 'indeterminate', reason: 'DEM delivery context has no readback' });

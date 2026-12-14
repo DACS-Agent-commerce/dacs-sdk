@@ -5,6 +5,8 @@
 // The runner reports a file's own exit as a pass or fail event at nesting 0 named by the file's path. Such an
 // event becomes the file's line, never a test line. File lines and the summary are written only when the
 // runner's end-of-run summary arrives, so a run that ends early leaves a report without a summary.
+// Node 20's runner sends no summary events and reports only a failed file's exit. There the run-level plan, which
+// that runner sends last, marks the end of the run, and a file with no exit event of its own exited 0.
 import { relative, resolve, sep } from "node:path";
 import { QUALIFICATION_TEST_REPORT_SCHEMA, TEST_PATH_SEPARATOR } from "./qualification-test-run.mjs";
 
@@ -40,20 +42,30 @@ export default async function* qualificationTestReporter(source) {
   const openTests = new Map(); // file → the names of its open tests and suites, outermost first
   const fileEvents = new Map(); // file → the exit its file-level event reported
   const fileSummaries = new Map(); // file → whether the runner's summary of the file says success
+  const failedFiles = new Set(); // files with a failed or cancelled test
   const counts = Object.fromEntries(OUTCOMES.map((outcome) => [outcome, 0]));
+  let summarySeen = false;
+  let runPlanSeen = false;
+  function* finish(unreportedFilesPassed) {
+    const files = [...new Set([...openTests.keys(), ...fileSummaries.keys(), ...fileEvents.keys()])];
+    for (const file of files) {
+      const passed = fileSummaries.get(file) ?? (unreportedFilesPassed && !failedFiles.has(file));
+      const exit = fileEvents.get(file) ?? (passed ? { exitCode: 0, signal: null } : { exitCode: null, signal: null });
+      yield line({ file: reportPath(file), ...exit });
+    }
+    const tests = OUTCOMES.reduce((total, outcome) => total + counts[outcome], 0);
+    yield line({ schema: QUALIFICATION_TEST_REPORT_SCHEMA, summary: { files: files.length, tests, ...counts } });
+  }
   for await (const { type, data } of source) {
     if (type === "test:summary") {
+      summarySeen = true;
       if (data.file !== undefined) {
         fileSummaries.set(data.file, data.success === true);
         continue;
       }
-      const files = [...new Set([...openTests.keys(), ...fileSummaries.keys(), ...fileEvents.keys()])];
-      for (const file of files) {
-        const exit = fileEvents.get(file) ?? (fileSummaries.get(file) ? { exitCode: 0, signal: null } : { exitCode: null, signal: null });
-        yield line({ file: reportPath(file), ...exit });
-      }
-      const tests = OUTCOMES.reduce((total, outcome) => total + counts[outcome], 0);
-      yield line({ schema: QUALIFICATION_TEST_REPORT_SCHEMA, summary: { files: files.length, tests, ...counts } });
+      yield* finish(false);
+    } else if (type === "test:plan" && data.nesting === 0 && data.file === undefined) {
+      runPlanSeen = true;
     } else if (type === "test:start" && !isFileEvent(data)) {
       const enclosing = (openTests.get(data.file) ?? []).slice(0, data.nesting);
       openTests.set(data.file, [...enclosing, data.name]);
@@ -63,7 +75,9 @@ export default async function* qualificationTestReporter(source) {
       const enclosing = (openTests.get(data.file) ?? []).slice(0, data.nesting);
       const outcome = outcomeOf(type, data);
       counts[outcome] += 1;
+      if (outcome === "failed" || outcome === "cancelled") failedFiles.add(data.file);
       yield line({ file: reportPath(data.file), test: [...enclosing, data.name].join(TEST_PATH_SEPARATOR), outcome });
     }
   }
+  if (runPlanSeen && !summarySeen) yield* finish(true);
 }

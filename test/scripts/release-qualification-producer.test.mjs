@@ -918,6 +918,104 @@ test("an operator file is read through one no-follow handle and refused when lin
   assert.deepEqual([replaced.counts.opened, replaced.counts.closed], [1, 1]);
 });
 
+// A model file system whose handles report a failing close for `target`, or for every file when `target` is undefined.
+function closeFailingFs(model, closeError, target) {
+  return { ...model.fs, open: async (path, flags) => {
+    const handle = await model.fs.open(path, flags);
+    if (target !== undefined && path !== target) return handle;
+    return { ...handle, close: async () => { throw closeError; } };
+  } };
+}
+
+const closeFailure = () => Object.assign(new Error("close failed"), { code: "EIO" });
+
+test("a close failure after a good read is refused as evidence_unreadable with its cause", async () => {
+  const FILE = `${PARENT}/operator.json`;
+  const LIMIT = 64;
+  const closeError = closeFailure();
+  const model = modelWithParent();
+  model.seedFile(FILE, Buffer.alloc(LIMIT, 0x61));
+  const counts = { opened: 0, closed: 0 };
+  const fs = { ...model.fs, open: async (path, flags) => {
+    const handle = await model.fs.open(path, flags);
+    counts.opened += 1;
+    return { ...handle, close: async () => { counts.closed += 1; throw closeError; } };
+  } };
+  const error = await refusedWith(readNoFollowEvidence(fs, FILE, LIMIT), "evidence_unreadable");
+  assert.equal(error.cause, closeError);
+  assert.deepEqual([counts.opened, counts.closed], [1, 1]);
+});
+
+test("a close failure keeps the earlier refusal: over the limit, a read error or a change during the read", async () => {
+  const FILE = `${PARENT}/operator.json`;
+  const LIMIT = 64;
+  const closeError = closeFailure();
+  const readError = Object.assign(new Error("read failed"), { code: "EIO" });
+  function build(bytes, intercept) {
+    const model = modelWithParent();
+    model.seedFile(FILE, bytes);
+    const state = { opened: 0, closed: 0, last: undefined };
+    const fs = { ...model.fs, open: async (path, flags) => {
+      const handle = await model.fs.open(path, flags);
+      state.opened += 1;
+      state.last = handle;
+      return { ...handle, close: async () => { state.closed += 1; throw closeError; } };
+    } };
+    if (intercept !== undefined) model.intercept = (operation) => intercept(operation, state);
+    return { model, fs, state };
+  }
+
+  const oversized = build(Buffer.alloc(LIMIT + 1, 0x61));
+  const over = await refusedWith(readNoFollowEvidence(oversized.fs, FILE, LIMIT), "evidence_oversized");
+  assert.equal(over.cause, undefined);
+  assert.deepEqual([oversized.state.opened, oversized.state.closed], [1, 1]);
+
+  const failed = build(Buffer.from("operator bytes"), (operation) => { if (operation === "read") throw readError; });
+  const readFailure = await refusedWith(readNoFollowEvidence(failed.fs, FILE, LIMIT), "evidence_unreadable");
+  assert.equal(readFailure.cause, readError);
+  assert.deepEqual([failed.state.opened, failed.state.closed], [1, 1]);
+
+  const changed = build(Buffer.from("operator bytes"), (operation, state) => {
+    if (operation !== "read") return;
+    state.last.node.content = Buffer.from("operator bytes, now longer");
+    state.last.node.mtimeMs += 1;
+  });
+  await refusedWith(readNoFollowEvidence(changed.fs, FILE, LIMIT), "evidence_unsafe");
+  assert.deepEqual([changed.state.opened, changed.state.closed], [1, 1]);
+});
+
+test("a close failure while reading a staged result is refused as evidence_unreadable", async () => {
+  const { model } = await modelSet();
+  const closeError = closeFailure();
+  const fs = closeFailingFs(model, closeError, `${RESULTS}/${resultFileName("r1")}`);
+  const error = await refusedWith(readResultRecords(EVIDENCE, fs), "evidence_unreadable");
+  assert.equal(error.cause, closeError);
+});
+
+test("a close failure while reading the provenance is refused as evidence_unreadable", async () => {
+  const { model, set } = await modelSet();
+  const closeError = closeFailure();
+  const fs = closeFailingFs(model, closeError, set.provenancePath);
+  const error = await refusedWith(readStrictProvenance(set.provenancePath, fs), "evidence_unreadable");
+  assert.equal(error.cause, closeError);
+});
+
+test("a close failure on a consume or plugin receipt is refused as evidence_unreadable, not a malformed receipt", async () => {
+  const { model, set } = await modelSet();
+  const closeError = closeFailure();
+  const provenance = strictProvenance();
+  const graphInputs = { provenance, receiptsDirectory: set.receiptsDirectory, evidenceDirectory: EVIDENCE };
+  const pluginManifest = `${EVIDENCE}/graphs/plugin-http-mcp/package.json`;
+  const pluginError = await refusedWith(qualificationGraphIdentities(graphInputs, closeFailingFs(model, closeError, pluginManifest)), "evidence_unreadable");
+  assert.equal(pluginError.cause, closeError);
+  const pluginLock = `${EVIDENCE}/graphs/plugin-http-mcp/package-lock.json`;
+  const pluginLockError = await refusedWith(qualificationGraphIdentities(graphInputs, closeFailingFs(model, closeError, pluginLock)), "evidence_unreadable");
+  assert.equal(pluginLockError.cause, closeError);
+  const consumeLock = `${set.receiptsDirectory}/without-native/package-lock.json`;
+  const consumeError = await refusedWith(qualificationGraphIdentities(graphInputs, closeFailingFs(model, closeError, consumeLock)), "evidence_unreadable");
+  assert.equal(consumeError.cause, closeError);
+});
+
 test("result file names map to kinds only in their exact canonical encoding", () => {
   for (const kind of REQUIRED_QUALIFICATION_RESULTS) assert.equal(kindOfResultFile(resultFileName(kind)), kind);
   assert.equal(resultFileName("plugin-regression:stdio"), "plugin-regression%3Astdio.json");

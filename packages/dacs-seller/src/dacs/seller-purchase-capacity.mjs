@@ -8,7 +8,8 @@ import { canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 
-const SLOT_UNITS = 17;
+/** The reservation units one route's slot of an allocation holds. */
+export const SLOT_UNITS = 17;
 const DEFAULT_MAX_RECORDS = 10000;
 const STORE_CAPACITY_CODE = 'peer_store_capacity';
 const BASE_ROUTES = Object.freeze([PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.payments]);
@@ -27,7 +28,8 @@ const isUint = (value) => Number.isSafeInteger(value) && value >= 0;
 const fail = (code, status) => { throw new SellerTransportError(code, status); };
 const sameParties = (allocation, purchase) => allocation.buyer === purchase.buyer && allocation.seller === purchase.seller
   && canonicalize(allocation.listingPin) === canonicalize(purchase.listingPin);
-const unspent = (slot) => (slot.state === 'open' ? Math.max(0, SLOT_UNITS - slot.spent) : 0);
+/** The units `slot` (`{ state, spent }`) still holds back: what is left of SLOT_UNITS while it is open, 0 once it is closed. */
+export const unspent = (slot) => (slot.state === 'open' ? Math.max(0, SLOT_UNITS - slot.spent) : 0);
 function requirePurchase(purchase) {
   if (!isCanonicalJobId(purchase?.jobId) || typeof purchase.buyer !== 'string' || typeof purchase.seller !== 'string' || !pinValid(purchase.listingPin)) {
     throw new TypeError('a purchase is a canonical job, exact buyer and seller strings and a valid Listing pin');

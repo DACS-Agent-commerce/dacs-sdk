@@ -153,7 +153,7 @@ test('an authenticated answer that names another seller is refused and no plan i
 
 test('the DEM delivery context plan step still gives its provider only the scope, the bundle and the writable check', async (t) => {
   const calls = [];
-  const demDeliveryContext = createDemDeliveryContext({ authority: 'TEST-dem-provider', resolveSeller: async () => null,
+  const demDeliveryContext = createDemDeliveryContext({ readBack: async () => { throw new Error('unexpected context readback'); }, authority: 'TEST-dem-provider', resolveSeller: async () => null,
     resolveBuyer: async (...args) => { calls.push(args); return { disposition: 'absent', reason: 'TEST no context' }; } });
   const world = await bootstrapWorld(t, { demDeliveryContext });
   const purchase = world.purchase(JOB, { agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
@@ -229,7 +229,7 @@ test('a plan step that failed after the context request was sent resends the sam
 });
 
 test('the protocol object reports agreementContextConfigured exactly when an Agreement context provider was configured', async (t) => {
-  const demDeliveryContext = createDemDeliveryContext({ authority: 'TEST-dem-provider', resolveBuyer: async () => null, resolveSeller: async () => null });
+  const demDeliveryContext = createDemDeliveryContext({ readBack: async () => { throw new Error('unexpected context readback'); }, authority: 'TEST-dem-provider', resolveBuyer: async () => null, resolveSeller: async () => null });
   const worlds = [await bootstrapWorld(t, { agreementContext: resolver() }), await bootstrapWorld(t, { demDeliveryContext }), await bootstrapWorld(t)];
   assert.deepEqual(worlds.map((world) => world.service().agreementContextConfigured), [true, false, false]);
   setPurchaseAdmission('testnet-tp1');
@@ -259,7 +259,7 @@ test('the public protocol reports either configured Agreement context without I/
   // The member's value when it is an own boolean, and 'absent' otherwise.
   const own = (protocol) => (Object.hasOwn(protocol, 'agreementContextCapabilityAvailable') && typeof protocol.agreementContextCapabilityAvailable === 'boolean'
     ? protocol.agreementContextCapabilityAvailable : 'absent');
-  const demDeliveryContext = createDemDeliveryContext({ authority: 'TEST-context-capability', resolveBuyer: async () => null, resolveSeller: async () => null });
+  const demDeliveryContext = createDemDeliveryContext({ readBack: async () => { throw new Error('unexpected context readback'); }, authority: 'TEST-context-capability', resolveBuyer: async () => null, resolveSeller: async () => null });
   const rows = [
     ['an Agreement context', {}, true, true, AGREEMENT_CONTEXT_SOURCE],
     ['a DEM delivery context', { demDeliveryContext }, true, false, DEM_DELIVERY_CONTEXT_SOURCE],
