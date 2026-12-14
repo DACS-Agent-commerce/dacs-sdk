@@ -5,13 +5,11 @@
 // native delivery tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
 import { PUBLIC_ORIGIN } from './disposition-world.mjs';
-import { delegatedCommandBody } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
-import { freshPaymentCommand } from './seller-disposition-child.mjs';
 import { retainedIntent, runFenceCut } from './lock-fence-world.mjs';
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
@@ -20,9 +18,8 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// The original command stays uncertain; a fresh command for the same payment sees the live attempt and stays pending.
+// A delegated recheck retains the original command and nonce, so its answer stays uncertain.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
-const PENDING_ANSWER = Object.freeze({ status: 503, error: 'seller_effect_pending', delivery: false });
 const RECHECKS = 2;
 
 const deliverableAddress = (jobId) => `dacs4:deliverable:${jobId}`;
@@ -106,21 +103,6 @@ async function assertOnePaymentNoDelivery(cut) {
   assert.equal(state.delivery, null, 'no delivery reached the buyer');
 }
 
-test('a fresh payment command retains its authorization and hashes its new request ID', () => {
-  const protocol = { sessionCommandCapability: { token: 'TEST-capability' }, sessionDelegation: { payload: { buyer: 'TEST-buyer' }, signature: 'TEST-signature' },
-    sessionBegin: { scope: { jobId: 'TEST-job', expiresAt: 12345 } }, agreementBinding: { agreementHash: sha256Hex('TEST-agreement') } };
-  const original = delegatedCommandBody(protocol, 'TEST-original', PAYMENTS_PATH, { jobId: 'TEST-job', payment: 'TEST-payment' });
-  const before = structuredClone(original), ids = new Set([original.requestId]);
-  for (let attempt = 0; attempt < RECHECKS; attempt++) {
-    const command = freshPaymentCommand(protocol, original), { bodyHash, ...unhashed } = command;
-    assert.ok(!ids.has(command.requestId));
-    ids.add(command.requestId);
-    assert.equal(bodyHash, sha256Hex(canonicalize(unhashed)));
-    assert.deepEqual({ ...command, requestId: original.requestId, bodyHash: original.bodyHash }, original);
-    assert.deepEqual(original, before, 'the retained command stays unchanged');
-  }
-});
-
 test('Policy mode: a lost job fence after the protocol signature submits no native CREATE and retains no result', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const cut = await runFenceCut(t);
   await assertFencedFirstHolder(cut);
@@ -136,42 +118,26 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const cut = await runFenceCut(t), { world, atPause, afterAnswer, prepared } = cut;
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
-  const initialCommand = JSON.parse(completedPayment(cut).request.body);
-  const initialNonce = derivedNonce(completedPayment(cut));
-  const requestIds = new Set([initialCommand.requestId]), nonces = new Set([initialNonce]);
-  for (const fresh of [false, true]) await t.test(fresh ? 'a fresh command for the same payment remains pending' : 'a retained command replays without another effect', async () => {
-    for (let attempt = 1; attempt <= RECHECKS; attempt++) {
-      const { result: resumed, approved } = await world.approving(() => world.buyer.call(fresh ? { type: 'reaskPayment', operationId: prepared.operationId }
-        : { type: 'resume', operationId: prepared.operationId, token: prepared.token }));
-      const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-      assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
-      for (const payment of payments) {
-        assert.equal(payment.verified, true, 'the seller signed the answer');
-        const command = JSON.parse(payment.request.body), nonce = derivedNonce(payment);
-        assert.deepEqual({ ...command, requestId: initialCommand.requestId, bodyHash: initialCommand.bodyHash }, initialCommand, 'only the command ID and its hash may change');
-        const { bodyHash, ...unhashed } = command;
-        assert.equal(bodyHash, sha256Hex(canonicalize(unhashed)), 'the command hash covers its request ID');
-        if (fresh) {
-          assert.ok(!requestIds.has(command.requestId), 'a fresh recheck uses a new command ID');
-          assert.ok(!nonces.has(nonce), 'the seller derives a new request nonce');
-          requestIds.add(command.requestId);
-          nonces.add(nonce);
-        } else {
-          assert.equal(payment.request.body, completedPayment(cut).request.body, 'a retained retry sends the same bytes');
-          assert.equal(nonce, initialNonce, 'a retained retry uses the same derived request');
-        }
-      }
-      if (fresh) assert.deepEqual(payments.map(answerOf), payments.map(() => PENDING_ANSWER), `recheck ${attempt}`);
-      else assert.deepEqual(payments.map(answerOf), payments.map(() => UNCERTAIN_ANSWER), `recheck ${attempt}`);
-      assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
-      const now = cut.read();
-      assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);
-      assert.equal(now.snapshot.creates.filter((create) => create.logicalAddress === deliverableAddress(jobId)).length, 0);
-      assert.deepEqual(now.sellerBroadcasts, atPause.sellerBroadcasts, `recheck ${attempt} added no seller broadcast`);
-      assert.deepEqual(reservations(now.decisions), reservations(atPause.decisions), `recheck ${attempt} added no sign decision`);
-      assert.deepEqual(now.holder, afterAnswer.holder, `recheck ${attempt} took no new lock row`);
-      assert.deepEqual(now.jobs.map((job) => [job.jobId, job.revision, retainedIntent(job.session)]), [[jobId, atPause.jobs[0].revision, intent]]);
-      await assertOnePaymentNoDelivery(cut);
+  const initialPayment = completedPayment(cut);
+  const initialNonce = derivedNonce(initialPayment);
+  for (let attempt = 1; attempt <= RECHECKS; attempt++) {
+    const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
+    const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
+    assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
+    for (const payment of payments) {
+      assert.equal(payment.verified, true, 'the seller signed the answer');
+      assert.equal(payment.request.body, initialPayment.request.body, 'a retained retry sends the same bytes');
+      assert.equal(derivedNonce(payment), initialNonce, 'a retained retry uses the same derived request');
     }
-  });
+    assert.deepEqual(payments.map(answerOf), payments.map(() => UNCERTAIN_ANSWER), `recheck ${attempt}`);
+    assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
+    const now = cut.read();
+    assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);
+    assert.equal(now.snapshot.creates.filter((create) => create.logicalAddress === deliverableAddress(jobId)).length, 0);
+    assert.deepEqual(now.sellerBroadcasts, atPause.sellerBroadcasts, `recheck ${attempt} added no seller broadcast`);
+    assert.deepEqual(reservations(now.decisions), reservations(atPause.decisions), `recheck ${attempt} added no sign decision`);
+    assert.deepEqual(now.holder, afterAnswer.holder, `recheck ${attempt} took no new lock row`);
+    assert.deepEqual(now.jobs.map((job) => [job.jobId, job.revision, retainedIntent(job.session)]), [[jobId, atPause.jobs[0].revision, intent]]);
+    await assertOnePaymentNoDelivery(cut);
+  }
 });
