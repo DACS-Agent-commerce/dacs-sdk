@@ -22,14 +22,18 @@ const { boundFetch } = createRequire(import.meta.url)("../../scripts/bounded-und
 const registryFixture = pathToFileURL(join(repositoryRoot, "test/scripts/fixtures/loopback-npm-registry.mjs")).href;
 const materializeScript = join(repositoryRoot, "test/scripts/fixtures/materialize-install.mjs");
 const STALL_TEST_TIMEOUT_MS = 290_000;
+// The rebuild control's own deadline, below the test's: a fallback that leaves the loopback hosts fails here instead of
+// blocking the runner, which cannot interrupt a synchronous child.
+const REBUILD_CONTROL_TIMEOUT_MS = 120_000;
 // npm asks for a failed packument from more than one place, each with its own retries. The install cases make each fetch
 // once, so a stalled answer costs one transport deadline per fetch and all three legs fit in the test's timeout. The
 // unbounded copy runs through the local runner, which sets its own retries.
 const ONE_FETCH_ATTEMPT = { npm_config_fetch_retries: "0" };
 
-// Answers every request with a declared length one byte over the transport's response limit and no body.
+// Answers every request with a declared length one byte over the transport's response limit and no body. The connection
+// closes with the answer, so a reader without the transport ends at the truncated body instead of waiting for more.
 function oversizedAnswer(request, response) {
-  response.writeHead(200, { "content-type": "application/json", "content-length": String(64 * 1024 * 1024 + 1) });
+  response.writeHead(200, { "content-type": "application/json", "content-length": String(64 * 1024 * 1024 + 1), connection: "close" });
   response.end();
   return true;
 }
@@ -60,10 +64,11 @@ function stalledPrebuild(request, response) {
   return true;
 }
 
-// The prebuild host has no prebuilt archive, so node-gyp builds; its header download is over the response limit.
+// The prebuild host has no prebuilt archive, so node-gyp builds; its header download is over the response limit and the
+// connection closes with the answer, so a reader without the transport ends at the truncated body.
 function oversizedHeaders(request, response) {
   if (!request.url.includes("-headers.tar.gz")) return false;
-  response.writeHead(200, { "content-type": "application/gzip", "content-length": String(64 * 1024 * 1024 + 1) });
+  response.writeHead(200, { "content-type": "application/gzip", "content-length": String(64 * 1024 * 1024 + 1), connection: "close" });
   response.end();
   return true;
 }
@@ -276,15 +281,17 @@ test("the admitted driver's rebuild, with the real better-sqlite3 12.6.2 and its
     // The same rebuild without the transport variables passes admission and fails only at extraction.
     const control = await cp(consumer, join(directory, "control"), { recursive: true }).then(() => join(directory, "control"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/token|auth|password|^NODE_OPTIONS$|^DACS_BOUNDED_NPM_HTTP$/i.test(name)));
-    const output = (() => {
+    const controlRun = (() => {
       try {
-        return execFileSync(realNpm(), ["rebuild", "better-sqlite3@12.6.2", "--ignore-scripts=false", "--foreground-scripts"], { cwd: control, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+        return { output: execFileSync(realNpm(), ["rebuild", "better-sqlite3@12.6.2", "--ignore-scripts=false", "--foreground-scripts"], { cwd: control, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+          timeout: REBUILD_CONTROL_TIMEOUT_MS, killSignal: "SIGKILL",
           env: { ...env, npm_config_better_sqlite3_binary_host: registry.url.replace(/\/$/, ""), npm_config_dist_url: registry.url.replace(/\/$/, ""),
-            npm_config_cache: join(directory, "control-cache"), npm_config_devdir: join(directory, "control-gyp") } });
-      } catch (error) { return `${error.stdout}${error.stderr}`; }
+            npm_config_disturl: registry.url.replace(/\/$/, ""), npm_config_cache: join(directory, "control-cache"), npm_config_devdir: join(directory, "control-gyp") } }), timedOut: false };
+      } catch (error) { return { output: `${error.stdout ?? ""}${error.stderr ?? ""}${error.message}`, timedOut: error.code === "ETIMEDOUT" }; }
     })();
-    assert.doesNotMatch(output, /ELIMIT npm HTTP response/);
-    assert.match(output, /prebuild-install warn install (?!ELIMIT)/, output.slice(-2000));
+    assert.equal(controlRun.timedOut, false, "the control rebuild ends within its own deadline");
+    assert.doesNotMatch(controlRun.output, /ELIMIT npm HTTP response/);
+    assert.match(controlRun.output, /prebuild-install warn install (?!ELIMIT)/, controlRun.output.slice(-2000));
   }, payload);
   await withRegistry(stalledPrebuild, async (registry) => {
     const refused = await rebuildCase(directory, result, registry, consume);

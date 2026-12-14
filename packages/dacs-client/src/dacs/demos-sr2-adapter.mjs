@@ -79,10 +79,27 @@ export function creationProvenanceMatches(native, txHash, allowPairedAbsence) {
     && native.interactionTxs.includes(txHash);
 }
 
+/** An SR-2 refusal with its `code`; `cause`, when given, is the error that caused it. */
 export class DemosSr2Error extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  constructor(code, message, { cause } = {}) { super(message, cause === undefined ? undefined : { cause }); this.code = code; }
 }
 const reject = (code, message) => { throw new DemosSr2Error(code, message); };
+// A source read that failed (transport, HTTP, reply limit, deadline or binding observation) rather than answered.
+// The adapter marks the refusals it makes for one itself; a caller-supplied code never makes one.
+const lookupFailures = new WeakSet();
+const lookupFailure = (code, message, cause) => {
+  const error = new DemosSr2Error(code, message, { cause });
+  lookupFailures.add(error);
+  throw error;
+};
+/** The error a failed SR-2 source read threw, when `error` is the adapter's refusal for one; otherwise undefined. */
+export const demosSr2LookupCause = (error) => (lookupFailures.has(error) ? error.cause : undefined);
+/**
+ * `reader`'s receipt verdict for `input` as `{ verdict, cause? }`: `cause` is the error a failed source read threw,
+ * from a reader with `verifyReceiptDiagnostic`; a reader with only `verifyReceipt` gives the verdict alone.
+ */
+export const verifyReceiptWithCause = async (reader, input) => (typeof reader.verifyReceiptDiagnostic === 'function'
+  ? reader.verifyReceiptDiagnostic(input) : { verdict: await reader.verifyReceipt(input) });
 // An authenticated contradiction: the exact writer's signed CREATE, named by
 // the caller (not chosen by the node), verifies (its hash and signature, and
 // its source binding) and its content contradicts what the caller pinned. Its
@@ -183,9 +200,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       return await sourceCapability.readRpc(path, body, options);
     } catch (error) {
       if (error instanceof DemosSr2Error) throw error;
-      if (error?.code === RESPONSE_BYTE_LIMIT) reject('source-read-over-limit', 'SR-2 observation exceeds its byte limit');
-      if (options?.signal.aborted) reject('source-read-timeout', 'SR-2 observation passed its deadline');
-      reject('indeterminate', `SR-2 observation unavailable: ${error.kind ?? 'transport'}`);
+      if (error?.code === RESPONSE_BYTE_LIMIT) lookupFailure('source-read-over-limit', 'SR-2 observation exceeds its byte limit', error);
+      if (options?.signal.aborted) lookupFailure('source-read-timeout', 'SR-2 observation passed its deadline', error);
+      lookupFailure('indeterminate', `SR-2 observation unavailable: ${error?.kind ?? 'transport'}`, error);
     }
   }
   async function nodeCall(message, data) {
@@ -197,7 +214,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     {
       let binding;
       try{binding=await sourceCapability.observeBinding(signal === undefined ? undefined : { signal, timeoutMs });}
-      catch(error){reject('indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`);}
+      catch(error){lookupFailure('indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`,error);}
       const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
       if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
         ||typeof binding.connectionId!=='string'||!binding.connectionId||!object(binding.source)||!integer(binding.observedAt)||!integer(binding.expiresAt)||binding.expiresAt<=binding.observedAt) reject('indeterminate','source-bound chain identity observation is malformed');
@@ -483,40 +500,63 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  // The receipt is first checked against the request with no read: a receipt
-  // that does not describe this artifact is invalid, as before. After that,
-  // `invalid` only for an authenticated contradiction: the exact writer's
-  // signed CREATE named by this receipt verifies and contradicts the artifact,
-  // its kind, delivery scope or content hash. Anything that depends on a node
-  // answer is otherwise `indeterminate` (the source change): a node answer that does not
-  // authenticate or is missing or unconfirmed, another chain identity (node or
-  // pin data, not the record), block facts that differ from the receipt, a
-  // local fault, or any foreign error.
-  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact), signedProjection }) {
-    try {
-      const projection = signedProjection === undefined ? undefined : clone(signedProjection);
-      if (!isAnchorReceipt(receipt) || receipt.logicalAddress !== logicalAddress || receipt.writer !== expectedWriter || receipt.contentHash !== receiptContentHash) return 'invalid';
-      const proof = decodeDemosAnchorReceiptProof(receipt);
-      if (proof.chainIdentity !== expectedIdentity || proof.operation !== 'create') return 'invalid';
-      const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
-      if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-      const native = await nativeRead(receipt.nativeAddress);
-      const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection);
-      // Authenticated: the native metadata and data equal the signed CREATE's.
-      if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
-      if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
-      if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
-      const expected = record.receipt;
-      // observedAt is the original observation, not this reauthentication's
-      // wall clock. Every other field must match fresh inclusion/native facts.
-      record.demosEvidence.nativeRead.observedAt = receipt.observedAt;
-      if (!demosWriteEvidenceBindsReceiptContent(record.demosEvidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
-      // The rest of the receipt (block, proof hashes, nonce) is compared with
-      // fresh node facts that are not signed: a difference is not established.
-      const reprojection = demosWriteEvidenceToAnchorReceipt({ logicalAddress, contentHash: receiptContentHash, writer: expectedWriter, evidence: record.demosEvidence });
-      return canonicalize(reprojection) === canonicalize(receipt) && expected.nativeAddress === receipt.nativeAddress ? 'valid' : 'indeterminate';
-    } catch (error) {
-      return isDemosSr2Contradiction(error) ? 'invalid' : 'indeterminate';
+  // One receipt check behind three entries. A receipt whose shape or pointers
+  // do not describe this artifact, or whose observation time is malformed, is
+  // `indeterminate` before any read: an unauthenticated offer contradicts
+  // nothing. `invalid` only for an authenticated contradiction: the exact
+  // writer's signed CREATE named by this receipt verifies and contradicts the
+  // artifact, its kind, delivery scope or content hash. Anything else that
+  // depends on a node answer is `indeterminate`: a node answer that does not
+  // authenticate or is missing or unconfirmed, another chain identity, block
+  // facts that differ from the receipt, an observation time before the
+  // containing block, a local fault, or any foreign error.
+  async function checkReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact), signedProjection }) {
+    const unestablished = { verdict: 'indeterminate' };
+    const projection = signedProjection === undefined ? undefined : clone(signedProjection);
+    if (!isAnchorReceipt(receipt) || !integer(receipt.observedAt) || receipt.logicalAddress !== logicalAddress || receipt.writer !== expectedWriter || receipt.contentHash !== receiptContentHash) return unestablished;
+    const proof = decodeDemosAnchorReceiptProof(receipt);
+    if (proof.chainIdentity !== expectedIdentity || proof.operation !== 'create') return unestablished;
+    const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
+    if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return unestablished;
+    const native = await nativeRead(receipt.nativeAddress);
+    const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection);
+    // Authenticated: the native metadata and data equal the signed CREATE's.
+    if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
+    if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
+    if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
+    // No observation precedes the block that included the CREATE.
+    if (receipt.observedAt < record.demosEvidence.blockTimestamp) return unestablished;
+    // observedAt is the original observation, not this reauthentication's
+    // wall clock: only a copy's observation time changes. Every other field
+    // must match fresh inclusion/native facts.
+    const evidence = { ...record.demosEvidence, nativeRead: { ...record.demosEvidence.nativeRead, observedAt: receipt.observedAt } };
+    if (!demosWriteEvidenceBindsReceiptContent(evidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
+    // The rest of the receipt (block, proof hashes, nonce) is compared with
+    // fresh node facts that are not signed: a difference is not established.
+    const reprojection = demosWriteEvidenceToAnchorReceipt({ logicalAddress, contentHash: receiptContentHash, writer: expectedWriter, evidence });
+    return canonicalize(reprojection) === canonicalize(receipt) && record.receipt.nativeAddress === receipt.nativeAddress
+      ? { verdict: 'valid', nativeAddress: record.receipt.nativeAddress, txHash: record.receipt.transactionRef.value, artifactHash: contentHash(record.artifact) }
+      : unestablished;
+  }
+  const refusedVerdict = (error) => (isDemosSr2Contradiction(error) ? 'invalid' : 'indeterminate');
+  // The verdict only: valid, invalid or indeterminate.
+  async function verifyReceipt(input) {
+    try { return (await checkReceipt(input)).verdict; } catch (error) { return refusedVerdict(error); }
+  }
+  // The verdict, with the error a failed source read threw as `cause`.
+  async function verifyReceiptDiagnostic(input) {
+    try { return { verdict: (await checkReceipt(input)).verdict }; } catch (error) {
+      const cause = demosSr2LookupCause(error);
+      return { verdict: refusedVerdict(error), ...(cause === undefined ? {} : { cause }) };
+    }
+  }
+  // An offered receipt: a failed source read rejects with its refusal (whose
+  // cause is the read's error); `valid` carries the freshly authenticated
+  // native address, transaction hash and artifact content hash.
+  async function verifyOfferedCommitment(input) {
+    try { return await checkReceipt(input); } catch (error) {
+      if (lookupFailures.has(error)) throw error;
+      return { verdict: refusedVerdict(error) };
     }
   }
 
@@ -608,5 +648,6 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt };
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt,
+    verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

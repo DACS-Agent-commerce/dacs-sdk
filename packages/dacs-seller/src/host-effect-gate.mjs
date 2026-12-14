@@ -6,6 +6,9 @@ import { WireError } from '@kynesyslabs/dacs/wire';
 /** The one reason a refusal caused by a closed host gate carries, as its own `reason` property. */
 export const HOST_CLOSED = 'host-closed';
 
+/** True when `error` is an object whose own `reason` is HOST_CLOSED; false for anything else. Never throws. */
+export const isHostClosed = (error) => error !== null && typeof error === 'object' && Object.hasOwn(error, 'reason') && error.reason === HOST_CLOSED;
+
 /**
  * Returns a frozen `{ stopCheck, assertLocalEffectAdmission, close }` over the host's `stopCheck` (KILL and the process stop flag).
  * `close()` closes the gate for good. `stopCheck()` resolves true while the gate is closed, without asking; otherwise it awaits

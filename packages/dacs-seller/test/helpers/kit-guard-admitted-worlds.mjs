@@ -136,6 +136,7 @@ async function journalGroup(context) {
   const { readInactiveForkNetworkInfo } = await import('./network-info.mjs');
   const { createPaymentEvidenceWalletJournal } = await import('../../src/dacs/payment-evidence-wallet-journal.mjs');
   const { createDeliverableWalletJournal } = await import('../../src/dacs/deliverable-wallet-journal.mjs');
+  const { withDirectPaymentCreate } = await import('../../src/dacs/seller-payment-resume.mjs');
   const directory = privateDirectory(context), node = walletChain(), counts = { signs: 0, sends: 0 };
   const options = (name) => ({ path: join(directory, name), readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo,
     signCreate: async (asked) => { counts.signs++; return node.signCreate(asked); },
@@ -153,7 +154,9 @@ async function journalGroup(context) {
     ensureEvidence: await target(context, counts, { issued: true, prepare: anchored,
       call: () => statusOf(evidence.ensureEvidence({ ...input, expectedJournalId: evidence.journalId })) }),
     guardedCreate: await target(context, counts, {
-      call: () => statusOf(deliverable.submitAuthorized({ ...deliverableInput(node.claim), expectedJournalId: deliverable.journalId }, () => true)) }),
+      call: () => { const created = deliverableInput(node.claim);
+        return statusOf(withDirectPaymentCreate({ jobId: created.jobId }, () => deliverable.submitAuthorized(
+          { ...created, paymentCreateAdmission: 'direct', expectedJournalId: deliverable.journalId }, () => true))); } }),
   };
 }
 
@@ -410,6 +413,25 @@ async function keyGroup(context) {
   return { 'sellerKey.sign': sign, 'sellerKey.readOnlyAnswerSigner': readOnlyAnswerSigner };
 }
 
+// A delegated session key made for one job, signing that job's request; every node:crypto signature is counted. Making the key is not
+// an effect, so it is made the same way in both guard states.
+async function delegatedKeyGroup(context) {
+  const { cryptoCalls } = await import('./seller-key-fixture.mjs');
+  const { openDelegatedCustody } = await import('../../src/dacs/seller-delegated-keys.mjs');
+  const { createSellerTransportStore } = await import('../../src/dacs/seller-transport-auth.mjs');
+  const { LIFETIME_MS, NOW, PIN, buyer, jobOf, requestFor, seller } = await import('./delegated-custody-fixture.mjs');
+  const directory = privateDirectory(context), jobId = jobOf(1), expiresAt = NOW + LIFETIME_MS;
+  const store = createSellerTransportStore({ path: join(directory, 'delegated-keys.sqlite'), delegatedKeys: true });
+  context.after(() => store.close());
+  const custody = openDelegatedCustody({ store, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => NOW,
+    encryptionKey: new Uint8Array(32).fill(9), seller: seller.claim, listingPin: PIN });
+  custody.sessions.begin({ jobId, buyer: buyer.claim, listingPin: PIN, expiresAt });
+  const counts = { get signs() { return cryptoCalls.signs; }, sends: 0 };
+  const sign = await target(context, counts, { call: () => ({ signatureBytes: Buffer.from(custody.internals.signDelegatedRequest({ jobId, request: requestFor({ jobId }, expiresAt),
+    generation: 0, lease: custody.hostLease }).signature, 'base64url').length }) });
+  return { 'sellerDelegatedKey.sign': sign };
+}
+
 /** The guard's valid worlds by group, each `{ entries, run }`; `run(context)` resolves `{ <entry>: { refusal, outcome, signs, sends } }`. */
 export const ADMITTED_GROUPS = Object.freeze({
   host: { entries: ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient'], run: hostGroup },
@@ -423,6 +445,7 @@ export const ADMITTED_GROUPS = Object.freeze({
   anchor: { entries: ['publish', 'storageWriteRpcSigner'], run: anchorGroup },
   wallet: { entries: ['createSellerNodeWallet', 'createSellerWalletSession', 'sellerWalletSession.finalize'], run: walletGroup },
   key: { entries: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'], run: keyGroup },
+  'delegated-key': { entries: ['sellerDelegatedKey.sign'], run: delegatedKeyGroup },
   ...CAPABILITY_AND_COMMAND_GROUPS,
   ...PAYMENT_EVIDENCE_GROUPS,
   ...START_AND_RESUME_GROUPS,

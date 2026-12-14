@@ -8,6 +8,7 @@ test("fails", () => {
   throw new Error("this test fails on purpose");
 });
 test("returns before its subtest ends", (t) => {
-  // The parent returns at once, so the runner cancels the subtest that never settles.
+  // Fail the parent explicitly so cancellation does not depend on whether the runner waits for subtests.
   t.test("is cancelled", () => new Promise(() => {}));
+  throw new Error("the parent fails before its subtest ends");
 });

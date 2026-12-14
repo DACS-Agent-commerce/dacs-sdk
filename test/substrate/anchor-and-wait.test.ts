@@ -177,6 +177,7 @@ async function makeAdapter(options?: {
   vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
     chainId: null, genesisHash: "test-chain", genesisDataHash: null, source: "genesis-read",
   });
+  await adapter.initialize();
   const raw = adapter.raw as any;
   let signedCount = 0;
   const signedPayloads = new Map<
