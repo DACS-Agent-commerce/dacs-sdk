@@ -1528,6 +1528,21 @@ test("source and packed manifests independently refuse a missing publishConfig o
   assert.throws(() => validateManifest({ ...manifest(), publishConfig: inherited }, core), /release identity or publish policy is invalid/);
 }));
 
+test("each pinned preparation manifest hash matches its package's current manifest", async () => {
+  for (const definition of repositoryPolicy.packages) {
+    if (definition.preparationManifestSha256 === undefined) continue;
+    const bytes = await readFile(join(repositoryRoot, definition.directory, "package.json"));
+    assert.equal(definition.preparationManifestSha256, createHash("sha256").update(bytes).digest("hex"), definition.name);
+  }
+});
+
+test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", async () => {
+  for (const definition of repositoryPolicy.packages) {
+    const bytes = await readFile(join(repositoryRoot, definition.directory, "package.json"));
+    if (JSON.parse(bytes).private === true) assert.equal(definition.preparationManifestSha256, createHash("sha256").update(bytes).digest("hex"), definition.name);
+  }
+});
+
 test("the final policy has no preparation blockers, and strict admission fails on any blocker", { timeout: 300_000 }, () => fixture(async root => {
   assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation(?!ManifestSha256")/);
   await sourceTree(root);

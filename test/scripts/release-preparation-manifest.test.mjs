@@ -13,20 +13,6 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const policy = await loadPolicy(root);
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
-test("each pinned preparation manifest hash matches its package's current manifest", async () => {
-  for (const definition of policy.packages) {
-    const bytes = await readFile(join(root, definition.directory, "package.json"));
-    assert.equal(definition.preparationManifestSha256, sha256(bytes), definition.name);
-  }
-});
-
-test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", async () => {
-  for (const definition of policy.packages) {
-    const bytes = await readFile(join(root, definition.directory, "package.json"));
-    if (JSON.parse(bytes).private === true) assert.equal(definition.preparationManifestSha256, sha256(bytes), definition.name);
-  }
-});
-
 test("preparation manifest pins accept only lowercase SHA-256 digests for every package", () => {
   for (const definition of policy.packages) {
     for (const value of [null, 1, {}, "", "a".repeat(63), "A".repeat(64), "g".repeat(64), "a".repeat(64) + "\n"]) {
@@ -65,4 +51,8 @@ test("preparation checks exact source manifest bytes for every package, includin
       }
     }
   } finally { await rm(fixture, { recursive: true, force: true }); }
+});
+
+test("the release policy pins only the client preparation manifest", () => {
+  assert.deepEqual(policy.packages.filter(definition => definition.preparationManifestSha256 !== undefined).map(definition => definition.name), ['@kynesyslabs/dacs-client']);
 });
