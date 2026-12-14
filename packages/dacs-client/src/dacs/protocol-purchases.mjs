@@ -950,7 +950,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer) return savedAnswer(entry);
+    if (entry.answer && !(retryableCommandAnswer(entry) && readbackReplayScope.getStore() === true)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
@@ -1046,6 +1046,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return scope;
     };
   }
+  // Readback may repeat a retryable command under its stored ID and bytes; ordinary repeats keep the saved answer.
+  const readbackReplayScope = new AsyncLocalStorage();
+  const asReadbackReplay = (work) => readbackReplayScope.run(true, work);
   // The purchases' discovery proof sessions by purchase id, in this process only: a restart reads discovery again. A session
   // serves only the actor connection, seller, endpoint and Listing pin it was read for, and only while its purchase is stored,
   // not ended and not committed; expired sessions are dropped at every lookup.
@@ -1818,7 +1821,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const refused = contextCommandRefusal(entry);
     if (refused) return { operation, resolved: refused };
     if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    const accepted = await sessionContextAccept(operation), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
+    const accepted = await asReadbackReplay(() => sessionContextAccept(operation)), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     return { operation: accepted.operation, resolved };
   }
@@ -2074,7 +2077,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function replayedCommitAnswer(operation) {
     const p = operation.state.protocol, projected = operation.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
-    try { return { answer: await sellerFor({ get: () => operation, set: (next) => { operation = next; } }, true).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {}) }; }
+    try { return { answer: await asReadbackReplay(() => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {})) }; }
     catch (error) {
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
     }
@@ -2410,7 +2413,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // A saved seller command answer is reused as it is; only a command with no saved answer is sent.
   function recheck(operation, coords, options = {}) {
     const resume = options.resumeSuspensionId ? { path: null, scope: null } : null;
-    return explicitResumeScope.run(resume, () => recheckOnce(operation, coords, options, resume));
+    return explicitResumeScope.run(resume, () => asReadbackReplay(() => recheckOnce(operation, coords, options, resume)));
   }
   async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
     assertPurchaseOpen();
