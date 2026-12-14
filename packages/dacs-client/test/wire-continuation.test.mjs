@@ -7,8 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { PATHS, bodyFor, storedWorld } from './helpers/stored-request-fixture.mjs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { T0 } from './helpers/wire-client-fixture.mjs';
 import { presentReadBack } from './helpers/dem-delivery-readback-stub.mjs';
 import { demContext, LOST_ANSWER, payloadOf, realProposal, refusal, retainedWorld, saveDemContext } from './helpers/retained-continuation-world.mjs';
@@ -16,6 +16,8 @@ import { demContext, LOST_ANSWER, payloadOf, realProposal, refusal, retainedWorl
 const { MAX_DISPATCH_ATTEMPTS, MAX_DISPATCH_ROWS, readSellerWireDispatch } = await import('../src/dacs/seller-wire-dispatch-history.mjs');
 const { createDemDeliveryContext, createDemDeliveryContextRouteCaller, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
+const { obtainEndpointProof } = await import('../src/dacs/endpoint-proof.mjs');
+const { createListingEligibilityReader } = await import('../src/dacs/listing-eligibility-reader.mjs');
 const { admitTp1Authority } = await import('../src/wallet/node-wallet-session.mjs');
 
 const STARTED = 'dispatch-started', UNKNOWN = 'dispatch-unknown', ACKNOWLEDGED = 'dispatch-acknowledged', WITHHELD = 'dispatch-withheld';
@@ -353,21 +355,64 @@ test('cancellation, expiry or suspension between preview and signing calls no si
 });
 
 test('of two unfinished sends on one route only the first reservation is a new purchase, and the other caller\'s re-signed pass registers its own attempt and sends the stored bytes', async (t) => {
-  const s = await storedWorld(t, { accepted: false });
-  // Two readback replays: outside one, the second caller is held for a readback of the first's possible dispatch.
-  const records = () => s.records({ get: () => s.p.get(), set() {} }, undefined, undefined, true);
-  const first = records(), second = records();
-  const body = bodyFor(PATHS.context), reordered = Object.fromEntries(Object.entries(body).reverse());
-  const firstPreview = first.preview(PATHS.context, body), secondPreview = second.preview(PATHS.context, reordered);
-  const won = first.reserve(PATHS.context, body, firstPreview, { signedWith: null });
-  const lost = second.reserve(PATHS.context, reordered, secondPreview, { signedWith: null });
-  assert.equal(lost.conflict, true);
-  assert.equal(lost.winner.text, won.text, 'the other caller adopts the stored bytes');
-  const adopted = second.reserve(PATHS.context, reordered, lost.winner, { signedWith: null });
-  assert.deepEqual([won.newPurchase, adopted.newPurchase], [true, false]);
-  assert.deepEqual([won.registered, adopted.registered, adopted.text], [true, true, won.text]);
-  assert.notEqual(adopted.attemptId, won.attemptId);
-  assert.equal(s.p.get().state.protocol.sellerDispatchHistory[PATHS.context].registered, 2);
+  for (const path of [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature]) {
+    for (const reordered of [false, true]) await t.test(`${path}: ${reordered ? 'reordered' : 'identical'} bytes`, async (t) => {
+      const s = await storedWorld(t, { accepted: false, paid: true }), operation = s.p.get();
+      const session = await obtainEndpointProof({
+        listing: { seller: operation.terms.seller.claim, publicEndpoint: operation.state.protocol.listing.seller.publicEndpoint, listingPin: operation.terms.listing },
+        binding: s.w.binding, local: s.w.local, now: () => s.w.state.time,
+        readListingEligibility: createListingEligibilityReader({ verifier: s.p.factory.listingVerifier, service: { kind: 'fixed-text' } }),
+      });
+      const auth = s.w.createSellerWireAuthentication({ ...s.w.options, job: { ...s.w.job, listingPin: operation.terms.listing }, proofForRoute: async () => ({ endpointProof: session.proof, session }) });
+      const passes = [], reservations = [], previews = [], bothSigned = Promise.withResolvers();
+      let winner;
+      const authentication = { ...auth, async request(...args) {
+        const signed = await auth.request(...args);
+        const pass = passes.push({ text: args[2], signed });
+        // Both initial signatures precede the first reservation. Then the losing pass waits for the winner's POST.
+        if (pass === 1) await bothSigned.promise;
+        if (pass === 2) { bothSigned.resolve(); await winner; }
+        return signed;
+      } };
+      const client = () => {
+        // Independent readback callers can resend a retained route whose first request is unresolved.
+        const requestRecords = s.records({ get: () => s.p.get(), set() {} }, undefined, undefined, true);
+        const { preview, reserve } = requestRecords;
+        requestRecords.preview = (...args) => { const seen = preview(...args); previews.push(seen); return seen; };
+        requestRecords.reserve = (...args) => {
+          assert.ok(passes.length >= 2, 'both callers signed before either reserved');
+          const reserved = reserve(...args); reservations.push(reserved); return reserved;
+        };
+        return s.client({ requestRecords, authentication });
+      };
+      const body = bodyFor(path), candidate = reordered ? Object.fromEntries(Object.entries(body).reverse()) : structuredClone(body);
+      const text = JSON.stringify(body), candidateText = JSON.stringify(candidate);
+      assert.equal(candidateText === text, !reordered);
+      winner = client().request(path, body);
+      await Promise.all([winner, client().request(path, candidate)]);
+      assert.equal(previews.length, 2);
+      assert.equal(previews[0].revision, previews[1].revision, 'both callers previewed the same purchase revision');
+      assert.deepEqual(passes.map(pass => pass.text), [text, candidateText, text], 'the loser signs again over the winner bytes');
+      assert.equal(s.w.state.signs.length, 3, 'all three passes reach the real key signer');
+      const [won, lost, adopted] = reservations;
+      assert.equal(reservations.length, 3);
+      assert.equal(lost.conflict, true);
+      assert.equal(lost.winner.text, won.text);
+      assert.deepEqual([won.newPurchase, adopted.newPurchase], [path === PATHS.context, false]);
+      assert.deepEqual([won.registered, adopted.registered, adopted.text], [true, true, text]);
+      assert.notEqual(adopted.attemptId, won.attemptId);
+      const record = s.record(path), log = s.p.get().state.protocol.sellerDispatchHistory[path];
+      assert.equal(log.registered, 2);
+      assert.equal(record.attemptId, adopted.attemptId);
+      assert.equal(record.attempts, 2);
+      assert.equal(Buffer.from(record.bodyB64, 'base64url').toString(), text);
+      assert.equal(log.bodyHash, sha256Hex(text));
+      assert.deepEqual(s.fetches.map(init => init.body), [text, text]);
+      for (const init of s.fetches) assert.equal(nonce(init).bodyHash, sha256Hex(init.body));
+      assert.deepEqual(s.fetches.map(init => init.headers[DACS_SELLER_HTTP_HEADER]), [passes[0].signed.header, passes[2].signed.header], 'the loser sends its second signature');
+      assert.equal(new Set(passes.map(pass => pass.signed.header)).size, 3);
+    });
+  }
 });
 
 test('a re-hold or host stop after the signer is called and before reservation sends no bytes, records the suspension and leaves attempt counts unchanged', async (t) => {
