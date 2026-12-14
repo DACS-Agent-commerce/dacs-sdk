@@ -30,4 +30,30 @@
     },
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
-      "preparationManifestSha256": "bd5e1b7ed09252ed816707024a6b760e1397f93a5f6598f061d28d45d19e3ec2",
+      "preparationManifestSha256": "f2a342132f2e9977133d9356655fad65512227da13759bb22f4ddf72c95987b9",
+      "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
+        "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
+        "./effect-sources", "./host/verified-enrollment-reader"],
+      "exactExports": true,
+      "node20ImportRejections": ["./wallet/durable-journal"],
+      "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]
+    },
+    {
+      "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
+      "requiredExports": [".", "./package.json", "./PROFILE.json"],
+      "exactExports": true,
+      "packedContent": {
+        "forbidden": ["src/devnet-demo/operator-custody.mjs", "src/devnet-demo/seller-issuance.mjs", "test/**/*"]
+      },
+      "allow": ["package.json", "README.md", "LICENSE", "bin/**/*.mjs", "src/**/*.mjs", "PROFILE.json", "ADMISSION.md", "SOURCES.md",
+        "templates/Caddyfile", "templates/dacs-seller.service",
+        "vectors/testnet-records/deployment-record.json", "vectors/testnet-records/deployment.sha256", "vectors/testnet-records/deployer-public-key.json",
+        "vectors/testnet-records/rail-record.json", "vectors/testnet-records/rail.sha256", "vectors/testnet-records/steward-public-key.json"]
+    },
+    {
+      "name": "create-dacs-agent", "directory": "packages/create-dacs-agent",
+      "requiredExports": ["."],
+      "allow": ["package.json", "README.md", "LICENSE", "dist/**/*.js", "dist/**/*.js.map", "dist/**/*.d.ts", "dist/**/*.d.ts.map"]
+    }
+  ]
+}
