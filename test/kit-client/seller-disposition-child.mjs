@@ -4,24 +4,17 @@
 // one JSON line at a time. Every seller request it sends is recorded with its exact header and body bytes and the answer's, so
 // the parent can check what the seller answered without trusting the buyer's own reading of it.
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, openWireEnvelope,
   verifyEndpointProof, verifyWireResponse, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
-import { delegatedCommandBody } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { agreementTerms } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { bindFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { beginCompletedPurchase, driveCompletedPurchase, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, savedOperation, submitCompletedAgreement,
   worldWireContext } from './client-purchase.mjs';
-
-/** A fresh command for the same payment, retaining its authorization and scope. */
-export function freshPaymentCommand(protocol, payment) {
-  return delegatedCommandBody(protocol, randomUUID(), PAYMENTS_PATH, payment.body.payload, payment.scope.agreementHash);
-}
 
 // The discovery read's deadline: the world's open fails when the seller does not serve its document in time.
 const DISCOVERY_TIMEOUT_MS = 10_000;
@@ -204,8 +197,7 @@ async function outcomeOf(call) {
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
  * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
  * (driveCompletedPurchase with that option, reporting `{ type: 'prepared', operationId, token }` right after prepare);
- * `resume { operationId, token }` (the purchase service's retained-command retry);
- * `reaskPayment { operationId }` (the last payment's unchanged scope and payload under a new command ID); `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
+ * `resume { operationId, token }`; `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
  * Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
@@ -297,14 +289,6 @@ export async function runDispositionChild(input, output) {
       const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim }));
       const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.route === PAYMENTS_PATH).map(checked));
       return { mode: 'completed', payments, outcome: outcome.result ?? outcome.error };
-    },
-    async reaskPayment({ operationId }) {
-      const previous = recorded.findLast((entry) => entry.route === PAYMENTS_PATH), from = recorded.length;
-      const body = freshPaymentCommand(savedOperation(world, operationId).state.protocol, JSON.parse(textOf(previous.request.body)));
-      // A new command asks about the same payment; replaying the old ID instead reconciles its original reservation.
-      await recordingFetchAsHost(recorded, control)({ authority: new URL(init.fixture.sellerPublicEndpoint).host })(`${init.route.url}${COMMANDS_PATH}`,
-        { method: 'POST', headers: previous.request.headers, body: canonicalize(body), signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
-      return { sellerAnswers: recorded.slice(from).map(checked) };
     },
     async resume({ operationId, token }) {
       const from = recorded.length, outcome = await outcomeOf(() => world.service.protocolRecheck({ operationId, token }));
