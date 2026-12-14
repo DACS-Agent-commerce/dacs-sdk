@@ -116,15 +116,42 @@ function assertSettledRefusal(rejection, code) {
 }
 
 // A loopback HTTP stub that answers each request through `handler`; closed after the test.
-async function readyStub(t, handler) {
+async function readyStub(t, handler, host = '127.0.0.1') {
   const server = createHttpServer(handler);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(0, host, resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return `http://127.0.0.1:${server.address().port}/ready`;
+  return `http://${host.includes(':') ? `[${host}]` : host}:${server.address().port}/ready`;
 }
 
 // The package root of an installed seller at `preparedBin` (…/node_modules/@kynesyslabs/dacs-seller/bin/dacs-seller.mjs).
 const packageRootOf = (preparedBin) => dirname(dirname(preparedBin));
+
+function assertChildPublication(requests, node, stage5) {
+  const { nativeAddress, transactionRef: { value: hash } } = stage5.reference;
+  const read = requests.find((entry) => entry.method === 'GET' && entry.path === `/storage-program/${nativeAddress}`);
+  assert.ok(read !== undefined, 'the child read the retained Listing through the relay');
+  assert.equal(read.status, 200);
+  const program = JSON.parse(read.response.toString('utf8'));
+  assert.equal(canonicalize(program.data), canonicalize(stage5.listing));
+  assert.equal(program.createdByTx, hash);
+  const tx = node.applied.get(hash);
+  assert.equal(tx.content.to, nativeAddress);
+  assert.equal(tx.content.data[0], 'storageProgram');
+  assert.equal(canonicalize(tx.content.data[1].data), canonicalize(stage5.listing));
+  const receipt = requests.find((entry) => {
+    if (entry.method !== 'POST' || entry.path !== '/') return false;
+    const request = JSON.parse(entry.body);
+    return request.method === 'nodeCall' && request.params?.[0]?.message === 'getTxByHash'
+      && request.params[0].data?.hash === hash;
+  });
+  assert.ok(receipt !== undefined, 'the child read the CREATE receipt through the relay');
+  assert.equal(receipt.status, 200);
+  const result = JSON.parse(receipt.response.toString('utf8'));
+  assert.equal(result.result, 200);
+  assert.equal(result.response.hash, hash);
+  assert.equal(result.response.status, 'confirmed');
+  assert.equal(result.response.content.to, nativeAddress);
+}
 
 test('before installed-copy preparation or spawn, the fixture handoff exposes the same node instance promised by the predecessor with `fetch` and `applied`; a separate validated publication read supplies stage 5 with the exact retained reference, matching applied storage CREATE and a fresh receipt from that node; deleting or changing any one member fails this handoff test', async (t) => {
   let fixture;
@@ -212,14 +239,7 @@ test('the owned `prepareSellerChild` helper uses the prepared installed consumer
     assert.ok(child !== undefined && alive(child.pid), 'the child runs while both startup lines are observed');
     assert.equal(seller.publicOrigin, PUBLIC_ORIGIN);
 
-    const read = prepared.fixtureNode.requests.find((entry) => entry.method === 'GET' && entry.path === `/storage-program/${stage5.reference.nativeAddress}`);
-    assert.ok(read !== undefined, 'the child read the retained Listing through the relay');
-    assert.equal(canonicalize(JSON.parse(read.response.toString('utf8')).data), canonicalize(stage5.listing));
-    const tx = world.node.applied.get(stage5.reference.transactionRef.value);
-    assert.equal(tx.content.to, stage5.reference.nativeAddress);
-    const receipt = prepared.fixtureNode.requests.find((entry) => entry.method === 'POST'
-      && entry.body?.includes(stage5.reference.transactionRef.value));
-    assert.ok(receipt !== undefined, 'the child read the CREATE receipt through the relay');
+    assertChildPublication(prepared.fixtureNode.requests, world.node, stage5);
 
     const readyUrl = new URL('/ready', seller.listening).href;
     const ready = await fetchSellerReady(readyUrl, { method: 'GET', headers: { host: new URL(PUBLIC_ORIGIN).host }, redirect: 'error' });
@@ -595,4 +615,88 @@ test('a stdout line over 4 KiB or stream over 64 KiB, non-loopback listening URL
   const stopped = await stopping;
   assert.deepEqual(stubborn.signals, ['SIGTERM', 'SIGKILL']);
   assert.equal(stopped.code, 'seller_stop_timeout');
+});
+
+for (const host of ['127.0.0.1', '::1']) {
+  test(`readiness connects to ${host} and preserves the public authority`, async (t) => {
+    const readyUrl = await readyStub(t, (request, response) => {
+      assert.equal(request.url, '/ready');
+      assert.equal(request.headers.host, 'seller.example.invalid:8443');
+      response.end('ready');
+    }, host);
+    const response = await fetchSellerReady(readyUrl, { headers: { host: 'seller.example.invalid:8443' } });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'ready');
+  });
+
+  test(`reported ${host} listener reaches readiness through the production adapter`, async (t) => {
+    const readyUrl = await readyStub(t, (request, response) => {
+      assert.equal(request.headers.host, 'seller.example.invalid:8443');
+      response.end('ready');
+    }, host);
+    const listening = new URL(readyUrl).origin;
+    const child = exitingChild();
+    child.stdout.write(`listening: ${listening}\npublic origin: https://seller.example.invalid:8443\n`);
+    const { input } = processInput(t, temporary(t, 'loopback'), {
+      config: sellerConfig({ listener: { mode: 'proxy', host, port: new URL(readyUrl).port } }),
+      spawnImpl: () => child, fetchImpl: fetchSellerReady,
+    });
+    const seller = await startSellerProcess(input);
+    assert.equal(seller.listening, listening);
+    await seller.stop();
+  });
+}
+
+for (const host of ['192.0.2.1', '[2001:db8::1]']) {
+  test(`nonloopback ${host} is refused by both URL admission paths`, async (t) => {
+    const listening = `http://${host}:8080`;
+    await assert.rejects(fetchSellerReady(`${listening}/ready`), { code: 'seller_not_ready' });
+    const child = exitingChild();
+    child.stdout.write(`listening: ${listening}\npublic origin: ${PUBLIC_ORIGIN}\n`);
+    const { input, calls } = processInput(t, temporary(t, 'nonloopback'), { spawnImpl: () => child });
+    await assert.rejects(startSellerProcess(input), { code: 'seller_listener_not_loopback' });
+    assert.equal(calls.fetches, 0);
+  });
+}
+
+test('child publication assertions reject each mismatched request, receipt and CREATE field', async (t) => {
+  const hash = 'a'.repeat(64), nativeAddress = `stor-${'b'.repeat(40)}`;
+  const listing = { title: 'retained listing' };
+  const stage5 = { reference: { transactionRef: { value: hash }, nativeAddress }, listing };
+  const tx = { content: { to: nativeAddress, data: ['storageProgram', { data: listing }] } };
+  const request = { method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash } }] };
+  const response = { result: 200, response: { hash, status: 'confirmed', content: tx.content } };
+  const requests = [
+    { method: 'GET', path: `/storage-program/${nativeAddress}`, status: 200,
+      response: JSON.stringify({ data: listing, createdByTx: hash }) },
+    { method: 'POST', path: '/', body: JSON.stringify(request), status: 200, response: JSON.stringify(response) },
+  ];
+  assertChildPublication(requests, { applied: new Map([[hash, tx]]) }, stage5);
+  const cases = {
+    'request HTTP method': (r) => { r[1].method = 'GET'; },
+    'request path': (r) => { r[1].path = '/other'; },
+    'request RPC method': (_r, q) => { q.method = 'other'; },
+    'request message': (_r, q) => { q.params[0].message = 'other'; },
+    'request hash': (_r, q) => { q.params[0].data.hash = 'c'.repeat(64); },
+    'receipt HTTP status': (r) => { r[1].status = 500; },
+    'receipt result': (_r, _q, p) => { p.result = 500; },
+    'receipt hash': (_r, _q, p) => { p.response.hash = 'c'.repeat(64); },
+    'receipt confirmation': (_r, _q, p) => { p.response.status = 'pending'; },
+    'receipt destination': (_r, _q, p) => { p.response.content.to = 'other'; },
+    'CREATE destination': (_r, _q, _p, create) => { create.content.to = 'other'; },
+    'CREATE kind': (_r, _q, _p, create) => { create.content.data[0] = 'other'; },
+    'CREATE Listing': (_r, _q, _p, create) => { create.content.data[1].data.title = 'other'; },
+    'Listing HTTP status': (r) => { r[0].status = 500; },
+    'Listing bytes': (_r, _q, _p, _create, program) => { program.data.title = 'other'; },
+    'Listing transaction': (_r, _q, _p, _create, program) => { program.createdByTx = 'c'.repeat(64); },
+  };
+  for (const [label, change] of Object.entries(cases)) await t.test(label, () => {
+    const r = structuredClone(requests), q = structuredClone(request), p = structuredClone(response);
+    const create = structuredClone(tx), program = JSON.parse(r[0].response);
+    change(r, q, p, create, program);
+    r[0].response = JSON.stringify(program);
+    r[1].body = JSON.stringify(q);
+    r[1].response = JSON.stringify(p);
+    assert.throws(() => assertChildPublication(r, { applied: new Map([[hash, create]]) }, stage5), assert.AssertionError);
+  });
 });
