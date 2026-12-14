@@ -5,8 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalize, contentHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { DEM_DELIVERY_CONTEXT_SOURCE } from '../../packages/dacs-client/src/index.mjs';
 import { addressForClaim } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
@@ -14,11 +14,9 @@ import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs';
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
-import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
-import { integrityRoleOf, readOnlyRoleOf } from '../../packages/dacs-seller/test/helpers/agent-signing.mjs';
 import { enrolled } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
-import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, committedKitReads, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
-  fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, proofReadsOf, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer,
+import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
+  fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer,
   submitCompletedAgreement, worldPaths } from './client-purchase.mjs';
 import { composedKitHost } from './kit-host.mjs';
 import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
