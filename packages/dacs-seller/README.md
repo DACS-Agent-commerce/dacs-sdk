@@ -2146,7 +2146,9 @@ or identity) and returns it with its `x-dacs-session-answer` proof. The proof is
 key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
 SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. An answer is signed once and its proof stored in
 its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
-session success only while the kit operation guard admits, and may sign a refusal under a hold. The buyer's
+session success only while the kit operation guard admits, and may sign a refusal under a hold. Begin and identity precede
+job admission: their signatures recheck the seller's discovery authority after the routes authenticate the buyer's request.
+Bootstrap signatures also check the participants through the request's verified delegation scope. The buyer's
 `verifySessionAnswer` (`src/dacs/session-answer-proof.mjs` in the client) checks the proof against the seller and endpoint of
 the verified Listing before the buyer keeps anything from the answer.
 

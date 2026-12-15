@@ -135,7 +135,7 @@ async function readyAnswer(url) {
 // A buyer or signer child started with `entry` under `env`: `messages` collects its stdout lines, `waitFor(type, from)` resolves
 // the first message at or after index `from` whose type is `type` or `failed` (null once the child ended without one), `call`
 // sends a command and waits for its answer, and `kill()` ends a child still running with SIGKILL and resolves its exit.
-function startLineChild(entry, env) {
+export function startLineChild(entry, env) {
   const child = spawn(process.execPath, ['--input-type=module', '--eval', entry], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const messages = [], waiters = [];
   let stderr = '', ended = false;
@@ -160,6 +160,14 @@ function startLineChild(entry, env) {
   };
   const kill = () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); return exited; };
   return { pid: child.pid, messages, send, waitFor, call, exited, kill, endInput: () => child.stdin.end() };
+}
+
+/** Waits for a checkpoint only while the child's command is running; terminal replies and exit report why it did not arrive. */
+export function waitForChildProgress(child, command, from, progress, completion = child.waitFor(command, from)) {
+  const ended = (answer) => {
+    throw new Error(`TEST-child:${command}:ended-before-checkpoint:${JSON.stringify(answer?.outcome ?? answer?.error ?? answer)}`);
+  };
+  return Promise.race([progress.then((answer) => answer === null || answer?.type === 'failed' ? ended(answer) : answer), completion.then(ended)]);
 }
 
 // A run-time signer lane: its address and wallet signer. The phrase and the derived private key are not kept.

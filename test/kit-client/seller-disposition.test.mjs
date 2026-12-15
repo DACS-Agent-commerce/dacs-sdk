@@ -24,7 +24,7 @@ import { FIXTURE_ENROLLMENT_KEY } from '../../packages/dacs-seller/test/helpers/
 import { disposeInReverse, MANDATE_CAP_OS, readBuyerEvents } from './client-purchase.mjs';
 import { dispositionCounts, pairCreatesWithApprovals } from './disposition-counts.mjs';
 import { checkSeedSignature, flippedSignatureValue, httpsJson, nodeRead, openRejectionWorld, PUBLIC_ORIGIN, runConflictSigner, seedConflictingEvidence,
-  sendConflictTransfer } from './disposition-world.mjs';
+  sendConflictTransfer, waitForChildProgress } from './disposition-world.mjs';
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
 const INSTALLED_TEST_TIMEOUT_MS = 900_000;
@@ -60,7 +60,7 @@ async function rejectPurchase() {
   const before = node.snapshot();
   const { result, approved } = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' });
-    const ids = await buyer.waitFor('identifiers', from);
+    const ids = await waitForChildProgress(buyer, 'drive', from, buyer.waitFor('identifiers', from), driving);
     if (ids?.type !== 'identifiers') return { drive: await driving };
     const seed = await seedConflictingEvidence({ node, dataDirectory: install.dataDirectory, rpcUrl: node.rpcUrl, caFile: node.caFile, work: world.signerWork, loader: world.signerLoader,
       sellerClaim, jobId: ids.jobId, railId: ids.railId, phaseIndex: ids.phaseIndex, terms: ids.terms, otherTransferHash: transfer.hash, otherBlockNumber: transfer.blockNumber,
@@ -97,7 +97,8 @@ async function crashAndResume() {
   const { result: cut } = await world.approving(async () => {
     const from = buyer.messages.length;
     buyer.send({ type: 'complete' });
-    const prepared = await buyer.waitFor('prepared', from), held = await Promise.race([holding, buyer.exited.then(() => null)]);
+    const prepared = await waitForChildProgress(buyer, 'complete', from, buyer.waitFor('prepared', from));
+    const held = await waitForChildProgress(buyer, 'complete', from, holding);
     return { prepared, held, killed: await buyer.kill(), requestsAtKill: proxy.requests.length };
   });
   const ledgerPath = join(world.install.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
@@ -257,7 +258,7 @@ test('Policy mode: without seller access or on another origin no seller request 
   await buyer.call({ type: 'open', access: 'no-reader' });
   const { result: { ids, outcome } } = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' }).then(() => null, (error) => error);
-    const identifiers = await buyer.waitFor('identifiers', from);
+    const identifiers = await waitForChildProgress(buyer, 'drive', from, buyer.waitFor('identifiers', from));
     if (identifiers?.type === 'identifiers') buyer.send({ type: 'stop' });
     return { ids: identifiers, outcome: await driving };
   });

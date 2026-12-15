@@ -274,10 +274,15 @@ async function readOnlyScope(request) {
 }
 
 // The wire's signing-time check, read fresh from the reader: this seller's discovery session, the payload's job for its buyer and
-// seller, or for a session answer the evidence's job and buyer, and the binding alone for a refusal that names no job.
+// seller, or for a bootstrap answer the evidence's job and buyer. Begin and identity precede job admission, so they check the
+// seller's discovery authority; their routes authenticate the buyer's request before staging the answer. A no-job refusal checks
+// the connection alone.
 function assertSigningAuthority({ purpose, binding, local, evidence }, payload) {
   if (purpose === SESSION_ANSWER) {
     const { jobId, buyer } = evidence;
+    if (jobId !== null && (evidence.path === '/dacs/v1/sessions/begin' || evidence.path === '/dacs/v1/sessions/identity')) {
+      return wireAuthority(() => assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT));
+    }
     return wireAuthority(() => (jobId === null ? assertTp1Authority(binding, local, [], null) : assertTp1Authority(binding, local, [buyer, payload.seller], jobId)));
   }
   const discovery = purpose === 'discovery';
