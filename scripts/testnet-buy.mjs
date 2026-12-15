@@ -11,7 +11,7 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
 import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
-import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRunLatch, armRunDeadline, openPurchasePolicy, validatePurchasePolicy } from './testnet-buy/limits.mjs';
+import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRunLatch, armRunDeadline, openPurchasePolicy, validatePurchasePolicy, originProblem } from './testnet-buy/limits.mjs';
 import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
@@ -75,9 +75,7 @@ function parseOptions(argv) {
 function checkSelector(command, values) {
   if (command !== 'buy') return;
   if (!values['directory-origin']) throw usageError('--directory-origin is required');
-  if (!URL.canParse(values['directory-origin'])) throw usageError('--directory-origin must be a URL');
-  const origin = new URL(values['directory-origin']);
-  if (origin.protocol !== 'https:' || origin.origin !== values['directory-origin']) throw usageError('--directory-origin must be a bare public HTTPS origin');
+  if (originProblem(values['directory-origin'])) throw usageError('--directory-origin must be a bare public HTTPS origin');
   if (!values['listing-id'] || typeof values['listing-id'] !== 'string') throw usageError('--listing-id is required');
   if (!values['listing-version'] || !POSITIVE_INTEGER.test(values['listing-version']) || !Number.isSafeInteger(Number(values['listing-version']))) {
     throw usageError('--listing-version must be a positive integer');
@@ -271,7 +269,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   if (shutdownError !== null) throw Object.assign(shutdownError, { shutdown: true });
 }
 
-async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow }) {
+async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'];
   await openStateRoot('readback', stateDir);
   const policy = await openPurchasePolicy({ stateDir, mode: 'readback', policy: values.policy });
@@ -280,13 +278,26 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     buyerAddress: values['buyer-address'], rpcUrl: values.rpc, transportAuthority: values['transport-authority'],
     sellerEnrollmentFile: values['seller-enrollment-file'], fetchImpl, clock, now: wallNow });
   try {
-    const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
-      token: opened.token, clock, tokenWindowEnd: opened.tokenWindowEnd });
     record.purchaseId = opened.operationId;
+    let inProgress = false;
+    if (clock.now() < opened.tokenWindowEnd && !latch.stopped()) {
+      // status reads the retained local operation; enrollment is checked before any chain observation.
+      const retained = await opened.service.status(opened.accountId, opened.operationId, opened.token);
+      if (enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
+        throw Object.assign(new Error('the retained seller is not enrolled'), { code: 'seller_not_enrolled' });
+      }
+      inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported',
+        'payment_uncertain', 'publication_handoff', 'publication_uncertain'].includes(retained.operation.status);
+    }
+    const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
+      token: opened.token, clock, tokenWindowEnd: latch.stopped() ? clock.now() : opened.tokenWindowEnd });
     record.readback = rows;
     const verified = rows.some((row) => row.read === 'verify-deal' && row.result === 'verified');
-    record.step('readback', verified ? 'incomplete' : (rows[0]?.result ?? 'unknown'), verified ? 'payment_only' : rows[0]?.code);
-    record.stop = { reason: 'none' };
+    const incomplete = rows.some((row) => row.result === 'incomplete');
+    const outcome = incomplete || inProgress || verified ? 'incomplete' : (rows[0]?.result ?? 'unknown');
+    const code = incomplete ? rows[0]?.code : (inProgress ? 'purchase_in_progress' : (verified ? 'payment_only' : rows[0]?.code));
+    record.step('readback', outcome, code, rows[0]?.causeCode);
+    record.stop = { reason: incomplete ? 'unknown-outcome' : (latch.reason() ?? 'none') };
   } finally { await opened.close().catch(() => {}); }
 }
 
@@ -344,10 +355,13 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   try {
     try {
       if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
-      else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow });
+      else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (error?.shutdown === true) throw error;
-      refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error);
+      if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
+        record.step('readback', 'incomplete', error.code);
+        record.stop = { reason: 'unknown-outcome', code: error.code };
+      } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error);
     }
     await finishRecord(handle, record, wallNow);
     return record.success ? 0 : RUN_REFUSAL_EXIT;

@@ -1,8 +1,7 @@
 // The testnet buy command: argument order, the startup refusals, the policy and enrollment files, the seller controller's
 // refusals, the fee read and full-debit guard, the one policy open, the result record, the timer disarm and the readback
 // command. The buyer composition, the seller controller and the runner are delegates the test sets, so each command path is
-// exercised without a network or a packaged child; one two-process fixture drives the real seller controller over a scripted
-// child that answers loopback `/ready` with the public origin's `Host`.
+// exercised with narrow doubles; the packaged command tests separately cover the seller process and real buyer composition.
 import test, { after, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -94,7 +93,7 @@ function passiveService() {
   return {
     calls: [],
     async verifyDeal(request) { this.calls.push(request); return { verification: { outcome: 'readback_only', authority: 'unqualified_host', observation: { status: 'included' }, termsMatch: true } }; },
-    status(accountId, operationId, token) { this.calls.push({ accountId, operationId, token }); return {}; },
+    status(accountId, operationId, token) { this.calls.push({ accountId, operationId, token }); return { operation: { status: 'settled_verified', terms: { seller: { claim: SELLER.claim } } } }; },
   };
 }
 
@@ -198,7 +197,7 @@ beforeEach(() => {
   policyOpens.count = 0;
 });
 
-test('a two-process `runTestnetBuy buy` fixture starts the real seller and passes Host-aware readiness, then refuses at `listing-verify` with command code `listing_verification_failed` because its buyer and seller fixture nodes do not share state; it records that step and zero `prepare` calls. Separate in-process cases over one shared scripted node prove a changed CLI selector refuses `listing_selector_mismatch` at `listing-verify` after a transactable chain-backed Listing is verified; removing the selector comparison makes this case fail. Price and signed discovery proof have their own before-`prepare` cases. Removing the CLI call to `writeResultRecord` fails the refusal assertion.', async (t) => {
+test('the command records listing verification and selector refusals before prepare', async (t) => {
   const world = await setup(t);
   const ready = await readyServer(t);
   const child = scriptedChild([`listening: ${ready.url}`, `public origin: ${PUBLIC_ORIGIN}`]);
@@ -219,21 +218,6 @@ test('a two-process `runTestnetBuy buy` fixture starts the real seller and passe
   const changedRecord = await readRecord(changed.resultPath);
   assert.equal(changedRecord.steps.find((row) => row.step === 'listing-verify').code, 'listing_selector_mismatch');
   assert.equal(changedRecord.steps.some((row) => row.step === 'prepare'), false);
-});
-
-test('a two-process command uses the seller helper\'s seller controller, reaches Host-aware `/ready`, then records `listing_verification_failed` and zero `prepare` on the separate fixture nodes', async (t) => {
-  const world = await setup(t);
-  const ready = await readyServer(t);
-  const child = scriptedChild([`listening: ${ready.url}`, `public origin: ${PUBLIC_ORIGIN}`]);
-  let spawned = 0;
-  cells.seller = (args) => realSeller.startSellerProcess({ ...args, spawnImpl: () => { spawned += 1; return child; } });
-  cells.buyer = () => fakeBuyer({ verifyError: refusal('listing_verification_failed') });
-  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
-  assert.equal(spawned, 1, 'the seller controller started one child');
-  assert.deepEqual(ready.seen, [new URL(PUBLIC_ORIGIN).host]);
-  const record = await readRecord(world.resultPath);
-  assert.equal(record.steps.find((row) => row.step === 'listing-verify').code, 'listing_verification_failed');
-  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
 });
 
 test('with no keystore the script prints no wallet configured, exits 2 and opens no file, process or socket', async () => {
@@ -607,7 +591,7 @@ test('a passive readback that exceeds `READBACK_DEADLINE_MS` records `incomplete
   const world = await setup(t);
   await mkdir(world.stateDir, { mode: 0o700 });
   await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
-  const passive = { calls: 0, verifyDeal() { this.calls += 1; return new Promise(() => {}); }, status() { this.calls += 1; return new Promise(() => {}); } };
+  const passive = { calls: 0, verifyDeal() { this.calls += 1; return new Promise(() => {}); }, status() { return { operation: { status: 'broadcast_reported', terms: { seller: { claim: SELLER.claim } } } }; } };
   cells.readback = async () => ({ service: passive, accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained',
     tokenWindowEnd: 900_000, close: async () => {} });
   const clock = cliClock({ auto: [300_000] });
@@ -640,3 +624,53 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   assert.equal(await runTestnetBuy({ argv: ['--help'], io: help.io, clock: cliClock() }), 0);
   assert.match(help.written(), /same state directory/);
 });
+
+for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
+  'https://172.16.0.1', 'https://192.168.1.1', 'https://169.254.1.2', 'https://0.0.0.0', 'https://[::1]', 'https://[::]',
+  'https://[fc00::1]', 'https://[fe80::1]', 'https://[::ffff:7f00:1]']) {
+  test(`directory origin ${origin} refuses before opening files or composing a buyer`, async (t) => {
+    const world = await setup(t);
+    let composed = 0;
+    cells.buyer = () => { composed += 1; return fakeBuyer(); };
+    assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'directory-origin': origin }), io: terminal().io, clock: cliClock() }), 2);
+    assert.equal(composed, 0);
+    await assert.rejects(stat(world.resultPath), { code: 'ENOENT' });
+    await assert.rejects(stat(world.stateDir), { code: 'ENOENT' });
+  });
+}
+
+for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped', 'unenrolled', 'revoked', 'different-seller']) {
+  test(`restart readback classifies ${scenario} before any disallowed chain read`, async (t) => {
+    const entries = scenario === 'unenrolled' ? [] : [{ ...ENTRY, revoked: scenario === 'revoked' }];
+    const world = await setup(t, { entries });
+    await mkdir(world.stateDir, { mode: 0o700 });
+    await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+    let reads = 0, closed = 0;
+    const clock = cliClock();
+    cells.readback = async () => {
+      if (scenario === 'invalid-window') throw refusal('buyer_readback_window_invalid');
+      if (scenario === 'run-stopped') clock.advance(1_800_000);
+      return { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: scenario === 'expired' ? 0 : 2_000_000,
+        close: async () => { closed += 1; }, service: {
+          status: () => ({ operation: { status: 'agreement_pending', terms: { seller: { claim: scenario === 'different-seller' ? 'did:demos:agent:TEST-other' : SELLER.claim } } } }),
+          verifyDeal: async () => { reads += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
+        } };
+    };
+    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
+    const record = await readRecord(world.resultPath), step = record.steps.find((row) => row.step === 'readback');
+    if (['unenrolled', 'revoked', 'different-seller'].includes(scenario)) {
+      assert.equal(reads, 0);
+      assert.equal(step.code, 'seller_not_enrolled');
+      assert.equal(step.outcome, 'refused');
+    } else {
+      assert.equal(step.outcome, 'incomplete');
+      if (scenario === 'in-progress') { assert.equal(step.code, 'purchase_in_progress'); assert.equal(reads, 1); }
+      else {
+        assert.equal(reads, 0);
+        assert.equal(record.stop.reason, 'unknown-outcome');
+        assert.equal(record.stop.action, 'readback_same_state_dir_before_new_buy');
+      }
+    }
+    assert.equal(closed, scenario === 'invalid-window' ? 0 : 1);
+  });
+}

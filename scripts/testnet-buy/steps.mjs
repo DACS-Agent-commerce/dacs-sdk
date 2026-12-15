@@ -1,6 +1,7 @@
 // The testnet buy driver's passive readback: one bounded `verifyDeal` then `status` read of the retained purchase through
 // a passive-only purchase service, mapped to the result record's closed readback rows. A stored status alone never
 // reports a payment as verified, and a verified row covers the reported payment only.
+import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
 import { classifyStepError } from './limits.mjs';
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
@@ -170,8 +171,11 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   if (typeof buyer?.service?.prepare !== 'function' || typeof buyer?.wallet?.request !== 'function' || typeof buyer?.soleRetainedPurchase !== 'function') {
     throw new TypeError('runPurchase needs the composed buyer with a service, wallet and soleRetainedPurchase');
   }
-  for (const name of ['accountId', 'listingId', 'version', 'seller', 'idempotencyKey', 'walletAddress', 'protocol']) {
+  for (const name of ['accountId', 'listingId', 'version', 'seller', 'publicEndpoint', 'idempotencyKey', 'walletAddress', 'protocol']) {
     if (selection?.[name] === undefined || selection[name] === null) throw new TypeError(`runPurchase needs selection.${name}`);
+  }
+  if (selection.accountId !== buyer.accountId || selection.walletAddress !== buyer.walletAddress || selection.protocol !== OFFLINE_AGREEMENT_MODE) {
+    throw new TypeError('runPurchase selection must match the composed buyer and offline Agreement mode');
   }
   if (typeof latch?.stopped !== 'function' || typeof latch?.stop !== 'function') throw new TypeError('runPurchase needs the run latch');
   if (typeof clock?.now !== 'function' || typeof clock?.setTimer !== 'function') throw new TypeError('runPurchase needs the monotonic clock');
@@ -180,18 +184,42 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
   let operation = null, completed, token = null, operationId = null;
   let delegationSignature = null, identitySignature = null, agreementSignatures = null, handoffPayload = null;
+  let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
   const attempted = new Set();
 
   const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown ? 'unknown-outcome' : 'refused'); };
   const stepOf = (step) => record.step(step, 'ok');
   const refuseStep = (step, error) => {
+    if (error?.code === 'token_window_elapsed' || error?.code === 'active_verification_deadline') {
+      record.step(step, 'incomplete', error.code);
+      lastCodes = { code: error.code };
+      latch.stop('unknown-outcome');
+      return;
+    }
     const { code, causeCode, unknown } = classifyStepError(error);
     record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
     stopWith({ code, causeCode, unknown });
   };
+  const assertActive = () => {
+    if (clock.now() >= tokenWindowEnd) {
+      latch.stop('unknown-outcome');
+      throw refusalError('token_window_elapsed', 'the purchase token window ended');
+    }
+    if (latch.stopped()) throw refusalError('run_stopped', 'the purchase run stopped');
+  };
+  const activeCall = async (call) => {
+    assertActive();
+    const answer = await call();
+    assertActive();
+    return answer;
+  };
+  const acceptDelivery = () => {
+    deliveryVerified = true;
+    record.step('verify-deal-poll', 'ok', 'authenticated_deliverable');
+  };
   const sign = async (message) => {
-    const answer = await buyer.wallet.request({ method: 'sign', params: [message] });
+    const answer = await activeCall(() => buyer.wallet.request({ method: 'sign', params: [message] }));
     if (answer?.success !== true) throw refusalError(answer?.error?.code ?? 'wallet_sign_refused', 'the wallet refused the signature request');
     return answer.data?.signature ?? answer.data;
   };
@@ -208,17 +236,18 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
     return record;
   }
 
+  const tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), TOKEN_WINDOW_MS);
   try {
     let prepared;
     try {
       prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
         seller: selection.seller, idempotencyKey: selection.idempotencyKey, walletAddress: selection.walletAddress, protocol: selection.protocol });
-    } catch (error) { refuseStep('prepare', error); return finish(); }
+    } catch (error) { refuseStep('prepare', error); return await finish(); }
     operation = prepared?.operation;
     const retained = buyer.soleRetainedPurchase();
     if (operation?.id === undefined || retained?.operationId !== operation.id || retained?.accountId !== selection.accountId) {
       refuseStep('prepare', refusalError('retained_purchase_mismatch', 'the retained purchase is not the one just prepared'));
-      return finish();
+      return await finish();
     }
     operationId = retained.operationId;
     token = retained.token;
@@ -245,19 +274,19 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
       try {
         if (next === 'agreementIdentity') {
           currentStep = 'agreement-identity';
-          const answer = await buyer.service.agreementIdentity({ operationId, token, address: selection.walletAddress });
+          const answer = await activeCall(() => buyer.service.agreementIdentity({ operationId, token, address: selection.walletAddress }));
           operation = answer.operation;
           delegationSignature = await sign(answer.delegation.message);
           stepOf('agreement-identity'); completed = 'agreementIdentity';
         } else if (next === 'agreementDelegation') {
           currentStep = 'agreement-delegation';
-          const answer = await buyer.service.agreementDelegation({ operationId, token, delegationSignature });
+          const answer = await activeCall(() => buyer.service.agreementDelegation({ operationId, token, delegationSignature }));
           operation = answer.operation;
           identitySignature = await sign(answer.message);
           stepOf('agreement-delegation'); completed = 'agreementDelegation';
         } else if (next === 'agreementPlan') {
           currentStep = 'agreement-plan';
-          const answer = await buyer.service.agreementPlan({ operationId, token, signature: identitySignature });
+          const answer = await activeCall(() => buyer.service.agreementPlan({ operationId, token, signature: identitySignature }));
           operation = answer.operation;
           const request = answer.request;
           const agreementSignature = await sign(request.agreementMessage);
@@ -266,7 +295,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           stepOf('agreement-plan'); completed = 'agreementPlan';
         } else if (next === 'agreementSubmit') {
           currentStep = 'agreement-submit';
-          const answer = await buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures });
+          const answer = await activeCall(() => buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures }));
           operation = answer.operation;
           const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
           if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
@@ -277,23 +306,26 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           break;
         } else if (next === 'approval') {
           currentStep = 'payment-approval';
-          const challenge = await buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress });
+          const challenge = await activeCall(() => buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress }));
           const signature = await sign(challenge.message);
-          const handoff = await buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature });
+          const handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
           if (handoff?.payload === undefined || handoff.payload === null) throw refusalError(handoff?.refused ?? 'payment_handoff_refused', 'the purchase service returned no payment payload');
           operation = handoff.operation; handoffPayload = handoff.payload;
           stepOf('payment-approval'); completed = 'approve';
         } else if (next === 'paymentHandoff') {
           currentStep = 'payment-handoff';
-          const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoffPayload] }, { agreedAmountOs: handoffPayload?.content?.amount });
+          const sent = await activeCall(() => buyer.wallet.request({ method: 'sendTransaction', params: [handoffPayload] }, { agreedAmountOs: operation?.terms?.price?.amountOs }));
           if (sent?.success !== true) throw refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not send the payment');
           const txHash = sent.data?.hash;
           if (typeof txHash !== 'string' || !CREATE_HASH.test(txHash)) throw refusalError('wallet_result_invalid', 'the wallet reported no transaction hash');
           stepOf('payment-handoff');
-          const reported = await buyer.service.reportWalletResult({ operationId, token, txHash });
+          const reported = await activeCall(() => buyer.service.reportWalletResult({ operationId, token, txHash }));
           record.transaction('payment-report', txHash);
           operation = reported.operation; stepOf('payment-report'); completed = 'reportWalletResult';
-        } else if (next === 'poll' || next === 'success') {
+        } else if (next === 'success') {
+          acceptDelivery();
+          break;
+        } else if (next === 'poll') {
           currentStep = 'verify-deal-poll';
           const verified = await poll((answer) => {
             operation = answer.operation ?? operation;
@@ -314,20 +346,34 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
         }
       } catch (error) { refuseStep(currentStep, error); break; }
     }
-    return finish();
+    return await finish();
   } catch (error) {
     refuseStep(currentStep, error);
-    return finish();
+    return await finish();
+  } finally {
+    clock.clearTimer(tokenTimer);
   }
 
   // One bounded active observation pass: poll while the pair stays in a poll row, stop at the window or the latch.
   async function poll(accept) {
     while (!latch.stopped() && clock.now() < tokenWindowEnd) {
-      const answer = await buyer.service.verifyDeal({ accountId: selection.accountId, operationId, token });
+      const controller = new AbortController();
+      const end = Math.min(tokenWindowEnd, clock.now() + READBACK_DEADLINE_MS);
+      let expire;
+      const expired = new Promise((resolve) => { expire = resolve; });
+      const timer = clock.setTimer(() => { expire(DEADLINE); controller.abort(); }, end - clock.now());
+      let answer;
+      try {
+        answer = await activeCall(() => Promise.race([
+          Promise.resolve().then(() => buyer.service.verifyDeal({ accountId: selection.accountId, operationId, token, signal: controller.signal })), expired,
+        ]));
+        if (answer === DEADLINE || clock.now() >= end) throw refusalError('active_verification_deadline', 'the active verification deadline ended');
+      } finally { clock.clearTimer(timer); }
+
       const verification = accept(answer) ?? {};
-      if (verification.outcome === 'verified') { record.step('verify-deal-poll', 'ok'); return true; }
       const next = resolveNextStep(operation, 'verify-deal-poll');
-      if (next !== 'poll' && next !== 'success') return false;
+      if (verification.outcome === 'verified' && next === 'success') { acceptDelivery(); return true; }
+      if (next !== 'poll' && next !== 'success') { completed = 'verify-deal-poll'; return false; }
       if (clock.now() + POLL_INTERVAL_MS >= tokenWindowEnd) {
         record.step('verify-deal-poll', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');
@@ -341,7 +387,11 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   async function finish() {
     let success = false;
     if (token !== null) {
-      try { success = await readback(passiveReadback?.service) && !latch.stopped(); }
+      try {
+        const paymentVerified = await readback(passiveReadback?.service);
+        if (clock.now() >= tokenWindowEnd) latch.stop('unknown-outcome');
+        success = paymentVerified && deliveryVerified && !latch.stopped();
+      }
       catch (error) { refuseStep('readback', error); }
     }
     record.stop = { reason: latch.reason() ?? 'none', ...(lastCodes.code === undefined ? {} : { code: lastCodes.code }),
