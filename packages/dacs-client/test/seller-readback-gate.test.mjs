@@ -222,9 +222,9 @@ test('a delegated request with a lost answer keeps its identity across readback 
   const repeatFrom = commands().length;
   w.gate(PATHS.proposals, 'lose-answer');
   await p.call('agreementSubmit', { agreementSignature: signature() });
-  const repeated = commands().slice(repeatFrom).filter((command) => command.requestId === lostId);
+  const repeated = w.sent(COMMANDS).slice(repeatFrom).filter((request) => JSON.parse(request.body.toString('utf8')).requestId === lostId);
   assert.equal(repeated.length, 1, 'the immediate repeat resends the pending command once');
-  assert.equal(Buffer.from(canonicalize(repeated[0])).toString('base64url'), saved);
+  assert.equal(Buffer.from(repeated[0].body).toString('base64url'), saved);
   assert.equal(w.host.counts.baseCalls.receiveProposal, 1);
   const reopenFrom = commands().length;
   w.restart();
@@ -232,9 +232,9 @@ test('a delegated request with a lost answer keeps its identity across readback 
   await w.service.status(w.stored(p.id).accountId, p.id, p.token);
   assert.equal(commands().length, reopenFrom, 'a public read sends no command');
   const answered = await p.call('protocolRecheck');
-  const resent = commands().slice(reopenFrom).filter((command) => command.requestId === lostId);
+  const resent = w.sent(COMMANDS).slice(reopenFrom).filter((request) => JSON.parse(request.body.toString('utf8')).requestId === lostId);
   assert.equal(resent.length, 1, 'exactly one post-reopen resend has the lost request ID');
-  assert.equal(Buffer.from(canonicalize(resent[0])).toString('base64url'), saved, 'the resend carries all the saved command bytes');
+  assert.equal(Buffer.from(resent[0].body).toString('base64url'), saved, 'the resend carries all the saved command bytes');
   const kept = w.stored(p.id).state.protocol.delegatedCommandHandoffs[lostId];
   assert.equal(kept.stage, 'answered');
   assert.deepEqual([kept.request.nonce, kept.request.expiresAt], [derived.nonce, derived.expiresAt], 'the seller replays its recorded nonce and expiry');

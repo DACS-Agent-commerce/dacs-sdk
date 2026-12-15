@@ -1,11 +1,15 @@
 // The public protocol uses the test world's connector. The isolated flow entry may replace its
-// coordinator exchange for wallet tests; seller commands and their verification always stay real.
+// coordinator exchange for wallet tests; its seller commands and verification stay real.
+// Independent wallet unit tests use a separately scoped entry.
+import { resolveWalletFlow } from './wallet-flow-loader.mjs';
 import { resolveDiscoveryConnector } from './discovery-connector-loader.mjs';
 const source = name => new URL('../../src/dacs/' + name + '.mjs', import.meta.url).href;
 const parent = source('protocol-purchases') + '?stored-flow';
 const state = "globalThis[Symbol.for('TEST-stored-request-flows')]";
 const fake = text => ({ url: 'data:text/javascript,' + encodeURIComponent(text), shortCircuit: true });
 export function resolve(specifier, context, next) {
+  const wallet = resolveWalletFlow(specifier, context);
+  if (wallet) return wallet;
   // The discovery read reaches a test's stand-in seller (discovery-connector-loader.mjs).
   const discovery = resolveDiscoveryConnector(specifier, context);
   if (discovery) return discovery;

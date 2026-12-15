@@ -6,7 +6,7 @@ import { canonicalize, demosSignedTransactionProofHash, finalityCommitmentAddres
 import * as wire from '@kynesyslabs/dacs/wire';
 import { world as wireWorld, purchase, JOB, PUBLIC_ENDPOINT, T0, validReceipt } from './wire-client-fixture.mjs';
 import { committedPurchase } from './wire-committed-purchase.mjs';
-const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?stored-flow');
+const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { createPurchaseService } = await import('../../src/purchases.mjs');
 const { createCoordinateStore } = await import('../../src/dacs/wallet-transactions.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
@@ -19,7 +19,7 @@ export const EXACT_SUM_OS = PRICE_OS + PAY_FEE_OS + ANCHOR_FEE_OS;
 /** The network fee the chain reports by default: what a Pay debits beyond its price, in OS. */
 export const NETWORK_FEE_OS = 1n;
 const MANDATE_CAP_OS = 100000000000n;
-const STATE = Symbol.for('TEST-stored-request-flows');
+const STATE = Symbol.for('TEST-wallet-protocol-flow');
 const COMMIT_PATH = wire.DACS_SELLER_HTTP_PATHS.commitments;
 const COMMITMENT_ADDRESS = finalityCommitmentAddress(JOB);
 const IDENTITY = 'c'.repeat(64);
