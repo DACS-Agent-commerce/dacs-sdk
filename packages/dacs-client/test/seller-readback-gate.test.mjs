@@ -218,15 +218,17 @@ test('a delegated request with a lost answer keeps its identity across readback 
   assert.deepEqual([sent.body.route, lost.bodyB64], [PATHS.proposals, Buffer.from(canonicalize(sent)).toString('base64url')], 'the saved body is the exact sent command');
   assert.equal(w.host.counts.baseCalls.receiveProposal, 1, 'the seller ran the proposal once');
   const saved = lost.bodyB64;
-  const derived = JSON.parse(Buffer.from(w.relayed(PATHS.proposals)[0].host.headers['x-dacs-derived-request'], 'base64url')).request;
+  const proposalAnswers = () => w.relayed(PATHS.proposals).map(({ host }) => [host.status, JSON.parse(host.body.toString('utf8')).error]);
+  const repeatAnswersFrom = proposalAnswers().length;
   const repeatFrom = commands().length;
   w.gate(PATHS.proposals, 'lose-answer');
   await p.call('agreementSubmit', { agreementSignature: signature() });
   const repeated = w.sent(COMMANDS).slice(repeatFrom).filter((request) => JSON.parse(request.body.toString('utf8')).requestId === lostId);
   assert.equal(repeated.length, 1, 'the immediate repeat resends the pending command once');
   assert.equal(Buffer.from(repeated[0].body).toString('base64url'), saved);
+  assert.deepEqual(proposalAnswers().slice(repeatAnswersFrom), [[403, 'session_scope_refused']], 'the seller refuses the repeated command');
   assert.equal(w.host.counts.baseCalls.receiveProposal, 1);
-  const reopenFrom = commands().length;
+  const reopenFrom = commands().length, reopenAnswersFrom = proposalAnswers().length;
   w.restart();
   assert.equal(w.stored(p.id).state.protocol.delegatedCommandHandoffs[lostId].bodyB64, saved, 'the reopened row keeps the same request ID and body');
   await w.service.status(w.stored(p.id).accountId, p.id, p.token);
@@ -235,14 +237,16 @@ test('a delegated request with a lost answer keeps its identity across readback 
   const resent = w.sent(COMMANDS).slice(reopenFrom).filter((request) => JSON.parse(request.body.toString('utf8')).requestId === lostId);
   assert.equal(resent.length, 1, 'exactly one post-reopen resend has the lost request ID');
   assert.equal(Buffer.from(resent[0].body).toString('base64url'), saved, 'the resend carries all the saved command bytes');
-  const kept = w.stored(p.id).state.protocol.delegatedCommandHandoffs[lostId];
+  assert.deepEqual(proposalAnswers()[reopenAnswersFrom], [403, 'session_scope_refused'], 'the seller refuses the saved command after reopen');
+  const fresh = commands().slice(reopenFrom).filter((command) => command.body.route === PATHS.proposals && command.requestId !== lostId);
+  assert.equal(fresh.length, 1, 'exactly one fresh proposals command follows the refused resend');
+  const freshId = fresh[0].requestId, kept = w.stored(p.id).state.protocol.delegatedCommandHandoffs[freshId];
   assert.equal(kept.stage, 'answered');
-  assert.deepEqual([kept.request.nonce, kept.request.expiresAt], [derived.nonce, derived.expiresAt], 'the seller replays its recorded nonce and expiry');
   assert.deepEqual([w.host.counts.baseCalls.receiveProposal, answered.operation.status], [1, 'awaiting_approval'], 'one seller effect, and the flow then completes');
   const replayFrom = commands().length;
   await p.call('protocolRecheck');
   assert.equal(commands().length, replayFrom, 'a later recheck sends no answered command again');
-  assert.deepEqual(w.stored(p.id).state.protocol.delegatedCommandHandoffs[lostId], kept);
+  assert.deepEqual(w.stored(p.id).state.protocol.delegatedCommandHandoffs[freshId], kept);
 
 });
 
