@@ -283,7 +283,8 @@ test('the packed archive contains the connector file and neither index.mjs nor t
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   assert.doesNotMatch(JSON.stringify(manifest.exports), /connector/);
   const exported = Object.keys(await import('../src/index.mjs'));
-  assert.deepEqual(exported.filter((name) => /connector|resolve|^ca$|certificate/i.test(name)), []);
+  // The Agreement context resolver supplies a plan step's input; it is not a host-name resolver.
+  assert.deepEqual(exported.filter((name) => name !== 'createAgreementContextResolver' && /connector|resolve|^ca$|certificate/i.test(name)), []);
 });
 
 const CHILD = `
