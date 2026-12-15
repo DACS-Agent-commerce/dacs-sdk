@@ -19,6 +19,7 @@ const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs')
 const { writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { testWallet } = await import('./helpers/protocol-fixture.mjs');
 const { main } = await import('../src/cli/main.mjs');
+const { START_DRAIN_DEADLINE_MS } = await import('../src/cli/start.mjs');
 const SESSION_KEY_FORMAT = 'dacs-seller-session-key/v1';
 const SESSION_KEY_PATTERN = /^did:demos:agent:[0-9a-f]{64}$/;
 const JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
@@ -79,6 +80,12 @@ test('start with delegatedSessions in seller.json gives the host the key from th
   const world = await delegatedWorld(t), run = await runStartOver(t, world);
   assert.ok(run.host, 'start listens');
   const options = hostStarts.at(-1).args[0];
+  assert.equal(options.dataDirectory, world.dataDirectory);
+  assert.equal(typeof options.buildCapabilities, 'function');
+  assert.equal(typeof options.beforeListen, 'function');
+  assert.ok(options.signal instanceof AbortSignal);
+  assert.equal(options.signal.aborted, false);
+  assert.equal(options.abortDeadlineMs, START_DRAIN_DEADLINE_MS);
   assert.ok(options.delegatedSessions?.encryptionKey instanceof Uint8Array, 'the host got the key read from the file');
   assert.match(run.host.sessions.begin(scopeFor(world)).claim, SESSION_KEY_PATTERN);
   assert.notEqual((await postRoute(run.host, DACS_SELLER_SESSION_PATHS.begin, {})).status, 404, 'the begin route is served');
