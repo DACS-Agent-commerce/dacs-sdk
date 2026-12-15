@@ -235,20 +235,51 @@ test("a failed record write rolls back and sends nothing, and a failed outcome w
   assert.equal(s.fetches.length, 2); assert.equal(effects.size, 1); assert.equal(s.record(P).lastClass, 'result'); sameBodies(s.fetches);
 });
 
-test('the five purchase flows reach the delegated seller and save from the current revision', async (t) => {
-  const flows = [['agreement', PATHS.proposals], ['commit', PATHS.commitments], ['signature', PATHS.commitmentSignature], ['payment', PATHS.payments], ['replay', PATHS.commitments]];
-  for (const [kind, path] of flows) {
-    const { s, result, path: reported, service } = await sellerFlow(t, kind, () => {}, {}, {}, {}, { delegated: true });
-    const saved = s.p.get();
-    assert.equal(reported, path, `${kind}: the reported route is the mapped inner seller route`);
-    assert.ok(service, `${kind}: the real protocol service ran`);
-    assert.equal(result?.state?.protocol?.revision ?? saved.state.protocol.revision, saved.state.protocol.revision, `${kind}: the returned revision is the saved one`);
-    if (kind === 'payment') {
-      assert.equal(saved.status, 'settled_verified', 'the payment recheck saved its outcome');
-      assert.equal(saved.state.protocol.sellerRequests?.[path], undefined, 'the payment recheck sends no request');
-    } else {
-      assert.ok(Object.values(saved.state.protocol.delegatedCommandHandoffs ?? {}).some((entry) => entry.route === path && entry.stage === 'answered'), `${kind}: an answered delegated handoff on its route`);
-      assert.ok(Object.values(saved.state.protocol.sellerRequests ?? {}).some((record) => record.path === wire.DACS_SELLER_SESSION_PATHS.commands && record.attempts >= 1), `${kind}: the command request record is saved`);
-    }
+for (const [kind, path] of Object.entries({ agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments })) {
+  test(`the ${kind} purchase flow reaches the delegated seller and saves from the current revision`, async (t) => {
+    const { s, result, path: reported } = await sellerFlow(t, kind);
+    assert.equal(reported, path);
+    const sent = s.commandSends(path);
+    assert.ok(sent.length > 0, 'the real host received the inner route after setup');
+    const saved = s.p.get(), protocol = saved.state.protocol;
+    const [id, handoff] = Object.entries(protocol.delegatedCommandHandoffs).find(([id]) => id === sent.at(-1).requestId);
+    assert.equal(handoff.stage, 'answered');
+    assert.ok(protocol.sellerRequests[`session:${id}`].attempts >= 1);
+    assert.ok(s.w.relayed(path).length > 0, 'the host supplied the verified answer');
+    assert.ok(protocol.revision > s.initialRevision);
+    assert.equal(result.state.protocol.revision, protocol.revision);
+    assert.doesNotMatch(JSON.stringify(s.w.events(s.p.op.id)), /protocol_check_not_saved/);
+    const before = protocol.sellerRequests;
+    const checked = await s.w.internalProtocol.recheck(saved, null);
+    assert.deepEqual(s.p.get().state.protocol.sellerRequests, before, 'a later stage save keeps every request');
+    assert.equal(checked.state.protocol.revision, s.p.get().state.protocol.revision);
+  });
+}
+
+
+test('a saved delegated answer replays from reopened request records without a command send', async (t) => {
+  const { s } = await sellerFlow(t, 'agreement');
+  const sent = s.commandSends(PATHS.proposals).at(-1);
+  s.restart();
+  const protocol = s.p.get().state.protocol, entry = protocol.delegatedCommandHandoffs[sent.requestId];
+  const { commandExpectation, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+  const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
+  const requestRecords = s.w.requestRecords(s.p.op.id), body = savedCommandBody(entry);
+  const client = createSellerSessionCommandClient({ endpoint: s.p.get().terms.protocol.sellerAgent, seller: s.p.get().terms.seller.claim,
+    connector: s.w.connector, requestRecords, admission: s.w.admission, assertNotStopped: requestRecords.assertNotStopped, now: s.w.now });
+  const before = s.w.commandSends().length;
+  const answer = await client.command({ body, expected: commandExpectation(protocol, body) });
+  assert.equal(answer.replayed, true);
+  assert.deepEqual(JSON.parse(Buffer.from(answer.bodyBytes).toString('utf8')), entry.answer);
+  assert.deepEqual(answer.request, entry.request);
+  answer.finish();
+  assert.equal(s.w.commandSends().length, before);
+  assert.equal(s.w.host.counts.baseCalls.receiveProposal, 1);
+});
+
+
+test('seller flows reject unsupported kinds and malformed controls before opening the host', async (t) => {
+  for (const args of [['other'], ['agreement', null], ['agreement', () => {}, null], ['agreement', () => {}, {}, []]]) {
+    await assert.rejects(sellerFlow(t, ...args), { name: 'TypeError', message: 'invalid seller flow options' });
   }
 });
