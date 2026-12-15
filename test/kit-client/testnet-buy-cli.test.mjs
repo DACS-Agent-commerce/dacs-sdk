@@ -53,7 +53,7 @@ mock.module(limitsUrl, { namedExports: { ...realLimits,
   async openPurchasePolicy(options) { policyOpens.count += 1; return realLimits.openPurchasePolicy(options); } } });
 mock.module(resultUrl, { namedExports: { ...realResult, writeResultRecord: (...args) => cells.writer(...args) } });
 
-const { runTestnetBuy } = await import('../../scripts/testnet-buy.mjs');
+const { runTestnetBuy, main } = await import('../../scripts/testnet-buy.mjs');
 
 after(() => mock.restoreAll());
 
@@ -502,7 +502,8 @@ test('the injected clock has no pending run-deadline timer after a refusal exit 
   cells.buyer = () => fakeBuyer();
   cells.seller = async () => ({ listening: 'http://127.0.0.1:1', publicOrigin: PUBLIC_ORIGIN,
     stop: async () => { throw new Error('TEST-seller-stop'); } });
-  await assert.rejects(runTestnetBuy({ argv: buyArgv(thrownStop), io: terminal().io, clock: stopClock }), /TEST-seller-stop/);
+  assert.equal(await runTestnetBuy({ argv: buyArgv(thrownStop), io: terminal().io, clock: stopClock }), 1);
+  assert.equal((await readRecord(thrownStop.resultPath)).steps.at(-1).code, 'seller_stop_failed');
   assert.equal(stopClock.pending(), 0);
 
   const thrownWrite = await setup(t);
@@ -753,5 +754,60 @@ for (const state of ['incomplete', 'invalid-window']) {
     };
     assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
     assert.equal((await readRecord(world.resultPath)).stop.reason, 'operator-interrupt');
+  });
+}
+
+for (const scenario of ['seller', 'buyer', 'both', 'earlier-refusal', 'readback', 'writer', 'writer-code']) {
+  test(`main contains ${scenario} errors, preserves evidence and completes cleanup`, async (t) => {
+    const world = await setup(t), term = terminal(), buyer = fakeBuyer();
+    const diagnostic = 'TEST-private-path/secret shutdown details';
+    const savedExitCode = process.exitCode;
+    t.after(() => { process.exitCode = savedExitCode; });
+    const mocks = ['stdin', 'stdout', 'stderr'].map((name) => mock.getter(process, name, () => term.io[name]));
+    t.after(() => { for (const handle of mocks) handle.mock.restore(); });
+    let closes = 0, stops = 0, writes = 0;
+    cells.buyer = () => buyer;
+    buyer.close = async () => { closes += 1; if (['buyer', 'both'].includes(scenario)) throw new Error(diagnostic); };
+    cells.seller = async () => ({ ...await sellerStub(), stop: async () => {
+      stops += 1;
+      if (['seller', 'both', 'earlier-refusal'].includes(scenario)) throw new Error(diagnostic);
+      return { exitCode: 0 };
+    } });
+    if (scenario === 'earlier-refusal') buyer.verifier.verify = async () => { throw refusal('listing_verification_failed'); };
+    cells.runPurchase = async ({ record }) => {
+      record.transaction('payment-report', 'ab'.repeat(32));
+      record.readback = [{ read: 'verify-deal', result: 'verified', code: 'payment_only' }];
+      return passingRunPurchase({ record });
+    };
+    cells.writer = async (...args) => {
+      writes += 1;
+      if (scenario.startsWith('writer')) throw refusal(scenario === 'writer-code' ? 'result_record_invalid' : diagnostic, diagnostic);
+      return realResult.writeResultRecord(...args);
+    };
+    if (scenario === 'readback') {
+      await mkdir(world.stateDir, { mode: 0o700 });
+      await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+      cells.readback = async () => ({ service: passiveService(), accountId: buyer.accountId, operationId: RETAINED_ID,
+        token: 'tok-retained', tokenWindowEnd: Number.MAX_SAFE_INTEGER,
+        close: async () => { closes += 1; throw new Error(diagnostic); } });
+    }
+    assert.equal(await main(scenario === 'readback' ? readbackArgv(world) : buyArgv(world)), 1);
+    assert.equal(process.exitCode, 1);
+    assert.equal(closes, 1);
+    assert.equal(stops, scenario === 'readback' ? 0 : 1);
+    assert.equal(writes, 1);
+    assert.match(term.errors(), /^[a-z][a-z0-9_-]{0,63}\n$/);
+    assert.equal(term.errors().includes(diagnostic), false);
+    if (scenario.startsWith('writer')) return;
+    const record = await readRecord(world.resultPath);
+    const codes = record.steps.map((row) => row.code);
+    if (['seller', 'both', 'earlier-refusal'].includes(scenario)) assert.ok(codes.includes('seller_stop_failed'));
+    if (['buyer', 'both', 'readback'].includes(scenario)) assert.ok(codes.includes('buyer_close_failed'));
+    if (scenario === 'earlier-refusal') assert.ok(codes.includes('listing_verification_failed'));
+    else {
+      assert.equal(record.purchaseId, RETAINED_ID);
+      assert.equal(record.readback[0].result, 'verified');
+      if (scenario !== 'readback') assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: 'ab'.repeat(32) }]);
+    }
   });
 }

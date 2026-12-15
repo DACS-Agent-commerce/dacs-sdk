@@ -188,6 +188,7 @@ async function openResultFile(path) {
 }
 
 function refusalRecord(record, step, error, latch) {
+  record.success = false;
   const { code, causeCode, unknown } = classifyStepError(error);
   record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
   const reason = latch.reason() ?? error?.stopReason ?? (unknown ? 'unknown-outcome' : 'refused');
@@ -222,7 +223,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   stopIfLatched(latch, 'seller-start');
   const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
-  let buyer = null, seller = null, shutdownError = null;
+  let buyer = null, seller = null;
   try {
     buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
@@ -266,10 +267,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
           record.success = false;
         } else record.step('seller-stop', 'ok');
       }
-      if (buyer !== null) await buyer.close();
-    } catch (error) { shutdownError = error; }
+    } catch (cause) { refusalRecord(record, 'seller-stop', { code: 'seller_stop_failed', cause }, latch); }
+    try { if (buyer !== null) await buyer.close(); }
+    catch (cause) { refusalRecord(record, 'seller-stop', { code: 'buyer_close_failed', cause }, latch); }
   }
-  if (shutdownError !== null) throw Object.assign(shutdownError, { shutdown: true });
 }
 
 async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow, enrollment }) {
@@ -302,7 +303,10 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     const code = incomplete ? rows[0]?.code : (inProgress ? 'purchase_in_progress' : (verified ? 'payment_only' : rows[0]?.code));
     record.step('readback', outcome, code, rows[0]?.causeCode);
     record.stop = { reason: latch.reason() ?? (incomplete ? 'unknown-outcome' : 'none') };
-  } finally { await opened.close().catch(() => {}); }
+  } finally {
+    try { await opened.close(); }
+    catch (cause) { refusalRecord(record, 'readback', { code: 'buyer_close_failed', cause }, latch); }
+  }
 }
 
 /**
@@ -361,13 +365,13 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
       if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
-      if (error?.shutdown === true) throw error;
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
         record.step('readback', 'incomplete', error.code);
         record.stop = { reason: latch.reason() ?? 'unknown-outcome', code: error.code };
       } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
+    if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {
     disarm();
@@ -377,11 +381,22 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   }
 }
 
+// Diagnostics use the same bounded code-token shape as result records, never exception messages or stacks.
+function writeErrorCode(output, code) {
+  output.write(`${typeof code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(code) ? code : 'unknown_error'}\n`);
+}
+
 /** main(argv) runs the driver on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
 export async function main(argv = process.argv.slice(2)) {
-  const exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
-    clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
-    fetchImpl: globalThis.fetch, spawnImpl: spawn });
+  let exitCode;
+  try {
+    exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
+      clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
+      fetchImpl: globalThis.fetch, spawnImpl: spawn });
+  } catch (error) {
+    writeErrorCode(process.stderr, classifyStepError(error).code);
+    exitCode = RUN_REFUSAL_EXIT;
+  }
   process.exitCode = exitCode;
   return exitCode;
 }

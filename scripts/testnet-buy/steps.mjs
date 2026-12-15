@@ -92,7 +92,8 @@ export async function readbackPurchase({ service, accountId, operationId, token,
 }
 
 // Wildcard match for one table cell: `*` alone, an exact value, or a list of exact values.
-const cellMatches = (value, cell) => cell === '*' || (Array.isArray(cell) ? cell.includes(value) : cell === value);
+const cellMatches = (value, cell) => cell === '*' ? typeof value === 'string' && value.length > 0
+  : (Array.isArray(cell) ? cell.includes(value) : cell === value);
 
 /**
  * PURCHASE_STEPS is the runner's closed routing table for one TP-1 purchase, keyed by the operation's `status`, its
@@ -108,7 +109,8 @@ export const PURCHASE_STEPS = Object.freeze([
   Object.freeze({ status: 'agreement_pending', stage: ['agreement-signing', 'agreement-anchored'], completed: 'agreementSubmit', next: 'agreementCommitPending' }),
   Object.freeze({ status: 'awaiting_approval', stage: 'seller-committed', completed: 'agreementSubmit', next: 'approval' }),
   Object.freeze({ status: 'payment_handoff', stage: 'seller-committed', completed: 'approve', next: 'paymentHandoff' }),
-  Object.freeze({ status: 'broadcast_reported', stage: '*', completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
+  Object.freeze({ status: 'broadcast_reported', stage: ['seller-committed', 'payment-observed', 'payment-evidenced',
+    'native-payment-evidence-held', 'delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held'],
     completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
@@ -265,7 +267,10 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
       }
       const next = resolveNextStep(operation, completed);
       if (next !== 'poll' && next !== 'success') {
-        if (attempted.has(next)) {
+        // Forward rows (including a pending Agreement commit) win. An earlier target may only refuse.
+        const repeated = next === null && PURCHASE_STEPS.some((row) => attempted.has(row.next)
+          && cellMatches(operation?.status, row.status) && cellMatches(operation?.state?.protocol?.stage, row.stage));
+        if (repeated || attempted.has(next)) {
           record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', 'step_repeated');
           latch.stop('refused');
           break;

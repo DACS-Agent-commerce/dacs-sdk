@@ -444,7 +444,7 @@ test('the thirty-minute run deadline never extends the fourteen-minute token win
   assert.equal(clock.pending(), 0);
 });
 
-test('a returned earlier route never repeats a signature or payment', async () => {
+test('a returned earlier identity route refuses step_repeated without another signature or payment', async () => {
   const buyer = happyBuyer();
   buyer.on('agreementDelegation', () => ({ operation: operation('agreement_pending', 'identity'), message: 'TEST-identity-message' }));
   buyer.on('agreementPlan', () => ({ operation: operation('agreement_pending', 'identity'), request: { agreementMessage: 'TEST-agreement-message' } }));
@@ -453,7 +453,9 @@ test('a returned earlier route never repeats a signature or payment', async () =
   assert.equal(buyer.count('agreementIdentity'), 1);
   assert.equal(buyer.count('agreementPlan'), 1);
   assert.equal(buyer.requestCount('sendTransaction'), 0);
-  assert.equal(record.stop.reason, 'unknown-outcome');
+  assert.equal(record.stop.reason, 'refused');
+  assert.ok(record.steps.some((row) => row.code === 'step_repeated' && row.outcome === 'refused'));
+  assert.equal(buyer.requestCount('sign'), 2);
 });
 
 test('a verification answer crossing its per-call deadline is incomplete even before the token window ends', async () => {
@@ -613,3 +615,58 @@ for (const stop of ['deadline', 'interrupt']) {
     assert.equal(record.success, false);
   });
 }
+
+for (const source of ['reportWalletResult', 'verifyDeal']) {
+  for (const [status, stage] of [
+    ['agreement_pending', 'identity'], ['agreement_pending', 'agreement-signing'],
+    ['awaiting_approval', 'seller-committed'], ['payment_handoff', 'seller-committed'],
+  ]) {
+    test(`a second attempt at CREATE or payment is step_repeated with zero additional signatures or broadcasts: ${source}/${status}/${stage}`, async () => {
+      const buyer = happyBuyer(), passive = passiveService();
+      buyer.on(source, () => ({ operation: operation(status, stage) }));
+      const { record, clock } = await drive({ buyer, passiveReadback: { service: passive } });
+      assert.equal(record.stop.reason, 'refused');
+      assert.ok(record.steps.some((row) => row.code === 'step_repeated' && row.outcome === 'refused'));
+      for (const method of METHOD_NAMES.filter((name) => name !== 'verifyDeal')) assert.equal(buyer.count(method), 1, method);
+      assert.equal(buyer.count('verifyDeal'), source === 'verifyDeal' ? 1 : 0);
+      assert.equal(buyer.requestCount('sign'), 4);
+      assert.equal(buyer.requestCount('sendTransaction'), 1);
+      assert.equal(passive.calls.length, 2);
+      assert.equal(record.success, false);
+      assert.equal(clock.pending(), 0);
+    });
+  }
+}
+
+for (const source of ['reportWalletResult', 'verifyDeal']) {
+  for (const stage of [undefined, null, '', 0, {}, 'unexpected-stage', 'identity', 'agreement-signing', 'agreement-anchored', 'bootstrap-failed']) {
+    test(`reported payment refuses an inadmissible stage without another active call: ${source}/${JSON.stringify(stage)}`, async () => {
+      const buyer = happyBuyer(), passive = passiveService();
+      let answers = 0;
+      buyer.on(source, () => ++answers === 1 ? { operation: operation('broadcast_reported', stage) }
+        : { operation: operation('settled_verified', 'delivery-ready'), verification: { outcome: 'verified' } });
+      const { record } = await drive({ buyer, passiveReadback: { service: passive } });
+      const failed = stage === 'bootstrap-failed';
+      assert.equal(record.stop.reason, failed ? 'refused' : 'unknown-outcome');
+      assert.ok(record.steps.some((row) => row.code === (failed ? 'bootstrap_failed' : 'unexpected_purchase_state')));
+      assert.equal(buyer.count('verifyDeal'), source === 'verifyDeal' ? 1 : 0);
+      assert.equal(buyer.requestCount('sendTransaction'), 1);
+      assert.equal(passive.calls.length, 2);
+    });
+  }
+}
+
+test('the routing table rejects malformed wildcard values and names every retained payment stage', () => {
+  for (const value of [undefined, null, '', 0, {}, []]) {
+    assert.equal(resolveNextStep(operation(value, 'bootstrap-failed'), 'prepare'), null);
+    assert.equal(resolveNextStep(operation('broadcast_reported', 'bootstrap-failed'), value), null);
+    for (const status of ['broadcast_reported', 'settled_verified']) {
+      assert.equal(resolveNextStep(operation(status, value), 'reportWalletResult'), null);
+    }
+  }
+  for (const stage of ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivered']) {
+    for (const completed of ['reportWalletResult', 'verify-deal-poll']) {
+      assert.equal(resolveNextStep(operation('broadcast_reported', stage), completed), 'poll');
+    }
+  }
+});
