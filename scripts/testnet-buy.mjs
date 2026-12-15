@@ -145,12 +145,14 @@ function readPassphrase({ input, output, latch }) {
     const onData = (chunk) => {
       for (const character of String(chunk)) {
         if (character === '\n' || character === '\r') { finish(text); return; }
-        if (character === '\u0003' || character === '\u0004') { finish(''); return; }
+        if (character === '\u0003') { latch.stop('operator-interrupt'); return; }
+        if (character === '\u0004') { finish(''); return; }
         if (character === '\u007f' || character === '\b') { text = text.slice(0, -1); continue; }
         text += character;
       }
     };
     unsubscribe = latch.subscribe(() => finish(''));
+    if (settled) return;
     input.setRawMode?.(true);
     input.resume?.();
     input.on('data', onData);
@@ -185,10 +187,10 @@ async function openResultFile(path) {
   }
 }
 
-function refusalRecord(record, step, error) {
+function refusalRecord(record, step, error, latch) {
   const { code, causeCode, unknown } = classifyStepError(error);
   record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
-  const reason = error?.stopReason ?? (unknown ? 'unknown-outcome' : 'refused');
+  const reason = latch.reason() ?? error?.stopReason ?? (unknown ? 'unknown-outcome' : 'refused');
   record.stop = { reason, ...(code === undefined ? {} : { code }), ...(causeCode === undefined ? {} : { causeCode }) };
 }
 
@@ -217,6 +219,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   await openStateRoot('buy', stateDir);
   const policy = await openPurchasePolicy({ stateDir, mode: 'buy', policy: values.policy });
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+  stopIfLatched(latch, 'seller-start');
   const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
   let buyer = null, seller = null, shutdownError = null;
@@ -274,6 +277,7 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
   await openStateRoot('readback', stateDir);
   const policy = await openPurchasePolicy({ stateDir, mode: 'readback', policy: values.policy });
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+  stopIfLatched(latch, 'readback');
   const opened = await openBuyerReadback({ stateDir, validatedPolicy: policy, keystorePath: values.keystore, passphrase,
     buyerAddress: values['buyer-address'], rpcUrl: values.rpc, transportAuthority: values['transport-authority'],
     sellerEnrollmentFile: values['seller-enrollment-file'], fetchImpl, clock, now: wallNow });
@@ -297,7 +301,7 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     const outcome = incomplete || inProgress || verified ? 'incomplete' : (rows[0]?.result ?? 'unknown');
     const code = incomplete ? rows[0]?.code : (inProgress ? 'purchase_in_progress' : (verified ? 'payment_only' : rows[0]?.code));
     record.step('readback', outcome, code, rows[0]?.causeCode);
-    record.stop = { reason: incomplete ? 'unknown-outcome' : (latch.reason() ?? 'none') };
+    record.stop = { reason: latch.reason() ?? (incomplete ? 'unknown-outcome' : 'none') };
   } finally { await opened.close().catch(() => {}); }
 }
 
@@ -360,8 +364,8 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
       if (error?.shutdown === true) throw error;
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
         record.step('readback', 'incomplete', error.code);
-        record.stop = { reason: 'unknown-outcome', code: error.code };
-      } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error);
+        record.stop = { reason: latch.reason() ?? 'unknown-outcome', code: error.code };
+      } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
     return record.success ? 0 : RUN_REFUSAL_EXIT;

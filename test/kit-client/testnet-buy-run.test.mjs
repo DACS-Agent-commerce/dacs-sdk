@@ -3,6 +3,7 @@
 // to `readbackPurchase`. The scripted buyer records every call; no network, child process or wall clock is used.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeResultRecord } from '../../scripts/testnet-buy/result-record.mjs';
 import { soleRetainedPurchase } from '../../scripts/testnet-buy/buyer.mjs';
 import { armRunDeadline, createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, resolveNextStep, runPurchase } from '../../scripts/testnet-buy/steps.mjs';
@@ -478,4 +479,117 @@ test('delivery evidence survives finish but a passive answer after the window ca
   assert.equal(record.success, false);
   assert.ok(record.steps.some((step) => step.code === 'authenticated_deliverable'));
   assert.equal(record.stop.reason, 'unknown-outcome');
+});
+
+for (const stage of ['delivery-ready', 'delivered']) {
+  for (const outcome of ['pending', 'rejected', 'unverified', undefined]) {
+    test(`an unverified ${stage} poll with ${outcome} evidence stops active observation`, async () => {
+      const buyer = happyBuyer({ verifyAnswers: [{ operation: operation('settled_verified', stage), verification: { outcome } }] });
+      const { record } = await drive({ buyer });
+      assert.equal(buyer.count('verifyDeal'), 1);
+      assert.equal(record.stop.reason, 'unknown-outcome');
+      assert.equal(record.success, false);
+      assert.equal(record.readback[0].result, 'verified');
+    });
+  }
+}
+
+for (const read of ['verifyDeal', 'status']) {
+  test(`a passive ${read} deadline latches an unknown outcome before the token cutoff`, async () => {
+    const clock = testClock(), passive = passiveService();
+    passive[read] = () => { clock.advance(300_000); return new Promise(() => {}); };
+    const { record } = await drive({ buyer: happyBuyer(), clock, passiveReadback: { service: passive } });
+    assert.equal(record.stop.reason, 'unknown-outcome');
+    assert.equal(record.success, false);
+    assert.ok(record.readback.some((row) => row.result === 'incomplete' && row.causeCode === 'readback_deadline'));
+    assert.equal(record.steps.find((row) => row.step === 'readback').outcome, 'incomplete');
+    record.endedAt = record.startedAt;
+    let written;
+    await writeResultRecord({ writeFile: async (line) => { written = JSON.parse(line); }, sync: async () => {} }, record);
+    assert.equal(written.stop.action, 'readback_same_state_dir_before_new_buy');
+    assert.equal(clock.pending(), 0);
+  });
+}
+
+for (const boundary of ['report-error', 'report-deadline', 'send-deadline', 'send-interrupt']) {
+  test(`a returned payment hash survives ${boundary} and names the failing step`, async () => {
+    const buyer = happyBuyer(), clock = testClock(), latch = createRunLatch();
+    if (boundary.startsWith('report')) buyer.on('reportWalletResult', () => {
+      if (boundary === 'report-error') throw Object.assign(new Error('report failed'), { code: 'outcome_unknown' });
+      clock.advance(840_000);
+      return { operation: operation('broadcast_reported', 'seller-committed') };
+    });
+    else buyer.on('wallet', (request) => {
+      if (request.method === 'sign') return { success: true, data: { signature: 'TEST-signature' } };
+      if (boundary === 'send-deadline') clock.advance(840_000);
+      else latch.stop('operator-interrupt');
+      return { success: true, data: { hash: PAY_HASH } };
+    });
+    const { record } = await drive({ buyer, clock, latch });
+    assert.ok(record.transactions.some((row) => row.hash === PAY_HASH));
+    const failure = record.steps.find((row) => row.outcome !== 'ok');
+    assert.equal(failure.step, boundary.startsWith('report') ? 'payment-report' : 'payment-handoff');
+    assert.equal(buyer.count('reportWalletResult'), boundary.startsWith('report') ? 1 : 0);
+    assert.equal(record.success, false);
+  });
+}
+
+for (const method of ['agreementIdentity', 'agreementDelegation', 'agreementPlan']) {
+  for (const stage of ['bootstrap-failed', 'unexpected']) {
+    test(`the state returned by ${method} at ${stage} is routed before its next signature`, async () => {
+      const buyer = happyBuyer();
+      let signatures;
+      buyer.on(method, () => {
+        signatures = buyer.requestCount('sign');
+        return { operation: operation('agreement_pending', stage), delegation: { message: 'TEST-delegation-message' },
+          message: 'TEST-identity-message', request: { agreementMessage: 'TEST-agreement-message', anchorMessage: 'TEST-anchor-message' } };
+      });
+      const { record } = await drive({ buyer });
+      assert.equal(buyer.requestCount('sign'), signatures);
+      assert.equal(buyer.requestCount('sendTransaction'), 0);
+      assert.equal(record.stop.reason, stage === 'bootstrap-failed' ? 'refused' : 'unknown-outcome');
+    });
+  }
+}
+
+test('an unchanged selection prepares once with exactly the purchase service fields', async () => {
+  const buyer = happyBuyer();
+  await drive({ buyer });
+  assert.deepEqual(buyer.calls.filter((call) => call.name === 'prepare').map((call) => call.args), [[{
+    accountId: ACCOUNT, listingId: SELECTION.listingId, version: SELECTION.version, seller: SELECTION.seller,
+    idempotencyKey: SELECTION.idempotencyKey, walletAddress: WALLET, protocol: SELECTION.protocol,
+  }]]);
+});
+
+for (const [status, stages] of [
+  ['broadcast_reported', ['seller-committed', 'payment-observed']],
+  ['settled_verified', ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held']],
+]) {
+  for (const stage of stages) {
+    for (const source of ['reportWalletResult', 'verifyDeal']) {
+      test(`the runner polls ${status}/${stage} returned by ${source} without another payment`, async () => {
+        const buyer = happyBuyer({ verifyAnswers: [
+          ...(source === 'verifyDeal' ? [{ operation: operation(status, stage), verification: { outcome: 'pending' } }] : []),
+          { operation: operation('settled_verified', 'delivered'), verification: { outcome: 'verified' } },
+        ] });
+        if (source === 'reportWalletResult') buyer.on(source, () => ({ operation: operation(status, stage) }));
+        const { record } = await drive({ buyer });
+        assert.equal(record.success, true);
+        assert.equal(buyer.count('prepare'), 1);
+        assert.equal(buyer.requestCount('sendTransaction'), 1);
+        assert.equal(buyer.count('reportWalletResult'), 1);
+        assert.equal(buyer.count('verifyDeal'), source === 'verifyDeal' ? 2 : 1);
+      });
+    }
+  }
+}
+
+test('an Agreement still awaiting its anchor stops before payment', async () => {
+  const buyer = happyBuyer();
+  buyer.on('agreementSubmit', () => ({ operation: operation('agreement_pending', 'agreement-signing') }));
+  const { record } = await drive({ buyer });
+  assert.equal(record.stop.reason, 'refused');
+  assert.equal(record.steps.find((row) => row.code === 'agreement_commit_pending').step, 'agreement-submit');
+  assert.equal(buyer.count('issueApprovalChallenge'), 0);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
 });

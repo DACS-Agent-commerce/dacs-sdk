@@ -667,10 +667,91 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
       if (scenario === 'in-progress') { assert.equal(step.code, 'purchase_in_progress'); assert.equal(reads, 1); }
       else {
         assert.equal(reads, 0);
-        assert.equal(record.stop.reason, 'unknown-outcome');
-        assert.equal(record.stop.action, 'readback_same_state_dir_before_new_buy');
+        assert.equal(record.stop.reason, scenario === 'run-stopped' ? 'deadline' : 'unknown-outcome');
+        assert.equal(record.stop.action, scenario === 'run-stopped' ? undefined : 'readback_same_state_dir_before_new_buy');
       }
     }
     assert.equal(closed, scenario === 'invalid-window' ? 0 : 1);
+  });
+}
+
+for (const command of ['buy', 'readback']) {
+  for (const stop of ['SIGINT', 'SIGTERM', 'deadline', 'raw-interrupt', 'pre-deadline']) {
+    test(`${command} stops after a passphrase ${stop} without opening a buyer`, async (t) => {
+      const world = await setup(t), clock = cliClock({ auto: stop === 'pre-deadline' ? [1_800_000] : [] }), terminalState = terminal();
+      if (command === 'readback') {
+        await mkdir(world.stateDir, { mode: 0o700 });
+        await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+      }
+      let opened = 0, rawActive = false;
+      cells.buyer = cells.readback = () => { opened += 1; throw refusal('keystore_decrypt_failed'); };
+      terminalState.io.stdin.setRawMode = (enabled) => {
+        rawActive = enabled;
+        if (enabled) queueMicrotask(() => {
+          if (stop === 'deadline') clock.advance(1_800_000);
+          else if (stop === 'raw-interrupt') terminalState.io.stdin.write('\u0003');
+          else process.emit(stop);
+        });
+      };
+      const argv = command === 'buy' ? buyArgv(world) : readbackArgv(world);
+      assert.equal(await runTestnetBuy({ argv, io: terminalState.io, clock }), 1);
+      assert.equal(opened, 0);
+      assert.equal(rawActive, false);
+      const record = await readRecord(world.resultPath);
+      assert.equal(record.stop.reason, stop.endsWith('deadline') ? 'deadline' : 'operator-interrupt');
+      assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+      assert.equal(clock.pending(), 0);
+    });
+  }
+}
+
+test('a startup error after an interrupt retains the first stop reason', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => { process.emit('SIGINT'); throw refusal('keystore_decrypt_failed'); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal((await readRecord(world.resultPath)).stop.reason, 'operator-interrupt');
+});
+
+test('signals after prepare retain passive readback, one seller shutdown and one record', async (t) => {
+  const world = await setup(t), buyer = fakeBuyer();
+  let effects = 0, stopped = 0, written = 0;
+  buyer.service.prepare = async (request) => ({ operation: { id: RETAINED_ID, accountId: request.accountId,
+    status: 'agreement_pending', state: { protocol: { stage: 'identity' } } } });
+  buyer.service.agreementIdentity = async () => {
+    process.emit('SIGINT');
+    return { operation: { id: RETAINED_ID, status: 'agreement_pending', state: { protocol: { stage: 'identity' } } }, delegation: { message: 'TEST-delegation' } };
+  };
+  buyer.wallet.request = async () => { effects += 1; throw new Error('unexpected effect'); };
+  const verify = buyer.passive.verifyDeal.bind(buyer.passive);
+  buyer.passive.verifyDeal = async (request) => { process.emit('SIGTERM'); return verify(request); };
+  cells.buyer = () => buyer;
+  cells.runPurchase = realSteps.runPurchase;
+  cells.seller = async () => ({ publicOrigin: PUBLIC_ORIGIN, stop: async () => { stopped += 1; return { exitCode: 0 }; } });
+  cells.writer = async (...args) => { written += 1; return realResult.writeResultRecord(...args); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.purchaseId, RETAINED_ID);
+  assert.equal(record.stop.reason, 'operator-interrupt');
+  assert.equal(record.readback[0].result, 'verified');
+  assert.equal(buyer.passive.calls.length, 2);
+  assert.equal(buyer.calls.close, 1);
+  assert.equal(effects, 0);
+  assert.equal(stopped, 1);
+  assert.equal(written, 1);
+});
+
+for (const state of ['incomplete', 'invalid-window']) {
+  test(`readback retains an interrupt when its opened state is ${state}`, async (t) => {
+    const world = await setup(t);
+    await mkdir(world.stateDir, { mode: 0o700 });
+    await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+    cells.readback = async () => {
+      process.emit('SIGINT');
+      if (state === 'invalid-window') throw refusal('buyer_readback_window_invalid');
+      return { service: passiveService(), accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID,
+        token: 'tok-retained', tokenWindowEnd: 800_000, close: async () => {} };
+    };
+    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
+    assert.equal((await readRecord(world.resultPath)).stop.reason, 'operator-interrupt');
   });
 }
