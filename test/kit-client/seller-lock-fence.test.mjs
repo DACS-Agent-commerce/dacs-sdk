@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { transportPath, withDatabase } from '../../packages/dacs-seller/test/helpers/delegated-custody-fixture.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
 import { PUBLIC_ORIGIN } from './disposition-world.mjs';
@@ -37,7 +38,17 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error
 // The buyer's purchase state for the operation `prepared` names.
 const buyerState = async (cut) => (await cut.world.buyer.call({ type: 'state', operationId: cut.prepared.operationId, token: cut.prepared.token })).state;
 const completedPayment = (cut) => cut.completed.payments.find((entry) => entry.route === PAYMENTS_PATH);
-const derivedNonce = (entry) => JSON.parse(Buffer.from(entry.response.derived, 'base64url').toString('utf8')).envelope.payload.nonce;
+// A retained uncertain command need not send a derived header; its journal keeps the signed internal request.
+const derivedNonce = (cut, entry) => {
+  const command = JSON.parse(entry.request.body);
+  const rows = withDatabase(transportPath(cut.world.install.dataDirectory), (db) => db.prepare(
+    'SELECT nonce, envelope FROM delegated_command_requests WHERE requestId = ? AND jobId = ? AND bodyHash = ? AND route = ?')
+    .all(command.requestId, command.body.jobId, command.bodyHash, PAYMENTS_PATH));
+  assert.equal(rows.length, 1, 'one retained command matches the exact payment request');
+  assert.equal(typeof rows[0].nonce, 'string', 'the retained command carries its derived nonce');
+  assert.equal(JSON.parse(rows[0].envelope).payload.nonce, rows[0].nonce, 'the signed internal request binds the retained nonce');
+  return rows[0].nonce;
+};
 
 // The checks both tests make on the cut: the world as set up, the seller's state at the pause, and what the fenced holder left.
 async function assertFencedFirstHolder(cut) {
@@ -119,15 +130,15 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
   const initialPayment = completedPayment(cut);
-  const initialNonce = derivedNonce(initialPayment);
+  const initialNonce = derivedNonce(cut, initialPayment);
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
     assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
     for (const payment of payments) {
-      assert.equal(payment.verified, true, 'the seller signed the answer');
+      assert.deepEqual([payment.verified, payment.response.header, payment.response.derived], [null, null, null], 'an uncertain command returns no authenticated completion');
       assert.equal(payment.request.body, initialPayment.request.body, 'a retained retry sends the same bytes');
-      assert.equal(derivedNonce(payment), initialNonce, 'a retained retry uses the same derived request');
+      assert.equal(derivedNonce(cut, payment), initialNonce, 'a retained retry uses the same derived request');
     }
     assert.deepEqual(payments.map(answerOf), payments.map(() => UNCERTAIN_ANSWER), `recheck ${attempt}`);
     assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);

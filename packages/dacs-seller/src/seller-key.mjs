@@ -3,8 +3,8 @@
 // data directory, in the closed record `init` writes. Every mutable copy this
 // module owns is zeroed, and the key then signs only through three closed roles:
 // effect signing (guarded at every call), a read-only role for one answer, refusal,
-// session route answer or discovery document (the TP-1 authority admits its job when
-// it signs; a ready document or a session success also needs the kit guard), and a
+// session route answer or discovery document (begin and identity answers use discovery
+// authority; other job answers use job authority; ready documents and session successes also need the kit guard), and a
 // local journal-integrity role.
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
@@ -323,7 +323,7 @@ function createSigningRoles(keyObject, claim) {
       let used = false;
       return Object.freeze({
         claim,
-        // Async (always await it), single-use: it signs its own copy of `bytes` only after the authority admits their job when it signs.
+        // Async (always await it), single-use: it signs its own copy of `bytes` only after the signing-time authority check for their job or discovery scope.
         async sign(bytes) {
           requireOpen();
           if (used) throw refusedRole('single-use');

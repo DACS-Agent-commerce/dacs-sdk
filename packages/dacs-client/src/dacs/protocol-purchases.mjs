@@ -825,7 +825,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         return resumeSuspensionId ? resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room)
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
-      commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }),
+      commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }),
       submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); return effect(payments, body); },
       bundleRequest: (jobId) => effect(bundleRequest, { jobId }),
       countersign: (jobId, buyerSignature) => effect(bundleCountersignature, { jobId, buyerSignature }),

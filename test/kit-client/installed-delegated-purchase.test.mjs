@@ -31,11 +31,14 @@ test('an installed seller started from its packed unit with delegated sessions t
   assert.equal(result.outcome.checkpoint, 'delivery-ready', 'the purchase resolved a verified Deliverable');
   assert.ok(approved.every((approval) => approval.status === 0), 'every held write was approved');
 
-  // Every seller exchange after the discovery read is a session route, and a begin answered 200.
+  // Discovery reads can recur as the buyer refreshes its proof; every other exchange uses a session route, and a begin answered 200.
   const { requests } = await world.buyer.call({ type: 'requests' });
   assert.equal(requests[0].path, DACS_SELLER_DISCOVERY_PATH);
   const sessionPaths = new Set(Object.values(DACS_SELLER_SESSION_PATHS));
-  for (const entry of requests.slice(1)) assert.ok(sessionPaths.has(entry.path), `${entry.path} is a session route`);
+  for (const entry of requests) {
+    if (entry.path === DACS_SELLER_DISCOVERY_PATH) assert.deepEqual([entry.response.status, entry.request.header, entry.request.body], [200, null, null], 'a successful discovery read');
+    else assert.ok(sessionPaths.has(entry.path), `${entry.path} is a session route`);
+  }
   assert.equal(requests.find((entry) => entry.path === DACS_SELLER_SESSION_PATHS.begin)?.response.status, 200);
 
   for (const form of forms) {
