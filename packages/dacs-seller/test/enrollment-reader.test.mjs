@@ -8,7 +8,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { openVerifiedEnrollmentReader as fromMainEntry } from '@kynesyslabs/dacs-seller';
 import { createSellerAuthorityReader } from '../src/dacs/authority-reader.mjs';
 import { openVerifiedEnrollmentReader } from '../src/devnet-demo/seller-enrollment-reader.mjs';
-import { OperationError } from '../src/operations.mjs';
+import { OperationError } from '@kynesyslabs/dacs-client';
 import { BAD_KEYS } from './helpers/ed25519-edge-cases.mjs';
 import { enrollmentScenario, entryFor, signResponse, successEnvelope, testOnlyNodeKey, trustedNodeFor, unsignedResponse } from './helpers/enrollment-signing.mjs';
 import { NODE_ENDPOINT, jsonResponse, scriptedNode } from './helpers/kit-wallet-session.mjs';
