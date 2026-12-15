@@ -421,6 +421,7 @@ test('a stop that turns on while agreementSubmit waits on its network check susp
 
 
 test('a delegated suspended payment waits through recheck and reopen for its matching explicit resume', async (t) => {
+  t.mock.restoreAll();
   const s = await delegatedStoredWorld(t, { sendControl: true }), { w, purchase: p } = s;
   await p.call('agreementSubmit', { agreementSignature: s.signature() });
   await w.handOff(p);

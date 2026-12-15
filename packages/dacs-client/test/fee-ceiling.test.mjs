@@ -224,6 +224,7 @@ test('the buyer balance check still refuses a protocol start whose price and fee
 // The buyer's delegated Agreement submission through the real protocol factory; the seller proposal is the first command the
 // exchange sends.
 async function agreementSubmission(t, factoryOptions, { arrange = () => {}, configOverrides } = {}) {
+  t.mock.restoreAll();
   let flow, service;
   const outcome = sellerFlow(t, 'agreement', (s, state, built) => { flow = s; service = built; return arrange(s, state); }, configOverrides, factoryOptions)
     .then(({ result }) => ({ result }), (error) => ({ error }));
