@@ -74,7 +74,6 @@ import { createLiveAttemptGate, createReservationAccounting } from '../../src/da
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
-import { createDelegatedRetireNow } from '../../src/dacs/seller-delegated-retirement.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
 import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
 import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
@@ -233,7 +232,6 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
-    ['src/dacs/seller-delegated-retirement.mjs#createDelegatedRetireNow', () => createDelegatedRetireNow({ custody: delegatedCustody(), closing: () => false, stopped: () => false, now: () => 0 })],
     ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
       const custody = delegatedCustody();
       return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
