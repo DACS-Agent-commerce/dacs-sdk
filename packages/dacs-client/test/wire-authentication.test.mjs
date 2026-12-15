@@ -36,3 +36,34 @@ test('resumeProof signs the selected authenticated hint scope and refuses a miss
   }
   assert.equal(w.state.signs.length, signs, 'nothing is signed for a missing or malformed scope');
 });
+
+for (const [label, patch] of [
+  ['approval reference', { approvalRef: {} }], ['route proof', { proofForRoute() {} }],
+  ['committed route', { committedRoute() {} }], ['unknown option', { extraUnknown: true }],
+  ['evidence callback', { evidence: 'invalid' }], ['stop callback', { assertNotStopped: 'invalid' }],
+]) test(`wire authentication refuses malformed fixture ${label} before signing`, async (t) => {
+  const w = await world(t);
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, ...patch }), TypeError);
+  assert.equal(w.state.signs.length, 0);
+});
+
+for (const [label, configure] of [
+  ['symbol option', (options) => ({ ...options, [Symbol('unknown')]: true })],
+  ['inherited options', (options) => Object.create(options)],
+  ['non-plain options', (options) => Object.assign(new Date(0), options)],
+]) test(`wire authentication refuses fixture ${label} before signing`, async (t) => {
+  const w = await world(t);
+  assert.throws(() => w.signedPeerAuthentication(configure(w.options)), TypeError);
+  assert.equal(w.state.signs.length, 0);
+});
+
+test('wire authentication keeps its three-member interface with optional callbacks', async (t) => {
+  const w = await world(t);
+  let checks = 0;
+  const authentication = w.signedPeerAuthentication({ ...w.options, evidence: () => ({}), assertNotStopped: () => { checks++; } });
+  assert.deepEqual(Object.keys(authentication).sort(), ['request', 'resumeProof', 'verifyResponse']);
+  assert.equal(Object.isFrozen(authentication), true);
+  await authentication.request(DACS_SELLER_HTTP_PATHS.proposals, { jobId: w.job.jobId }, JSON.stringify({ jobId: w.job.jobId }));
+  assert.ok(checks > 0);
+  assert.equal(w.state.signs.length, 1);
+});

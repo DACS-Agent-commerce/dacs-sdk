@@ -6,6 +6,7 @@ import { signWireRequest, signExplicitCreateResume, verifyWireResponse, wireRequ
   DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { assertPurchaseActionsAdmitted } from '../../src/dacs/action-admission.mjs';
 import { OperationError } from '../../src/client-errors.mjs';
+import { isRecord } from '../../src/dacs/chain.mjs';
 
 const CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const CONTINUING_PATHS = new Set([DACS_SELLER_HTTP_PATHS.payments, DACS_SELLER_HTTP_PATHS.bundleRequest, DACS_SELLER_HTTP_PATHS.bundleCountersignature]);
@@ -30,8 +31,13 @@ const requestOperation = (binding) => {
  * `request` takes `{signal, checkDeadline}` guards for one absolute deadline; `resumeProof` signs a one-use proof
  * for a request the client could resend; `verifyResponse` verifies the exact received bytes.
  */
-export function signedPeerAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, job, evidence,
-  effectBoundary, assertNotStopped = () => {}, now = () => Date.now() } = {}) {
+export function signedPeerAuthentication(options = {}) {
+  const allowed = ['admission', 'sessionSigner', 'delegation', 'seller', 'publicEndpoint', 'endpointProof', 'job', 'evidence', 'effectBoundary', 'assertNotStopped', 'now'];
+  if (!isRecord(options) || ![Object.prototype, null].includes(Object.getPrototypeOf(options))
+    || Reflect.ownKeys(options).some((key) => !allowed.includes(key))) throw new TypeError('seller_wire_configuration_invalid');
+  const { admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, job, evidence,
+    effectBoundary, assertNotStopped = () => {}, now = () => Date.now() } = options;
+  if ((evidence !== undefined && typeof evidence !== 'function') || typeof assertNotStopped !== 'function') throw new TypeError('seller_wire_configuration_invalid');
   if (typeof effectBoundary?.signerFor !== 'function') throw new TypeError('effect_boundary_required');
   if (!admission?.binding || typeof admission.currentLocal !== 'function') throw new TypeError('admission_required');
   if (!CLAIM.test(sessionSigner?.claim) || typeof sessionSigner?.sign !== 'function' || !CLAIM.test(seller)
