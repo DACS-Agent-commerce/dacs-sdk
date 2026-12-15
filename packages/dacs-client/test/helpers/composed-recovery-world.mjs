@@ -656,8 +656,7 @@ export async function composedWorld(t, { commitOnSignature }) {
       dacsProtocol: { sellerTransport, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, commitOnSignature, walletAgreement,
         demDeliveryContext: client.createDemDeliveryContextRouteCaller({ authority: COMPOSED_CONTEXT_AUTHORITY }),
         nativeAgreementPayment: world.chain.capability,
-        nativeSellerCommitment: createDevnetNativeCommitmentCapability({ authority: CLIENT_AUTHORITY,
-          anchor: { authority: CLIENT_AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } }),
+        nativeSellerCommitment: createDevnetNativeCommitmentCapability({ authority: CLIENT_AUTHORITY }),
         nativePaymentEvidence: client.createNativePaymentEvidenceConsumer({ rpcUrl: world.chain.capability.pins.endpoint, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now }),
         nativeDemDelivery: clientDeliveryCapability({ authority: CLIENT_AUTHORITY, anchor: deliveryAnchor, deliveryEvidenceEnabled: true }) } }));
     const service = client.createPurchaseService({ admission: world.admission, db, ops, coordinates, store, protocol, chain, challenges, now, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS,

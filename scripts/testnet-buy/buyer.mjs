@@ -431,9 +431,7 @@ export async function composeTestnetBuyer(options) {
       const answer = await receipts.read(input.logicalAddress, { expectedArtifactKind: 'Deliverable', expectedDeliveryBinding: input.deliveryBinding });
       return answer?.status === 'present' ? { status: 'present', artifact: answer.artifact, receipt: answer.receipt } : { status: answer?.status ?? 'indeterminate', reason: answer?.reason };
     };
-    const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority: token, binding,
-      anchor: { authority: token.label, readRetained: (request) => receipts.read(request.logicalAddress, { expectedArtifactKind: request.artifactKind }),
-        verifyReceipt: (input) => receipts.verifyReceipt(input) } });
+    const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority: token, binding });
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability, fetchImpl, now });
     const nativeDemDelivery = createNativeDemDeliveryCapability({ authority: token, binding,
       submit: async () => ({ status: 'rejected', reason: 'the buyer publishes no seller delivery' }), reconcile: readDelivery, read: readDelivery,

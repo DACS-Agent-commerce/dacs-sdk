@@ -62,8 +62,7 @@ const CONSTRUCTORS = [
     build: (authority, binding) => createNativeDemDeliveryCapability({ authority, binding, submit: noop, reconcile: noop, read: noop, verifyReceipt: noop }),
     declared: capability => capability.authority, configured: nativeDemDeliveryConfig },
   { name: 'native commitment', fixture: 'TEST-RUN-fixture-0001',
-    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding,
-      anchor: { authority: api.isTp1AuthorityToken(authority) ? api.authorityLabelOf(authority) : authority, readRetained: noop, verifyReceipt: noop } }),
+    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding }),
     declared: capability => capability.authority, configured: devnetNativeCommitmentConfig },
 ];
 

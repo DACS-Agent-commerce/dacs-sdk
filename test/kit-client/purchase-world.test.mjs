@@ -488,7 +488,7 @@ test('an admitted TP-1 seller authority reaches the settlement transport, the se
   assert.ok(isTp1AuthorityToken(authority));
   assert.equal(authority.label, tp1AuthorityLabel(binding));
   assert.equal(authority.label, node.sellerAuthority);
-  for (const label of [built.commitment.authority, built.transport.declaration.authority, built.settlement.settlementPublication.authority, parts.anchor.authority]) assert.equal(label, authority.label);
+  for (const label of [built.commitment.authority, built.transport.declaration.authority, built.settlement.settlementPublication.authority]) assert.equal(label, authority.label);
   const result = await driveCompletedPurchase(world);
   assert.equal(result.status, 'settled_verified');
   for (const changes of [{ settlement: authority.label }, { transport: authority.label }, { commitment: authority.label }]) {
