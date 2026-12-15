@@ -43,6 +43,7 @@ test("the external peers of the release manifests are named, and internal releas
   const internalNames = packages.map((p) => p.name);
   const peers = externalPeers([
     { manifest: { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": plannedVersion, viem: "^2.55.19" } } },
+    // The internal peer is in the set, so it is resolved from the consumer's own archives rather than named as external.
     { manifest: { name: packages[1].name } },
     { manifest: { name: client.name, peerDependencies: { "@kynesyslabs/dacs": plannedVersion, "@x402/core": "^2.15.0" } } },
   ], internalNames);
@@ -56,6 +57,10 @@ test("the release inventory names all five packages and the next planned version
     "@kynesyslabs/dacs-seller", "create-dacs-agent",
   ]);
   assert.equal(plannedVersion, "0.1.0-alpha.1");
+});
+
+test("only the core SBOM consumer omits optional packages", () => {
+  assert.deepEqual([...releaseChecks.SBOM_OMITS_OPTIONAL].sort(), ["core"]);
 });
 
 test("private packages, empty exports and removed public paths fail closed", () => {
@@ -1364,7 +1369,7 @@ function recordingExecute() {
 test("loadPolicy returns the validated policy of the root it is given, the repository's checked-in policy included, and refuses a missing, symlinked, oversize, unparsable or invalid policy file with its cause before any pack", () => fixture(async root => {
   assert.deepEqual(repositoryPolicy.packages.map(definition => definition.name), packages.map(definition => definition.name));
   assert.ok(definitionOf(repositoryPolicy, seller.name).packedContent.forbidden.includes("test/**/*"));
-  assert.ok(!JSON.stringify(repositoryPolicy).includes("preparation"));
+  assert.ok(!JSON.stringify(repositoryPolicy).includes("preparationBlockers"));
   await writePolicy(root, fixturePolicy());
   assert.deepEqual(await loadPolicy(root), fixturePolicy());
   const policyFile = join(root, "scripts/release-policy.json"), elsewhere = join(root, "elsewhere.json");
@@ -1408,6 +1413,8 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
       /node20ImportRejections must be \["\.\/wallet\/durable-journal"\]/],
     ["a non-array required export list", policy => { policy.packages[2].requiredExports = 7; },
       /@kynesyslabs\/dacs-client: requiredExports must be a non-empty array of at most 64 entries/],
+    ["a malformed manifest pin", policy => { policy.packages[2].preparationManifestSha256 = "not-a-digest"; },
+      /@kynesyslabs\/dacs-client: preparationManifestSha256 must be a lowercase 64-character hex digest/],
   ];
   for (const [label, edit, pattern] of rows) {
     await writePolicy(root, fixturePolicy(edit));
@@ -1417,6 +1424,14 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
     assert.deepEqual(recorded.calls, [], label);
     assert.equal(existsSync(join(root, "scratch")), false, label);
   }
+}));
+
+test("prepare reports a source manifest that does not match its policy pin", { timeout: 120_000 }, () => fixture(async root => {
+  const policy = fixturePolicy(edit => { definitionOf(edit, client.name).preparationManifestSha256 = "0".repeat(64); });
+  await sourceTree(root, "0.1.0-alpha.0", false, policy);
+  const recorded = recordingExecute();
+  const result = await prepare(root, join(root, "scratch"), () => {}, recorded.execute);
+  assert.ok(result.errors.includes(`${client.name}: manifest hash differs from its release policy pin`));
 }));
 
 test("validatePolicy names a non-array required export list and a missing or unexpected import rejection list", () => {
@@ -1528,7 +1543,7 @@ test("source and packed manifests independently refuse a missing publishConfig o
 }));
 
 test("the final policy has no preparation blockers, and strict admission fails on any blocker", { timeout: 300_000 }, () => fixture(async root => {
-  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation/);
+  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparationBlockers/);
   await sourceTree(root);
   const control = countingExecute();
   const valid = await prepare(root, join(root, "control"), () => {}, control.execute);
