@@ -294,6 +294,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
  * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
+ * `makeService(options, factory)` builds each protocol service with its normal options, allowing tests to retain the composition.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
@@ -321,7 +322,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * expiry policy puts each begin scope's expiry.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed, sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -436,7 +437,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     const coordinates = createCoordinateStore({ db, now });
     const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol,
       listingVerifier, service: { kind: 'fixed-text' }, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
-    const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
+    const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: makeService(options, createProtocolPurchases), internalProtocol: makeService(options, createInternalProtocolPurchases) }));
     if (fixtureReceipts) for (const built of [protocol, internalProtocol]) useFixtureReceiptReadProfile(built.chainReadback);
     // A paid purchase is approved through real challenges over the purchase's own Listing terms.
     const approval = paid ? { verifier: { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: listingPin(listing).contentHash, checks: [],

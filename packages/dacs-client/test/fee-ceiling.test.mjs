@@ -225,13 +225,14 @@ test('the buyer balance check still refuses a protocol start whose price and fee
 // exchange sends.
 async function agreementSubmission(t, factoryOptions, { arrange = () => {}, configOverrides } = {}) {
   let flow, service;
-  const outcome = sellerFlow(t, 'agreement', (s, state, built) => { flow = s; service = built; return arrange(s, state); }, configOverrides, factoryOptions, {}, { delegated: true })
+  const outcome = sellerFlow(t, 'agreement', (s, state, built) => { flow = s; service = built; return arrange(s, state); }, configOverrides, factoryOptions)
     .then(({ result }) => ({ result }), (error) => ({ error }));
   const settled = await outcome;
+  if (!flow && settled.error) throw settled.error;
   return { ...settled, flow, service };
 }
 // The seller commands the purchase saved before sending them.
-const sellerCommands = (flow) => Object.values(flow.p.get().state.protocol.delegatedCommandHandoffs ?? {});
+const sellerCommands = (flow) => flow.commandSends().map(({ requestId }) => flow.p.get().state.protocol.delegatedCommandHandoffs[requestId]);
 const eventCount = (flow) => flow.p.db.prepare('SELECT count(*) AS n FROM operation_events').get().n;
 const failingFees = { getTransactionFees: async () => { throw new Error('TEST-fee-unavailable'); } };
 
@@ -244,24 +245,26 @@ test('a buyer Agreement write whose network fee is over the ceiling refuses befo
     const before = { row: JSON.stringify(flow.p.get()), events: eventCount(flow) };
     await assert.rejects(service.submitAgreement(flow.p.get(), { agreementSignature: 'TEST-new-signature' }), refusesWriteFee, label);
     assert.deepEqual({ row: JSON.stringify(flow.p.get()), events: eventCount(flow) }, before, `${label}: nothing saved`);
-    assert.equal(flow.p.get().state.protocol.signatures.agreement, 'TEST-retained-contribution', label);
+    assert.equal(flow.p.get().state.protocol.signatures.agreement, flow.agreementSignature, label);
     assert.equal(flow.p.get().state.protocol.walletAnchor, undefined, label);
-    assert.deepEqual([sellerCommands(flow).length, flow.w.state.signs.length], [0, 0], `${label}: no seller request`);
+    assert.deepEqual([sellerCommands(flow).length, flow.w.signatures() - flow.initialSignatures], [0, 0], `${label}: no seller request`);
   }
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: TINY_CEILING_OS, chain: { getTransactionFees: async () => 2n } });
   assert.equal(error, undefined);
-  assert.deepEqual(sellerCommands(flow).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the seller proposal is sent');
+  assert.deepEqual(sellerCommands(flow).filter(({ route }) => route === PROPOSALS).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the real host answered one seller proposal');
+  assert.equal(flow.w.host.counts.baseCalls.receiveProposal, 1);
 });
 
 test('an Agreement write ceiling at the CREATE network fee but far below the 3 DEM storage reserve proceeds', async (t) => {
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: '1', chain: { getTransactionFees: async () => 1n } });
   assert.equal(error, undefined);
-  assert.deepEqual(sellerCommands(flow).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the seller proposal is sent');
+  assert.deepEqual(sellerCommands(flow).filter(({ route }) => route === PROPOSALS).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the real host answered one seller proposal');
+  assert.equal(flow.w.host.counts.baseCalls.receiveProposal, 1);
 });
 
 // The retained intent `anchorAgreement` expects for this purchase's Agreement.
 function retainedIntent(flow) {
-  const jobId = flow.w.job.jobId;
+  const jobId = flow.p.get().terms.protocol.jobId;
   return { logicalAddress: fixedPriceAgreementLogicalAddress(jobId), artifact: flow.made.agreement, writer: claimForAddress(flow.p.get().terms.buyer.wallet),
     artifactKind: 'Agreement', jobId, receiptContentHash: flow.made.agreementHash };
 }
