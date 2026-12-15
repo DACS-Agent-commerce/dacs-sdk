@@ -1,33 +1,20 @@
 // Standalone seller host: one seller agent for one signed Listing, behind the
 // authenticated seller transport and its durable journal, on a public listener.
 //
-// The operator picks one of two listener modes (`listener`, admitListener below). In
-// `proxy` mode the host listens on literal loopback over plain HTTP and a reverse proxy
-// that terminates TLS forwards to it. In `tls` mode the host listens on an IP address
-// with the operator's certificate and key. Either way `listener.publicOrigin` is the
-// Listing's `seller.publicEndpoint` byte for byte, and a request is served only under
-// the `Host` that origin names. No option other than `listener` and no environment
-// variable changes the mode.
-//
-// The host only composes package modules. It takes the data directory's state
-// lock first, then calls the operator's capability factory, which opens its
-// journals and capabilities under that lock. The factory supplies the signer
-// (the seller key's signing roles: the agent signs its
-// effects with `sign` inside the host's effect boundary, its durable state
-// signs its journal with `integritySigner`, and discovery, read answers and
-// refusals are signed with `readOnlyAnswerSigner`) and the native capabilities, which are required:
-// the host never builds a fixture substrate, and it starts only with the whole
-// chain to delivery (native payment evidence anchored by one
-// createPaymentEvidenceWalletJournal, with that journal's
-// `reconcilePaymentEvidence`, so an anchor whose outcome is unknown always has
-// a way to land and is never signed twice: with the production wallet session
-// the host takes that journal and its consumer from the finalized session and
-// refuses operator-supplied ones, and with any other `walletSession` the
-// operator passes both and any other pair is refused; the DEM
-// delivery context, whose Vet references the Agreement carries, and native DEM
-// delivery) and the steward-signed rail authority each session pins, so it
-// never commits an Agreement it cannot settle or holds a paid order with no
-// way on. The optional `resumeDeliverableCreate` is the Deliverable journal's
+// The operator chooses proxy mode (literal loopback HTTP behind TLS termination) or
+// tls mode (an IP listener with the operator's certificate). The public origin must
+// match the Listing endpoint, and only requests with that Host are served.
+// The host takes the data directory lock before calling the capability factory.
+// The factory supplies the seller signer, journal integrity signer, read-only answer
+// signer and native capabilities. The host requires payment evidence anchored by
+// createPaymentEvidenceWalletJournal and its reconcilePaymentEvidence, so an unknown
+// outcome can settle without signing twice, plus the DEM delivery context and delivery.
+// With a production wallet session, its finalized session supplies the payment journal
+// and consumer, refusing operator replacements; with any other walletSession, the
+// operator passes both and any other pair is refused. Each session pins the steward's
+// rail authority and the Agreement carries the delivery context's Vet references.
+// This keeps the host from committing work it cannot settle or holding paid work with
+// no delivery path. The optional `resumeDeliverableCreate` is the Deliverable journal's
 // guarded resume (createDeliverableWalletJournal, whose guarded submitAuthorized
 // the delivery capability must be made with): with it a signed Deliverable
 // CREATE whose answer was lost is sent again, unchanged and only while the order
@@ -70,7 +57,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
@@ -106,14 +93,13 @@ import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
-import { createDelegatedRetireNow } from './dacs/seller-delegated-retirement.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
-import { createStopCheck, killState } from './kill-switch.mjs';
+import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { trackConnections } from './host-connections.mjs';
 import { createHostEffectGate } from './host-effect-gate.mjs';
@@ -673,6 +659,15 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
+    // Only retirement keeps its lease through draining; every other custody operation stops when close starts.
+    const retirement = custody === null ? null : openDelegatedCustody({ ...custodyOptions, closing: () => phases.phase() === 'closed' }).internals;
+    const retireNow = (jobId) => {
+      if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
+      const stop = readStopPredicate(() => phases.phase() === 'closed' || isStopped());
+      if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+      if (retirement.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
+      return retirement.reportRetirement(jobId, now());
+    };
     // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
     // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
     const sessionStore = custody === null ? null : deferredStore(() => sellerSessionStore(custody.internals));
@@ -775,7 +770,7 @@ export async function startSellerHost(options) {
       close,
       idle,
       phase: phases.phase,
-      ...(custody === null ? {} : { sessions: Object.freeze({ ...custody.sessions, retireNow: createDelegatedRetireNow({ custody, closing: custodyOptions.closing, stopped: custodyOptions.stopped, now }) }) }),
+      ...(custody === null ? {} : { sessions: Object.freeze({ ...custody.sessions, retireNow }) }),
     });
   } catch (error) {
     // No host is returned, so nothing uses the key copy again.
