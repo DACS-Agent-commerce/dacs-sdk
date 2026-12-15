@@ -593,3 +593,23 @@ test('an Agreement still awaiting its anchor stops before payment', async () => 
   assert.equal(buyer.count('issueApprovalChallenge'), 0);
   assert.equal(buyer.requestCount('sendTransaction'), 0);
 });
+
+for (const stop of ['deadline', 'interrupt']) {
+  test(`a returned Agreement CREATE hash survives ${stop} before any payment`, async () => {
+    const buyer = happyBuyer(), clock = testClock(), latch = createRunLatch();
+    const submit = buyer.service.agreementSubmit;
+    buyer.service.agreementSubmit = async (request) => {
+      const answer = await submit(request);
+      if (stop === 'deadline') clock.advance(840_000);
+      else latch.stop('operator-interrupt');
+      return answer;
+    };
+    const { record } = await drive({ buyer, clock, latch });
+    assert.deepEqual(record.transactions, [{ step: 'agreement-submit', hash: CREATE_HASH }]);
+    assert.equal(buyer.count('agreementSubmit'), 1);
+    assert.equal(buyer.count('issueApprovalChallenge'), 0);
+    assert.equal(buyer.requestCount('sendTransaction'), 0);
+    assert.equal(record.stop.reason, stop === 'deadline' ? 'unknown-outcome' : 'operator-interrupt');
+    assert.equal(record.success, false);
+  });
+}

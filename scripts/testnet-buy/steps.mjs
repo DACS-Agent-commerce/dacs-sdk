@@ -298,10 +298,12 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           const agreementSignature = await sign(agreementRequest.agreementMessage);
           const anchorSignature = agreementRequest.anchorMessage == null ? null : await sign(agreementRequest.anchorMessage);
           const agreementSignatures = { agreementSignature, ...(anchorSignature === null ? {} : { anchorSignature }) };
-          const answer = await activeCall(() => buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures }));
+          assertActive();
+          const answer = await buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures });
           operation = answer.operation;
           const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
           if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
+          assertActive();
           stepOf('agreement-submit'); completed = 'agreementSubmit';
         } else if (next === 'agreementCommitPending') {
           record.step('agreement-submit', 'refused', 'agreement_commit_pending');
