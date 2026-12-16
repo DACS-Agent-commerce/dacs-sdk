@@ -93,7 +93,7 @@ const recordOfRoute = (w, p, route) => {
   const handoff = handoffOf(w, p, route);
   return handoff === undefined ? undefined : w.stored(p.id).state.protocol.sellerRequests?.[`session:${handoff[0]}`];
 };
-// The commitments command of `p`: submitted once, then replayed by `recheck` when its seller answer left the outcome unknown.
+// The commitments command of `p`: submitted once; recheck reuses its saved answer without sending it again.
 const sentCommitments = (w) => w.sent(wire.DACS_SELLER_SESSION_PATHS.commands).map((request) => Buffer.from(request.body)).filter((body) => JSON.parse(body.toString('utf8')).body.route === PATHS.commitments);
 // The front change that answers the commitments command with the seller's signed 503; `again` keeps arming it for every send.
 const pendingCommitments = (w, again) => {
@@ -104,7 +104,7 @@ const pendingCommitments = (w, again) => {
   return change;
 };
 
-test('a held commit request is settled by recheck: a verified readback after the replay moves the stage, an indeterminate one leaves the hold and the stage', async (t) => {
+test('a saved held commit answer is replayed by recheck without sending the command again', async (t) => {
   for (const readback of ['verified', 'indeterminate']) {
     const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
     w.changeNext(PATHS.commitments, pendingCommitments(w, readback === 'indeterminate'));
@@ -112,11 +112,11 @@ test('a held commit request is settled by recheck: a verified readback after the
     await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
     assert.deepEqual([w.stored(p.id).state.protocol.stage, recordOfRoute(w, p, PATHS.commitments)?.lastClass], ['agreement-anchored', 'unknown'], readback);
     await w.internalProtocol.recheck(w.stored(p.id), null);
-    assert.equal(sentCommitments(w).length, 2, readback);
-    assert.equal(new Set(sentCommitments(w).map((body) => body.toString('utf8'))).size, 1, 'the replay carried the stored bytes');
+    assert.equal(sentCommitments(w).length, 1, readback);
+    assert.equal(new Set(sentCommitments(w).map((body) => body.toString('utf8'))).size, 1, 'only the original command was sent');
     const after = w.stored(p.id).state.protocol;
-    assert.equal(after.stage, readback === 'verified' ? 'seller-committed' : 'agreement-anchored', readback);
-    assert.equal(recordOfRoute(w, p, PATHS.commitments)?.lastClass, readback === 'verified' ? 'result' : 'unknown', readback);
+    assert.equal(after.stage, 'agreement-anchored', readback);
+    assert.equal(recordOfRoute(w, p, PATHS.commitments)?.lastClass, 'unknown', readback);
   }
 });
 
@@ -169,7 +169,7 @@ test('a held commit request is settled by the real readback: a matching record m
   for (const [name, make, stage] of cases) {
     armCommitmentReadback(t, null);
     const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
-    // The seller's first commitment answer leaves the outcome unknown; the recheck replays the stored command and reads the record back.
+    // The seller's first commitment answer leaves the outcome unknown; recheck reuses it and reads the record back.
     w.changeNext(PATHS.commitments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
     const { agreementMessage } = w.stored(p.id).state.protocol.planned;
     await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
@@ -184,7 +184,7 @@ test('a held commit request is settled by the real readback: a matching record m
     assert.equal(commitments(), 1, name);
     await w.internalProtocol.recheck(w.stored(p.id), null);
     const after = w.stored(p.id);
-    assert.equal(commitments(), 2, name);
+    assert.equal(commitments(), 1, name);
     assert.equal(after.state.protocol.stage, stage, name);
     assert.equal(after.status === 'agreement_rejected', stage === 'agreement-rejected', name);
     if (stage !== 'seller-committed') assert.deepEqual(after.state.protocol.commitment, saved, name);
