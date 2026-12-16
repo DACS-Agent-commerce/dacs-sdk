@@ -1317,7 +1317,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The wire reads its authority with no deadline of its own: stop waiting for a read after the seller request timeout.
   const sellerAuthorityTimeout = (cause) => new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause });
   const withinSellerDeadline = (pending) => settleOnAbort(pending, AbortSignal.timeout(sellerRequestTimeoutMs))
-    .catch((error) => { throw error?.name === 'TimeoutError' ? new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause: error }) : error; });
+    .catch((error) => { throw error?.name === 'TimeoutError' ? sellerAuthorityTimeout(error) : error; });
   function requireDelegationMargin(operation, step) {
     if (!operation.terms.protocol?.sellerTransport?.delegation) return;
     const expiresAt = operation.state.protocol?.sessionDelegation?.payload?.expiresAt;
@@ -2124,20 +2124,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // Reading the chain here could save the commitment without that receipt, and no later step would ask for it again.
       if (error?.code === 'seller_request_readback_required') return current;
     }
-    const commitReadback = await readCurrentCommitment(current, { answer: commitAnswer });
-    if (commitReadback.status === 'verified') {
+    const readback = await readCurrentCommitment(current, { answer: commitAnswer });
+    if (readback.status === 'verified') {
       // Only the wire-verified ordinary answer this call obtained can carry the receipt; the chain readback never supplies one.
       const sellerReceipt = boundSellerReceipt(commitAnswer?.status === 'committed' ? commitAnswer.sellerReceipt : undefined, current.state.protocol.agreement.hash);
       return note(current, 'commitment', 'verified', null, {
         stage: 'seller-committed',
         ...(sellerReceipt ? { sellerReceipt } : {}),
-        commitment: { address: commitReadback.address, ref: commitReadback.ref, contentHash: commitReadback.contentHash, signer: commitReadback.signer, committedAt: commitReadback.committedAt, verifiedAt: new Date(now()).toISOString(), substrate: 'source-native-one-node', ...anchoredTupleMembers(commitReadback.anchored) },
-        ...chainRetained(current, commitReadback.chainSignedCreate ? { [commitReadback.address]: commitReadback.chainSignedCreate } : null),
+        commitment: { address: readback.address, ref: readback.ref, contentHash: readback.contentHash, signer: readback.signer, committedAt: readback.committedAt, verifiedAt: new Date(now()).toISOString(), substrate: 'source-native-one-node', ...anchoredTupleMembers(readback.anchored) },
+        ...chainRetained(current, readback.chainSignedCreate ? { [readback.address]: readback.chainSignedCreate } : null),
       }, usesNativeAgreementPayment(current) ? { toStatus: 'awaiting_approval' } : {});
     }
-    if (commitReadback.status === 'rejected' && commitReadback.authenticated === true) return note(current, 'commitment', 'rejected', commitReadback.reason, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
-    return note(current, 'commitment', commitReadback.status === 'rejected' ? 'indeterminate' : commitReadback.status, commitReadback.reason ?? 'no finalized commitment at the canonical address yet', {},
-      commitReadback.sellerAnswerDiagnostic ? { data: { sellerAnswerDiagnostic: commitReadback.sellerAnswerDiagnostic } } : {});
+    if (readback.status === 'rejected' && readback.authenticated === true) return note(current, 'commitment', 'rejected', readback.reason, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
+    return note(current, 'commitment', readback.status === 'rejected' ? 'indeterminate' : readback.status, readback.reason ?? 'no finalized commitment at the canonical address yet', {},
+      readback.sellerAnswerDiagnostic ? { data: { sellerAnswerDiagnostic: readback.sellerAnswerDiagnostic } } : {});
   }
 
   // Reuses a saved delegated commitment answer without sending its command again. An unanswered request may send its
@@ -2509,7 +2509,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // A delegated payment the seller withheld resumes as a new payment command, admitted with the suspension's clear.
       if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, records, suspension, resume);
       else {
-        const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path, undefined) : null;
+        const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
         records.resume(resumeSuspensionId);
         if (scope) Object.assign(resume, { path: suspension.path, scope });
       }
