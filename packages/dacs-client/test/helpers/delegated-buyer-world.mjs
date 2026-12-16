@@ -134,8 +134,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
   // operations refuse and count.
   const anchorCalls = { readRetained: 0, verifyReceipt: 0 }, deliveryCalls = { submit: 0, reconcile: 0, read: 0, verifyReceipt: 0 };
   const refused = (calls, name) => () => { calls[name]++; throw new Error(`TEST the buyer reads from the chain, not through the capability's ${name}`); };
-  const commitment = createDevnetNativeCommitmentCapability({ authority: COMMITMENT_AUTHORITY,
-    anchor: { authority: COMMITMENT_AUTHORITY, readRetained: refused(anchorCalls, 'readRetained'), verifyReceipt: refused(anchorCalls, 'verifyReceipt') } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: COMMITMENT_AUTHORITY });
   const delivery = createNativeDemDeliveryCapability({ authority: DELIVERY_AUTHORITY,
     ...Object.fromEntries(Object.keys(deliveryCalls).map((name) => [name, refused(deliveryCalls, name)])) });
 

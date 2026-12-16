@@ -15,6 +15,7 @@ const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { claimForAddress } = await import('../src/signatures.mjs');
 const { buildUnsignedIdentityBundle, attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
 const { planAgreement, exchangeAgreement } = await import('../src/dacs/purchase-protocol.mjs');
+const { acceptingProposalResultGate } = await import('./helpers/accepting-proposal-result-gate.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 const RESUME = wire.DACS_SELLER_RESUME_HEADER;
 const WITHHELD = 'explicit_resume_required';
@@ -82,8 +83,9 @@ function realExchange({ seller, anchorAdapter, retainTransportIdentity }) {
   const unsigned = buildUnsignedIdentityBundle({ address: wallet.address, presentedAt: T0, sessionNonce: 'e'.repeat(64) });
   const buyerBundle = attachIdentityPresentation(unsigned, wallet.signHex(unsigned.message));
   const planned = planAgreement({ jobId: JOB, listing, buyerBundle, generatedAt: T0 });
+  const agreementSignature = wallet.signHex(planned.agreementMessage);
   return exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: wallet.claim, buyerBundle,
-    agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter, retainTransportIdentity });
+    agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }) });
 }
 
 test('a withheld suspension retains the exact proposal identity, authenticates and freezes one matching state hint before clearing, and sends the scoped proof once; refused preflights keep the suspension and send nothing', async t => {
