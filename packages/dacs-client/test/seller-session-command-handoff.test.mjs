@@ -1099,12 +1099,15 @@ test('the buyer accepts a delegated seller context through two commands', async 
   };
 
   await t.test('a saved 5xx refusal of a context command is replayed without a second send', async (t) => {
-    const b = await delegatedBuyerWorld(t), { p } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
     const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
     b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
     for (const leg of ['the first send', 'an immediate repeat', 'a repeat after a restart']) {
       if (leg.endsWith('a restart')) b.restart();
+      const saved = leg === 'the first send' ? null : canonicalize(entryOf(b, p, 'contextAcceptance'));
       const error = await refusal(p.call('agreementContextAccept'), pending.error, leg);
+      await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), pending.error, `${leg}: plan`);
+      if (saved !== null) assert.equal(canonicalize(entryOf(b, p, 'contextAcceptance')), saved, `${leg}: immutable answer`);
       assert.deepEqual([error.details, entryOf(b, p, 'contextAcceptance').refusal, sends()], [{ status: 503 }, { status: 503, ...pending }, 1],
         `${leg}: the saved refusal is thrown from the entry with nothing sent`);
     }
@@ -1916,4 +1919,34 @@ test('a repeated signature commitment answers from its saved entry, and one with
     const [[, answered]] = handoffsOn(b, p, SIGNATURE);
     assert.deepEqual([answered.stage, answered.answer.result.answer.status, b.host.counts.signatureCommitments - commitments], ['answered', 'commitment-held', 1]);
   }); });
+});
+
+test('saved command answers stay immutable through commitment replay, payment recheck and restart', async (t) => {
+  for (const route of [COMMITMENTS, PAYMENTS]) {
+    for (const status of [200, 503]) {
+      await t.test(`${route} answered ${status}`, async (t) => {
+        const b = await delegatedBuyerWorld(t, { paid: true });
+        const { p, signature } = route === COMMITMENTS ? await planned(b) : await paidPurchase(b);
+        const answer = status === 503 ? { error: 'seller_effect_pending', message: 'TEST pending effect' } : { status: 'held' };
+        b.changeNext(route, resignedAnswer(b, () => answer, status));
+        if (route === COMMITMENTS) await p.call('agreementSubmit', signature);
+        else await reportPayment(b, p);
+        const [[requestId, entry]] = handoffsOn(b, p, route), saved = canonicalize(entry);
+        assert.equal(entry.stage, 'answered');
+        const signatures = b.signatures();
+        for (const restart of [false, true]) {
+          if (restart) b.restart();
+          if (route === COMMITMENTS) await p.call('agreementSubmit');
+          await p.call('protocolRecheck');
+          assert.equal(canonicalize(protocolOf(b, p).delegatedCommandHandoffs[requestId]), saved, 'the saved answer is immutable');
+          assert.equal(routeIds(b, route).filter((id) => id === requestId).length, 1, 'the answered command is never sent again');
+          assert.equal(b.signatures(), signatures, 'replay needs no wallet signature');
+          if (route === PAYMENTS && status === 200) assert.ok(handoffsOn(b, p, route).length > 1, 'pending delivery is re-asked under a new ID');
+          for (const [id, later] of handoffsOn(b, p, route)) {
+            if (id !== requestId) assert.equal(later.reaskOf, requestId, 'a delivery re-ask links to the original command');
+          }
+        }
+      });
+    }
+  }
 });
