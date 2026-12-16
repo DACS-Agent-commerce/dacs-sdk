@@ -267,9 +267,16 @@ test('an indeterminate context answer recovers only on an explicit same-scope pl
   assert.deepEqual(await readBackDemDeliveryContext(createDemDeliveryContextRouteCaller({ authority: AUTHORITY }), { jobId: flow.p.jobId, buyer: buyer.claim }),
     { disposition: 'indeterminate', reason: 'DEM delivery context has no readback' });
   assertNothingPlanned(w, flow.p, 'recheck');
-  // The explicit same-scope plan call is the context command's readback: it sends the stored bytes once more and plans.
+  const original = Object.entries(rechecked.state.protocol.delegatedCommandHandoffs).find(([, entry]) => entry.route === CONTEXT);
+  const saved = canonicalize(original[1]);
+  // The explicit same-scope plan call asks again with a fresh ID, preserving the saved answer.
   const { operation } = await flow.p.call('agreementPlan', { signature: flow.signature });
-  assert.equal(contextSends(w).length, sent + 1, 'the stored context command was sent again');
-  assert.equal(new Set(contextSends(w).map((request) => request.body.toString('utf8'))).size, 1, 'every send carried the same body bytes');
+  assert.equal(contextSends(w).length, sent + 1, 'one fresh context command was sent');
+  const entries = operation.state.protocol.delegatedCommandHandoffs;
+  const fresh = Object.entries(entries).find(([id, entry]) => id !== original[0] && entry.route === CONTEXT);
+  assert.equal(fresh[1].reaskOf, original[0]);
+  assert.equal(canonicalize(entries[original[0]]), saved, 'the original answer is immutable');
+  assert.notEqual(contextSends(w)[0].body.toString('utf8'), contextSends(w)[1].body.toString('utf8'));
+  assert.deepEqual(json(contextSends(w)[0].body).body, json(contextSends(w)[1].body).body);
   assert.ok(operation.state.protocol.planned, 'the Agreement is planned');
 });

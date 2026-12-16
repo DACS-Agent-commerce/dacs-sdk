@@ -110,13 +110,15 @@ test('a saved held commit answer is replayed by recheck without sending the comm
     w.changeNext(PATHS.commitments, pendingCommitments(w, readback === 'indeterminate'));
     const { agreementMessage } = w.stored(p.id).state.protocol.planned;
     await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
-    assert.deepEqual([w.stored(p.id).state.protocol.stage, recordOfRoute(w, p, PATHS.commitments)?.lastClass], ['agreement-anchored', 'unknown'], readback);
+    assert.deepEqual([w.stored(p.id).state.protocol.stage, recordOfRoute(w, p, PATHS.commitments)?.lastClass], ['agreement-anchored', 'result'], readback);
+    const saved = structuredClone(recordOfRoute(w, p, PATHS.commitments));
     await w.internalProtocol.recheck(w.stored(p.id), null);
     assert.equal(sentCommitments(w).length, 1, readback);
     assert.equal(new Set(sentCommitments(w).map((body) => body.toString('utf8'))).size, 1, 'only the original command was sent');
     const after = w.stored(p.id).state.protocol;
     assert.equal(after.stage, 'agreement-anchored', readback);
-    assert.equal(recordOfRoute(w, p, PATHS.commitments)?.lastClass, 'unknown', readback);
+    assert.deepEqual(recordOfRoute(w, p, PATHS.commitments), saved, 'the authenticated answer snapshot stays unchanged');
+    assert.equal(recordOfRoute(w, p, PATHS.commitments)?.lastClass, 'result', readback);
   }
 });
 

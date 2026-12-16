@@ -1074,20 +1074,27 @@ test('the buyer accepts a delegated seller context through two commands', async 
     return { status, headers: { ...answer.headers, 'x-dacs-seller-peer': peer }, body: Buffer.from(text) };
   };
 
-  await t.test('a saved 5xx refusal of a context command is replayed without a second send', async (t) => {
-    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
-    const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
-    b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
-    for (const leg of ['the first send', 'an immediate repeat', 'a repeat after a restart']) {
-      if (leg.endsWith('a restart')) b.restart();
-      const saved = leg === 'the first send' ? null : canonicalize(entryOf(b, p, 'contextAcceptance'));
-      const error = await refusal(p.call('agreementContextAccept'), pending.error, leg);
-      await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), pending.error, `${leg}: plan`);
-      if (saved !== null) assert.equal(canonicalize(entryOf(b, p, 'contextAcceptance')), saved, `${leg}: immutable answer`);
-      assert.deepEqual([error.details, entryOf(b, p, 'contextAcceptance').refusal, sends()], [{ status: 503 }, { status: 503, ...pending }, 1],
-        `${leg}: the saved refusal is thrown from the entry with nothing sent`);
-    }
-  });
+  for (const recovery of ['agreementContextAccept', 'agreementPlan', 'restart']) {
+    await t.test(`a saved 5xx context answer stays immutable when ${recovery} re-asks with a fresh ID`, async (t) => {
+      const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
+      const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
+      b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
+      await refusal(p.call('agreementContextAccept'), pending.error, 'the first send');
+      const originalId = protocolOf(b, p).contextAcceptance.requestId, saved = canonicalize(entryOf(b, p, 'contextAcceptance'));
+      await p.call('protocolRecheck');
+      assert.equal(commandsTo(b, CONTEXT, originalId).length, 1);
+      if (recovery === 'restart') b.restart();
+      await p.call(recovery === 'agreementContextAccept' ? recovery : 'agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+      const current = protocolOf(b, p), freshId = current.contextAcceptance.requestId;
+      assert.notEqual(freshId, originalId);
+      assert.equal(current.delegatedCommandHandoffs[freshId].reaskOf, originalId);
+      assert.equal(canonicalize(current.delegatedCommandHandoffs[originalId]), saved);
+      assert.equal(commandsTo(b, CONTEXT, originalId).length, 1, 'the saved command was never resent');
+      assert.equal(commandsTo(b, CONTEXT, freshId).length, 1);
+      const body = (id) => JSON.parse(Buffer.from(current.delegatedCommandHandoffs[id].bodyB64, 'base64').toString()).body;
+      assert.deepEqual(body(freshId), body(originalId));
+    });
+  }
 
   for (const restart of [false, true]) await t.test(`planning retries an unsettled context command with its saved bytes${restart ? ' after a restart' : ''}`, async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);

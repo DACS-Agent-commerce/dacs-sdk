@@ -56,7 +56,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, retryableCommandAnswer, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
@@ -869,11 +869,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       get failureCause() { return pipe.failures.cause; },
       get failureDispatched() { return pipe.failures.dispatched; } };
   }
-  // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
-  // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
+  // An unanswered context command keeps its ID and bytes across restart. Explicit recovery of an indeterminate
+  // context admits a fresh ID linked to the saved answer; challenge answers and definite refusals remain final.
   async function contextCommand(pipe, route) {
     const field = CONTEXT_COMMAND_FIELDS[route];
-    if (!pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }) });
+    const p = pipe.holder.get().state.protocol, prior = p[field]?.requestId;
+    const reask = route === DACS_SELLER_HTTP_PATHS.context && indeterminateContext(p.delegatedCommandHandoffs?.[prior]);
+    if (!prior || reask) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }),
+      ...(reask ? { members: { reaskOf: prior } } : {}) });
     return runCommand(pipe, pipe.holder.get().state.protocol[field].requestId, route === DACS_SELLER_HTTP_PATHS.context ? SELLER_REQUEST_POLICY[route].timeoutMs : undefined);
   }
   // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. Before
@@ -992,11 +995,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return finishAnswer(sent, requestRecords, saved);
   }
   // Lets the request records store the answer of `sent`, saved on entry `saved`; a withheld payment is stored as the suspension
-  // that only the buyer's explicit resume clears, and thrown as it. An answer whose outcome is not established is stored without a
-  // snapshot; the handoff entry still keeps the immutable answer for replay.
+  // that only the buyer's explicit resume clears, and thrown as it.
   function finishAnswer(sent, requestRecords, saved) {
     const withheld = saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
-    try { sent.finish(withheld ? SUSPENDED_FINISH : retryableCommandAnswer(saved) ? SELLER_ANSWER_CLASS.UNKNOWN : undefined); } catch (error) { requestRecords.failure(error); }
+    try { sent.finish(withheld ? SUSPENDED_FINISH : undefined); } catch (error) { requestRecords.failure(error); }
     if (withheld) throw withheldPaymentError();
     return savedAnswer(saved);
   }
@@ -1647,7 +1649,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const holder = holderOf(operation), seller = sellerFor(holder), read = { operation, listing: p.listing, buyerBundle: p.buyerBundle, generatedAt: p.challengeScope.generatedAt };
     let answer = null, resolved;
     if (usesDemDeliveryContext(operation)) {
-      // The resolver turns a seller error into a held context; the error is thrown again instead, so nothing is saved and the next call resends.
+      // The resolver turns a seller error into a held context; the error is thrown again instead, so the saved answer is kept and explicit recovery admits a fresh command.
       let sendError = null;
       const route = () => seller.request(DACS_SELLER_HTTP_PATHS.context).then((value) => { answer = value; return value; }, (error) => { sendError = error; throw error; });
       resolved = await resolveDemDeliveryBuyerContext(demDeliveryContext, { ...read, writable: writableCheck(operation), route });
@@ -1837,6 +1839,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // A definite signed refusal of the seller context command kept on its handoff entry, in the shape the context answer has, or
   // null. The seller's catalogue code and HTTP status are kept, so the bootstrap outcome is classified as the same answer would be;
   // an outcome the seller did not establish (a 5xx) remains saved for replay.
+  const indeterminateContext = (entry) => entry?.answer !== undefined && entry.refusal?.status >= 500;
   function contextCommandRefusal(entry) {
     const refusal = entry?.refusal;
     if (!refusal || !Number.isInteger(refusal.status) || refusal.status < 400 || refusal.status >= 500) return null;
@@ -1844,7 +1847,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // A delegated purchase plans from the seller context its context step saved. A definite signed refusal of that command is
   // classified here as the same answer would be, so a failed bootstrap ends the purchase on this explicit plan step. An outcome the
-  // seller did not establish (a 5xx) is replayed from the saved command answer, with nothing sent.
+  // seller did not establish (a 5xx) is recovered through a fresh same-scope command linked to the immutable saved answer.
   async function acceptedSellerContext(operation) {
     const stored = operation.state.protocol.contextAcceptance?.resolved;
     if (stored) return { operation, resolved: stored };
@@ -1852,7 +1855,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const entry = requestId === undefined ? undefined : operation.state.protocol.delegatedCommandHandoffs?.[requestId];
     const refused = contextCommandRefusal(entry);
     if (refused) return { operation, resolved: refused };
-    if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
+    if (!indeterminateContext(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     const accepted = await sessionContextAccept(operation), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     return { operation: accepted.operation, resolved };
