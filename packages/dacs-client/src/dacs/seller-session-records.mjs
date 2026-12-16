@@ -9,6 +9,8 @@ import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 
 const SESSION_KEY_PREFIX = 'session:';
+/** The record key of the seller session request with `requestId`. */
+export const sessionRequestKey = (requestId) => `${SESSION_KEY_PREFIX}${requestId}`;
 /** The seller's request ID rule: 1 to 128 ASCII letters, digits, `_` or `-`. */
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_REQUEST_BYTES = DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes;
@@ -49,7 +51,7 @@ const isStatus = (value) => Number.isSafeInteger(value) && value >= MIN_STATUS &
 export function sessionRequest(body, canonical) {
   if (typeof body?.requestId !== 'string' || !REQUEST_ID.test(body.requestId)) throw invalid('the session request ID is not 1 to 128 letters, digits, _ or -');
   if (Buffer.byteLength(canonical) > MAX_REQUEST_BYTES) throw invalid('the session request exceeds the request byte limit');
-  return { key: `${SESSION_KEY_PREFIX}${body.requestId}`, text: canonical };
+  return { key: sessionRequestKey(body.requestId), text: canonical };
 }
 
 function storedLength(value) {
