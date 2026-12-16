@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { world, purchase, T0 } from './helpers/wire-client-fixture.mjs';
+import { world, purchase, savedBegin, T0 } from './helpers/wire-client-fixture.mjs';
+import { OperationError } from '../src/client-errors.mjs';
 import { createSourceDemoSellerTransport, sourceDemoSellerTransportConfig } from '../src/dacs/source-demo-seller-transport.mjs';
 
 // The seller world loads only after the kit guard registers the checkout's operation guard.
@@ -24,8 +25,8 @@ test('a seller transport given a session signer resolver refuses with session_si
   let called = false;
   const signer = () => { called = true; throw Error('TEST signer called'); };
   for (const value of [signer, null, false, 0, '', {}]) {
-    assert.throws(() => createSourceDemoSellerTransport({ ...members(), sessionSignerFor: value }), { code: 'session_signer_unsupported' });
-    assert.throws(() => createSourceDemoSellerTransport({ ...members(), authority: null, sessionSignerFor: value }), { code: 'session_signer_unsupported' });
+    assert.throws(() => createSourceDemoSellerTransport({ ...members(), sessionSignerFor: value }), (error) => error instanceof OperationError && error.code === 'session_signer_unsupported');
+    assert.throws(() => createSourceDemoSellerTransport({ ...members(), authority: null, sessionSignerFor: value }), (error) => error instanceof OperationError && error.code === 'session_signer_unsupported');
   }
   assert.equal(called, false);
   assert.throws(() => sourceDemoSellerTransportConfig({ ...members() }), TypeError);
@@ -63,17 +64,23 @@ test('the purchase service and protocol purchases expose no session renewal call
 
 test('a purchase without delegated commands saves its approval but makes no seller request or payment', async (t) => {
   const w = await world(t);
-  const plain = await purchase(t, w);
+  const seller = t.mock.fn(async () => { throw new Error('unexpected seller send'); });
+  const plain = await purchase(t, w, { seller });
   await assert.rejects(plain.service.identityRequest(plain.get(), w.buyer.address), { code: 'seller_delegation_invalid' });
   assert.equal(plain.get().state.protocol.sessionDelegation == null, true);
   assert.equal(plain.get().state.protocol.sellerRequests == null, true);
 
-  const seeded = await purchase(t, w, { protocolPatch: { sessionBegin: { requestId: 'TEST-begin', claim: w.session.claim,
-    scope: { expiresAt: T0 + 1_800_000 } } } });
+  const begin = savedBegin(w);
+  const walletSign = t.mock.method(w.buyer, 'sign');
+  const seeded = await purchase(t, w, { seller, protocolPatch: { sessionBegin: begin } });
   const requested = await seeded.service.identityRequest(seeded.get(), w.buyer.address);
   const signature = w.buyer.sign(Buffer.from(requested.delegation.message, 'utf8')).toString('base64url');
-  const accept = () => seeded.service.agreementDelegation(seeded.get(), signature);
+  const accept = async () => {
+    try { return await seeded.service.agreementDelegation(seeded.get(), signature); }
+    catch (error) { assert.ok(error instanceof OperationError); throw error; }
+  };
   await assert.rejects(accept(), { code: 'seller_agent_unavailable', message: 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller' });
+  assert.deepEqual(seeded.get().state.protocol.sessionBegin, begin);
   const accepted = seeded.get().state.protocol.sessionDelegation;
   assert.equal(accepted.signature, signature);
   assert.equal(seeded.get().state.protocol.sellerRequests == null, true);
@@ -84,13 +91,18 @@ test('a purchase without delegated commands saves its approval but makes no sell
   await assert.rejects(accept(), { code: 'seller_agent_unavailable', message: 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller' });
   assert.equal(JSON.stringify(seeded.get().state.protocol), before);
 
-  const paid = await purchase(t, w, { paid: true, status: 'settled_verified', protocolPatch: { stage: 'payment-observed' } });
+  const paid = await purchase(t, w, { seller, paid: true, status: 'settled_verified', protocolPatch: { stage: 'payment-observed' } });
+  const paymentWrite = t.mock.method(paid.config.walletAgreement.journal, 'put');
   await paid.service.recheck(paid.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
   const row = paid.get();
   assert.equal(row.status, 'settled_verified');
   assert.equal(row.state.protocol.sellerRequests == null, true);
   assert.equal(row.state.protocol.delegatedCommandHandoffs == null, true);
   assert.equal(row.state.protocol.delivery == null, true);
+  assert.equal(seller.mock.callCount(), 0);
+  assert.equal(walletSign.mock.callCount(), 1, 'only the caller signs its approval');
+  assert.equal(w.state.signs.length, 0, 'no seller request is signed');
+  assert.equal(paymentWrite.mock.callCount(), 0, 'no payment journal write');
   assert.equal(paid.ops.history(paid.op.id).filter((event) => event.type === 'protocol_native-evidence').at(-1)?.data.code, 'seller_agent_unavailable');
 });
 
