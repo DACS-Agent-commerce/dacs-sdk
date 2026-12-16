@@ -19,7 +19,7 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// A delegated recheck reuses the saved signed refusal locally, so its answer stays uncertain.
+// An unsigned uncertain answer leaves the command pending for a byte-identical retry.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
 const RECHECKS = 2;
 
@@ -92,7 +92,11 @@ async function assertFencedFirstHolder(cut) {
   assert.equal(completed?.type, 'complete', JSON.stringify(completed));
   assert.equal(completed.outcome.code, FIRST_CLAIM_STOP_CODE, JSON.stringify(completed.outcome));
   assert.deepEqual(completed.payments.map((entry) => [entry.route, answerOf(entry)]), [[PAYMENTS_PATH, UNCERTAIN_ANSWER]]);
-  assert.equal(completed.payments[0].verified, true, 'the seller signed the saved refusal');
+  assert.equal(completed.payments[0].verified, null, 'the unsigned uncertain answer is not authenticated');
+  const command = JSON.parse(completed.payments[0].request.body);
+  const pending = (await buyerState(cut)).commandHandoffs[command.requestId];
+  assert.equal(pending.stage, 'pending', 'an unsigned answer cannot complete the command');
+  assert.equal(Buffer.from(pending.bodyB64, 'base64url').toString('utf8'), completed.payments[0].request.body);
 
   // The fenced holder wrote, broadcast and decided nothing more, and kept its intent with no result.
   assert.deepEqual(createsSince(atPause.snapshot, afterAnswer.snapshot), []);
@@ -135,7 +139,14 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-    assert.equal(payments.length, 0, `recheck ${attempt} reuses the saved refusal without a payment command`);
+    assert.equal(payments.length, 1, `recheck ${attempt} retries the pending payment command once`);
+    assert.deepEqual(payments[0].request, initialPayment.request, 'the same command ID and exact saved bytes are retried');
+    assert.deepEqual(answerOf(payments[0]), UNCERTAIN_ANSWER);
+    assert.equal(payments[0].verified, null, 'the retry still has no authenticated answer');
+    const requestId = JSON.parse(initialPayment.request.body).requestId;
+    const pending = (await buyerState(cut)).commandHandoffs[requestId];
+    assert.equal(pending.stage, 'pending');
+    assert.equal(Buffer.from(pending.bodyB64, 'base64url').toString('utf8'), initialPayment.request.body);
     assert.equal(derivedNonce(cut, initialPayment), initialNonce, 'the retained signed request keeps its nonce');
     assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
     const now = cut.read();

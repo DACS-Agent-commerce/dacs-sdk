@@ -177,6 +177,7 @@ function dropRetainedCommitment(world, operationId, address) {
 function purchaseState(world, { operationId, token }) {
   const protocol = protocolStatus(world, { operationId, token }), saved = savedOperation(world, operationId);
   return { status: saved.status, stage: saved.state.protocol?.stage ?? null, payment: protocol.payment ?? null, paymentRecovery: protocol.paymentRecovery ?? null,
+    commandHandoffs: saved.state.protocol?.delegatedCommandHandoffs ?? {},
     nativeEvidence: saved.state.protocol?.nativeEvidence ?? null, delivery: saved.state.protocol?.delivery ?? null, settlement: saved.state.protocol?.settlement ?? null,
     terms: { jobId: saved.terms.protocol.jobId, rail: saved.terms.rail, phaseIndex: saved.state.protocol?.planned?.draft?.terms?.payoutBindings?.[0]?.phaseIndex ?? null } };
 }
