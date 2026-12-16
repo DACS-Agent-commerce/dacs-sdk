@@ -4,17 +4,39 @@
 // if the name exists, so the file system decides which of two producers wins a name, and no lock
 // file is left behind by a crash. Both link outcomes synchronize the target directory, and every
 // directory's parent is synchronized after the directory is ensured.
+//
+// This module imports Node built-ins only, so it loads without the built SDK; publishing a run record
+// loads the canonical encoder when it is called. Run directly, it is the qualification runner's
+// `produce-manifest` command.
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const STAGING_PREFIX = ".staging-";
 const INDEX_DIRECTORY = "index";
 const MANIFESTS_DIRECTORY = "manifests";
+const RUNS_DIRECTORY = "runs";
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const RUN_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_KIND_LENGTH = 64;
 
-/** A refused publication. `code` is `result_content_changed`, `evidence_sync_failed` or
- * `evidence_write_failed`; `cause` holds the file operation's own error when there is one. */
+/** The largest result record or run record file, in bytes. */
+export const RESULT_RECORD_MAX_BYTES = 32 * 1024;
+/** The two plugins whose candidate installs and regression runs the qualification records. */
+export const PLUGIN_NAMES = Object.freeze(["http-mcp", "stdio"]);
+/** The largest retained plugin `package.json`, in bytes. */
+export const PLUGIN_PACKAGE_MAX_BYTES = 256 * 1024;
+
+/** The file name of the record of result `kind`: the kind percent-encoded, then `.json`. */
+export const resultFileName = (kind) => `${encodeURIComponent(kind)}.json`;
+
+/** A refused publication or qualification input. `code` is the refusal code: `result_content_changed`,
+ * `evidence_sync_failed`, `evidence_write_failed`, `run_id_invalid`, `run_record_invalid` and
+ * `run_record_conflict` here; `qualification_usage`, `plugin_graph_input_invalid` and
+ * `graph_receipt_conflict` in the qualification commands; and the readers' and producer's own codes.
+ * `cause` holds the underlying error when there is one. */
 export class QualificationEvidenceError extends Error {
   constructor(code, message, options) {
     super(message, options);
@@ -23,9 +45,10 @@ export class QualificationEvidenceError extends Error {
   }
 }
 
-/** The file operations the publisher and the node record reader use, bound to `node:fs/promises`.
+/** The file operations the publisher and the evidence readers use, bound to `node:fs/promises`.
  * `open` returns a handle with `close()`; `lstat` does not follow a link at the leaf; `readFile(path,
- * maxBytes)` returns at most `maxBytes` bytes of a regular file. */
+ * maxBytes)` returns at most `maxBytes` bytes of a regular file; `readdir(path, maxEntries)` returns at
+ * most `maxEntries + 1` names, so a caller can tell a directory over its bound. */
 export const nodeEvidenceFs = {
   open: (path, flags) => fsPromises.open(path, flags),
   lstat: (path) => fsPromises.lstat(path),
@@ -48,7 +71,29 @@ export const nodeEvidenceFs = {
       return buffer.subarray(0, length);
     } finally { await handle.close(); }
   },
+  async readdir(path, maxEntries) {
+    const names = [];
+    // Leaving the loop closes the directory.
+    for await (const entry of await fsPromises.opendir(path)) {
+      names.push(entry.name);
+      if (names.length > maxEntries) break;
+    }
+    return names;
+  },
 };
+
+/** Resolves a command context: `stdout`, `stderr`, `fs`, `env` and the clock `now` (epoch milliseconds)
+ * default to the process's own; every other member is passed through as it is. Returns a new object. */
+export function resolveQualificationContext(context = {}) {
+  return {
+    ...context,
+    stdout: context.stdout ?? process.stdout,
+    stderr: context.stderr ?? process.stderr,
+    fs: context.fs ?? nodeEvidenceFs,
+    env: context.env ?? process.env,
+    now: context.now ?? (() => Date.now()),
+  };
+}
 
 async function guarded(code, action, operation) {
   try { return await operation(); } catch (cause) {
@@ -132,6 +177,10 @@ export function createEvidencePublisher(fs, invocationId = randomUUID()) {
       await ensureDirectory(join(evidenceDirectory, MANIFESTS_DIRECTORY));
     },
 
+    /** Creates the directory `path` if it is missing and synchronizes its parent, also when it was
+     * already there. Throws `evidence_write_failed` or `evidence_sync_failed`. */
+    ensureDirectory,
+
     /**
      * Publishes `bytes` as `<directory>/<name>` if the name is free. Returns `{ outcome: "created" }`
      * once the name is linked and the directory synchronized; `{ outcome: "identical" }` when the name
@@ -162,9 +211,52 @@ export function createEvidencePublisher(fs, invocationId = randomUUID()) {
   };
 }
 
+// The canonical bytes of a run record: an object with a `kind` of 1 to 64 characters, encodable and
+// within the result record limit, so the producer's reader can read it back.
+function runRecordBytes(record, canonicalize) {
+  const invalid = (message, cause) => new QualificationEvidenceError("run_record_invalid", message, cause === undefined ? undefined : { cause });
+  if (record === null || typeof record !== "object" || Array.isArray(record)) throw invalid("a run record must be an object");
+  if (typeof record.kind !== "string" || record.kind.length === 0 || record.kind.length > MAX_KIND_LENGTH) {
+    throw invalid(`a run record needs a kind of 1 to ${MAX_KIND_LENGTH} characters`);
+  }
+  let bytes;
+  try { bytes = Buffer.from(canonicalize(record), "utf8"); } catch (cause) { throw invalid("the run record has no canonical JSON form", cause); }
+  if (bytes.length > RESULT_RECORD_MAX_BYTES) throw invalid(`the run record is over ${RESULT_RECORD_MAX_BYTES} bytes`);
+  return bytes;
+}
+
+/** Publishes `record` once, durably and exclusively, as `<evidenceDirectory>/runs/<runId>/<resultFileName(kind)>`; it
+ * grants nothing until the producer admits it. Resolves `{path, contentSha256, outcome}` (`created`, or `identical` after
+ * a directory sync). Throws `run_id_invalid` and `run_record_invalid` before any file operation, `run_record_conflict`
+ * when the file holds other bytes (left as they are), and the publisher's codes. Needs the built SDK. */
+export async function publishRunRecord(publisher, evidenceDirectory, runId, record) {
+  const { canonicalize } = await import("@kynesyslabs/dacs/canonical");
+  if (typeof runId !== "string" || !RUN_ID.test(runId) || runId === "." || runId === "..") {
+    throw new QualificationEvidenceError("run_id_invalid", `run id ${String(runId)} is not 1 to 64 letters, digits, dots, dashes or underscores`);
+  }
+  const bytes = runRecordBytes(record, canonicalize);
+  const runs = join(evidenceDirectory, RUNS_DIRECTORY);
+  const directory = join(runs, runId);
+  const name = resultFileName(record.kind);
+  await publisher.ensureDirectories(evidenceDirectory);
+  await publisher.ensureDirectory(runs);
+  await publisher.ensureDirectory(directory);
+  const { outcome } = await publisher.publishExclusive(directory, name, bytes);
+  if (outcome === "different") throw new QualificationEvidenceError("run_record_conflict", `${join(directory, name)} already holds another record; it is left as it was`);
+  return { path: join(directory, name), contentSha256: createHash("sha256").update(bytes).digest("hex"), outcome };
+}
+
 function parseIndexEntry(bytes) {
   try {
     const entry = JSON.parse(bytes.toString("utf8"));
     return typeof entry?.id === "string" && SHA256_HEX.test(entry.contentSha256) ? entry : undefined;
   } catch { return undefined; }
+}
+
+// The runner imports this module, so it is imported lazily and not awaited here: a module-level await
+// on a module that imports this one would never settle.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  import("./run-qualification.mjs")
+    .then(({ main }) => main(["produce-manifest", ...process.argv.slice(2)]))
+    .then((code) => { process.exitCode = code; }, (error) => { console.error(error); process.exitCode = 1; });
 }

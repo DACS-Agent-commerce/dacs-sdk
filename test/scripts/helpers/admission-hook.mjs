@@ -2,8 +2,9 @@
 // else: `createReleaseNodeReader` and `admitConsumedGraphs` from the qualification module, and `consume` and
 // `validateArtifactSet` (the real one, recording its policy) from the release checks. Every other export stays the real one. A JSON plan file, named by DACS_ADMISSION_HOOK_PLAN, picks each replacement:
 //   node: "fixture" (the real reader over the signed-record node fixture), "throws:<code>" or "drift";
-//   consume: "record", "write-receipts" (writes the plan's `receipts` locks), "throw" or "real" (the release checks module is
-//   not wrapped, so the command runs the real `consume` and `validateArtifactSet`);
+//   consume: "record", "write-receipts" (writes the plan's `receipts` locks), "retain-receipts" (the real
+//   `retainConsumerReceipt` over each of the plan's `receipts` locks: the manifest, lock and receipt a consume leaves),
+//   "throw" or "real" (the release checks module is not wrapped, so the command runs the real `consume` and `validateArtifactSet`);
 //   graphs: "real" or "record".
 // The node reader's production ports are imported from the command's own checkout.
 // Each replaced call appends one JSON line to the plan's `log`. `resolve` and `load` run in the hook thread; the replacements
@@ -15,6 +16,7 @@ const COMMAND = "/scripts/admit-qualified-release.mjs";
 const WRAPPED = { "/scripts/qualification-manifest.mjs": "qualification", "/scripts/release-checks.mjs": "release-checks" };
 const MARKER = "admission-hook";
 const CONSUME_GRAPHS = ["consume:without-native", "consume:with-native"];
+const WITHOUT_NATIVE = ["@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client"];
 
 export async function resolve(specifier, context, nextResolve) {
   const resolved = await nextResolve(specifier, context);
@@ -37,9 +39,9 @@ export async function load(url, context, nextLoad) {
        export const createReleaseNodeReader = () => replacedNodeReader(real, loadPorts);
        export const admitConsumedGraphs = (input) => replacedGraphAdmission(real, input);`
     : `import * as real from ${real};
-       import { recordedSetCheck } from ${hook};
+       import { recordedSetCheck, replacedConsume } from ${hook};
        export * from ${real};
-       export { replacedConsume as consume } from ${hook};
+       export const consume = (...args) => replacedConsume(real, ...args);
        export const validateArtifactSet = (...args) => recordedSetCheck(real, ...args);`;
   return { format: "module", source, shortCircuit: true };
 }
@@ -97,7 +99,7 @@ export function recordedSetCheck(real, artifacts, planned, policy) {
  * Strict consume in place of the real one: records the archives, the output directory, the source root and whether the
  * policy is the very object the set check used, then does what the plan says.
  */
-export async function replacedConsume(artifacts, scratch, log, { outputDirectory, sourceRoot, policy } = {}) {
+export async function replacedConsume(real, artifacts, scratch, log, { outputDirectory, sourceRoot, policy } = {}) {
   const { consume, receipts } = plan();
   record({ phase: "consume", outputDirectory, sourceRoot, policyOfSetCheck: policy !== undefined && policy === setCheckPolicy,
     archives: artifacts.map(({ manifest, tarball, files, releasable }) => ({ name: manifest.name, tarball, files, releasable })) });
@@ -106,6 +108,15 @@ export async function replacedConsume(artifacts, scratch, log, { outputDirectory
     for (const [phase, lock] of Object.entries(receipts)) {
       mkdirSync(join(outputDirectory, phase));
       writeFileSync(join(outputDirectory, phase, "package-lock.json"), JSON.stringify(lock));
+    }
+  } else if (consume === "retain-receipts") {
+    for (const [phase, lock] of Object.entries(receipts)) {
+      const consumer = join(scratch, `consumer-${phase}`);
+      mkdirSync(consumer, { recursive: true });
+      writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: lock.name, version: "1.0.0" }));
+      writeFileSync(join(consumer, "package-lock.json"), JSON.stringify(lock));
+      const installed = artifacts.filter(({ manifest }) => phase === "with-native" || WITHOUT_NATIVE.includes(manifest.name));
+      await real.retainConsumerReceipt(consumer, installed, outputDirectory, phase);
     }
   } else if (consume !== "record") throw new Error(`TEST-unknown consume plan ${consume}`);
 }
