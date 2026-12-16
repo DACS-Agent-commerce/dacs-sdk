@@ -17,12 +17,12 @@ const ANSWER_RESERVE = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
 /** What a resume entry's own members (its scope, links, mark and readback) count for it at most. */
 const RESUME_MEMBERS_RESERVE = 4096;
 /**
- * The answer classes whose outcome is not established: the buyer is told the seller's code once, and a later readback step may
- * send the same command bytes again, from which the seller answers its recorded operation.
+ * The answer classes whose outcome is not established. The saved answer remains immutable and is replayed without sending
+ * its command again; a delivery-pending payment may be re-asked under a new command ID.
  */
 const RETRYABLE_ANSWER_CLASSES = new Set([SELLER_ANSWER_CLASS.UNKNOWN, SELLER_ANSWER_CLASS.HELD, SELLER_ANSWER_CLASS.READBACK_ONLY, SELLER_ANSWER_CLASS.NOT_STARTED]);
 
-/** True for an answered handoff entry whose outcome is not established, so a readback step may send its command again. */
+/** True for an answered handoff entry whose outcome is not established. */
 export const retryableCommandAnswer = (entry) => entry?.answer !== undefined && RETRYABLE_ANSWER_CLASSES.has(entry.answerClass);
 
 const entryLength = (entry) => entry.bodyB64.length + (entry.answer === undefined ? ANSWER_RESERVE : canonicalize(entry.answer).length);
