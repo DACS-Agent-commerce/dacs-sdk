@@ -1,34 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { retainedWorld, realProposal } from './helpers/retained-continuation-world.mjs';
-import { createSourceDemoSellerTransport } from '../src/dacs/source-demo-seller-transport.mjs';
+import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { register } from 'node:module';
+register('./helpers/proposal-gate-loader.mjs', import.meta.url);
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 
 // Exercise the service's gate independently of the delegated host's transport. The integration tests exercise the
 // authenticated command writes; these cases start at the gate with the row those writes leave behind.
 async function savedGate(t, change = () => {}) {
-  const world = await retainedWorld(t), { contribution } = await realProposal(world);
-  const row = world.row(), p = row.state.protocol, requestId = 'TEST-saved-proposal';
-  const scope = { jobId: row.terms.protocol.jobId, buyer: row.terms.buyer.claim, seller: row.terms.seller.claim };
-  const text = JSON.stringify({ requestId, body: { route: PATHS.proposals, payload: { proposal: p.planned.draft } } });
-  const entry = { ...scope, route: PATHS.proposals, revision: 1, stage: 'answered', bodyB64: Buffer.from(text).toString('base64url'),
-    answer: { request: {}, result: { answer: { disposition: 'complete', contribution } } } };
-  const patch = { sessionBegin: { scope }, sessionCommandCapability: 'TEST-saved-capability',
-    sellerRequests: { [`session:${requestId}`]: { path: DACS_SELLER_SESSION_PATHS.commands, bodyB64: entry.bodyB64,
-      bodyHash: sha256Hex(text), attemptId: 'TEST-saved-attempt', attempts: 1, clearAttempts: 0 } },
-    delegatedCommandHandoffs: { [requestId]: entry } };
+  const w = await delegatedBuyerWorld(t), { p } = await plannedPurchase(w);
+  w.failWrites(({ event }) => event === 'protocol_proposal_result_saved');
+  await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  w.failWrites(null);
+  const protocol = w.stored(p.id).state.protocol;
+  const [requestId, entry] = Object.entries(protocol.delegatedCommandHandoffs).find(([, value]) => value.route === PATHS.proposals);
+  const contribution = entry.answer.result.answer.contribution;
+  assert.ok(contribution, 'the real host returned an authenticated proposal contribution');
+  const text = Buffer.from(entry.bodyB64, 'base64url').toString('utf8');
+  const patch = { delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: { [`session:${requestId}`]: protocol.sellerRequests[`session:${requestId}`] } };
   change({ entry, patch, contribution });
-  world.s.patch(patch);
-  const sellerTransport = createSourceDemoSellerTransport({ ...world.s.p.config.sellerTransport,
-    authority: world.s.p.config.sellerTransport.declaration.authority,
-    delegatedCommandsFor: (operation) => ({ endpoint: operation.terms.protocol.sellerAgent }) });
-  const service = world.flow.rebuild({ sellerTransport });
+  w.seedProtocol(p.id, patch);
   let gate;
-  world.coordinate((input) => { gate = input.proposalResultGate; throw new Error('TEST stop at the gate'); });
-  await service.submitAgreement(world.row()).catch(() => {});
+  globalThis[Symbol.for('TEST-proposal-gate')] = (input) => { gate = input.proposalResultGate; throw new Error('TEST stop at the gate'); };
+  t.after(() => { delete globalThis[Symbol.for('TEST-proposal-gate')]; });
+  await assert.rejects(p.call('agreementSubmit'), /TEST stop at the gate/);
   assert.ok(gate, 'the delegated exchange reached its gate');
+  const world = { row: () => w.stored(p.id) };
   return { world, gate, contribution, text, answer: entry.answer.result.answer };
+
 }
 
 test('a delegated gate verifies and saves its authenticated proposal answer when publication was already reconciled', async (t) => {
@@ -51,7 +51,7 @@ test('a delegated gate refuses incomplete or invalid saved proposal answers', as
     extra: ({ entry }) => { entry.answer.result.answer.extra = true; },
     foreign: ({ entry }) => { entry.jobId = 'TEST-another-job'; },
     corrupt: ({ patch }) => { Object.values(patch.sellerRequests)[0].bodyHash = 'f'.repeat(64); },
-    superseded: ({ entry, patch }) => { patch.delegatedCommandHandoffs['TEST-newer-proposal'] = { ...entry, revision: 2, stage: 'pending' }; },
+    superseded: ({ entry, patch }) => { patch.delegatedCommandHandoffs['TEST-newer-proposal'] = { ...entry, revision: entry.revision + 1, stage: 'pending' }; },
   };
   for (const [name, change] of Object.entries(cases)) await t.test(name, async (t) => {
     const { world, gate, contribution, answer } = await savedGate(t, change);
