@@ -251,7 +251,7 @@ test('a route caller without the protocol route refuses before any effect', asyn
   assert.equal(checks, 0, 'not even the write check runs');
 });
 
-test('an indeterminate context answer recovers only on an explicit same-scope plan call', async (t) => {
+test('a saved indeterminate context answer stays held on explicit context and plan calls', async (t) => {
   const w = await routeWorld(t);
   const flow = await w.start();
   // The seller did the work, but its signed answer says the outcome is not established.
@@ -269,14 +269,14 @@ test('an indeterminate context answer recovers only on an explicit same-scope pl
   assertNothingPlanned(w, flow.p, 'recheck');
   const original = Object.entries(rechecked.state.protocol.delegatedCommandHandoffs).find(([, entry]) => entry.route === CONTEXT);
   const saved = canonicalize(original[1]);
-  // The explicit same-scope plan call asks again with a fresh ID, preserving the saved answer.
-  const { operation } = await flow.p.call('agreementPlan', { signature: flow.signature });
-  assert.equal(contextSends(w).length, sent + 1, 'one fresh context command was sent');
-  const entries = operation.state.protocol.delegatedCommandHandoffs;
-  const fresh = Object.entries(entries).find(([id, entry]) => id !== original[0] && entry.route === CONTEXT);
-  assert.equal(fresh[1].reaskOf, original[0]);
-  assert.equal(canonicalize(entries[original[0]]), saved, 'the original answer is immutable');
-  assert.notEqual(contextSends(w)[0].body.toString('utf8'), contextSends(w)[1].body.toString('utf8'));
-  assert.deepEqual(json(contextSends(w)[0].body).body, json(contextSends(w)[1].body).body);
-  assert.ok(operation.state.protocol.planned, 'the Agreement is planned');
+  for (const restart of [false, true]) {
+    if (restart) w.restart();
+    await assert.rejects(flow.p.call('agreementContextAccept'), code(uncertain.error));
+    await assert.rejects(flow.p.call('agreementPlan', { signature: flow.signature }), code('invalid_state'));
+    const operation = w.stored(flow.p.id), entries = operation.state.protocol.delegatedCommandHandoffs;
+    assert.equal(contextSends(w).length, sent, 'neither call sends a new context command');
+    assert.equal(canonicalize(entries[original[0]]), saved, 'the original answer is immutable');
+    assert.equal(Object.values(entries).filter((entry) => entry.route === CONTEXT).length, 1);
+    assertNothingPlanned(w, flow.p, 'explicit replay');
+  }
 });
