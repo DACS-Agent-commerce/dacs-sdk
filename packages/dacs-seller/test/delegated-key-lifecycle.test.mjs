@@ -212,28 +212,33 @@ test('a changed buyer access setting between runs keeps uncertain keys and repor
   assert.deepEqual(open.sessions.reports().items, [{ jobId: scope.jobId, code: PROOF_UNAVAILABLE, at: NOW, revision: 1 }]);
 });
 
-for (const damaged of [false, true]) {
-  test(`retireNow reports ${damaged ? 'damaged' : 'intact'} keys throughout drain and close`, async (t) => {
+for (const damaged of [false, true]) for (const drainFirst of [false, true]) {
+  test(`retireNow reports ${damaged ? 'damaged' : 'intact'} keys before ${drainFirst ? 'drain' : 'close'} and refuses reports once shutdown starts`, async (t) => {
     const world = await delegatedHostWorld(t);
     const host = await world.start();
     const jobId = jobOf(1), unknown = jobOf(2);
     host.sessions.begin({ jobId, buyer: buyer.claim, listingPin: listingPin(world.options.listing), expiresAt: NOW + LIFETIME_MS });
     if (damaged) withDatabase(world.path, (db) => db.prepare('UPDATE seller_delegated_keys SET ciphertext = ? WHERE jobId = ?').run(Buffer.alloc(48, 1), jobId));
     const before = keyRows(world.path);
-    await host.drain();
     const drained = host.sessions.retireNow(jobId);
+    const savedBeforeShutdown = reportRows(world.path);
+    if (drainFirst) {
+      await host.drain();
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+      assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
+      assert.throws(() => host.sessions.retireNow(null), invalidRequest);
+    }
     assert.equal(drained.code, damaged ? RETIREMENT_FAILED : PROOF_UNAVAILABLE);
     const closing = host.close();
     assert.equal(host.phase(), 'draining');
     try {
       world.clock.time++;
-      const report = host.sessions.retireNow(jobId);
-      assert.equal(report.code, drained.code);
-      assert.equal(report.at, world.clock.time);
-      assert.ok(Object.isFrozen(report));
-      assert.deepEqual(host.sessions.retireNow(jobId), report);
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+      assert.equal(drained.at, world.clock.time - 1);
+      assert.ok(Object.isFrozen(drained));
+      assert.deepEqual(reportRows(world.path), savedBeforeShutdown);
       assert.deepEqual(keyRows(world.path), before);
-      assert.throws(() => host.sessions.retireNow(unknown), refusal('seller_session_unknown_job', 404));
+      assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
       for (const id of [undefined, 7, '', jobId.toLowerCase(), jobId + jobId, 'A'.repeat(10000)]) {
         assert.throws(() => host.sessions.retireNow(id), invalidRequest);
       }
@@ -244,7 +249,7 @@ for (const damaged of [false, true]) {
       assert.throws(() => host.sessions.retireNow(null), invalidRequest);
       assert.deepEqual(reportRows(world.path), saved);
       unlinkSync(join(world.dataDirectory, 'KILL'));
-      assert.deepEqual(host.sessions.retireNow(jobId), report);
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
     } finally { await closing; }
     assert.equal(host.phase(), 'closed');
     assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);

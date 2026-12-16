@@ -659,14 +659,12 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
-    // Only retirement keeps its lease through draining; every other custody operation stops when close starts.
-    const retirement = custody === null ? null : openDelegatedCustody({ ...custodyOptions, closing: () => phases.phase() === 'closed' }).internals;
     const retireNow = (jobId) => {
       if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
-      const stop = readStopPredicate(() => phases.phase() === 'closed' || isStopped());
+      const stop = readStopPredicate(() => phases.phase() !== 'running' || closeCalled || isStopped());
       if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
-      if (retirement.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
-      return retirement.reportRetirement(jobId, now());
+      if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
+      return custody.internals.reportRetirement(jobId, now());
     };
     // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
     // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
