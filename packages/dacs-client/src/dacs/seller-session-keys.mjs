@@ -36,9 +36,11 @@ const sameScope = (left, right) => left.purchaseId === right.purchaseId && left.
  * the key ends at the approval deadline, at the retained delegation's expiry, at the end of the purchase's seller session or on a withdrawn
  * or unreadable approval. `stop` and `boundaryStop` drop the key, zero-fill its seed and return whether one was live; `stopAll` does that for
  * every key and returns how many. `state` returns `live`, `gone` or `not_started` from the registry and the operation's retained delegation
- * alone. `signerFor` is the `sessionSignerFor` resolver of `createSourceDemoSellerTransport`: it returns `{claim, sign}` for a live key, and
- * throws `OperationError(session_gone_reapprove)` when the operation retains a delegation whose key is not live, or
- * `OperationError(session_not_started)` when it retains none. `sign` rejects `session_gone_reapprove` once its key was stopped. `start` throws
+ * alone. `signerFor` is the `sessionSignerFor` resolver of `createSourceDemoSellerTransport`: it checks only that some key is live for the
+ * purchase and returns `{claim, sign}` for that key; with no live key it throws `OperationError(session_gone_reapprove)` when the operation
+ * retains a delegation, or `OperationError(session_not_started)` when it retains none. It does not compare the retained delegation's claim
+ * with the live key; the purchase path checks the claim separately. `sign` rejects `session_gone_reapprove` once the key it was issued for
+ * was stopped, even when a new key was started for the purchase since. `start` throws
  * `TypeError(session_operation_invalid)` for an id that is not a non-empty string. No key, seed or handle is returned, serialized, logged or written.
  * @throws {TypeError} session_options_invalid for options other than `{ guarded: true }`.
  */
@@ -166,9 +168,8 @@ export function createSellerSessionKeysInternal({ guarded = false, fillRandom = 
       const operationId = operation.id, key = keys.get(operationId);
       if (!key) throw notLive(operation);
       return { claim: key.claim, async sign(bytes) {
-        const current = keys.get(operationId);
-        if (!current) throw gone();
-        return sign(null, bytes, privateKeyOf(current.seed));
+        if (keys.get(operationId) !== key) throw gone();
+        return sign(null, bytes, privateKeyOf(key.seed));
       } };
     },
     boundaryStop,

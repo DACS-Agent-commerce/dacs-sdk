@@ -69,6 +69,21 @@ test('after stop, and in a new registry standing for a restart, signerFor answer
   assert.equal(restarted.stopAll(), 0);
 });
 
+test('a signer kept across stop and start refuses session_gone_reapprove instead of signing with the replacement key, and a fresh signer signs under the new claim', async () => {
+  const keys = createSellerSessionKeys(), first = keys.start('purchase-1');
+  const stale = keys.signerFor(operation('purchase-1'));
+  assert.equal(keys.stop('purchase-1'), true);
+  const second = keys.start('purchase-1');
+  assert.notEqual(second.claim, first.claim);
+  assert.equal(stale.claim, first.claim);
+  const bytes = Buffer.from('kept across stop and start');
+  await assert.rejects(stale.sign(bytes), code('session_gone_reapprove'));
+  const fresh = keys.signerFor(operation('purchase-1'));
+  assert.equal(fresh.claim, second.claim);
+  assert.equal(verifiesUnder(second.claim, bytes, await fresh.sign(bytes)), true);
+  keys.stopAll();
+});
+
 test("state reports live, gone and not_started from the registry and the purchase's retained delegation alone", () => {
   const keys = createSellerSessionKeys();
   assert.equal(keys.state(operation('purchase-1')), 'not_started');
