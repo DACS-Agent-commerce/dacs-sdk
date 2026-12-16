@@ -2,7 +2,8 @@
 // route signed under a `ready: false` discovery proof carries the wire's continuation capability only when the purchase's
 // durable records grant it: a retry of a request that may have reached the seller (its dispatch history), or the next stage
 // after a verified previous stage. The tests drive the real protocol service, seller client, request records, wire signer and
-// verifier, and the SDK coordinator; the seller answers are signed with the wire's response signer.
+// verifier with the coordinator at its test seam; the seller answers use the wire's response signer.
+import { createSellerWireAuthentication } from './helpers/retained-route-authentication.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -367,7 +368,7 @@ test('of two unfinished sends on one route only the first reservation is a new p
         binding: s.w.binding, local: s.w.local, now: () => s.w.state.time,
         readListingEligibility: createListingEligibilityReader({ verifier: s.p.factory.listingVerifier, service: { kind: 'fixed-text' } }),
       });
-      const auth = s.w.createSellerWireAuthentication({ ...s.w.options, job: { ...s.w.job, listingPin: operation.terms.listing }, proofForRoute: async () => ({ endpointProof: session.proof, session }) });
+      const auth = createSellerWireAuthentication({ ...s.w.options, job: { ...s.w.job, listingPin: operation.terms.listing }, proofForRoute: async () => ({ endpointProof: session.proof, session }) });
       const passes = [], reservations = [], previews = [], bothSigned = Promise.withResolvers();
       let winner;
       const authentication = { ...auth, async request(...args) {

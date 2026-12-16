@@ -1,3 +1,4 @@
+import { retainedRouteFlow } from './retained-route-flow.mjs';
 import '../../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { delegatedBuyerWorld, plannedPurchase } from './delegated-buyer-world.mjs';
@@ -30,6 +31,7 @@ export async function delegatedStoredWorld(t, options = {}) {
  * apply after normal preparation; they never replace command answers. Rebuild uses the same composition after a clean reopen, with an optional protocol config patch.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}) {
+  if (kind === 'route') return retainedRouteFlow(t, beforeRun, configOverrides, factoryOptions);
   if (!Object.hasOwn(FLOW_PATHS, kind) || typeof beforeRun !== 'function'
     || !(typeof configOverrides === 'function' || isRecord(configOverrides)) || !isRecord(factoryOptions)) throw new TypeError('invalid seller flow options');
   const notifies = new Map();
