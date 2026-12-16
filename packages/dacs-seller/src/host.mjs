@@ -661,7 +661,7 @@ export async function startSellerHost(options) {
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
     const retireNow = (jobId) => {
       if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
-      const stop = readStopPredicate(() => phases.phase() !== 'running' || closeCalled || isStopped());
+      const stop = readStopPredicate(() => custodyOptions.closing() || custodyOptions.stopped());
       if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
       if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
       return custody.internals.reportRetirement(jobId, now());
