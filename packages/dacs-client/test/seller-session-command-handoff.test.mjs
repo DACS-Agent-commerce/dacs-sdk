@@ -1934,6 +1934,26 @@ test('a repeated signature commitment answers from its saved entry, and one with
   }); });
 });
 
+test('ordinary delegated commitments retain the signed CREATE text through dispatch and restart', async (t) => {
+  for (const retry of [false, true]) await t.test(retry ? 'retained retry' : 'first dispatch', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await planned(b);
+    if (retry) b.gate(COMMITMENTS, 'lose-request');
+    await p.call('agreementSubmit', signature);
+    const projection = protocolOf(b, p).agreement.signedProjection, text = JSON.stringify(projection);
+    assert.notEqual(text, canonicalize(projection), 'the wallet CREATE has noncanonical key order');
+    const first = commandsTo(b, COMMITMENTS).at(-1);
+    assert.deepEqual(bodyOf(first).body.payload, { jobId: p.jobId, signedProjectionText: text });
+    if (retry) {
+      b.restart();
+      await p.call('protocolRecheck');
+      const sends = commandsTo(b, COMMITMENTS);
+      assert.equal(sends.length, 2, 'the retained commitment is retried once');
+      assert.equal(sends[1].body.toString('utf8'), first.body.toString('utf8'), 'retry keeps the original request bytes');
+    }
+    assert.equal(protocolOf(b, p).stage, 'seller-committed');
+  });
+});
+
 test('saved command answers stay immutable through commitment replay, payment recheck and restart', async (t) => {
   for (const route of [COMMITMENTS, PAYMENTS]) {
     for (const status of [200, 503]) {
