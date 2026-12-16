@@ -1,4 +1,3 @@
-import { retainedRouteFlow } from './retained-route-flow.mjs';
 import '../../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { delegatedBuyerWorld, plannedPurchase } from './delegated-buyer-world.mjs';
@@ -7,7 +6,7 @@ import { withSeller } from './seller-stand-in.mjs';
 import { useFixtureReceiptReadProfile } from '../../src/dacs/receipt-label-read-profile.mjs';
 const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?stored-flow');
 
-const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments };
+const FLOW_PATHS = { route: PATHS.proposals, agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments };
 
 /** A planned purchase over the real delegated host, with request counts starting after preparation. */
 export async function delegatedStoredWorld(t, options = {}) {
@@ -31,11 +30,10 @@ export async function delegatedStoredWorld(t, options = {}) {
  * apply after normal preparation; they never replace command answers. Rebuild uses the same composition after a clean reopen, with an optional protocol config patch.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}) {
-  if (kind === 'route') return retainedRouteFlow(t, beforeRun, configOverrides, factoryOptions);
   if (!Object.hasOwn(FLOW_PATHS, kind) || typeof beforeRun !== 'function'
     || !(typeof configOverrides === 'function' || isRecord(configOverrides)) || !isRecord(factoryOptions)) throw new TypeError('invalid seller flow options');
   const notifies = new Map();
-  const s = await delegatedStoredWorld(t, kind === 'signature' ? {
+  const s = await delegatedStoredWorld(t, (kind === 'signature' || configOverrides.commitOnSignature === true) ? {
     paidHost: { commitOnSignature: true }, configure: (config) => ({ ...config, commitOnSignature: true,
       walletAgreement: { ...config.walletAgreement, onCreateAuthorized: (id, notify) => notifies.set(id, notify) } }),
   } : {});
@@ -65,7 +63,8 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
   }
   await beforeRun(s, state, service);
   let result;
-  if (kind === 'payment') {
+  if (kind === 'route') result = p.get();
+  else if (kind === 'payment') {
     await purchase.call('reportWalletResult', { txHash: w.buyerPays(purchase) });
     result = p.get();
   } else if (kind === 'replay') {
