@@ -1214,7 +1214,15 @@ With `--strict`, which only the gated publish workflow passes, it refuses unless
 all five are releasable at the planned version and every package's internal
 dependencies come earlier in the policy order, and each archive must hold the
 files the policy requires, byte-equal to their source, and none it forbids. It emits exact
-checksums, one CycloneDX SBOM per package and combined release provenance. These
+checksums, one CycloneDX SBOM per package and combined release provenance. Each
+SBOM is rooted at its package's archive, identified by the archive's SHA-512,
+and lists only that archive's dependency closure. It is generated twice and
+must come out byte-identical, with no timestamps, serial numbers or local paths.
+Provenance records each SBOM's SHA-256, the archive digest it is bound to and
+the dependency-graph identity of the consumer lock it was generated from. That
+consumer's `package.json` and `package-lock.json` are kept under
+`sbom-consumers/<label>/`. With `--strict`, a package without such an SBOM
+refuses the set; otherwise it is warned and its SBOM fields are left out. These
 are qualified package candidates, not evidence that the packages were published
 to npm.
 

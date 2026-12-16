@@ -35,7 +35,6 @@ const RECORD_BYTES = await qualification.readPackagedDeploymentRecord();
 const hex = (seed, length = 64) => createHash("sha256").update(seed).digest("hex").slice(0, length);
 const sha512Hex = (bytes) => createHash("sha512").update(bytes).digest("hex");
 const recordOf = (records, kind) => records.find((record) => record.kind === kind);
-const ownComponent = (sbom, name) => sbom.components.find((component) => component.name === name);
 const flipFirstByte = (bytes) => { const changed = Buffer.from(bytes); changed[0] ^= 1; return changed; };
 const refusal = (details) => new OperationError("deployment_unqualified", `TEST-${details}`, details);
 
@@ -178,7 +177,7 @@ test("a plugin regression result bound to other SDK archive hashes is refused", 
   // A manifest and its bindings coherent with another core archive, against the unchanged rebuilt bytes.
   const rebuilt = admissionFixture().archives[CORE].bytes, other = Buffer.from("TEST-other core archive");
   const inputs = admissionFixture({
-    edit: (pieces) => { pieces.archives[CORE].bytes = other; ownComponent(pieces.sboms[CORE], CORE).hashes[0].content = sha512Hex(other); },
+    edit: (pieces) => { pieces.archives[CORE].bytes = other; pieces.sboms[CORE].metadata.component.hashes[0].content = sha512Hex(other); },
     tamper: (set) => { set.archives[CORE].bytes = rebuilt; },
   });
   const pluginRecord = inputs.manifest.results.find(({ record }) => record.kind === "plugin-regression:http-mcp").record;
@@ -217,14 +216,14 @@ test("manifest bytes that differ from the recorded digest are refused, even with
 });
 
 test("an SBOM record bound to another package's archive is refused", async () => {
-  // The host SBOM, which lists core among its components, in core's slot; every file digest is coherent with it.
+  // The host SBOM, with core's archive among its components, in core's slot; every file digest is coherent with it.
   const inputs = admissionFixture({ edit: (pieces) => {
     const hostSbom = structuredClone(pieces.sboms[HOST]);
-    hostSbom.components.push(structuredClone(ownComponent(pieces.sboms[CORE], CORE)));
+    hostSbom.components.push(structuredClone(pieces.sboms[CORE].metadata.component));
     pieces.sboms[CORE] = hostSbom;
   } });
   const result = await assertAdmissionRefused(inputs, ["qualification_sbom_changed"]);
-  assert.match(result.causes.qualification_sbom_changed.message, /root is not named for its label/);
+  assert.match(result.causes.qualification_sbom_changed.message, /subject is not its own package/);
 });
 
 test("node build or version drift from the manifest is refused at the admission step", async () => {
@@ -390,9 +389,10 @@ test("admission takes package labels from the shared release checks module and n
   assert.match(source, /^import \{[^}]*\bRELEASE_PACKAGE_LABELS\b[^}]*\} from "\.\/release-checks\.mjs";$/m);
   assert.doesNotMatch(source, /from "[^"]*verify-release-set[^"]*"|import\("[^"]*verify-release-set/);
   for (const name of NAMES) {
-    const otherLabel = RELEASE_PACKAGE_LABELS[name === CORE ? HOST : CORE];
-    const inputs = admissionFixture({ edit: (pieces) => { pieces.sboms[name].metadata.component.name = `sbom-${otherLabel}`; } });
-    await assertAdmissionRefused(inputs, ["qualification_sbom_changed"], name);
+    for (const label of [RELEASE_PACKAGE_LABELS[name], RELEASE_PACKAGE_LABELS[name === CORE ? HOST : CORE]]) {
+      const inputs = admissionFixture({ edit: (pieces) => { pieces.sboms[name].metadata.component.name = `sbom-${label}`; } });
+      await assertAdmissionRefused(inputs, ["qualification_sbom_changed"], `${name} rooted at sbom-${label}`);
+    }
   }
 });
 
@@ -404,24 +404,28 @@ test("an SBOM provenance digest that differs from the actual file is refused eve
 
 test("a wrong or absent SBOM subject SHA-512 is refused when all three file digests are correct", async () => {
   const cases = {
-    "another SHA-512": (own) => { own.hashes[0].content = sha512Hex("TEST-other archive"); },
-    "no hashes": (own) => { delete own.hashes; },
-    "a second SHA-512": (own) => { own.hashes.push({ alg: "SHA-512", content: own.hashes[0].content }); },
+    "another SHA-512": (subject) => { subject.hashes[0].content = sha512Hex("TEST-other archive"); },
+    "no hashes": (subject) => { delete subject.hashes; },
+    "a second SHA-512": (subject) => { subject.hashes.push({ alg: "SHA-512", content: subject.hashes[0].content }); },
   };
   for (const [label, change] of Object.entries(cases)) {
-    const inputs = admissionFixture({ edit: (pieces) => change(ownComponent(pieces.sboms[CORE], CORE)) });
+    const inputs = admissionFixture({ edit: (pieces) => change(pieces.sboms[CORE].metadata.component) });
     assert.equal(inputs.provenance.packages[CORE].sbomSha256, sha256Hex(inputs.sbomFiles[CORE]), label);
     await assertAdmissionRefused(inputs, ["qualification_sbom_changed"], label);
   }
+  // A provenance subject digest of other bytes, beside an SBOM that does carry the archive's SHA-512.
+  const recorded = admissionFixture({ tamper: (set) => { set.provenance.packages[CORE].sbomSubjectSha512 = sha512Hex("TEST-other archive"); } });
+  await assertAdmissionRefused(recorded, ["qualification_sbom_changed"], "another recorded subject digest");
 });
 
-test("an SBOM with a changed root name, root version, own component name, own component version or no own component is refused when the file digests are coherent", async () => {
+test("an SBOM whose subject has another name or version, or whose root is npm's synthetic consumer, is refused when the file digests are coherent", async () => {
   const cases = {
-    "root name": (sbom) => { sbom.metadata.component.name = "sbom-TEST-other"; },
-    "root version": (sbom) => { sbom.metadata.component.version = "0.1.0-alpha.99"; },
-    "own component name": (sbom) => { ownComponent(sbom, HOST).name = "TEST-other-package"; },
-    "own component version": (sbom) => { ownComponent(sbom, HOST).version = "0.1.0-alpha.99"; },
-    "own component removed": (sbom) => { sbom.components = sbom.components.filter((component) => component.name !== HOST); },
+    "subject name": (sbom) => { sbom.metadata.component.name = "TEST-other-package"; },
+    "subject version": (sbom) => { sbom.metadata.component.version = "0.1.0-alpha.99"; },
+    "synthetic consumer root": (sbom) => {
+      sbom.components.push(sbom.metadata.component);
+      sbom.metadata.component = { type: "library", name: `sbom-${RELEASE_PACKAGE_LABELS[HOST]}`, version: sbom.metadata.component.version };
+    },
   };
   for (const [label, change] of Object.entries(cases)) {
     await assertAdmissionRefused(admissionFixture({ edit: (pieces) => change(pieces.sboms[HOST]) }), ["qualification_sbom_changed"], label);

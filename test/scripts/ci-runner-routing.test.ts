@@ -351,6 +351,27 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     }
   });
 
+  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Its shard prepares that
+  // consumer after the host build and before the harness, and both steps receive the same directory.
+  it("prepares the locked seller consumer for the kit-client harness after `npm run host:build` and before the harness, with `DACS_SELLER_SMOKE_DIR` set on both steps", () => {
+    const steps = SHARD.steps ?? [];
+    const prepare = steps.find((s) => s.name === "Prepare locked seller consumer for the kit-client harness");
+    const harness = steps.find((s) => s.name === "Test the kit-client contract harness");
+    expect(prepare).toBeDefined();
+    expect(harness).toBeDefined();
+    expect(prepare?.if).toBe("matrix.suite == 'kit-client'");
+    expect(harness?.if).toBe("matrix.suite == 'kit-client'");
+    expect(prepare?.run).toBe('npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"');
+    expect(prepare?.env?.DACS_SELLER_SMOKE_DIR).toBe("${{ runner.temp }}/dacs-seller-consumer");
+    expect(harness?.env?.DACS_SELLER_SMOKE_DIR).toBe(prepare?.env?.DACS_SELLER_SMOKE_DIR);
+    const names = steps.map((s) => s.name);
+    const hostBuild = steps.findIndex((s) => s.run === "npm run host:build");
+    expect(hostBuild).toBeGreaterThanOrEqual(0);
+    expect(hostBuild).toBeLessThan(names.indexOf("Prepare locked seller consumer for the kit-client harness"));
+    expect(names.indexOf("Prepare locked seller consumer for the kit-client harness"))
+      .toBeLessThan(names.indexOf("Test the kit-client contract harness"));
+  });
+
   it("routes build-test-main exactly like build-test", () => {
     expect(MAIN["runs-on"]).toBe(RUNS_ON);
   });

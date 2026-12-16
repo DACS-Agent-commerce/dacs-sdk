@@ -119,6 +119,15 @@ test('root exposes exactly the reviewed names', async () => {
   assert.deepEqual(Object.keys(await import('@kynesyslabs/dacs-client')).sort(), [...ROOT.functions, ...ROOT.classes, ...ROOT.values].sort());
 });
 
+test('the root\'s native commitment capability is built from an authority and a binding with no seller artifact anchor', async () => {
+  const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('@kynesyslabs/dacs-client');
+  const built = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-root-buyer', binding: {} });
+  assert.ok(Object.isFrozen(built));
+  assert.equal(built.source, DEVNET_NATIVE_COMMITMENT_MARKER);
+  assert.equal(built.authority, 'TEST-RUN-root-buyer');
+  assert.deepEqual(Object.keys(built).sort(), ['authority', 'publicProjection', 'source']);
+});
+
 test('the root exports no seller session key creator and no package path reaches the key module', async () => {
   const client = await import('@kynesyslabs/dacs-client');
   assert.equal(client.createSellerSessionKeys, undefined);
