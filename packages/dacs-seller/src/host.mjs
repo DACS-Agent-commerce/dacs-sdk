@@ -1,48 +1,68 @@
-// Standalone seller host: one seller agent for one signed Listing, behind the authenticated seller transport and its
-// durable journal, on a public listener.
+// Standalone seller host: one seller agent for one signed Listing, behind the
+// authenticated seller transport and its durable journal, on a public listener.
 //
-// The operator picks one of two listener modes (`listener`, admitListener below). In `proxy` mode the host listens on
-// literal loopback over plain HTTP and a reverse proxy that terminates TLS forwards to it. In `tls` mode the host
-// listens on an IP address with the operator's certificate and key. Either way `listener.publicOrigin` is the Listing's
-// `seller.publicEndpoint` byte for byte, and a request is served only under the `Host` that origin names. No option
-// other than `listener` and no environment variable changes the mode.
+// The operator picks one of two listener modes (`listener`, admitListener below). In
+// `proxy` mode the host listens on literal loopback over plain HTTP and a reverse proxy
+// that terminates TLS forwards to it. In `tls` mode the host listens on an IP address
+// with the operator's certificate and key. Either way `listener.publicOrigin` is the
+// Listing's `seller.publicEndpoint` byte for byte, and a request is served only under
+// the `Host` that origin names. No option other than `listener` and no environment
+// variable changes the mode.
 //
-// The host only composes package modules. It takes the data directory's state lock first, then calls the operator's
-// capability factory, which opens its journals and capabilities under that lock. The factory supplies the signer (the
-// seller key's signing roles: the agent signs its effects with `sign` inside the host's effect boundary, its durable
-// state signs its journal with `integritySigner`, and discovery, read answers and refusals are signed with
-// `readOnlyAnswerSigner`) and the native capabilities, which are required: the host never builds a fixture substrate,
-// and it starts only with the whole chain to delivery (native payment evidence anchored by one
-// createPaymentEvidenceWalletJournal, with that journal's `reconcilePaymentEvidence`, so an anchor whose outcome is
-// unknown always has a way to land and is never signed twice: with the production wallet session the host takes that
-// journal and its consumer from the finalized session and refuses operator-supplied ones, and with any other
-// `walletSession` the operator passes both and any other pair is refused; the DEM delivery context, whose Vet
-// references the Agreement carries, and native DEM delivery) and the steward-signed rail authority each session pins,
-// so it never commits an Agreement it cannot settle or holds a paid order with no way on. The optional
-// `resumeDeliverableCreate` is the Deliverable journal's guarded resume (createDeliverableWalletJournal, whose guarded
-// submitAuthorized the delivery capability must be made with): with it a signed Deliverable CREATE whose answer was
-// lost is sent again, unchanged and only while the order is still authorized, instead of holding the paid order for
-// good. The optional `afterPaymentObservation({ jobId, txHash, observation })` is awaited after a payment claim's
-// transfer observation and before its settlement claim; one that rejects makes the claim answer indeterminate. Each new
-// session is opened only for a presentation that carries a challenge this host issued for its job and buyer (through
-// the signed challenge route; the first attempt, on the context route, consumes it) into the transport store's one
-// challenge ledger, on a Listing the agent's own revocation check (core checkListingRevocation over the operator's
-// readings) finds not revoked, and under the operator's seller-owned sessionAdmission (session-admission.mjs): both
-// parties' exact profile and the Vet records the Agreement references. The host mounts the challenge route and the
-// context route on the wire, once the startup sweep of unfinished context rows is done. The context route runs the
-// operator's `demDeliveryContext` provider for each admitted request; that work can outlive its answer, so `close()`
-// waits for it before it releases the stores and the state lock. The host takes no policy hold for a context step: it
-// has no approval ledger. After the lock and the factory, before any state of its own, the host binds the SDK's
-// approved TP-1 identity record through its production authority reader over the factory's `walletSession` and
-// `participantImplementations`; no option, environment variable or file names a record. Then it checks the data
-// directory's format marker (kit-format.json), finalizes the wallet session with its one effect boundary over
-// <dataDirectory>/effects (with the production port, createSellerWalletSession, `artifactAnchor` must be the port's own
-// handle, which that finalization binds), runs the factory's optional afterFinalize hook for the session capabilities,
-// keeps the wire request journal at <dataDirectory>/wire-journal under a 300 s lease, so an unusable journal refuses
-// startup, and holds the binding, the journal and the seller's signer in a wire context for the signed routes. Every
-// route opens each request and signs each answer through that context (seller-wire-requests.mjs), which is the host's
+// The host only composes package modules. It takes the data directory's state
+// lock first, then calls the operator's capability factory, which opens its
+// journals and capabilities under that lock. The factory supplies the signer
+// (the seller key's signing roles: the agent signs its
+// effects with `sign` inside the host's effect boundary, its durable state
+// signs its journal with `integritySigner`, and discovery, read answers and
+// refusals are signed with `readOnlyAnswerSigner`) and the native capabilities, which are required:
+// the host never builds a fixture substrate, and it starts only with the whole
+// chain to delivery (native payment evidence anchored by one
+// createPaymentEvidenceWalletJournal, with that journal's
+// `reconcilePaymentEvidence`, so an anchor whose outcome is unknown always has
+// a way to land and is never signed twice: with the production wallet session
+// the host takes that journal and its consumer from the finalized session and
+// refuses operator-supplied ones, and with any other `walletSession` the
+// operator passes both and any other pair is refused; the DEM
+// delivery context, whose Vet references the Agreement carries, and native DEM
+// delivery) and the steward-signed rail authority each session pins, so it
+// never commits an Agreement it cannot settle or holds a paid order with no
+// way on. The optional `resumeDeliverableCreate` is the Deliverable journal's
+// guarded resume (createDeliverableWalletJournal, whose guarded submitAuthorized
+// the delivery capability must be made with): with it a signed Deliverable
+// CREATE whose answer was lost is sent again, unchanged and only while the order
+// is still authorized, instead of holding the paid order for good.
+// The optional `afterPaymentObservation({ jobId, txHash, observation })` is
+// awaited after a payment claim's transfer observation and before its
+// settlement claim; one that rejects makes the claim answer indeterminate.
+// Each new session is opened only for a presentation that carries a
+// challenge this host issued for its job and buyer (through the signed
+// challenge route; the first attempt, on the context route, consumes it) into
+// the transport store's one challenge ledger, on a
+// Listing the agent's own revocation check (core checkListingRevocation over
+// the operator's readings) finds not revoked, and under the operator's
+// seller-owned sessionAdmission (session-admission.mjs): both parties' exact
+// profile and the Vet records the Agreement references.
+// The host mounts the challenge route and the context route on the wire, once
+// the startup sweep of unfinished context rows is done. The context route runs
+// the operator's `demDeliveryContext` provider for each admitted request; that
+// work can outlive its answer, so `close()` waits for it before it releases
+// the stores and the state lock. The host takes no policy hold for a context
+// step: it has no approval ledger.
+// After the lock and the factory, before any state of its own, the host binds the SDK's approved TP-1 identity
+// record through its production authority reader over the factory's
+// `walletSession` and `participantImplementations`; no option, environment
+// variable or file names a record. Then it checks the data
+// directory's format marker (kit-format.json), finalizes the wallet session with
+// its one effect boundary over <dataDirectory>/effects (with the production port,
+// createSellerWalletSession, `artifactAnchor` must be the port's own handle, which
+// that finalization binds), runs the factory's optional afterFinalize hook for the
+// session capabilities, keeps the wire request journal at
+// <dataDirectory>/wire-journal under a 300 s lease, so an unusable journal
+// refuses startup, and holds the binding, the journal and the seller's signer in a
+// wire context for the signed routes. Every route opens each request and signs
+// each answer through that context (seller-wire-requests.mjs), which is the host's
 // only authenticator; the transport store journals the routes.
-
 import { existsSync, mkdirSync, opendirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
@@ -50,7 +70,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
@@ -84,7 +104,7 @@ import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs'
 import { createDelegatedCommand, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
-import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, retireDelegatedKey, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
@@ -652,13 +672,7 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
-    const retireNow = (jobId) => {
-      if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
-      const stop = readStopPredicate(() => phases.phase() !== 'running' || custodyOptions.closing() || custodyOptions.stopped());
-      if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
-      if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
-      return custody.internals.reportRetirement(jobId, now());
-    };
+    const retireNow = (jobId) => retireDelegatedKey(custody, jobId, now, () => readStopPredicate(() => custodyOptions.closing() || custodyOptions.stopped()));
     // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
     // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
     const sessionStore = custody === null ? null : deferredStore(() => sellerSessionStore(custody.internals));

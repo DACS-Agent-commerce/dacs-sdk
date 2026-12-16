@@ -213,7 +213,7 @@ test('a changed buyer access setting between runs keeps uncertain keys and repor
 });
 
 for (const damaged of [false, true]) for (const drainFirst of [false, true]) {
-  test(`retireNow reports ${damaged ? 'damaged' : 'intact'} keys before ${drainFirst ? 'drain' : 'close'} and refuses reports once shutdown starts`, async (t) => {
+  test(`retireNow reports ${damaged ? 'damaged' : 'intact'} keys ${drainFirst ? 'before and after drain' : 'before close'} and refuses reports once close starts`, async (t) => {
     const world = await delegatedHostWorld(t);
     const host = await world.start();
     const jobId = jobOf(1), unknown = jobOf(2);
@@ -225,10 +225,11 @@ for (const damaged of [false, true]) for (const drainFirst of [false, true]) {
     if (drainFirst) {
       const draining = host.drain();
       assert.equal(host.phase(), 'draining');
-      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+      assert.deepEqual(host.sessions.retireNow(jobId), drained);
       await draining;
+      assert.deepEqual(host.sessions.retireNow(jobId), drained);
       assert.deepEqual(reportRows(world.path), savedBeforeShutdown);
-      assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
+      assert.throws(() => host.sessions.retireNow(unknown), refusal('seller_session_unknown_job', 404));
       assert.throws(() => host.sessions.retireNow(null), invalidRequest);
       assert.deepEqual(keyRows(world.path), before);
     }
