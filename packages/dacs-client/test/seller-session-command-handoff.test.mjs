@@ -1098,39 +1098,39 @@ test('the buyer accepts a delegated seller context through two commands', async 
     return { status, headers: { ...answer.headers, 'x-dacs-seller-peer': peer }, body: Buffer.from(text) };
   };
 
-  for (const recovery of ['agreementContextAccept', 'agreementPlan', 'restart']) {
-    await t.test(`a saved 5xx context answer stays immutable when ${recovery} re-asks with a fresh ID`, async (t) => {
-      const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
-      const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
-      b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
-      await refusal(p.call('agreementContextAccept'), pending.error, 'the first send');
-      const originalId = protocolOf(b, p).contextAcceptance.requestId, saved = canonicalize(entryOf(b, p, 'contextAcceptance'));
-      await p.call('protocolRecheck');
-      assert.equal(commandsTo(b, CONTEXT, originalId).length, 1);
-      if (recovery === 'restart') b.restart();
-      await p.call(recovery === 'agreementContextAccept' ? recovery : 'agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
-      const current = protocolOf(b, p), freshId = current.contextAcceptance.requestId;
-      assert.notEqual(freshId, originalId);
-      assert.equal(current.delegatedCommandHandoffs[freshId].reaskOf, originalId);
-      assert.equal(canonicalize(current.delegatedCommandHandoffs[originalId]), saved);
-      assert.equal(commandsTo(b, CONTEXT, originalId).length, 1, 'the saved command was never resent');
-      assert.equal(commandsTo(b, CONTEXT, freshId).length, 1);
-      const body = (id) => JSON.parse(Buffer.from(current.delegatedCommandHandoffs[id].bodyB64, 'base64').toString()).body;
-      assert.deepEqual(body(freshId), body(originalId));
-    });
+  for (const route of [CHALLENGE, CONTEXT]) {
+    for (const status of [400, 403, 409, 429, 500, 503]) {
+      await t.test(`a saved ${status} answer on ${route} is replayed without sending or ending bootstrap`, async (t) => {
+        const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE });
+        const { out } = await runSteps(b, p, 'agreementDelegation');
+        const signed = STEP_ARGS.agreementIdentityAccept(b, out);
+        if (route === CONTEXT) await p.call('agreementIdentityAccept', signed);
+        const rejected = status >= 500 ? { error: 'seller_effect_pending', message: 'TEST the effect is pending' } : CLOSED_JOB();
+        b.changeNext(route, signedRefusalAnswer(b, () => rejected, status));
+        const step = route === CHALLENGE ? 'agreementIdentityAccept' : 'agreementContextAccept';
+        await refusal(p.call(step, signed), rejected.error, 'the first send');
+        const field = route === CHALLENGE ? 'contextChallenge' : 'contextAcceptance';
+        const requestId = protocolOf(b, p)[field].requestId, saved = canonicalize(entryOf(b, p, field)), sent = frontCounts(b);
+        const signatures = b.signatures();
+        for (const restart of [false, true]) {
+          if (restart) b.restart();
+          await p.call('protocolRecheck');
+          const error = await refusal(p.call(step, signed), rejected.error, 'the saved refusal');
+          assert.equal(error.details.status, status);
+          const row = rowBytes(b, p);
+          await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
+          assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+          const current = protocolOf(b, p);
+          assert.equal(current[field].requestId, requestId);
+          assert.equal(canonicalize(current.delegatedCommandHandoffs[requestId]), saved);
+          assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
+          assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
+          assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], ['agreement_pending', 'identity', undefined, undefined]);
+          assert.equal(b.signatures(), signatures, 'no wallet prompt was added');
+        }
+      });
+    }
   }
-
-  await t.test('a saved context refusal ends the plan step as the same failed bootstrap', async (t) => {
-    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
-    b.changeNext(CONTEXT, signedRefusalAnswer(b, CLOSED_JOB, 409));
-    await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, 'the context command');
-    const sent = frontCounts(b);
-    const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), CLOSED_JOB().error, 'the plan step');
-    assert.equal(error.message, `${CLOSED_JOB().error}: ${CLOSED_JOB().message}`);
-    const row = b.stored(p.id);
-    assert.deepEqual([row.status, row.state.protocol.stage, row.state.protocol.bootstrapEnd, frontCounts(b)], ['agreement_rejected', 'bootstrap-failed',
-      { kind: 'failed-bootstrap', code: CLOSED_JOB().error, status: 409 }, sent], 'the saved refusal ends the bootstrap with no further send');
-  });
 
   await t.test('the capability token appears in no view, event or refusal', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), refusals = [];
