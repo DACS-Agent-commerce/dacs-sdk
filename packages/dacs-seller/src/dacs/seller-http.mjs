@@ -122,7 +122,7 @@ const ROUTES = {
     const state = agent.agreementState(transportIdentity), hint = state?.proposal ? await agent.resumeHint?.(transportIdentity) : null;
     return hint ? Object.assign(state, { resumeHint: hint }) : state;
   },
-  '/dacs/v1/commitments': (agent, body, options) => agent.commit(body, options),
+  '/dacs/v1/commitments': (agent, body, options) => agent.commit(commitmentBody(body), options),
   '/dacs/v1/payments': (agent, body, options) => agent.submitPayment(body, options),
   '/dacs/v1/bundles/request': (agent, body, options) => agent.bundleRequest(body, options),
   '/dacs/v1/bundles/countersignature': (agent, body, options) => agent.countersign(body, options),
@@ -138,17 +138,17 @@ const ROUTES = {
 // without waiting); its commitment pointer comes with the ordinary commit answer
 // that follows its own Agreement readback, so the early route is not pointed.
 const POINTED_ROUTES = new Set(['/dacs/v1/commitments', '/dacs/v1/payments']);
-// The signature route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
+// A commitment route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
 // its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
 // other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
-function signatureCommitmentBody(body) {
+function commitmentBody(body) {
   if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
   const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
   if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
   return { ...rest, signedProjection };
 }
 // Registered only with DACS_COMMIT_ON_SIGNATURE=on; off keeps main's route table.
-const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(signatureCommitmentBody(body), options) };
+const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(commitmentBody(body), options) };
 
 // The ordinary completion port. A port is made for one journal and store; a receipt is issued by that port for one coordinator-issued
 // effect. Both are known only by these maps, so a copy or a look-alike object is not accepted.
@@ -518,8 +518,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
       // Payment evidence is taken only on an assembled settlement profile.
       if (path === PAYMENT_PATH) agent.assertAuthenticatedPayment?.();
-      // A signature commitment whose projection text cannot be read is refused before anything is reserved.
-      if (path === COMMITMENT_SIGNATURE_PATH) signatureCommitmentBody(body);
+      // A commitment whose projection text cannot be read is refused before anything is reserved.
+      if (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH) commitmentBody(body);
       reservation = await auth.store.reserve(request);
       const readbackOnly = opened.readbackOnly();
       if (reservation.disposition === 'cached') {
@@ -551,8 +551,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
           },
         });
         if (typeof agent.reconcileTransport === 'function') {
-          // The stored request keeps its body as received; the agent takes a signature commitment's projection text parsed.
-          const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_SIGNATURE_PATH ? signatureCommitmentBody(body) : body;
+          // The stored request keeps its body as received; the agent takes a commitment's projection text parsed.
+          const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH ? commitmentBody(body) : body;
           await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume }));
         }
         if (delivered) return await transmitted();
