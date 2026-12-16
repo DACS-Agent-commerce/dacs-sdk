@@ -3,9 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as PATHS, retainedPurchaseContinuation } from '@kynesyslabs/dacs/wire';
 import { world, purchase, party, validReceipt, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+const { RETAINED_ROUTES } = await import('../src/dacs/seller-http.mjs');
 const { purchaseStore, createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
@@ -50,4 +52,15 @@ test('keeping the tuple from a fresh readback leaves the same flow\'s payment an
   assert.equal(stored.state.protocol.stage, snapshot.state.protocol.stage);
   assert.equal(stored.status, snapshot.status);
   assert.ok(stored.state.protocol.commitment.anchoredHash);
+});
+
+test('the retained routes accept a wire capability and the payment route refuses it', async (t) => {
+  const w = await world(t), seller = party(2), buyer = party(1);
+  const scope = (path) => ({ seller: seller.claim, publicEndpoint: PUBLIC_ENDPOINT, listingPin: w.pin, buyer: buyer.claim, jobId: JOB, path, bodyHash: 'a'.repeat(64), kind: 'retry' });
+  // Every route the wire mints a capability for is one of the client's retained routes, and no other route is.
+  const accepted = Object.values(PATHS).filter((path) => {
+    try { retainedPurchaseContinuation(w.binding, scope(path)); return true; } catch (error) { assert.equal(error.code, 'wire_input_invalid', path); return false; }
+  });
+  assert.deepEqual(accepted.sort(), [...RETAINED_ROUTES].sort());
+  assert.throws(() => retainedPurchaseContinuation(w.binding, scope(PATHS.payments)), { code: 'wire_input_invalid' });
 });
