@@ -975,15 +975,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     });
   }
   // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
-  // A saved answer, whether verified or an outcome the seller did not establish, is final on the entry: a repeat answers it and sends
-  // nothing. A verified answer, or a definite signed refusal, is saved on the entry (with
-  // a proposal's Agreement binding after it) before the request records store the answer; a saved refusal is thrown as OperationError
+  // This includes a 5xx or held answer: readback never resends an answered command. A verified answer, or a definite signed
+  // refusal, is saved on the entry (with a proposal's Agreement binding after it) before the request records store the answer.
+  // A saved refusal is thrown as OperationError
   // with the seller's code, message and status. The seller's withheld payment suspends the purchase and is thrown as that
   // suspension, also when it is answered from the entry.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer && !(retryableCommandAnswer(entry) && readbackReplayScope.getStore() === true)) return savedAnswer(entry);
+    if (entry.answer) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
@@ -993,7 +993,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // Lets the request records store the answer of `sent`, saved on entry `saved`; a withheld payment is stored as the suspension
   // that only the buyer's explicit resume clears, and thrown as it. An answer whose outcome is not established is stored without a
-  // snapshot, so a later readback sends the same bytes again.
+  // snapshot; the handoff entry still keeps the immutable answer for replay.
   function finishAnswer(sent, requestRecords, saved) {
     const withheld = saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
     try { sent.finish(withheld ? SUSPENDED_FINISH : retryableCommandAnswer(saved) ? SELLER_ANSWER_CLASS.UNKNOWN : undefined); } catch (error) { requestRecords.failure(error); }
@@ -1079,9 +1079,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return scope;
     };
   }
-  // Readback may repeat a retryable command under its stored ID and bytes; ordinary repeats keep the saved answer.
-  const readbackReplayScope = new AsyncLocalStorage();
-  const asReadbackReplay = (work) => readbackReplayScope.run(true, work);
   // The purchases' discovery proof sessions by purchase id, in this process only: a restart reads discovery again. A session
   // serves only the actor connection, seller, endpoint and Listing pin it was read for, and only while its purchase is stored,
   // not ended and not committed; expired sessions are dropped at every lookup.
@@ -1839,7 +1836,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   // A definite signed refusal of the seller context command kept on its handoff entry, in the shape the context answer has, or
   // null. The seller's catalogue code and HTTP status are kept, so the bootstrap outcome is classified as the same answer would be;
-  // an outcome the seller did not establish (a 5xx) is answered from the entry, with nothing sent.
+  // an outcome the seller did not establish (a 5xx) remains saved for replay.
   function contextCommandRefusal(entry) {
     const refusal = entry?.refusal;
     if (!refusal || !Number.isInteger(refusal.status) || refusal.status < 400 || refusal.status >= 500) return null;
@@ -1847,7 +1844,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // A delegated purchase plans from the seller context its context step saved. A definite signed refusal of that command is
   // classified here as the same answer would be, so a failed bootstrap ends the purchase on this explicit plan step. An outcome the
-  // seller did not establish (a 5xx) is reused from the entry, with nothing sent.
+  // seller did not establish (a 5xx) is replayed from the saved command answer, with nothing sent.
   async function acceptedSellerContext(operation) {
     const stored = operation.state.protocol.contextAcceptance?.resolved;
     if (stored) return { operation, resolved: stored };
@@ -1856,7 +1853,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const refused = contextCommandRefusal(entry);
     if (refused) return { operation, resolved: refused };
     if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    const accepted = await asReadbackReplay(() => sessionContextAccept(operation)), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
+    const accepted = await sessionContextAccept(operation), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     return { operation: accepted.operation, resolved };
   }
@@ -2165,15 +2162,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       commitReadback.sellerAnswerDiagnostic ? { data: { sellerAnswerDiagnostic: commitReadback.sellerAnswerDiagnostic } } : {});
   }
 
-  // The seller's existing idempotent commit route, asked again with exactly the
-  // body this purchase first sent (continueSellerSr2Commitment). The seller
-  // replays its stored answer, which carries its verified signed CREATEs as a
-  // pointer. Only the stored request is sent again, counted as an attempt; a
-  // failure is only why no pointer was obtained.
+  // Reuses a saved delegated commitment answer without sending its command again. An unanswered request may send its
+  // stored body; a committed answer carries verified signed CREATEs as a pointer. A failure explains why no pointer was obtained.
   async function replayedCommitAnswer(operation) {
     const p = operation.state.protocol, projected = operation.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
-    try { return { answer: await asReadbackReplay(() => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {})) }; }
+    try { return { answer: await sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {}) }; }
     catch (error) {
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
     }
@@ -2509,7 +2503,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // A saved seller command answer is reused as it is; only a command with no saved answer is sent.
   function recheck(operation, coords, options = {}) {
     const resume = options.resumeSuspensionId ? { path: null, scope: null } : null;
-    return explicitResumeScope.run(resume, () => asReadbackReplay(() => recheckOnce(operation, coords, options, resume)));
+    return explicitResumeScope.run(resume, () => recheckOnce(operation, coords, options, resume));
   }
   async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
     assertPurchaseOpen();
