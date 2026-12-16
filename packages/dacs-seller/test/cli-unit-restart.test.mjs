@@ -18,12 +18,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import DatabaseSync from 'better-sqlite3';
 import { cliFixtureLoader } from './helpers/cli-fixture-loader.mjs';
 import { substitutedQualificationSource } from './helpers/cli-fixture-loader-hook.mjs';
+import { makeFixtureDeploymentRecord } from './helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, approvingAsks, closeInReverse, installedUnitText, launchUnitStart, preparePaidPurchase, prepareStartWorld,
   readRoutedCommitment, rewriteSellerStartConfig, runSellerUserChild, sellerChildMode, startFromUnit, startInstalledBuyer } from './helpers/installed-cli-world.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
 const { contentHash, finalityCommitmentAddress, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
+const { verifyDeploymentRecord } = await import('../src/devnet-demo/deployment-record-verifier.mjs');
 const { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS } = await import('@kynesyslabs/dacs/wire');
 const { SELLER_CONFIG_FILE, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
 const { createPaymentEvidenceWalletJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
@@ -36,6 +38,8 @@ const GROUP_OTHER_BITS = 0o077;
 const LOCK_FILE = 'seller-state.lock';
 const QUALIFICATION_MODULE = ['node_modules', '@kynesyslabs', 'dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs'];
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
+// The age bound the seller applies to its packaged deployment evidence.
+const DEPLOYMENT_MAX_AGE_MS = 2_592_000_000;
 
 // The prepared seller consumer, outside the repository and current for these sources.
 function preparedConsumer() {
@@ -53,6 +57,16 @@ function privateDirectory(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
+
+// The seller clock that reads a start's deployment evidence reports whole seconds. A fixture record made inside a second
+// must not be stamped later than that clock in the same second, or the start refuses it as from the future.
+test('a fixture deployment record made within a second is current on the whole-second seller clock', (t) => {
+  const base = 1_700_000_000_000;
+  const record = makeFixtureDeploymentRecord({ rpcUrl: 'https://node.example.invalid/', now: base + 500, directory: privateDirectory(t) });
+  const evidence = verifyDeploymentRecord(record.recordBytes, { digest: record.digest, publicKey: record.publicKeyHex,
+    clock: { now: () => base }, maxAgeMs: DEPLOYMENT_MAX_AGE_MS, testnetOnly: true });
+  assert.equal(evidence.observedAt, base, 'the observation is stamped on its whole second');
+});
 
 // GET `path` from the listener at `url` with the seller's public Host (fetch cannot set Host): `{ status, body }`, the body parsed.
 const listenerGet = (url, path) => new Promise((resolve, reject) => {
