@@ -99,7 +99,7 @@ export async function loadPolicy(root) {
 
 /**
  * The release label of each policy package, in policy order. A package's SBOM is written as `<label>.cdx.json` and made in
- * a directory named `sbom-<label>`, which npm names as the SBOM's root component.
+ * a consumer directory named `sbom-<label>`; the written SBOM is rooted at the package's own archive, not that consumer.
  */
 export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "@kynesyslabs/dacs": "core",
@@ -108,6 +108,10 @@ export const RELEASE_PACKAGE_LABELS = Object.freeze({
   "@kynesyslabs/dacs-seller": "seller",
   "create-dacs-agent": "generator",
 });
+/**
+ * The labels whose SBOM consumers omit optional packages during install and SBOM generation.
+ */
+export const SBOM_OMITS_OPTIONAL = new Set(["core"]);
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
 function registrySpec(value, policy) {
   if (typeof value !== "string") return false;
@@ -244,6 +248,16 @@ export function validateArtifactSet(artifacts, planned = false, policy) {
     validateDependencies(p, policy);
     validateInternalPins(p, version, policy);
   }
+}
+
+/**
+ * The SHA-256 of a package manifest's canonical JSON, with every object's keys sorted, so a formatting change alone does not
+ * move it. A policy definition's `preparationManifestSha256` records this value; preparation refuses a manifest that differs from it.
+ */
+export function manifestSha256(manifest) {
+  const json = JSON.stringify(manifest, (_, value) => value && typeof value === "object" && !Array.isArray(value) ?
+    Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value);
+  return createHash("sha256").update(json).digest("hex");
 }
 
 function manifestProblems(p, definition, policy) {
@@ -421,6 +435,10 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
       const sourceProblems = [...manifestProblems(source, definition, policy), ...collectProblems([
         () => { if (source.version !== version) fail(`release versions differ: ${source.version} vs ${version}`); },
         () => validateInternalPins(source, version, policy),
+        () => {
+          if (definition.preparationManifestSha256 !== undefined && manifestSha256(source) !== definition.preparationManifestSha256)
+            fail("manifest hash differs from its release policy pin");
+        },
       ])];
       recordProblems(sourceProblems);
       if (source.scripts?.build) {

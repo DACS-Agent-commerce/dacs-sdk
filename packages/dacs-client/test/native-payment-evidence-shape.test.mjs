@@ -171,8 +171,7 @@ function designateCaller(t, { node, consumer, agreement, sellerWriter, paymentPr
   const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-caller',
     sessionPolicyFor: () => { asked.sessionPolicy += 1; return {}; },
     endpointProofFor: () => { asked.endpointProof += 1; return {}; }, effectBoundary: readOnlyBoundary });
-  const commitment = createDevnetNativeCommitmentCapability({ authority: CALLER_AUTHORITY,
-    anchor: { authority: CALLER_AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: CALLER_AUTHORITY });
   const terms = { buyer: { wallet: `0x${'b'.repeat(64)}` }, seller: { payee: seller, claim: seller },
     price: { amountOs: '2500000000' }, listing: { listingId: 'TEST-caller', version: 1, contentHash: '1'.repeat(64) },
     network: 'testnet', rail: payout.railId, domain: { mode: 'public-chain-read', chainIdentity: node.sourceCapability.pins.chainIdentity },

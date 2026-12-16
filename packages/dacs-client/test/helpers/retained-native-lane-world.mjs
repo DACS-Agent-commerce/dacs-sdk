@@ -97,8 +97,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     if (query.fresh) counters.sellerLookups++;
     return { transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } };
   } };
-  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY,
-    anchor: { authority: AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY });
 
   // Opens the journal (`mode`) and the purchase database, closing the journal again when the database cannot open.
   function openFiles(mode) {

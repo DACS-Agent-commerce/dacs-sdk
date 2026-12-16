@@ -19,7 +19,7 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// A delegated recheck retains the original command and nonce, so its answer stays uncertain.
+// A delegated recheck reuses the saved signed refusal locally, so its answer stays uncertain.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
 const RECHECKS = 2;
 
@@ -92,6 +92,7 @@ async function assertFencedFirstHolder(cut) {
   assert.equal(completed?.type, 'complete', JSON.stringify(completed));
   assert.equal(completed.outcome.code, FIRST_CLAIM_STOP_CODE, JSON.stringify(completed.outcome));
   assert.deepEqual(completed.payments.map((entry) => [entry.route, answerOf(entry)]), [[PAYMENTS_PATH, UNCERTAIN_ANSWER]]);
+  assert.equal(completed.payments[0].verified, true, 'the seller signed the saved refusal');
 
   // The fenced holder wrote, broadcast and decided nothing more, and kept its intent with no result.
   assert.deepEqual(createsSince(atPause.snapshot, afterAnswer.snapshot), []);
@@ -134,13 +135,8 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-    assert.equal(payments.length, 1, `recheck ${attempt} reached the seller once`);
-    for (const payment of payments) {
-      assert.deepEqual([payment.verified, payment.response.header, payment.response.derived], [null, null, null], 'an uncertain command returns no authenticated completion');
-      assert.equal(payment.request.body, initialPayment.request.body, 'a retained retry sends the same bytes');
-      assert.equal(derivedNonce(cut, payment), initialNonce, 'a retained retry uses the same derived request');
-    }
-    assert.deepEqual(payments.map(answerOf), payments.map(() => UNCERTAIN_ANSWER), `recheck ${attempt}`);
+    assert.equal(payments.length, 0, `recheck ${attempt} reuses the saved refusal without a payment command`);
+    assert.equal(derivedNonce(cut, initialPayment), initialNonce, 'the retained signed request keeps its nonce');
     assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
     const now = cut.read();
     assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);

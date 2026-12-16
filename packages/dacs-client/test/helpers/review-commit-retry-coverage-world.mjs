@@ -21,6 +21,7 @@ import { createSellerTransportClientAuth } from './legacy-seller-client-auth.mjs
 import { createSellerTransportStore, createSellerTransportServerAuth } from '../../../dacs-seller/src/dacs/seller-transport-auth.mjs';
 import { buildUnsignedIdentityBundle, attachIdentityPresentation } from '../../src/dacs/listing.mjs';
 import { planAgreement, exchangeAgreement, listingPin } from '../../src/dacs/purchase-protocol.mjs';
+import { acceptingProposalResultGate } from './accepting-proposal-result-gate.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
 import { fixtureListing } from '../fixtures/listings.mjs';
@@ -137,8 +138,9 @@ export async function commitWorld(t, { create = createSellerAgent, nativeEvidenc
   const sellerSide = client
     ? { propose: (input) => client.propose(input), agreementState: (identity) => client.agreementState(identity) }
     : { propose: (input) => agent.receiveProposal(input), agreementState: (identity) => agent.agreementState(identity) };
+  const agreementSignature = buyer.signHex(planned.agreementMessage);
   await exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signHex(planned.agreementMessage), anchorSignature: buyer.signHex(planned.anchorMessage),
+    agreementSignature, anchorSignature: buyer.signHex(planned.anchorMessage), proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }),
     seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
     anchorAdapter: {
       anchorAgreement: async (input) => { agreement = clone(input.artifact); agreements.set(input.logicalAddress, agreement); return { disposition: 'submitted' }; },
@@ -150,8 +152,10 @@ export async function commitWorld(t, { create = createSellerAgent, nativeEvidenc
   const newAgreement = async () => {
     const nextJob = generateCanonicalJobId();
     const next = planAgreement({ jobId: nextJob, listing, buyerBundle, generatedAt: clock });
+    const agreementSignature = buyer.signHex(next.agreementMessage);
     const exchange = await exchangeAgreement({ plan: next.plan, draft: next.draft, buyerClaim: buyer.claim, buyerBundle,
-      agreementSignature: buyer.signHex(next.agreementMessage), anchorSignature: buyer.signHex(next.anchorMessage), seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
+      agreementSignature, anchorSignature: buyer.signHex(next.anchorMessage), proposalResultGate: acceptingProposalResultGate({ plan: next.plan, agreementSignature }),
+      seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
       anchorAdapter: { anchorAgreement: async input => { agreements.set(input.logicalAddress, clone(input.artifact)); return { disposition: 'submitted' }; },
         reconcileAgreementAnchor: async () => agreements.has(fixedPriceAgreementLogicalAddress(nextJob)) ? { disposition: 'indeterminate', reason: 'TEST capture only' } : { disposition: 'absent', reason: 'TEST not captured' }, verifyAnchorReceipt: () => 'indeterminate' } });
     const artifact = agreements.get(fixedPriceAgreementLogicalAddress(nextJob));

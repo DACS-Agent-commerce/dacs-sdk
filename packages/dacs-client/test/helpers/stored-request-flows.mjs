@@ -27,7 +27,7 @@ export async function delegatedStoredWorld(t, options = {}) {
 
 /**
  * Runs a purchase flow through real delegated commands and the durable buyer store. Optional coordinator and wallet controls
- * apply after normal preparation; they never replace command answers. Rebuild uses the same composition after a clean reopen.
+ * apply after normal preparation; they never replace command answers. Rebuild uses the same composition after a clean reopen, with an optional protocol config patch.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}) {
   if (!Object.hasOwn(FLOW_PATHS, kind) || typeof beforeRun !== 'function'
@@ -46,10 +46,10 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
   s.snapshot();
   s.initialSignatures = w.signatures();
   const overrides = typeof configOverrides === 'function' ? await configOverrides(s) : configOverrides;
-  const rebuild = () => {
+  const rebuild = (configPatch = {}) => {
     const options = s.options(), config = options.dacsProtocol;
     const service = withSeller(w.connector, () => createProtocolPurchases({ ...options, ...factoryOptions,
-      dacsProtocol: { ...config, ...overrides, walletAgreement: { ...config.walletAgreement, ...overrides.walletAgreement } } }));
+      dacsProtocol: { ...config, ...overrides, walletAgreement: { ...config.walletAgreement, ...overrides.walletAgreement }, ...configPatch } }));
     useFixtureReceiptReadProfile(service.chainReadback);
     return service;
   };
