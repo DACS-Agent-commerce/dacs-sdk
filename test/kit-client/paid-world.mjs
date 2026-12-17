@@ -29,12 +29,12 @@ import { createScriptedTerminal } from './testnet-buy-terminal.mjs';
 const DIRECTORY = 'https://directory.example.com';
 const POLICY = { use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 };
 
-function scriptedClock() {
+function scriptedClock(world) {
   let elapsed = 0;
   const timers = new Map();
   return { now: () => elapsed, timers, clearTimer: (id) => timers.delete(id),
     setTimer(fn, ms) {
-      if (ms === 2000) { elapsed += ms; queueMicrotask(fn); }
+      if (ms === 2000 && world.prepared.length > 0) { elapsed += ms; queueMicrotask(fn); }
       else timers.set(fn, elapsed + ms);
       return fn;
     },
@@ -202,7 +202,7 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   const started = await startDelegated(world);
   world.prompts = [];
   const terminal = approvingTerminal(world.prompts);
-  const clock = scriptedClock(), latch = createRunLatch();
+  const clock = scriptedClock(world), latch = createRunLatch();
   const sellerEnrollmentFile = join(root, 'enrollment.json');
   await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [entryFor(world.signer.claim)] }), { mode: 0o600 });
   const { listingId, version, seller } = verification;
