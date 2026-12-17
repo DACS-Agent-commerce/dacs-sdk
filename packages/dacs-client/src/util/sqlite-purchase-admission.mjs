@@ -1,3 +1,4 @@
+import { networkStamp } from '@kynesyslabs/dacs/rig';
 import { createRequire } from 'node:module';
 import { OperationError } from '../client-errors.mjs';
 import { isSqliteHandleRetired } from './sqlite-write-lease.mjs';
@@ -41,6 +42,11 @@ export function checkSqlitePurchaseDatabase(db) {
     throw new OperationError('purchase_store_unsupported_journal_mode', 'purchase transactions require a rollback and crash-safe journal mode');
   }
   if (main.file) {
+    const stamped = metadataStatement(db, "SELECT 1 FROM main.sqlite_schema WHERE name='rig_network_profile'").get();
+    const expected = networkStamp();
+    if (stamped ? !expected || metadataStatement(db, 'SELECT stamp FROM main.rig_network_profile').get()?.stamp !== expected : expected) {
+      throw new OperationError('purchase_store_profile_mismatch', 'the purchase store belongs to another network profile');
+    }
     const synchronous = metadataStatement(db, 'PRAGMA main.synchronous').get()?.synchronous;
     if (synchronous !== SYNCHRONOUS_EXTRA && !(mainMode === 'wal' && synchronous === SYNCHRONOUS_FULL)) {
       throw new OperationError('purchase_store_unsupported_synchronous', 'persistent purchase transactions require synchronous FULL or EXTRA for WAL, and EXTRA for rollback journals');

@@ -1,3 +1,4 @@
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 // The kit's append-only effect history (K0's dispatch history, DS-4): one record per
 // effect-boundary step, in order and never overwritten, at
 // <dataDirectory>/effects/<lane>/<seq>.json. A history that cannot be read whole is
@@ -76,7 +77,7 @@ export async function initHistory(path, io = DEFAULT_HISTORY_IO) {
 
 function parseEffectRecord(text, seq, lane) {
   let record;
-  try { record = JSON.parse(text); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = readEvidence(JSON.parse(text)); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
   const hasText = (field) => typeof record?.[field] === 'string' && record[field].length > 0;
   // RegExp.test coerces its argument, so a one-element array would pass as its string: require strings first.
   const matches = (pattern, field) => typeof record[field] === 'string' && pattern.test(record[field]);
@@ -153,7 +154,7 @@ export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRec
     const records = await loadSynced(lane, { create: true });
     if (records.length >= maxRecords) throw persistFailed(`lane ${lane} is full`);
     const record = { seq: records.length + 1, lane, ...fields };
-    const text = `${canonicalize(record)}\n`;
+    const text = `${canonicalize(stampEvidence(record))}\n`;
     if (Buffer.byteLength(text) > MAX_RECORD_BYTES) throw persistFailed(`a record for lane ${lane} is over ${MAX_RECORD_BYTES} bytes`);
     try { parseRecord(text, record.seq, lane, records.at(-1)); } catch (cause) { throw persistFailed(`a new record for lane ${lane} is invalid`, cause); }
     const directory = join(rootPath, lane);

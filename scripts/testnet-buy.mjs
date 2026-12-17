@@ -338,7 +338,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     return RUN_USAGE_EXIT;
   }
 
-  const run = () => runSelected({ parsed, input, output, errorOutput, wallNow, io, clock, fetchImpl, spawnImpl });
+  const run = () => runSelected({ parsed, input, output, errorOutput, wallNow, clock, fetchImpl, spawnImpl });
   const file = parsed.values['network-profile'];
   if (file === undefined) return run();
   try {
@@ -352,7 +352,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   }
 }
 
-async function runSelected({ parsed, input, output, errorOutput, wallNow, io, clock, fetchImpl, spawnImpl }) {
+async function runSelected({ parsed, input, output, errorOutput, wallNow, clock, fetchImpl, spawnImpl }) {
   const { command, values } = parsed;
   let policy, enrollment;
   try {

@@ -341,6 +341,6 @@ export async function runBackup({ dataDirectory, output, stdout }) {
   }
   try { lock.release(); } catch (error) { throw uncertain({ step: 'lock-release', cause: causeOf(error) }); }
   try {
-    await writeLine(stdout, `${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
+    await writeLine(stdout, `${JSON.stringify(stampEvidence({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary }))}\n`);
   } catch (error) { throw uncertain({ step: 'response', cause: causeOf(error) }); }
 }

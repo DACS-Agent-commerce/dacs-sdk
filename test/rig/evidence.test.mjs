@@ -53,3 +53,36 @@ test('result bytes stay unchanged without a selector and rig approvals cannot be
   assert.equal(await output(), original);
   assert.equal(JSON.stringify(stampEvidence(header)), plain);
 });
+
+test('the seller data marker and buyer enrollment cannot be reused without their rig', async t => {
+  const { assertKitDataFormat } = await import('../../packages/dacs-seller/src/dacs/kit-data-format.mjs');
+  const { makeEnrollment } = await import('../../scripts/rig/make-enrollment.mjs');
+  const { readSellerEnrollment } = await import('../../scripts/testnet-buy/buyer.mjs');
+  const { dir, options, hash } = await fakeNode(t);
+  const out = join(dir, 'enrollment.json'), claim = 'did:demos:agent:' + '3'.repeat(64);
+  await makeEnrollment({ file: options.out, claim, out }, quiet);
+  await withRigProfile(options.out, async () => {
+    await assertKitDataFormat(dir);
+    await assertKitDataFormat(dir);
+    assert.equal((await readSellerEnrollment({ file: out })).entriesFor(claim)[0].profile.pinVersion, 'rig/' + hash);
+  }, quiet);
+  await assert.rejects(assertKitDataFormat(dir), { code: 'kit_store_format_unsupported' });
+  await assert.rejects(readSellerEnrollment({ file: out }), { code: 'seller_enrollment_invalid' });
+});
+
+test('both driver verbs accept a single explicit selector and reject foreign origins before opening state', async t => {
+  const { runTestnetBuy } = await import('../../scripts/testnet-buy.mjs');
+  const { dir, options, hash } = await fakeNode(t);
+  const messages = [];
+  const io = { stdin: { isTTY: true }, stdout: { isTTY: true }, stderr: { write: v => messages.push(v) } };
+  const flags = ['--network-profile', options.out, '--state-dir', join(dir, 'absent'), '--rpc', 'https://example.org/',
+    '--transport-authority', 'buyer', '--purchase-policy', join(dir, 'policy'), '--seller-enrollment-file', join(dir, 'enrollment'),
+    '--result', join(dir, 'result'), '--buyer-address', 'buyer', '--keystore', join(dir, 'wallet')];
+  for (const command of ['buy', 'readback']) {
+    const buy = command === 'buy' ? ['--seller-data-dir', dir, '--directory-origin', 'https://directory.example.com',
+      '--listing-id', 'example', '--listing-version', '1', '--seller-claim', 'did:demos:agent:' + '3'.repeat(64), '--fee-ceiling-os', '1'] : [];
+    messages.length = 0;
+    assert.equal(await runTestnetBuy({ argv: [command, ...flags, ...buy], io }), 2);
+    assert.deepEqual(messages, [`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`, 'rig_profile_invalid\n']);
+  }
+});

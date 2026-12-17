@@ -86,7 +86,8 @@ function openDatabase(stateDir, mode) {
       db.exec(PURCHASE_STATE_SCHEMA);
     }
     const stamped = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='rig_network_profile'").get();
-    if (stamped ? db.prepare('SELECT stamp FROM rig_network_profile').get()?.stamp !== networkStamp() || !networkStamp() : networkStamp()) {
+    const expected = networkStamp();
+    if (stamped ? !expected || db.prepare('SELECT stamp FROM rig_network_profile').get()?.stamp !== expected : expected) {
       throw refusal('state_dir_invalid', 'purchase database network profile mismatch');
     }
     return db;

@@ -196,6 +196,10 @@ const isIdentifier = (v: unknown): v is string => typeof v === "string" && IDENT
 // module load, so patching Array or WeakSet prototypes later changes nothing.
 const bindings = new WeakSet<object>();
 const listHas = uncurry(Array.prototype.includes) as (list: readonly string[], value: string) => boolean;
+function approvedDigest(digest: string): boolean {
+  const rig = activeRig();
+  return rig ? digest === rig.recordDigest : listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, digest);
+}
 const isBinding = uncurry(WeakSet.prototype.has) as (set: WeakSet<object>, value: object) => boolean;
 const addBinding = uncurry(WeakSet.prototype.add) as (set: WeakSet<object>, value: object) => WeakSet<object>;
 const authorities = new WeakMap<object, Tp1AuthorityReader>();
@@ -274,8 +278,7 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
     return fail("tp1_identity_refused", 500);
   }
   const recordDigest = sha256Hex(canonicalize(record));
-  const rig = activeRig();
-  if (rig ? recordDigest !== rig.recordDigest : !listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, recordDigest)) return fail("tp1_identity_unapproved", 500);
+  if (!approvedDigest(recordDigest)) return fail("tp1_identity_unapproved", 500);
   const local = localBinding(suppliedLocal, record.chainIdentity as string);
   if (typeof readAuthority !== "function") fail("tp1_authority_required", 500);
   const reader = readAuthority as Tp1AuthorityReader;
@@ -295,7 +298,7 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
 /** Only an object bindTp1Profile returned. */
 const isTp1Binding = (binding: unknown): binding is Tp1Binding =>
   typeof binding === "object" && binding !== null && isBinding(bindings, binding) &&
-  (activeRig()?.recordDigest ?? TP1_APPROVED_IDENTITY_RECORD_DIGESTS[0]) === (binding as Tp1Binding).recordDigest;
+  approvedDigest((binding as Tp1Binding).recordDigest);
 
 /**
  * Called first by every wire signer and every wire verifier. The binding must
