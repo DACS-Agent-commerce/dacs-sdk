@@ -32,7 +32,6 @@ function checkRecord({ nodeRecord, node, clock }) {
       node.chainIdentity !== record.chainIdentity) throw refusal("binding_mismatch");
   return record;
 }
-
 function matches(record, build) {
   return build.reportedVersion === record.version && build.artifactSha256 === record.reviewedRebuildSha256 &&
     build.chainIdentity === record.chainIdentity && build.commit === record.liveProof.commit &&
@@ -56,7 +55,7 @@ function required(value, reason) {
 async function readLiveObservation(ports, env, clock) {
   const rpcUrl = required(env?.DACS_RELEASE_NODE_RPC_URL, "endpoint_invalid"), sellerClaim = required(env?.DACS_RELEASE_SELLER_CLAIM, "claim_invalid");
   const controller = new AbortController(), { signal } = controller;
-  let timer, connection, failure;
+  let timer, connection, observation, failure;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => { reject(refusal("read_timeout")); controller.abort(); }, NODE_READ_DEADLINE_MS);
   });
@@ -73,14 +72,15 @@ async function readLiveObservation(ports, env, clock) {
   }
   const pending = observe();
   pending.catch(() => {});
-  try { return await Promise.race([pending, deadline]); }
+  try { observation = await Promise.race([pending, deadline]); }
   catch (cause) {
     failure = cause instanceof QualificationRunError ? cause : refusal("read_unavailable", cause);
-    throw failure;
   } finally {
     clearTimeout(timer);
-    try { await connection?.close(); } catch (cause) { if (!failure) throw refusal("close_failed", cause); }
+    try { await connection?.close(); } catch (cause) { failure ??= refusal("close_failed", cause); }
   }
+  if (failure) throw failure;
+  return observation;
 }
 /** Returns the frozen payload and raw digests after a fresh read. Rejects any pin, binding or observation drift. */
 export async function assertQualifiedNode(input, ports) {
