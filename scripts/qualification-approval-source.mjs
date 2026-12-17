@@ -20,9 +20,10 @@ async function requestKind(request) {
 /** Reads one confirmation or returns null on EOF or cancellation. Input errors reject the read. */
 export async function readOperatorLine({ signal }) {
   const reader = createInterface({ input: process.stdin, signal });
-  try { for await (const line of reader) return line.length <= LINE_LIMIT ? line : null; }
-  finally { reader.close(); }
-  return null;
+  try {
+    const { value } = await reader[Symbol.asyncIterator]().next();
+    return value?.length <= LINE_LIMIT ? value : null;
+  } finally { reader.close(); }
 }
 /** Serializes and logs approval decisions until disposal. Throws TypeError for invalid settings. */
 export function createRunApprovalSource({ mode, ceilingOs, publisher, evidenceDirectory, runId, canonicalize, sha256Hex, now, readOperatorLine, prompt }) {
