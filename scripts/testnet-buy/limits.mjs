@@ -1,4 +1,4 @@
-import { stampEvidence } from '@kynesyslabs/dacs/rig';
+import { activeRig, stampEvidence } from '@kynesyslabs/dacs/rig';
 // Run guards for the testnet buy driver: one stop latch and its 30-minute deadline, the fee ceiling and the early
 // full-debit check, labels for step errors, and the live purchase policy. Everything here is pure except
 // openPurchasePolicy, which writes or reads one file in the run's state directory.
@@ -21,7 +21,7 @@ const APPROVED_TESTNET_POLICY = Object.freeze({ use: 'live-testnet', purpose: 'a
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/;
 const IPV4_MAPPED_IPV6 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/;
 // Only tuples returned by validatePurchasePolicy are admitted; freezing a copy does not make one.
-const admittedPolicies = new WeakSet();
+const admittedPolicies = new WeakMap();
 
 const refusal = (Type, code, message, options) => Object.assign(new Type(message, options), { code });
 const policyRefusal = (why, options) => refusal(TypeError, 'purchase_policy_invalid', `purchase policy ${why}`, options);
@@ -143,8 +143,10 @@ const isBlockedIpv6 = (host) => {
   return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00;
 };
 
-/** Returns why an origin is not bare public HTTPS, or null; shared by policy and directory admission. */
-export function originProblem(origin) {
+/** Returns why an origin is not admitted for the selected network, or null; shared by policy and directory admission. */
+export function originProblem(origin, role = 'directory') {
+  const rig = activeRig();
+  if (rig) return (role === 'policy' ? rig.policyOrigins : rig.directoryOrigins).includes(origin) ? null : 'is not listed for this role in the rig profile';
   if (typeof origin !== 'string' || !URL.canParse(origin)) return 'is not a URL';
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.origin !== origin) return 'must be a bare HTTPS origin with no credentials, path, query or fragment';
@@ -157,7 +159,7 @@ export function originProblem(origin) {
 /**
  * validatePurchasePolicy(policy) checks a parsed purchase-policy config and returns the frozen tuple
  * `{ use, origin, purpose, challengeTtlMs, handoffTtlMs }`. The config must hold exactly those five fields with the
- * approved testnet values and a public HTTPS origin. Reads no file. Throws TypeError `purchase_policy_invalid`.
+ * approved testnet values and a public HTTPS or listed rig policy origin. Reads no file. Throws TypeError `purchase_policy_invalid`.
  */
 export function validatePurchasePolicy(policy) {
   const prototype = policy !== null && typeof policy === 'object' ? Object.getPrototypeOf(policy) : undefined;
@@ -167,10 +169,10 @@ export function validatePurchasePolicy(policy) {
   for (const [key, value] of Object.entries(APPROVED_TESTNET_POLICY)) {
     if (policy[key] !== value) throw policyRefusal(`${key} must be the approved testnet value`);
   }
-  const problem = originProblem(policy.origin);
+  const problem = originProblem(policy.origin, 'policy');
   if (problem) throw policyRefusal(`origin ${problem}`);
   const tuple = Object.freeze(Object.fromEntries(POLICY_KEYS.map((key) => [key, policy[key]])));
-  admittedPolicies.add(tuple);
+  admittedPolicies.set(tuple, activeRig()?.hash);
   return tuple;
 }
 
@@ -204,7 +206,7 @@ async function compareRetainedPolicy(fsOps, path, bytes) {
  * the file system's own error when the `buy` file cannot be created.
  */
 export async function openPurchasePolicy({ stateDir, mode, policy, fsOps = nodeFs }) {
-  if (!admittedPolicies.has(policy)) throw policyRefusal('was not returned by validatePurchasePolicy');
+  if (!admittedPolicies.has(policy) || admittedPolicies.get(policy) !== activeRig()?.hash) throw policyRefusal('was not returned by validatePurchasePolicy');
   if (mode !== 'buy' && mode !== 'readback') throw policyRefusal('mode must be buy or readback');
   const path = join(stateDir, POLICY_FILE);
   const bytes = `${canonicalize(stampEvidence(policy))}\n`;

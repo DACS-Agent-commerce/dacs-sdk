@@ -202,7 +202,7 @@ function watchStartup(stream, state, deadline) {
   });
 }
 
-// The parsed listener and public origin: loopback plain http, and an https origin with no path, query or credentials.
+// Keep the listener on loopback. A rig seller reports the exact advertised origin in the selected profile.
 function checkReportedUrls(listening, publicOrigin) {
   let listener;
   try { listener = new URL(listening); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed listening URL', cause); }
@@ -210,7 +210,8 @@ function checkReportedUrls(listening, publicOrigin) {
   if (!LOOPBACK_HOSTS.has(socketHostname(listener))) throw refusal('seller_listener_not_loopback', 'the seller listener is not on loopback');
   let origin;
   try { origin = new URL(publicOrigin); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed public origin', cause); }
-  if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
+  const rig = activeRig();
+  if (rig ? !rig.sellerOrigins.includes(publicOrigin) : origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
       || origin.username !== '' || origin.password !== '') throw refusal('seller_output_invalid', 'the seller public origin is not a bare https origin');
   return { listener, origin };
 }

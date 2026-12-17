@@ -101,12 +101,12 @@ test('buy driver opens a keystore, native source, receipt reader and passive ser
   const keystorePath = keystoreDir(t).file(), buyerAddress = await addressOfFixture(t);
   await withRigProfile(options.out, async () => {
     const policy = validatePurchasePolicy({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300000,
-      handoffTtlMs: 900000, origin: 'https://buyer.example.com' });
+      handoffTtlMs: 900000, origin: options.policyOrigins[0] });
     await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
     const buyer = await composeTestnetBuyer({ stateDir: dir, mode: 'buy', rpcUrl: endpoint, transportAuthority: 'buyer',
       keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '50000000000', latch: createRunLatch(),
       approval: { approve: async () => false }, clock: { now: Date.now, setTimer: setTimeout, clearTimer: clearTimeout }, now: Date.now,
-      directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile,
+      directoryOrigin: options.directoryOrigins[0], purchasePolicy: policy, sellerEnrollmentFile,
       selection: { listingId: 'rig-listing', version: 1, seller } });
     try {
       assert.equal(buyer.binding.profile.pinVersion, 'rig/' + hash);

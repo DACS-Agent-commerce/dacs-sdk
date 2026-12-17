@@ -48,14 +48,16 @@ export function rigRail(stewardClaim: string, acceptedAt: number) {
 }
 
 function validate(file: RigFile, now: number): void {
-  const { chain, signatureChainId, blockTwoHash, rpcOrigins, enrollmentAttestationKey, deployerPublicKey, deployment, railRecord } = file;
+  const { chain, signatureChainId, blockTwoHash, rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployerPublicKey, deployment, railRecord } = file;
   const { genesisHash, chainId, genesisDataHash } = chain;
   check([genesisHash, genesisDataHash, blockTwoHash, deployerPublicKey].every(v => typeof v === "string" && HEX.test(v)));
   assertPrivateChain(genesisHash, chainId);
   check(!TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(genesisHash));
   check(Number.isSafeInteger(signatureChainId) && signatureChainId >= 0);
-  check(Array.isArray(rpcOrigins) && rpcOrigins.length > 0 && rpcOrigins.length <= 16 &&
-    new Set(rpcOrigins).size === rpcOrigins.length && rpcOrigins.every(privateRpcOrigin));
+  for (const origins of [rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins]) {
+    check(Array.isArray(origins) && origins.length > 0 && origins.length <= 16 &&
+      new Set(origins).size === origins.length && origins.every(privateRpcOrigin));
+  }
   raw(enrollmentAttestationKey, 32);
   const { payload, signature } = deployment;
   const { endpoint, observedAt, reportedVersion, commit, dirty, artifactSha256 } = payload;
@@ -72,8 +74,8 @@ function validate(file: RigFile, now: number): void {
   const unsigned = rigRail(stewardClaim, Math.floor(observedAt / 1000));
   signed(stewardPublicKey, rail.signature, "dacs-rail:v1:" + contentHash(unsigned));
   check(canonicalize(file) === canonicalize({
-    kind: "rig", version: 1, chain: { genesisHash, chainId, genesisDataHash }, signatureChainId, blockTwoHash,
-    rpcOrigins, enrollmentAttestationKey, deployerPublicKey,
+    kind: "rig", version: 2, chain: { genesisHash, chainId, genesisDataHash }, signatureChainId, blockTwoHash,
+    rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployerPublicKey,
     deployment: { schema: "dacs-testnet-deployment/v1",
       payload: { chainIdentity: genesisHash, endpoint, observedAt, reportedVersion, commit, dirty, artifactSha256, qualifiedOperations: operations },
       signature: { algorithm: "ed25519", value: signature.value } },

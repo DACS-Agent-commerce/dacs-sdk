@@ -7,11 +7,14 @@ interface Build {
   observedAt: number; qualifiedOperations: string[]; reportedVersion: string;
 }
 export interface RigFile {
-  kind: "rig"; version: 1;
+  kind: "rig"; version: 2;
   chain: { genesisHash: string; chainId: string | null; genesisDataHash: string };
   blockTwoHash: string;
   signatureChainId: number;
   rpcOrigins: string[];
+  sellerOrigins: string[];
+  directoryOrigins: string[];
+  policyOrigins: string[];
   enrollmentAttestationKey: string;
   deployerPublicKey: string;
   deployment: { schema: string; payload: Build; signature: Signature };

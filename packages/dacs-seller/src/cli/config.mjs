@@ -66,6 +66,8 @@ function nodeRoot(rpcUrl, chainIdentity) {
   return fail('rpcUrl', undefined, schemeAllowed ? 'rpc_url_not_canonical_root' : 'seller_config_invalid');
 }
 function origin(value, field) {
+  const rig = activeRig();
+  if (rig) return requireValue((field === 'directoryOrigin' ? rig.directoryOrigins : rig.sellerOrigins).includes(value), field);
   const url = httpsUrl(value, field);
   if (!isPublicEndpoint(value) || value !== url.origin) fail(field, undefined, 'seller_config_invalid', url.origin);
 }

@@ -1,6 +1,6 @@
 // Buyer-side HTTP transport the plugin uses to reach the seller agent.
 //
-// The client reaches one public https seller origin (`isPublicEndpoint`) through the
+// The client reaches one public HTTPS or listed rig seller origin through the
 // pinned connector (seller-https-connector.mjs), which bounds the answer and reports
 // whether any request byte was written. Calls carry a wire authentication: signed peer
 // requests and independently signed seller responses, with an optional durable intent journal.
@@ -8,6 +8,7 @@
 // exact received bytes. Only a definite refusal or failed bootstrap becomes
 // SellerRefusedError; unsigned, malformed, interrupted, ambiguous, held, suspended or
 // readback-only answers are unavailable, with their class and cause kept.
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { isIP } from 'node:net';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { settleOnAbort } from '../util/http.mjs';
@@ -145,13 +146,13 @@ function answerOrError(verdict, answer, status) {
   throw unavailable;
 }
 
-/** Parses a seller endpoint: an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
+/** Parses an exact rig seller endpoint or an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
 function parsePublicEndpoint(publicEndpoint) {
   const refusal = new TypeError('seller agent endpoint must be a public https origin: no credentials, path, query, fragment or private address');
   if (!isPublicEndpoint(publicEndpoint)) throw refusal;
   const url = new URL(publicEndpoint);
   const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
-  if (isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
+  if (!activeRig() && isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
   return url;
 }
 

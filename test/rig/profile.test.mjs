@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, stat, chmod } from 'node:fs/promises';
@@ -63,4 +66,40 @@ test('TP-1 constants and HTTP rules remain unchanged outside the concurrent rig 
   await work;
   assert.equal(activeRig(), undefined);
   assert.deepEqual(warnings, [`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`]);
+});
+
+test('each origin list is canonical, mandatory, bounded, unique and included in the rig digest', async t => {
+  const { options, hash } = await fakeNode(t);
+  const bytes = await readFile(options.out);
+  for (const role of ['sellerOrigins', 'directoryOrigins', 'policyOrigins']) {
+    const original = JSON.parse(bytes);
+    assert.deepEqual(original[role], options[role]);
+    const parse = origins => parseRigProfile(Buffer.from(canonicalize({ ...original, [role]: origins })));
+    for (const invalid of [null, [], options[role][0], [...options[role], ...options[role]],
+      Array.from({ length: 17 }, (_, i) => 'http://10.0.0.' + i), ['https://seller.example.com'], ['http://127.1'],
+      ['https://8.8.8.8'], ['http://user@10.0.0.1'], ['http://10.0.0.1/'], ['http://10.0.0.1?'], ['http://10.0.0.1#']]) {
+      assert.throws(() => parse(invalid), /rig_profile_invalid/);
+    }
+    const valid = parse(['https://172.16.0.1', 'http://[::1]:8000']);
+    assert.notEqual(valid.hash, hash);
+    assert.ok(Object.isFrozen(valid[role]));
+    delete original[role];
+    assert.throws(() => parseRigProfile(Buffer.from(canonicalize(original))), /rig_profile_invalid/);
+  }
+});
+
+test('profile CLI accepts repeated role flags and rejects a missing or non-private declaration', async t => {
+  const { options } = await fakeNode(t);
+  const script = fileURLToPath(new URL('../../scripts/rig/make-profile.mjs', import.meta.url));
+  const out = options.out + '.cli';
+  const args = ['--rpc', options.rpc, '--keys', options.keys, '--artifact', options.artifact, '--enrollment', options.enrollment, '--out', out,
+    '--seller-origin', options.sellerOrigins[0], '--seller-origin', 'https://10.1.2.3', '--directory-origin', options.directoryOrigins[0]];
+  const run = (...extra) => promisify(execFile)(process.execPath, [script, ...args, ...extra]);
+  await assert.rejects(run(), { code: 1 });
+  await assert.rejects(run('--policy-origin', 'https://buyer.example.com'), { code: 1 });
+  await run('--policy-origin', options.policyOrigins[0]);
+  const profile = loadRigProfile(out);
+  assert.deepEqual(profile.sellerOrigins, [...options.sellerOrigins, 'https://10.1.2.3']);
+  assert.deepEqual(profile.directoryOrigins, options.directoryOrigins);
+  assert.deepEqual(profile.policyOrigins, options.policyOrigins);
 });

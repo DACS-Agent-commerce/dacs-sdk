@@ -77,7 +77,7 @@ function parseOptions(argv) {
 function checkSelector(command, values) {
   if (command !== 'buy') return;
   if (!values['directory-origin']) throw usageError('--directory-origin is required');
-  if (originProblem(values['directory-origin'])) throw usageError('--directory-origin must be a bare public HTTPS origin');
+  if (values['network-profile'] === undefined && originProblem(values['directory-origin'])) throw usageError('--directory-origin must be a bare public HTTPS origin');
   if (!values['listing-id'] || typeof values['listing-id'] !== 'string') throw usageError('--listing-id is required');
   if (!values['listing-version'] || !POSITIVE_INTEGER.test(values['listing-version']) || !Number.isSafeInteger(Number(values['listing-version']))) {
     throw usageError('--listing-version must be a positive integer');
@@ -343,7 +343,8 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   if (file === undefined) return run();
   try {
     return withRigProfile(file, () => {
-      if (canonicalNodeEndpoint(parsed.values.rpc) === null) {
+      if (canonicalNodeEndpoint(parsed.values.rpc) === null ||
+          (parsed.command === 'buy' && originProblem(parsed.values['directory-origin']))) {
         errorOutput.write('rig_profile_invalid\n');
         return RUN_USAGE_EXIT;
       }

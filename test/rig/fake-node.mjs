@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 
-export async function fakeNode(t) {
+export async function fakeNode(t, origins = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
   const chain = { chainId: 'private-test', genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
   const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
@@ -29,7 +29,8 @@ export async function fakeNode(t) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const rpc = 'http://127.0.0.1:' + server.address().port;
-  const options = { rpc, keys: join(dir, 'keys'), out: join(dir, 'profile.json'), enrollment: join(dir, 'stamp'), artifact: join(dir, 'artifact') };
+  const options = { rpc, sellerOrigins: ['http://127.0.0.1:8787'], directoryOrigins: ['http://127.0.0.1:8788'],
+    policyOrigins: ['http://127.0.0.1:8789'], ...origins, keys: join(dir, 'keys'), out: join(dir, 'profile.json'), enrollment: join(dir, 'stamp'), artifact: join(dir, 'artifact') };
   await writeFile(options.artifact, 'test executable');
   await writeFile(options.enrollment, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x);
   const hash = await makeProfile(options);

@@ -1,4 +1,4 @@
-// The client's pinned HTTPS connector for seller traffic. Internal: it is not
+// The client's pinned seller connector (HTTPS, plus HTTP for listed rig IPs). Internal: it is not
 // exported from index.mjs and takes no resolver, CA or loopback option from a caller.
 //
 // One call is one attempt with one deadline that starts before DNS. Every DNS
@@ -7,6 +7,8 @@
 // state decides who may still act: after a deadline or any refusal it is dead, its
 // request, response and socket are destroyed, and a late DNS, TLS or callback
 // result finds it dead and does nothing.
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { isDacsPublicAddressV1, resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
@@ -168,7 +170,7 @@ function ipv6IdentityCheck(literal) {
 function requestOptions({ url, path, method, headers, maxResponseHeaderBytes }, address) {
   const hostname = url.hostname.replace(/^\[(.*)\]$/, '$1');
   return Object.freeze({
-    protocol: 'https:', hostname, port: url.port === '' ? HTTPS_PORT : Number(url.port), path, method, headers,
+    protocol: url.protocol, hostname, port: url.port === '' ? (url.protocol === 'http:' ? 80 : HTTPS_PORT) : Number(url.port), path, method, headers,
     agent: false, servername: isIP(hostname) === 0 ? hostname : undefined, rejectUnauthorized: true,
     maxHeaderSize: maxResponseHeaderBytes, lookup: pinnedLookup(address),
     ...(isIP(hostname) === 6 ? { checkServerIdentity: ipv6IdentityCheck(hostname) } : {}),
@@ -237,8 +239,9 @@ function readResponse(res, call, attempt) {
 
 function watchHandshake(socket, req, call, attempt) {
   attempt.adopt(socket);
-  attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
-  attempt.listen(socket, 'secureConnect', () => {
+  const tls = call.url.protocol === 'https:';
+  if (tls) attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
+  attempt.listen(socket, tls ? 'secureConnect' : 'connect', () => {
     transmitAfterPrepare(req, call, attempt).catch((error) => attempt.fail(new SellerHttpsConnectorError(attempt.phase, 'other', 'transmit step failed', error)));
   });
 }
@@ -255,6 +258,12 @@ function openRequest(call, address, request, attempt) {
 async function begin(options, { resolveHost, request }, attempt) {
   const call = checkCall(options);
   attempt.startDeadline(call.deadlineMs);
+  // checkCall has matched the exact profile entry. Dial only that literal,
+  // with normal certificate verification on HTTPS and no resolver or proxy.
+  if (activeRig()) {
+    const address = call.url.hostname.replace(/^\[(.*)\]$/, '$1');
+    return openRequest(call, address, call.url.protocol === 'http:' ? http.request : request, attempt);
+  }
   attempt.phase = 'resolve';
   const answers = await lookupAnswers(resolveHost, call.url.hostname);
   attempt.phase = 'admit';
@@ -268,7 +277,7 @@ async function begin(options, { resolveHost, request }, attempt) {
  * maxResponseHeaderBytes, prepareTransmit, beforeTransmit})` returns a promise of
  * `{status, headers, body}` (the exact response bytes; a 3xx comes back with an empty
  * body) and rejects with SellerHttpsConnectorError. `prepareTransmit` may be async and is
- * awaited after TLS; `beforeTransmit` must be synchronous and runs in the same turn as the
+ * awaited after TLS or a listed rig HTTP connection; `beforeTransmit` must be synchronous and runs in the same turn as the
  * first write. A rejection or throw from either, or the deadline, sends nothing.
  */
 export function createSellerHttpsConnector(dependencies = DEFAULT_DEPENDENCIES) {

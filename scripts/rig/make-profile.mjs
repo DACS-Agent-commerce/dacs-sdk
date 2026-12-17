@@ -47,8 +47,12 @@ async function observe(endpoint, message, data = {}) {
   return reply.response;
 }
 
-export async function makeProfile({ rpc, keys, artifact, enrollment, out }) {
+export async function makeProfile({ rpc, sellerOrigins, directoryOrigins, policyOrigins, keys, artifact, enrollment, out }) {
   if (!privateRpcOrigin(rpc)) refuse();
+  for (const origins of [sellerOrigins, directoryOrigins, policyOrigins]) {
+    if (!Array.isArray(origins) || !origins.length || origins.length > 16 ||
+        new Set(origins).size !== origins.length || !origins.every(privateRpcOrigin)) refuse();
+  }
   const endpoint = rpc + '/';
   const chain = await observe(endpoint, 'getChainIdentity');
   assertPrivateChain(chain.genesisHash, chain.chainId);
@@ -79,8 +83,8 @@ export async function makeProfile({ rpc, keys, artifact, enrollment, out }) {
   const deployment = { schema: 'dacs-testnet-deployment/v1', payload, signature: signed(deployer, 'dacs-testnet-deployment:v1\n' + canonicalize(payload)) };
   const unsigned = rigRail(stewardClaim, Math.floor(observedAt / 1000));
   const rail = { ...unsigned, signature: { signer: stewardClaim, ...signed(steward, 'dacs-rail:v1:' + contentHash(unsigned)) } };
-  const document = bytes({ kind: 'rig', version: 1, chain, signatureChainId, blockTwoHash: second.hash, rpcOrigins: [rpc],
-    enrollmentAttestationKey, deployment, deployerPublicKey, railRecord: { stewardPublicKey, stewardClaim, railRegistryVersion: 1, production: false, rail } });
+  const document = bytes({ kind: 'rig', version: 2, chain, signatureChainId, blockTwoHash: second.hash, rpcOrigins: [rpc],
+    sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployment, deployerPublicKey, railRecord: { stewardPublicKey, stewardClaim, railRegistryVersion: 1, production: false, rail } });
   const profile = parseRigProfile(document);
   await writeFile(out, document, { flag: 'wx', mode: 0o600 });
   return profile.hash;
@@ -89,12 +93,14 @@ export async function makeProfile({ rpc, keys, artifact, enrollment, out }) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const options = Object.fromEntries(['rpc', 'keys', 'artifact', 'enrollment', 'out'].map(name => [name, { type: 'string' }]));
+    for (const role of ['seller', 'directory', 'policy']) options[role + '-origin'] = { type: 'string', multiple: true };
     const { values } = parseArgs({ options });
     if (Object.keys(values).length !== Object.keys(options).length) refuse();
-    const hash = await makeProfile(values);
+    const hash = await makeProfile({ ...values, sellerOrigins: values['seller-origin'],
+      directoryOrigins: values['directory-origin'], policyOrigins: values['policy-origin'] });
     process.stderr.write(`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`);
   } catch {
-    process.stderr.write('Rig profile creation refused. Expected --rpc <private origin> --keys <0700 dir> --artifact <file> --enrollment <public key file> --out <new file>\n');
+    process.stderr.write('Rig profile creation refused. Expected --rpc <private origin> --seller-origin <origin> --directory-origin <origin> --policy-origin <origin> --keys <0700 dir> --artifact <file> --enrollment <public key file> --out <new file>\n');
     process.exitCode = 1;
   }
 }
