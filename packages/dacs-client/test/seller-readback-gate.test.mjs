@@ -122,6 +122,30 @@ test('a saved held commit answer is replayed by recheck without sending the comm
   }
 });
 
+// The commitments command whose answer never reached the buyer stays pending: recheck sends it again under its own ID and bytes
+// once, and the real readback then decides the stage.
+test('a commitment answer that was lost is replayed once by recheck: a verified readback moves the stage and an indeterminate one keeps the hold', async (t) => {
+  const stranger = testWallet(4);
+  for (const [name, stage] of [['verified', 'seller-committed'], ['indeterminate', 'agreement-anchored']]) {
+    armCommitmentReadback(t, null);
+    const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+    w.gate(PATHS.commitments, 'lose-answer');
+    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
+    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    const [id, entry] = handoffOf(w, p, PATHS.commitments);
+    assert.deepEqual([entry.stage, sentCommitments(w).length, w.stored(p.id).state.protocol.stage], ['pending', 1, 'agreement-anchored'], name);
+    const commitment = sellerCommitment(w, p);
+    const record = name === 'verified' ? commitment.record : commitmentBy(commitment.record, stranger, {});
+    armCommitmentReadback(t, readbackOf(w, commitment, record));
+    await w.internalProtocol.recheck(w.stored(p.id), null);
+    assert.equal(sentCommitments(w).length, 2, `${name}: the pending command was sent once more`);
+    assert.equal(new Set(sentCommitments(w).map((body) => body.toString('utf8'))).size, 1, `${name}: under the same ID and bytes`);
+    assert.equal(handoffOf(w, p, PATHS.commitments)[0], id, name);
+    assert.equal(handoffOf(w, p, PATHS.commitments)[1].stage, 'answered', name);
+    assert.equal(w.stored(p.id).state.protocol.stage, stage, name);
+  }
+});
+
 // The seller's own commitment CREATE for `p`, read from the host answer the front relayed before it changed it: the record at the
 // canonical commitment address, its native address and the finalized receipt the node's own block gives it.
 function sellerCommitment(w, p) {
