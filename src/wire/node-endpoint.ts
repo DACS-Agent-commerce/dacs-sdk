@@ -1,4 +1,4 @@
-import { activeRig } from "./rig-context.js";
+import { activeRig } from "../internal/rig-context.js";
 
 /** The chain identity of the approved Demos testnet identity record. */
 export const TP1_APPROVED_CHAIN_IDENTITY = "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc";

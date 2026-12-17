@@ -6,7 +6,7 @@
 // Approval is held in SDK source (./approval.ts) and never taken from the
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
-import { activeRig } from "./rig-context.js";
+import { activeRig } from "../internal/rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";

@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 // The seller's transport store and the Agreement-context scope helpers; the wire authenticates each request.
 import { randomBytes } from 'node:crypto';
 import { constants, closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
@@ -550,7 +551,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     // A marker alone is insufficient while any transport source still holds the job.
     jobSlotReleased: jobId => reservationLedger.jobRetiredWithin(jobId) && !reservationLedger.jobHeldWithin(jobId),
     bind({ seller, listingPin }) {
-      const config = canonicalize({ storeVersion: STORE_VERSION, seller, listingPin });
+      const config = canonicalize(stampEvidence({ storeVersion: STORE_VERSION, seller, listingPin }));
       transaction(() => {
         const stored = get('SELECT value FROM peer_meta WHERE key = ?', 'config');
         if (stored && stored.value !== config) throw new Error('transport store belongs to another seller, Listing or schema');

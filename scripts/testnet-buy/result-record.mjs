@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 // The testnet buy driver's result record: one JSON line built from allowlisted fields, closed value sets and short
 // code tokens, written once to a file handle the caller opened exclusively. It never holds a message, a cause, a URL,
 // a path, an authority or an address.
@@ -93,7 +94,7 @@ function buildRecord(record) {
  */
 export async function writeResultRecord(handle, record) {
   if (writtenHandles.has(handle)) throw Object.assign(new Error('the result record was already written to this file'), { code: 'result_record_written' });
-  const line = `${JSON.stringify(buildRecord(record))}\n`;
+  const line = `${JSON.stringify(stampEvidence(buildRecord(record)))}\n`;
   if (Buffer.byteLength(line, 'utf8') > RECORD_MAX_BYTES) throw invalid(`is over ${RECORD_MAX_BYTES} bytes`);
   writtenHandles.add(handle);
   await handle.writeFile(line, 'utf8');

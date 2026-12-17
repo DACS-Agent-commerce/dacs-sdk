@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // `dacs-seller listing publish`: publishes the seller's Listing once and reports it. A new Listing goes through five stage
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
@@ -255,7 +256,7 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
   } catch (error) {
     line = error instanceof KitOperationGuardError ? { code: error.code, entry: error.entry } : hintFailureLine(error);
   }
-  stdout.write(`${JSON.stringify(line)}\n`);
+  stdout.write(`${JSON.stringify(stampEvidence(line))}\n`);
 }
 
 /**

@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 import { closeSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
@@ -37,7 +38,7 @@ export function appendApprovalLedgerLine(evidencePath,row){
   const descriptor=openSync(path,'a+',0o600);
   try{
     const size=fstatSync(descriptor).size;
-    const bytes=Buffer.from(`${endsMidLine(descriptor,size)?'\n':''}${JSON.stringify(row)}\n`);
+    const bytes=Buffer.from(`${endsMidLine(descriptor,size)?'\n':''}${JSON.stringify(stampEvidence(row))}\n`);
     // Nothing else appends under the caller's lock, so a failed write is undone to
     // the size it started at: the caller sees the original error and the ledger
     // holds no partial line. Should the undo itself fail, the original error

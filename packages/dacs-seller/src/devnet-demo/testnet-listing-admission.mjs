@@ -1,3 +1,4 @@
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The approved testnet's per-write Listing admission. Before payment the seller policy holds its two named writes, the seller Vet
 // record and the finality commitment, for manual approval, because no node can yet prove the Listing unrevoked. On the pinned
@@ -108,7 +109,7 @@ const logTooLarge = () => new OperationError('testnet_admission_log_too_large', 
 function completeIds(text) {
   const ids = new Set();
   for (const line of text.split('\n').slice(0, -1)) {
-    try { const { admissionId } = JSON.parse(line); if (HASH.test(admissionId ?? '')) ids.add(admissionId); } catch { /* an incomplete line is skipped */ }
+    try { const { admissionId } = readEvidence(JSON.parse(line)); if (HASH.test(admissionId ?? '')) ids.add(admissionId); } catch { /* an incomplete line is skipped */ }
   }
   return ids;
 }
@@ -169,7 +170,7 @@ export function createTestnetListingAdmissionLog({ dataDirectory }) {
     await withFile(path, 'a+', async (handle) => {
       const { size } = await handle.stat(), last = Buffer.alloc(1);
       if (size > 0) await handle.read(last, 0, 1, size - 1);
-      const line = `${size > 0 && last[0] !== 0x0a ? '\n' : ''}${JSON.stringify(record)}\n`;
+      const line = `${size > 0 && last[0] !== 0x0a ? '\n' : ''}${JSON.stringify(stampEvidence(record))}\n`;
       if (size + Buffer.byteLength(line, 'utf8') > TESTNET_ADMISSION_LOG_MAX_BYTES) throw logTooLarge();
       await handle.writeFile(line, 'utf8');
       known.set(record.admissionId, 'unsynced');

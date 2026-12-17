@@ -1,3 +1,4 @@
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
@@ -95,7 +96,7 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
     const text=await readFile(bindingPath,'utf8');
     if(!text.trim())torn=true;
     else{
-      binding=JSON.parse(text);
+      binding=readEvidence(JSON.parse(text));
       if(!exact(binding,['format','journals'])||binding.format!=='dacs-seller-issuance-journals/v1'||!sellerIssuanceJournalIds(binding.journals))
         throw new Error('seller issuance journal identity binding is malformed; nothing may be sent');
     }
@@ -130,6 +131,7 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
   for(const line of (ledger??'').split('\n')){
     let row;try{row=JSON.parse(line);}catch{continue;}
     if(row?.format!==SELLER_LEDGER_HEADER_FORMAT)continue;
+    row=readEvidence(row);
     if(!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)throw new Error(SELLER_JOURNAL_REFUSALS.headerMalformed);
     headers.push(row);
   }
@@ -160,8 +162,8 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
   journals??=openJournals(null);
   const ids=Object.fromEntries(names.map((name,i)=>[name,journals[i].journalId]));
   await mkdir(evidenceDirectory,{recursive:true,mode:0o700});await syncDirectory(directory);
-  if(!binding)await publishFile(bindingPath,`${JSON.stringify({format:'dacs-seller-issuance-journals/v1',journals:ids})}\n`,{replace:torn});
-  const header=`${JSON.stringify({format:SELLER_LEDGER_HEADER_FORMAT,journals:ids,recordedAt:now()})}\n`;
+  if(!binding)await publishFile(bindingPath,`${JSON.stringify(stampEvidence({format:'dacs-seller-issuance-journals/v1',journals:ids}))}\n`,{replace:torn});
+  const header=`${JSON.stringify(stampEvidence({format:SELLER_LEDGER_HEADER_FORMAT,journals:ids,recordedAt:now()}))}\n`;
   if(ledger===null)await publishFile(ledgerPath,header);
   // An existing ledger is replaced whole: the header (parsePolicyLedger reads
   // it only as the first line), then its exact bytes (less a torn header) and

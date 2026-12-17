@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
 // The testnet buy driver's buyer: the durable state and its handoff secret, the owner's seller enrollment file, the
 // selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
 // bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
@@ -78,7 +78,17 @@ function openDatabase(stateDir, mode) {
   try {
     db = new DatabaseSync(join(stateDir, DATABASE_FILE), { readOnly: mode === 'readback' });
     db.exec('PRAGMA synchronous = EXTRA');
-    if (mode === 'buy') db.exec(PURCHASE_STATE_SCHEMA);
+    if (mode === 'buy') {
+      if (networkStamp()) {
+        db.exec('CREATE TABLE rig_network_profile (stamp TEXT NOT NULL)');
+        db.prepare('INSERT INTO rig_network_profile VALUES (?)').run(networkStamp());
+      }
+      db.exec(PURCHASE_STATE_SCHEMA);
+    }
+    const stamped = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='rig_network_profile'").get();
+    if (stamped ? db.prepare('SELECT stamp FROM rig_network_profile').get()?.stamp !== networkStamp() || !networkStamp() : networkStamp()) {
+      throw refusal('state_dir_invalid', 'purchase database network profile mismatch');
+    }
     return db;
   } catch (cause) {
     db?.close();

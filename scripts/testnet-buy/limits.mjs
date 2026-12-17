@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 // Run guards for the testnet buy driver: one stop latch and its 30-minute deadline, the fee ceiling and the early
 // full-debit check, labels for step errors, and the live purchase policy. Everything here is pure except
 // openPurchasePolicy, which writes or reads one file in the run's state directory.
@@ -206,7 +207,7 @@ export async function openPurchasePolicy({ stateDir, mode, policy, fsOps = nodeF
   if (!admittedPolicies.has(policy)) throw policyRefusal('was not returned by validatePurchasePolicy');
   if (mode !== 'buy' && mode !== 'readback') throw policyRefusal('mode must be buy or readback');
   const path = join(stateDir, POLICY_FILE);
-  const bytes = `${canonicalize(policy)}\n`;
+  const bytes = `${canonicalize(stampEvidence(policy))}\n`;
   if (mode === 'buy') await persistPolicy(fsOps, stateDir, path, bytes);
   else await compareRetainedPolicy(fsOps, path, bytes);
   return policy;

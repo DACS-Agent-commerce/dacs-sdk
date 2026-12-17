@@ -1,3 +1,4 @@
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 // The seller's Listing publication record: up to five stage files under <dataDirectory>/listing/<listingId>/, each published
 // once and never replaced. Stages 1 to 4 keep a publication in progress (intent, presentation signature, draft, Listing
 // signature); stage 5 keeps the published Listing's exact signed bytes, its logical address and its CREATE's reference.
@@ -101,7 +102,7 @@ async function readStage(dataDirectory, listingId, stage) {
     throw listingRefusal('seller_data_directory_unavailable', { cause });
   }
   try {
-    const record = validateListingStageRecord(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES }));
+    const record = validateListingStageRecord(readEvidence(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES })));
     if (record.stage !== stage || record.listingId !== listingId) throw new TypeError(`${STAGE_FILES[stage]} holds another stage or Listing`);
     return Object.freeze(record);
   } catch (cause) { throw disagree(cause); }
@@ -161,7 +162,7 @@ export async function publishListingStage(dataDirectory, listingId, stage, field
   try {
     await initHistory(join(dataDirectory, LISTING_DIRECTORY));
     await initHistory(directory);
-    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(record)}\n`);
+    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(stampEvidence(record))}\n`);
   } catch (cause) { throw listingRefusal('listing_durability_failed', { cause }); }
   if (published) return Object.freeze(record);
   const stored = await readStage(dataDirectory, listingId, stage);

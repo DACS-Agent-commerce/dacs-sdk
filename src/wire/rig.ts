@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { canonicalize } from "../canonical/jcs.js";
 import { contentHash, sha256Hex } from "../canonical/hash.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
-import { activeRig, rigScope } from "./rig-context.js";
+import { activeRig, rigScope, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
 import { assertPrivateChain } from "./rig-deny.js";
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from "./profile.js";
 
@@ -22,23 +22,6 @@ export function privateRpcOrigin(value: unknown): boolean {
   return value === url.origin && ["http:", "https:"].includes(url.protocol) &&
     (url.hostname === "[::1]" || /^(10|127|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(url.hostname) &&
       /^\d+\.\d+\.\d+\.\d+$/.test(url.hostname));
-}
-
-interface Signature { algorithm: "ed25519"; value: string }
-interface Build {
-  artifactSha256: string; chainIdentity: string; commit: string; dirty: boolean; endpoint: string;
-  observedAt: number; qualifiedOperations: string[]; reportedVersion: string;
-}
-interface RigFile {
-  kind: "rig"; version: 1;
-  chain: { genesisHash: string; chainId: string | null; genesisDataHash: string };
-  blockTwoHash: string;
-  signatureChainId: number;
-  rpcOrigins: string[];
-  enrollmentAttestationKey: string;
-  deployerPublicKey: string;
-  deployment: { schema: string; payload: Build; signature: Signature };
-  railRecord: { stewardPublicKey: string; stewardClaim: string; rail: { signature: Signature & { signer: string } } };
 }
 
 function raw(value: string, bytes: number): Buffer {
@@ -98,7 +81,7 @@ function validate(file: RigFile, now: number): void {
   }));
 }
 
-export function parseRigProfile(bytes: Uint8Array, now = Date.now()) {
+export function parseRigProfile(bytes: Uint8Array, now = Date.now()): RigProfile {
   try {
     check(bytes.byteLength <= MAX_BYTES);
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -115,7 +98,7 @@ export function parseRigProfile(bytes: Uint8Array, now = Date.now()) {
       stamp: { kind: "rig" as const, hash } });
   } catch { return invalid(); }
 }
-export type RigProfile = ReturnType<typeof parseRigProfile>;
+export type { RigProfile };
 
 export function loadRigProfile(path: string): RigProfile {
   check(isAbsolute(path));
@@ -141,3 +124,4 @@ export const networkIdentityDigests = () => {
   const rig = activeRig();
   return rig ? [rig.recordDigest] : TP1_APPROVED_IDENTITY_RECORD_DIGESTS;
 };
+export { networkStamp, readEvidence, stampEvidence } from "../internal/rig-evidence.js";

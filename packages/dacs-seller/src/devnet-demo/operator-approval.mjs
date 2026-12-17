@@ -1,3 +1,4 @@
+import { readEvidence } from '@kynesyslabs/dacs/rig';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
 import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -118,7 +119,7 @@ export function parsePolicyLedger(text){
   try{for(const line of text.split('\n')){
     lineNumber++;
     if(!line.trim())continue;
-    const row=JSON.parse(line),first=!seenEntry;seenEntry=true;
+    const row=readEvidence(JSON.parse(line)),first=!seenEntry;seenEntry=true;
     if(row?.format===SELLER_LEDGER_HEADER_FORMAT){
       if(header||!first||!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
       header=row;continue;
