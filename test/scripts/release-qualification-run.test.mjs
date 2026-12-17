@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
-import { canonicalize } from "@kynesyslabs/dacs/canonical";
+import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { nodeEvidenceFs, PLUGIN_NAMES, QualificationEvidenceError } from "../../scripts/produce-qualification-manifest.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
 import { qualificationGraphIdentities } from "../../scripts/qualification-producer.mjs";
@@ -15,6 +15,17 @@ import {
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
 import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
 
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
+import { loadPolicy } from "../../scripts/release-checks.mjs";
+import { runReleaseCommand } from "../../scripts/release-command.mjs";
+import { packedArchive } from "./fixtures/publisher-harness.mjs";
+import {
+  createNodePorts, createNodeRecordFixture, createRunCommandRecorder, deferred, fixedClock, writeFrozenReleaseSet, writeNode20Consumer,
+} from "./fixtures/qualification-run-doubles.mjs";
+
+const cleanContext = { execArgv: [], env: {} };
 const execute = promisify(execFile);
 const REPOSITORY = join(import.meta.dirname, "../..");
 
@@ -63,7 +74,7 @@ function capture() {
 // Runs `main` with captured standard output and error; `context` adds or replaces context members.
 async function runCommand(argv, context = {}) {
   const stdout = capture(), stderr = capture();
-  const code = await main(argv, { stdout, stderr, ...context });
+  const code = await main(argv, { ...cleanContext, stdout, stderr, ...context });
   return { code, stdout: stdout.chunks.join(""), stderr: stderr.chunks.join("") };
 }
 
@@ -107,12 +118,6 @@ const TEST_COMMAND = "test-only-command";
 async function withCommand(run, action) {
   QUALIFICATION_COMMANDS[TEST_COMMAND] = { usage: TEST_COMMAND, options: { required: [], optional: [], repeatable: [] }, run };
   try { return await action(); } finally { delete QUALIFICATION_COMMANDS[TEST_COMMAND]; }
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
 }
 
 test("an unknown command writes the command list to standard error and returns 2 without any file operation", async () => {
@@ -206,14 +211,14 @@ test("main returns the command's own 0, 1 or 2, writes a thrown refusal as one J
 test("the dispatcher hands a command the caller's context with unknown members unchanged", async () => {
   const marker = { reader() {} };
   let received;
-  const code = await withCommand(async (options, context) => { received = { options, context }; return 0; }, () => main([TEST_COMMAND], { marker }));
+  const code = await withCommand(async (options, context) => { received = { options, context }; return 0; }, () => main([TEST_COMMAND], { ...cleanContext, marker }));
   assert.equal(code, 0);
   assert.deepEqual(received.options, {});
   assert.equal(received.context.marker, marker);
   assert.equal(received.context.stdout, process.stdout);
   assert.equal(received.context.stderr, process.stderr);
   assert.equal(received.context.fs, nodeEvidenceFs);
-  assert.equal(received.context.env, process.env);
+  assert.equal(received.context.env, cleanContext.env);
   assert.ok(Number.isSafeInteger(received.context.now()));
 });
 
@@ -222,7 +227,7 @@ test("recording a plugin graph publishes the exact package and lock bytes, synch
   model.seedDirectory(WORK);
   model.operations.length = 0;
   const stdout = { write: (text) => { model.operations.push({ operation: "stdout", text }); return true; } };
-  const code = await main(graphArgs(), { fs: model.fs, stdout, stderr: capture() });
+  const code = await main(graphArgs(), { ...cleanContext, fs: model.fs, stdout, stderr: capture() });
   assert.equal(code, 0);
 
   const directory = graphDirectory("stdio");
@@ -492,4 +497,575 @@ test("a package file of exactly 256 KiB and a lock of exactly 1 MiB are publishe
   assert.deepEqual(model.readDurable(`${graphDirectory("stdio")}/package-lock.json`), lockBytes);
   const graphs = await qualificationGraphIdentities({ provenance: PROVENANCE_VALUE, receiptsDirectory: RECEIPTS, evidenceDirectory: EVIDENCE }, model.fs);
   assert.equal(graphs["plugin:stdio"], JSON.parse(result.stdout).graphIdentity);
+});
+
+const modeGuard = () => import("../../scripts/qualification-mode-guard.mjs");
+const candidateModule = () => import("../../scripts/qualification-candidate.mjs");
+const nodeModule = () => import("../../scripts/qualification-node-identity.mjs");
+const importsModule = () => import("../../scripts/qualification-node20-imports.mjs");
+
+test("the production command refuses to start when its execArgv holds an import or loader hook or NODE_OPTIONS is set, and the child environment carries no NODE_OPTIONS", async () => {
+  for (const name of Object.keys(QUALIFICATION_COMMANDS)) {
+    const model = createEvidenceFsModel();
+    for (const [context, code] of [
+      [{ execArgv: ["--import=./hook.mjs"] }, "production_mode_hook"],
+      [{ env: { NODE_OPTIONS: "" } }, "production_mode_node_options"],
+      [{ env: { NODE_OPTIONS: "--require=./hook.mjs" } }, "production_mode_node_options"],
+    ]) {
+      const refusal = refusalOf(await runCommand([name], { ...context, fs: model.fs }));
+      assert.equal(refusal.code, code);
+      assert.doesNotMatch(refusal.message, /hook\.mjs/);
+      assert.deepEqual(model.operations, []);
+    }
+    assert.equal((await runCommand([name])).code, 2);
+  }
+  const { cleanChildEnvironment } = await modeGuard();
+  const env = { NODE_OPTIONS: "set", PATH: "/bin", NODE_EXTRA_CA_CERTS: "sample" };
+  assert.deepEqual(cleanChildEnvironment(env), { PATH: "/bin", NODE_EXTRA_CA_CERTS: "sample" });
+  assert.equal(env.NODE_OPTIONS, "set");
+});
+
+test("the mode guard refuses each hook flag spelling and ignores flags that only share a prefix", async () => {
+  const { assertProductionMode } = await modeGuard();
+  for (const flag of ["--import", "--loader", "--experimental-loader", "--require", "-r"]) {
+    for (const suffix of ["", "=value"]) {
+      assert.throws(() => assertProductionMode({ env: {}, execArgv: ["--no-warnings", flag + suffix] }), { code: "production_mode_hook" });
+    }
+  }
+  assertProductionMode({ env: {}, execArgv: ["--important", "--loaders", "--no-warnings", "--max-old-space-size=4096"] });
+});
+
+test("the mode guard refuses a malformed execArgv or environment", async () => {
+  const { assertProductionMode } = await modeGuard();
+  for (const input of [undefined, {}, { execArgv: "", env: {} }, { execArgv: [1], env: {} }, { execArgv: [], env: null }, { execArgv: [], env: "" }]) {
+    assert.throws(() => assertProductionMode(input), { code: "production_mode_input_invalid" });
+  }
+});
+
+test("qualification errors preserve optional detail and cause", async () => {
+  const { QualificationRunError } = await modeGuard();
+  const detail = {}, cause = Error("cause");
+  for (const options of [{ detail, cause }, {}]) {
+    const error = new QualificationRunError("test_code", "a message", options);
+    assert.ok(error instanceof Error);
+    assert.ok(Object.hasOwn(error, "code") && Object.hasOwn(error, "message"));
+    assert.equal(error.code, "test_code");
+    assert.equal(error.message, "a message");
+    assert.equal(error.detail, options.detail);
+    assert.equal(error.cause, options.cause);
+  }
+});
+
+function workDirectory(t) {
+  const directory = mkdtempSync(join(tmpdir(), "qualification-"));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  return directory;
+}
+
+const integrity = bytes => "sha512-" + createHash("sha512").update(bytes).digest("base64");
+const phases = ["without-native", "with-native"];
+
+async function frozenInput(t) {
+  const directory = workDirectory(t), sourceRoot = join(directory, "checkout");
+  const { provenance, releaseSetDirectory, policy } = await writeFrozenReleaseSet(directory, PROVENANCE_VALUE.order);
+  await mkdir(sourceRoot);
+  await writeFile(join(sourceRoot, "package-lock.json"), "lockfile");
+  const env = { NODE_OPTIONS: "set", NPM_TOKEN: "sample" };
+  const git = [{ stdout: [provenance.source.commit, provenance.source.tree, ""].join("\n") }, {}];
+  const recorder = createRunCommandRecorder(git);
+  const ports = { ...recorder, loadPolicy: async root => { assert.equal(root, sourceRoot); return policy; } };
+  return { input: { provenance, releaseSetDirectory, sourceRoot, env }, ports, git, directory, policy };
+}
+
+test("loadFrozenArtifacts returns the five archives in policy order after checking each size, SHA-256 and integrity and the checkout source", async t => {
+  const { loadFrozenArtifacts } = await candidateModule();
+  const { input, ports, policy } = await frozenInput(t);
+  const result = await loadFrozenArtifacts(input, ports);
+  assert.ok(Object.isFrozen(result));
+  assert.equal(result.policy, policy);
+  assert.equal(result.policyDigest, sha256Hex(canonicalize(policy)));
+  assert.equal(result.artifacts.length, 5);
+  for (const [i, name] of input.provenance.order.entries()) {
+    const { filename, integrity } = input.provenance.packages[name], { version } = input.provenance;
+    assert.deepEqual(result.artifacts[i], { definition: policy.packages[i], manifest: { name, version },
+      tarball: join(input.releaseSetDirectory, filename), files: ["package.json"], releasable: true });
+    assert.deepEqual(result.archives[i], { name, version, integrity });
+  }
+  assert.deepEqual(ports.calls.map(c => c.args), [["rev-parse", "HEAD", "HEAD^{tree}"], ["status", "--porcelain=v1", "--untracked-files=no"]]);
+  for (const { command, options } of ports.calls) {
+    assert.equal(command, "git");
+    assert.equal(options.seconds, 30);
+    assert.equal(options.cwd, input.sourceRoot);
+    assert.equal(options.env.NODE_OPTIONS, undefined);
+    assert.equal(options.env.NPM_TOKEN, undefined);
+  }
+});
+
+test("loadFrozenArtifacts refuses a missing, resized, altered, linked or misnamed archive, an escaping file name and a checkout that differs from the frozen source", async t => {
+  const { loadFrozenArtifacts } = await candidateModule();
+  const { input, ports, git } = await frozenInput(t);
+  const { provenance, releaseSetDirectory } = input, name = provenance.order[0], row = provenance.packages[name];
+  const path = join(releaseSetDirectory, row.filename), bytes = await readFile(path);
+  let installs = 0;
+  async function refuse(code, field, patch = {}, results = git, overrides = {}) {
+    const replacing = { ...ports, ...createRunCommandRecorder(results), consume: () => { installs++; }, ...overrides };
+    await assert.rejects(loadFrozenArtifacts({ ...input, provenance: { ...provenance, ...patch } }, replacing),
+      { code: "candidate_" + code, ...(field && { detail: code === "archive_mismatch" ? { name, field } : { field } }) });
+    assert.equal(installs, 0);
+  }
+  const change = patch => ({ packages: { ...provenance.packages, [name]: { ...row, ...patch } } });
+  await refuse("policy_invalid", null, {}, git, { loadPolicy() { throw Error("policy"); } });
+  for (const field of ["commit", "tree", "lockfile"]) {
+    await refuse("source_mismatch", field, { source: { ...provenance.source, [field === "lockfile" ? "lockfileSha256" : field]: "different" } });
+  }
+  await refuse("source_mismatch", "tracked", {}, [git[0], { stdout: " M tracked" }]);
+  for (const failure of [{ exitCode: 1 }, { timedOut: true }, { signal: "SIGTERM" }, { cause: Error("git") }]) {
+    await refuse("source_mismatch", "git", {}, [failure]);
+  }
+  for (const patch of [{ admission: "other" }, { order: [] }, { packages: {} }, change({ bytes: 0 }), change({ bytes: 16 * MEBIBYTE + 1 }),
+    change({ sha256: "bad" }), change({ integrity: "bad" })]) await refuse("provenance_invalid", null, patch);
+  for (const filename of ["../archive.tgz", "sub\\archive.tgz", "wrong", "nul\0.tgz"]) await refuse("archive_path_invalid", null, change({ filename }));
+  await refuse("archive_mismatch", "sha256", change({ sha256: sha256Hex("other") }));
+  await refuse("archive_mismatch", "integrity", change({ integrity: integrity("other") }));
+  for (const resized of [bytes.subarray(1), Buffer.concat([bytes, bytes])]) {
+    await writeFile(path, resized);
+    await refuse("archive_mismatch", "bytes");
+  }
+  for (const replacement of [packedArchive({ name: "other", version: provenance.version }), packedArchive({ name, version: "0.0.0" }), Buffer.from("bad")]) {
+    await writeFile(path, replacement);
+    await refuse("archive_mismatch", "manifest", change({ bytes: replacement.length, sha256: sha256Hex(replacement), integrity: integrity(replacement) }));
+  }
+  await rm(path);
+  await refuse("archive_unreadable");
+  await symlink(join(input.sourceRoot, "package-lock.json"), path);
+  await refuse("archive_unreadable");
+});
+
+async function installSetup(t) {
+  const { loadFrozenArtifacts, installCandidateConsumers } = await candidateModule();
+  const { input, ports, directory } = await frozenInput(t);
+  const candidate = await loadFrozenArtifacts(input, ports), calls = [], frozenGraphs = {}, locks = {};
+  for (const phase of phases) {
+    const lock = lockWith([phase]);
+    for (const { name, integrity } of candidate.archives) lock.packages["node_modules/" + name].integrity = integrity;
+    frozenGraphs["consume:" + phase] = dependencyGraphIdentity(lock, candidate.archives);
+    locks[phase] = lock;
+  }
+  const setup = { candidate, frozenGraphs, authority: "production", scratchParent: directory, sourceRoot: input.sourceRoot };
+  const install = (options = {}, inspect = () => {}) => installCandidateConsumers({ ...setup, ...options }, {
+    async consume(artifacts, scratch, log, settings) {
+      calls.push({ artifacts, scratch, settings });
+      for (const phase of phases) {
+        const path = join(settings.outputDirectory, phase);
+        await mkdir(path, { recursive: true });
+        await writeFile(join(path, "package-lock.json"), JSON.stringify(locks[phase]));
+      }
+      await inspect(calls.at(-1));
+    },
+  });
+  return { ...setup, install, calls, locks };
+}
+
+test("the production install omits execute and installs both consumers through consume's default bounded command path, a caller executor is refused, the fixture install forwards its recording executor, and a failed install writes no passing result", async t => {
+  const { install, calls, sourceRoot, candidate, scratchParent } = await installSetup(t);
+  const before = await readdir(scratchParent);
+  for (const execute of [undefined, () => {}]) await assert.rejects(install({ execute }), { code: "candidate_execute_refused" });
+  await assert.rejects(install({ authority: "other" }), { code: "candidate_option_invalid" });
+  assert.deepEqual(await readdir(scratchParent), before);
+  assert.equal(calls.length, 0);
+  const installed = await install();
+  assert.deepEqual(calls[0].settings, { policy: candidate.policy, sourceRoot, outputDirectory: join(installed.scratch, "receipts") });
+  const executor = () => {};
+  await install({ authority: "fixture", execute: executor });
+  assert.equal(calls[1].settings.execute, executor);
+  const cause = Error("failed");
+  await assert.rejects(install({}, () => { throw cause; }), { code: "candidate_install_failed", cause });
+  await assert.rejects(stat(calls[2].scratch), { code: "ENOENT" });
+});
+
+test("the install scratch is new on every call and outside the checkout, a scratch parent inside the checkout is refused, and a failed install removes its scratch", async t => {
+  const { install, calls, sourceRoot } = await installSetup(t);
+  const nested = join(sourceRoot, "nested");
+  await mkdir(nested);
+  for (const scratchParent of [sourceRoot, nested]) await assert.rejects(install({ scratchParent }), { code: "candidate_scratch_in_checkout" });
+  assert.deepEqual(await readdir(nested), []);
+  assert.equal(calls.length, 0);
+  const first = await install(), second = await install();
+  assert.notEqual(first.scratch, second.scratch);
+  assert.equal(first.scratch.startsWith(sourceRoot), false);
+  await first.dispose();
+  await first.dispose();
+  await assert.rejects(stat(first.scratch), { code: "ENOENT" });
+  await stat(second.scratch);
+  await assert.rejects(install({}, () => { throw Error("stop"); }), { code: "candidate_install_failed" });
+  await assert.rejects(stat(calls.at(-1).scratch), { code: "ENOENT" });
+});
+
+test("installed graphs equal to the recorded ones pass and a changed lock for either consumer is refused with both identities before any child starts", async t => {
+  const { install, locks, candidate, frozenGraphs } = await installSetup(t);
+  const result = await install();
+  assert.deepEqual(result.graphs, frozenGraphs);
+  assert.equal(result.receiptsDirectory, join(result.scratch, "receipts"));
+  let launches = 0;
+  for (const phase of phases) {
+    assert.equal(result.consumers[phase], join(result.scratch, "consumer-" + phase));
+    const graph = "consume:" + phase, lock = structuredClone(locks[phase]);
+    lock.packages["node_modules/" + phase].integrity = integrity("replacement");
+    const observed = dependencyGraphIdentity(lock, candidate.archives);
+    await assert.rejects(install({}, ({ settings }) => writeFile(join(settings.outputDirectory, phase, "package-lock.json"), JSON.stringify(lock)))
+      .then(() => launches++), error => {
+        assert.equal(error.code, "candidate_graph_mismatch");
+        assert.deepEqual(error.detail, { graph, expected: frozenGraphs[graph], observed });
+        assert.equal(error.cause.code, "qualification_dependency_graph_changed");
+        return true;
+      });
+  }
+  assert.equal(launches, 0);
+  for (const graphs of [{}, { ...frozenGraphs, extra: sha256Hex("extra") }, { ...frozenGraphs, "consume:with-native": "bad" }]) {
+    await assert.rejects(install({ frozenGraphs: graphs }), { code: "candidate_graph_mismatch" });
+  }
+});
+
+test("a missing, linked or oversized installed lock is refused with its own code", async t => {
+  const { install, sourceRoot } = await installSetup(t);
+  for (const [cause, replace] of [
+    ["graph_receipt_unreadable", () => {}],
+    ["graph_receipt_unreadable", path => symlink(join(sourceRoot, "package-lock.json"), path)],
+    ["graph_receipt_oversized", path => writeFile(path, Buffer.alloc(8 * MEBIBYTE + 1))],
+    ["graph_lock_malformed", path => writeFile(path, "{")],
+  ]) {
+    await assert.rejects(install({}, async ({ settings }) => {
+      const path = join(settings.outputDirectory, "with-native", "package-lock.json");
+      await rm(path);
+      await replace(path);
+    }), error => {
+      assert.equal(error.code, "candidate_graph_unreadable");
+      assert.equal(error.cause.code, cause);
+      return true;
+    });
+  }
+});
+
+test("an archive replaced after loading is refused before any install or import, and the install reads only a private copy of the checked bytes", async t => {
+  const { candidate, install, calls, scratchParent } = await installSetup(t);
+  const { tarball, manifest } = candidate.artifacts[0], original = await readFile(tarball);
+  const replacement = packedArchive({ ...manifest, description: "different" }), before = await readdir(scratchParent);
+  await writeFile(tarball, replacement);
+  await assert.rejects(install(), { code: "candidate_archive_mismatch", detail: { name: manifest.name, field: "integrity" } });
+  await rm(tarball);
+  await assert.rejects(install(), { code: "candidate_archive_unreadable" });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await readdir(scratchParent), before);
+  await writeFile(tarball, original);
+  await install({}, async ({ scratch, artifacts }) => {
+    await writeFile(tarball, replacement);
+    assert.equal(artifacts.length, 5);
+    assert.equal((await stat(join(scratch, "archives"))).mode & 0o777, 0o700);
+    for (const [i, artifact] of artifacts.entries()) {
+      assert.equal(dirname(artifact.tarball), join(scratch, "archives"));
+      assert.equal((await stat(artifact.tarball)).mode & 0o777, 0o600);
+      assert.equal(integrity(await readFile(artifact.tarball)), candidate.archives[i].integrity);
+      for (const key of ["definition", "manifest", "files", "releasable"]) assert.equal(artifact[key], candidate.artifacts[i][key]);
+    }
+  });
+});
+
+const nodeEnv = { DACS_RELEASE_NODE_RPC_URL: "http://node.example/", DACS_RELEASE_SELLER_CLAIM: "sample" };
+const nodeInput = (overrides = {}) => ({ ...createNodeRecordFixture(), env: nodeEnv, clock: fixedClock(100), ...overrides });
+const callsOf = (events, name) => events.filter(event => event.name === name);
+
+test("the node check returns the verified payload digest as the canonical binding and the raw saved-file digest separately, and refuses a swapped binding and record bytes that are not canonical", async () => {
+  const { assertQualifiedNode } = await nodeModule();
+  const { node, nodeRecord } = nodeInput(), { ports, events } = createNodePorts();
+  const result = await assertQualifiedNode(nodeInput(), ports);
+  assert.ok(Object.isFrozen(result));
+  assert.notEqual(node.recordSha256, nodeRecord.sha256);
+  assert.deepEqual(result, { nodeRecordSha256: node.recordSha256, rawRecordSha256: nodeRecord.sha256,
+    observedEvidenceDigest: node.recordSha256, reviewedEntry: ports.builds[0], observedAt: 100 });
+  events.length = 0;
+  for (const patch of [{ recordSha256: nodeRecord.sha256 }, { buildIdentity: sha256Hex("other") }, { version: "other" }, { chainIdentity: "other" }]) {
+    await assert.rejects(assertQualifiedNode(nodeInput({ node: { ...node, ...patch } }), ports), { code: "node_binding_mismatch" });
+  }
+  const bytes = Buffer.from(JSON.stringify(nodeRecord.record, null, 2));
+  await assert.rejects(assertQualifiedNode(nodeInput({ nodeRecord: { ...nodeRecord, bytes } }), ports), { code: "node_raw_digest_mismatch" });
+  await assert.rejects(assertQualifiedNode(nodeInput({ nodeRecord: { ...nodeRecord, bytes, sha256: sha256Hex(bytes) } }), ports), { code: "node_record_invalid" });
+  assert.deepEqual(events, []);
+});
+
+test("the node check admits the approved canonical HTTP testnet root and the owner-reviewed dirty entry, and takes the root only from the protected environment", async t => {
+  const { assertQualifiedNode } = await nodeModule();
+  for (const name of Object.keys(nodeEnv)) {
+    const saved = process.env[name];
+    t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
+    process.env[name] = "different";
+  }
+  for (const dirty of [true, false]) {
+    const { ports, events } = createNodePorts(), original = ports.readQualificationObservation;
+    ports.builds[0].dirty = dirty;
+    ports.readQualificationObservation = async input => {
+      const observation = await original(input);
+      observation.dirty = dirty;
+      return observation;
+    };
+    const result = await assertQualifiedNode(nodeInput(), ports);
+    assert.deepEqual(callsOf(events, "openDoctorNode").map(e => e.args), [[{ rpcUrl: nodeEnv.DACS_RELEASE_NODE_RPC_URL, sellerClaim: nodeEnv.DACS_RELEASE_SELLER_CLAIM }]]);
+    assert.equal(result.reviewedEntry.chainIdentity, TP1_APPROVED_IDENTITY_RECORD.chainIdentity);
+    assert.equal(result.reviewedEntry.dirty, dirty);
+    assert.equal(callsOf(events, "createVerifiedDeploymentEvidenceReader")[0].args[0].evidenceMaxAgeMs, 2_592_000_000);
+    const read = callsOf(events, "readQualificationObservation")[0].args[0];
+    assert.equal(typeof read.currentLocal, "function");
+    assert.equal(read.signal, callsOf(events, "readPackagedDeploymentRecord")[0].args[0].signal);
+    assert.equal(callsOf(events, "assertReleaseQualification").length, 1);
+  }
+});
+
+test("the node check refuses before purchase an unapproved chain, an unapproved dirty state, zero or several reviewed pins, a changed commit or operation list, a refused root and a refused or unavailable read", async () => {
+  const { assertQualifiedNode } = await nodeModule();
+  const { ports: defaults } = createNodePorts(), [build] = defaults.builds, observation = await defaults.readQualificationObservation();
+  const chainIdentity = sha256Hex("other chain"), cause = Error("refused"), fail = () => { throw cause; };
+  const { nodeRecord, node } = nodeInput();
+  for (const [code, overrides, opens, input = {}, thrown] of [
+    ["inputs_invalid", {}, 0, { node: { ...node, extra: true } }],
+    ["inputs_invalid", {}, 0, { nodeRecord: { ...nodeRecord, extra: true } }],
+    ["inputs_invalid", {}, 0, createNodeRecordFixture({ extra: true })],
+    ["inputs_invalid", {}, 0, createNodeRecordFixture({ liveProof: { authorityClass: "fixture" } })],
+    ["inputs_invalid", {}, 0, createNodeRecordFixture({ liveProof: { extra: true } })],
+    ["chain_unapproved", { builds: [{ ...build, chainIdentity, dirty: true }] }, 0, createNodeRecordFixture({ chainIdentity })],
+    ["pin_invalid", { builds: [{ ...build, dirty: 1 }] }, 0],
+    ["pin_unmatched", { builds: [] }, 0],
+    ["pin_ambiguous", { builds: [build, build] }, 0],
+    ...[{ qualifiedOperations: [] }, { commit: "other" }].map(patch => ["pin_unmatched", { builds: [{ ...build, ...patch }] }, 0]),
+    ["dirty_unapproved", { readQualificationObservation: () => ({ ...observation, dirty: true }) }, 1],
+    ...[{ commit: "other" }, { qualifiedOperations: [] }, { reportedVersion: "other" }, { artifactSha256: "other" }, { chainIdentity }]
+      .map(patch => ["observation_mismatch", { readQualificationObservation: () => ({ ...observation, ...patch }) }, 1]),
+    ["observation_refused", { assertReleaseQualification: fail }, 1, {}, cause],
+    ["endpoint_refused", { openDoctorNode: fail }, 1, {}, cause],
+    ["bind_failed", { bindTp1Profile: fail }, 1, {}, cause],
+    ["read_unavailable", { readQualificationObservation: async () => fail() }, 1, {}, cause],
+  ]) {
+    const { ports, events } = createNodePorts(overrides);
+    await assert.rejects(assertQualifiedNode(nodeInput(input), ports), { code: "node_" + code, ...(thrown && { cause: thrown }) });
+    assert.equal(callsOf(events, "openDoctorNode").length, opens);
+    assert.equal(callsOf(events, "close").length, code === "endpoint_refused" ? 0 : opens);
+  }
+});
+
+test("the node read stops at 30 seconds, aborts its signal, closes the owner and never accepts a late observation", async t => {
+  const { assertQualifiedNode, NODE_READ_DEADLINE_MS } = await nodeModule();
+  const pending = deferred(), started = deferred(), observation = await createNodePorts().ports.readQualificationObservation();
+  const { ports, events } = createNodePorts({ readQualificationObservation({ signal }) { started.resolve(signal); return pending.promise; } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = assertQualifiedNode(nodeInput(), ports), signal = await started.promise;
+  assert.equal(NODE_READ_DEADLINE_MS, 30_000);
+  t.mock.timers.tick(29_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(result, { code: "node_read_timeout" });
+  assert.equal(signal.aborted, true);
+  assert.equal(callsOf(events, "close").length, 1);
+  pending.resolve(observation);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(callsOf(events, "assertReleaseQualification").length, 0);
+});
+
+test("the node check closes its owner once on success and on every failure and opens a fresh owner on a repeat call", async () => {
+  const { assertQualifiedNode } = await nodeModule();
+  const { ports, events } = createNodePorts();
+  await assertQualifiedNode(nodeInput(), ports);
+  await assertQualifiedNode(nodeInput(), ports);
+  assert.deepEqual(events.filter(e => ["openDoctorNode", "close"].includes(e.name)).map(e => e.name), ["openDoctorNode", "close", "openDoctorNode", "close"]);
+  const source = Error("source"), close = Error("close");
+  for (const failSource of [true, false]) {
+    const broken = createNodePorts({
+      openDoctorNode: () => ({ owner: { currentLocal: () => "local" }, close() { throw close; } }),
+      ...(failSource && { createQualificationObserverSource: async () => { throw source; } }),
+    });
+    await assert.rejects(assertQualifiedNode(nodeInput(), broken.ports),
+      failSource ? { code: "node_read_unavailable", cause: source } : { code: "node_close_failed", cause: close });
+    assert.equal(callsOf(broken.events, "close").length, 1);
+  }
+});
+
+test("the node check refuses a missing, empty, padded or non-string root and claim before opening a node", async () => {
+  const { assertQualifiedNode } = await nodeModule();
+  const { ports, events } = createNodePorts();
+  for (const [name, code] of [["DACS_RELEASE_NODE_RPC_URL", "node_endpoint_invalid"], ["DACS_RELEASE_SELLER_CLAIM", "node_claim_invalid"]]) {
+    for (const value of [undefined, "", " leading", "trailing ", 1]) {
+      const env = { ...nodeEnv, [name]: value };
+      if (value === undefined) delete env[name];
+      await assert.rejects(assertQualifiedNode(nodeInput({ env }), ports), { code });
+    }
+  }
+  assert.deepEqual(events, []);
+});
+
+test("the node check refuses a fresh observation whose evidence digest differs from the saved record's, after one open and one close", async () => {
+  const { assertQualifiedNode } = await nodeModule();
+  const observation = await createNodePorts().ports.readQualificationObservation();
+  observation.evidence.digest = sha256Hex("other observation");
+  const { ports, events } = createNodePorts({ readQualificationObservation: () => observation });
+  await assert.rejects(assertQualifiedNode(nodeInput(), ports), { code: "node_evidence_digest_mismatch" });
+  for (const name of ["openDoctorNode", "close", "assertReleaseQualification"]) assert.equal(callsOf(events, name).length, 1);
+});
+
+test("the live ports load by checkout path with every expected member present", async () => {
+  const { loadLivePorts } = await nodeModule(), ports = await loadLivePorts();
+  for (const name of ["openDoctorNode", "bindTp1Profile", "createQualificationObserverSource", "readPackagedDeploymentRecord",
+    "createVerifiedDeploymentEvidenceReader", "readQualificationObservation", "assertReleaseQualification"]) assert.equal(typeof ports[name], "function", name);
+  assert.equal(ports.approvedRecord, TP1_APPROVED_IDENTITY_RECORD);
+  assert.ok(Array.isArray(ports.builds) && ports.builds.length && Object.isFrozen(ports.builds));
+});
+
+const childScript = join(REPOSITORY, "scripts/qualification-node20-imports.mjs");
+const [coreName, nodeName, clientName, sellerName] = PROVENANCE_VALUE.order;
+const imported = name => ({ package: name, subpath: ".", outcome: "imported", code: null });
+const journal = "./wallet/durable-journal";
+const expectedEntries = [imported(coreName), imported(nodeName), imported(clientName),
+  { package: clientName, subpath: journal, outcome: "rejected", code: "ERR_UNKNOWN_BUILTIN_MODULE" }];
+const goodOutput = { nodeVersion: "20.19.0", entries: expectedEntries };
+const stdoutLine = JSON.stringify(goodOutput) + "\n";
+const exclusions = [{ name: nodeName, subpath: "./sqlite" }];
+
+async function importSetup(t) {
+  const policy = await loadPolicy(REPOSITORY), directory = workDirectory(t);
+  const { consumerRoot, artifacts } = await writeNode20Consumer(directory, policy);
+  const candidate = { artifacts, archives: [], policy, policyDigest: sha256Hex(canonicalize(policy)) };
+  const installed = { consumers: Object.fromEntries(phases.map(phase => [phase, consumerRoot])) };
+  const env = { NODE_OPTIONS: "set", NPM_TOKEN: "sample", PATH: "/bin" };
+  const input = { candidate, installed, env, node20Binary: "/bin/node20", scratch: directory };
+  const imports = [], recorder = createRunCommandRecorder([{ stdout: stdoutLine }]);
+  const ports = { ...recorder, nodeVersion: "22.22.2", consumeImports: async (...args) => { imports.push(args); } };
+  return { input, ports, imports };
+}
+
+test("empty-directory-install imports both consumers on Node 22.22.2 and the without-native consumer on the supplied Node 20.19.0 binary through the guarded child, and a missing or wrong-version binary, malformed result, seller import or extra rejection yields no passing result", async t => {
+  const { runEmptyDirectoryImports } = await importsModule();
+  const { input, ports, imports } = await importSetup(t);
+  const result = await runEmptyDirectoryImports(input, ports);
+  assert.deepEqual(result, { node22: { nodeVersion: "22.22.2" }, node20: { ...goodOutput, outputSha256: sha256Hex(stdoutLine) } });
+  assert.deepEqual(imports.map(args => args.length), [5, 5]);
+  assert.equal(ports.calls.length, 1);
+  const [{ command, args, options }] = ports.calls;
+  assert.equal(command, input.node20Binary);
+  assert.deepEqual(args, [childScript, "--manifest", join(input.scratch, "node20-imports.json")]);
+  assert.equal((await stat(args[2])).mode & 0o777, 0o600);
+  assert.equal(options.cwd, input.scratch);
+  assert.equal(options.seconds, 300);
+  assert.equal(options.maxOutputBytes, 65_536);
+  assert.equal(options.env.NODE_OPTIONS, undefined);
+  assert.equal(options.env.NPM_TOKEN, undefined);
+  const execute = (patch, overrides = {}) => runEmptyDirectoryImports({ ...input, scratch: workDirectory(t), ...patch }, { ...ports, ...overrides });
+  await assert.rejects(execute({ node20Binary: "node" }), { code: "node20_binary_invalid" });
+  await assert.rejects(execute({}, { nodeVersion: "22.0.0" }), { code: "node22_version_mismatch" });
+  const cause = Error("import");
+  await assert.rejects(execute({}, { consumeImports() { throw cause; } }), { code: "imports_failed", cause });
+  const output = patch => ({ stdout: JSON.stringify({ ...goodOutput, ...patch }) });
+  for (const [code, reply] of [
+    ["binary_unavailable", { cause: Error("spawn"), exitCode: -2 }],
+    ["imports_failed", { timedOut: true }], ["imports_failed", { signal: "SIGTERM" }], ["imports_failed", { exitCode: 1 }],
+    ["imports_failed", { cause: { code: "output_oversized" } }], ["version_mismatch", output({ nodeVersion: "20.18.0" })],
+    ["result_malformed", { stdout: "{" }], ["result_malformed", output({ extra: true })],
+    ...[[...expectedEntries, imported(sellerName)], expectedEntries.slice(1), expectedEntries.toReversed(),
+      [{ ...imported(coreName), extra: true }, ...expectedEntries.slice(1)]].map(entries => ["result_malformed", output({ entries })]),
+    ["rejection_unlisted", output({ entries: [{ ...expectedEntries[3], package: coreName, subpath: "." }, ...expectedEntries.slice(1)] })],
+    ["rejection_missing", output({ entries: [...expectedEntries.slice(0, 3), { ...imported(clientName), subpath: journal }] })],
+  ]) {
+    await assert.rejects(execute({}, createRunCommandRecorder([{ stdout: stdoutLine, ...reply }])), { code: "node20_" + code });
+  }
+});
+
+test("a missing or different validated policy refuses before any import result or child launch, and the same policy and include rule reach both import legs", async t => {
+  const { runEmptyDirectoryImports } = await importsModule();
+  const { input, ports, imports } = await importSetup(t), { candidate } = input;
+  for (const [policy, code] of [[undefined, "missing"], [{}, "missing"], [{ ...candidate.policy, plannedVersion: "9.8.7" }, "mismatch"]]) {
+    await assert.rejects(runEmptyDirectoryImports({ ...input, candidate: { ...candidate, policy } }, ports), { code: "imports_policy_" + code });
+  }
+  assert.equal(ports.calls.length, 0);
+  assert.equal(imports.length, 0);
+  await runEmptyDirectoryImports(input, ports);
+  assert.deepEqual(imports.map(args => args[1].length), [3, 5]);
+  for (const [i, args] of imports.entries()) {
+    assert.equal(args[4], candidate.policy);
+    assert.equal(args[3](candidate.artifacts[1], { subpath: "./sqlite" }), i === 1);
+    assert.equal(args[3](candidate.artifacts[0], { subpath: "./sqlite" }), true);
+  }
+  const manifest = JSON.parse(await readFile(ports.calls[0].args[2]));
+  assert.deepEqual(manifest.policy, candidate.policy);
+  assert.equal(manifest.policySha256, candidate.policyDigest);
+  assert.deepEqual(manifest.exclude, exclusions);
+});
+
+test("the Node 20 child refuses a hook, a policy that does not match its digest, a path outside the consumer and a malformed manifest before importing anything", async t => {
+  const { runEmptyDirectoryImports, main } = await importsModule();
+  const { input, ports } = await importSetup(t);
+  await runEmptyDirectoryImports(input, ports);
+  const path = ports.calls[0].args[2], manifest = JSON.parse(await readFile(path));
+  let imports = 0;
+  async function run(contents, execArgv = [], complete = true) {
+    await writeFile(path, contents);
+    const stdout = capture(), stderr = capture();
+    const code = await main(["--manifest", path], { stdout, stderr, execArgv, env: {}, consumeImports(root, artifacts, log, include, policy) {
+      imports++;
+      assert.equal(root, manifest.consumerRoot);
+      assert.deepEqual(policy, manifest.policy);
+      assert.equal(include(artifacts[1], { subpath: "./sqlite" }), false);
+      for (const name of [coreName, nodeName, clientName]) log("imported " + name);
+      if (complete) log("rejected " + clientName + journal.slice(1) + ": node:sqlite is not available on Node 20");
+    } });
+    return { code, stdout: stdout.chunks.join(""), stderr: stderr.chunks.join("") };
+  }
+  const valid = JSON.stringify(manifest);
+  assert.equal(refusalOf(await run(valid, ["--loader"])).code, "production_mode_hook");
+  const outside = workDirectory(t), link = join(outside, "link");
+  await symlink(input.scratch, link);
+  for (const contents of ["{", Buffer.alloc(8 * MEBIBYTE + 1), ...[{ extra: 1 }, { consumerRoot: link }, { exclude: [] },
+    { policy: { ...manifest.policy, plannedVersion: "9.8.7" } }, { artifacts: manifest.artifacts.toReversed() }]
+    .map(patch => JSON.stringify({ ...manifest, ...patch }))]) {
+    assert.ok(refusalOf(await run(contents)).code);
+  }
+  assert.equal(imports, 0);
+  assert.deepEqual(await run(valid), { code: 0, stdout: JSON.stringify({ nodeVersion: process.versions.node, entries: expectedEntries }) + "\n", stderr: "" });
+  assert.equal(refusalOf(await run(valid, [], false)).code, "node20_imports_failed");
+  const root = join(input.scratch, "node_modules", coreName);
+  await rm(root, { recursive: true });
+  await symlink(outside, root);
+  assert.ok(refusalOf(await run(valid)).code);
+  assert.equal(imports, 2);
+});
+
+test("the Node 20 child started as a real process refuses an invalid manifest with a coded error on stderr and nothing on stdout", async t => {
+  const path = join(workDirectory(t), "invalid.json");
+  await writeFile(path, "{");
+  const result = await runReleaseCommand(process.execPath, [childScript, "--manifest", path], { cwd: REPOSITORY, seconds: 30, env: {} });
+  const refusal = refusalOf({ ...result, code: result.exitCode });
+  assert.equal(refusal.code, "node20_imports_failed");
+  assert.deepEqual(Object.keys(refusal).sort(), ["code", "message"]);
+  assert.ok(!result.stderr.includes(path));
+});
+
+test("the Node 20 child imports only the guard, the release check modules and the canonical entry", async () => {
+  const source = await readFile(childScript, "utf8");
+  const imports = [...source.matchAll(/^import\s+(?:[^;'"]*?from\s*)?["']([^"']+)["']/gm)].map(match => match[1]);
+  assert.deepEqual(imports.filter(spec => !spec.startsWith("node:")).sort(), [
+    "./qualification-mode-guard.mjs", "./release-checks.mjs", "./release-policy-rules.mjs", "@kynesyslabs/dacs/canonical",
+  ]);
+});
+
+test("the Node 20 child started on a real Node 20.19.0 binary imports a valid consumer through the real import check and reports each entry exactly", {
+  timeout: 120_000, skip: process.env.RELEASE_NODE20_BINARY === undefined && "RELEASE_NODE20_BINARY is unset",
+}, async t => {
+  const { runEmptyDirectoryImports } = await importsModule();
+  const { input, ports } = await importSetup(t), results = [];
+  const { node20 } = await runEmptyDirectoryImports({ ...input, node20Binary: process.env.RELEASE_NODE20_BINARY, env: process.env }, {
+    consumeImports: ports.consumeImports, nodeVersion: ports.nodeVersion,
+    async runCommand(...args) {
+      const result = await runReleaseCommand(...args);
+      results.push(result);
+      return result;
+    },
+  });
+  assert.equal(results.length, 1);
+  assert.equal(node20.nodeVersion, "20.19.0");
+  assert.deepEqual(node20.entries, expectedEntries);
+  assert.equal(node20.outputSha256, sha256Hex(results[0].stdout));
 });
