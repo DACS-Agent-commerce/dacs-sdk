@@ -4,6 +4,17 @@ import { openWorld } from './helpers/completed-purchase-world.mjs';
 
 const { driveCompletedPublicPurchase: drive, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 
+// Each row owns a listening seller and the discovery connector until its cleanup runs.
+async function guardRow(t, name, check) {
+  let events;
+  await t.test(name, async row => {
+    const w = await openWorld(row);
+    events = w.events;
+    await check(w);
+  });
+  assert.ok(events.closed.includes('host') && events.closed.includes('directory'), name);
+}
+
 test("a bare Listing id or an unverified Listing record refuses before any node read", async t => {
   const w = await openWorld(t);
   const { listing, ...inputs } = w.inputs;
@@ -22,6 +33,11 @@ test("a bare Listing id or an unverified Listing record refuses before any node 
 test("a Listing the service no longer verifies, a record that differs from the service's verified Listing, or an absent offline Agreement mode refuses before the first seller request", async t => {
   const w = await openWorld(t);
   await assert.rejects(drive({ ...w.inputs, listing: { ...w.inputs.listing, version: 123 } }), { code: 'listing_not_transactable' });
+  const { listing } = w.inputs;
+  const contentHash = (listing.contentHash[0] === '0' ? '1' : '0') + listing.contentHash.slice(1);
+  await assert.rejects(drive({ ...w.inputs, listing: { ...listing, contentHash } }),
+    e => e.code === 'listing_unverified' && e.message.includes(w.operation().id));
+  assert.deepEqual(w.events.paths, []);
   for (const [field, code] of [['listing', 'listing_unverified'], ['protocol', 'agreement_context_missing'], ['network', 'network_identity_mismatch']]) {
     const changed = w.change('prepare', (p, op) => { op.terms[field] = {}; });
     await assert.rejects(drive(changed), e => e.code === code && e.message.includes(w.operation().id));
@@ -31,6 +47,8 @@ test("a Listing the service no longer verifies, a record that differs from the s
 
 test("the start check refuses a protocol with no Agreement context capability before purchase preparation and accepts either kind", async t => {
   const w = await openWorld(t);
+  const malformed = { ...w.inputs.protocolPurchases, agreementContextCapabilityAvailable: 'true' };
+  await assert.rejects(drive({ ...w.inputs, protocolPurchases: malformed }), { name: 'TypeError', message: /protocolPurchases/ });
   for (const passiveOnly of [false, true]) {
     for (const kind of ['none', 'agreementContext', 'demDeliveryContext']) {
       const before = w.node.calls.length;
@@ -61,12 +79,13 @@ test("the caller's fee ceiling reaches the paid send unchanged and a fee above i
 });
 
 test("a paid send with no permit from the authorizer sends nothing, spends no wallet guard and names the refusal", async t => {
-  for (const permit of [undefined, null, 1]) {
-    const w = await openWorld(t);
-    await assert.rejects(drive({ ...w.inputs, authorizePaidSend: () => permit }), { code: 'paid_send_not_authorized' });
+  for (const [name, authorizePaidSend] of Object.entries({
+    missing: () => undefined, empty: () => null, invalid: () => 1, rejected: () => Promise.reject(Error('refused')),
+  })) await guardRow(t, name, async w => {
+    await assert.rejects(drive({ ...w.inputs, authorizePaidSend }), { code: 'paid_send_not_authorized' });
     assert.ok(!w.events.calls.includes('nativePaymentLane'));
     assert.equal(w.events.attempts, 0);
-  }
+  });
 });
 
 test("a declined answer from the authorizer sends nothing and the driver never approves itself", async t => {
@@ -78,14 +97,28 @@ test("a declined answer from the authorizer sends nothing and the driver never a
 });
 
 test("a permit is asked for the exact request, spent on that send only, and a second use is refused with no second send", async t => {
-  const w = await openWorld(t);
-  await drive(w.inputs);
-  const { request, permit } = w.events.permits.at(-1);
-  assert.equal(w.events.permits.length, 2);
-  assert.ok(Object.isFrozen(request.params[0]));
-  assert.equal(request, w.events.payment);
-  await assert.rejects(w.inputs.wallet.request(request, { paidApproval: permit }), { code: 'paid_approval_used' });
-  assert.equal(w.counts().payments, 1);
+  await guardRow(t, 'one permit for one request', async w => {
+    const calls = [];
+    await drive({ ...w.inputs, authorizePaidSend: (...args) => {
+      calls.push(args);
+      return w.inputs.authorizePaidSend(...args);
+    } });
+    const { request, permit } = w.events.permits.at(-1);
+    assert.deepEqual(calls, [[request]]);
+    assert.equal(w.events.permits.length, 2);
+    assert.ok(Object.isFrozen(request.params[0]));
+    assert.equal(request, w.events.payment);
+    await assert.rejects(w.inputs.wallet.request(request, { paidApproval: permit }), { code: 'paid_approval_used' });
+    assert.equal(w.counts().payments, 1);
+  });
+
+  await guardRow(t, 'the wallet refuses a permit issued for another request', async refused => {
+    await assert.rejects(drive({ ...refused.inputs, authorizePaidSend: request => refused.inputs.authorizePaidSend(structuredClone(request)) }),
+      error => error.code === 'payment_unresolved' && error.cause?.code === 'paid_approval_mismatch');
+    assert.equal(refused.events.calls.filter(name => name === 'reportWalletResult').length, 1);
+    assert.equal(refused.events.attempts, 0);
+    assert.equal(refused.counts().payments, 0);
+  });
 });
 
 test("a repeat after a refused permit reports the payment pending and never sends", async t => {
@@ -131,8 +164,7 @@ test("a frozen service view is accepted and the driver never compares it to an i
 });
 
 test("a context or plan step left indeterminate stays pending until the next explicit request and the driver adds no retry", async t => {
-  for (const step of ['agreementContextAccept', 'agreementPlan']) {
-    const w = await openWorld(t);
+  for (const step of ['agreementContextAccept', 'agreementPlan']) await guardRow(t, step, async w => {
     // Planning consumes the saved context locally. Lose that reply after the real service saved its signing request.
     if (step === 'agreementPlan') w.pause(step);
     else w.loseAnswer(step);
@@ -143,7 +175,7 @@ test("a context or plan step left indeterminate stays pending until the next exp
     const saved = w.snapshot();
     await drive(w.inputs);
     w.checkResume(saved);
-  }
+  });
 });
 
 test("two overlapping calls for one purchase pay once", async t => {
@@ -156,9 +188,19 @@ test("two overlapping calls for one purchase pay once", async t => {
 });
 
 test("a repeat after each retained stage resumes at the next stage and repeats no signature, CREATE or payment", async t => {
+  await guardRow(t, 'approve', async approved => {
+    approved.pause('approve');
+    await assert.rejects(drive(approved.inputs), { code: 'interrupted' });
+    assert.equal(approved.operation().status, 'payment_handoff');
+    const before = approved.counts();
+    await approved.reopen();
+    await assert.rejects(drive(approved.inputs), { code: 'payment_unresolved' });
+    assert.deepEqual(approved.counts(), before);
+    assert.equal(approved.events.attempts, 0);
+  });
+
   for (const point of ['prepare', 'agreementBeginRequest', 'proof', 'agreementBeginAccept', 'delegation', 'agreementDelegation', 'bundle',
-    'capability', 'agreementIdentityAccept', 'context', 'agreementContextAccept', 'proposal', 'agreementPlan', 'agreementSubmit', 'reportWalletResult']) {
-    const w = await openWorld(t);
+    'capability', 'agreementIdentityAccept', 'context', 'agreementContextAccept', 'proposal', 'agreementPlan', 'agreementSubmit', 'reportWalletResult']) await guardRow(t, point, async w => {
     w.pause(point);
     await assert.rejects(drive(w.inputs));
     const saved = w.snapshot();
@@ -167,5 +209,5 @@ test("a repeat after each retained stage resumes at the next stage and repeats n
     w.checkResume(saved);
     assert.equal(w.events.signatures.length, 5, point);
     assert.equal(w.counts().payments, 1);
-  }
+  });
 });

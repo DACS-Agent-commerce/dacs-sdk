@@ -104,18 +104,25 @@ function challengeOf(protocol) {
   return protocol.challenge.sessionNonce;
 }
 
-function vetRefs(protocol) {
+function vetRefs(protocol, completed = false) {
   const parties = protocol.planned?.draft?.parties;
   const ref = role => Array.isArray(parties) && parties.find(party => party?.role === role)?.vetRecordRef;
   const buyerVetRef = ref('buyer'), sellerVetRef = ref('seller');
+  if (completed) {
+    if (!validRef(buyerVetRef)) refuse('transcript_invalid', 'invalid buyerVetRef');
+    if (!validRef(sellerVetRef)) refuse('transcript_invalid', 'invalid sellerVetRef');
+  }
   if (parties?.length !== 2 || !plain(buyerVetRef) || !plain(sellerVetRef) || canonicalize(buyerVetRef) === canonicalize(sellerVetRef)) {
+    if (completed) refuse('transcript_invalid', 'expected distinct buyerVetRef and sellerVetRef');
     refuse('vet_ref_unverified', 'the Agreement needs distinct buyer and seller Vet references');
   }
   return structuredClone({ buyerVetRef, sellerVetRef });
 }
 
+const receiptHash = protocol => protocol.agreement?.anchorReceipt?.transactionRef?.value;
+
 function receipt(protocol) {
-  const value = protocol.agreement?.anchorReceipt?.transactionRef?.value;
+  const value = receiptHash(protocol);
   if (!hash(value)) refuse('agreement_create_unverified', 'missing Agreement CREATE receipt', protocol.stage);
   return value;
 }
@@ -262,15 +269,14 @@ function completed(operation, paymentTxHash, refs) {
     refuse('deliverable_unverified', 'delivery readback is inconclusive', latest);
   }
   if (operation.status !== 'settled_verified' || !['delivery-ready', 'delivered'].includes(stage) ||
-      delivery?.status !== stage || !hash(delivery.payloadHash)) refuse('deliverable_unverified', 'delivery is pending verification', delivery);
-  const finalRefs = vetRefs(protocol);
+      !hash(delivery?.payloadHash)) refuse('deliverable_unverified', 'delivery is pending verification', delivery);
+  const finalRefs = vetRefs(protocol, true);
   if (refs && canonicalize(refs) !== canonicalize(finalRefs)) refuse('vet_ref_unverified', 'the planned Vet references changed');
-  const transcript = { challenge: challengeOf(protocol), ...finalRefs, agreementCreateTxHash: receipt(protocol), paymentTxHash,
+  const transcript = { challenge: protocol.challenge?.sessionNonce, ...finalRefs, agreementCreateTxHash: receiptHash(protocol), paymentTxHash,
     deliverable: { payloadHash: delivery.payloadHash, status: stage }, jobId };
   if (!exact(transcript, TRANSCRIPT)) refuse('transcript_invalid', 'unexpected transcript keys');
-  for (const key of ['buyerVetRef', 'sellerVetRef']) {
-    if (!validRef(transcript[key])) refuse('transcript_invalid', 'invalid ' + key);
-  }
+  if (!plain(protocol.challenge) || !text(transcript.challenge)) refuse('transcript_invalid', 'invalid challenge');
+  if (!hash(transcript.agreementCreateTxHash)) refuse('transcript_invalid', 'invalid agreementCreateTxHash');
   if (!text(jobId)) refuse('transcript_invalid', 'invalid jobId');
   if (paymentTxHash === transcript.agreementCreateTxHash) refuse('transcript_invalid', 'paymentTxHash repeats the Agreement CREATE');
   return deepFreeze({ jobId, transcript });
