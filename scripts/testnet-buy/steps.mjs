@@ -102,9 +102,13 @@ const cellMatches = (value, cell) => cell === '*' ? typeof value === 'string' &&
  * stops refused, and `approval` and `paymentHandoff` drive the payment. A pair no row names stops the run.
  */
 export const PURCHASE_STEPS = Object.freeze([
-  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'prepare', next: 'agreementIdentity' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'prepare', next: 'agreementBeginRequest' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementBeginRequest', next: 'agreementBeginAccept' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementBeginAccept', next: 'agreementIdentity' }),
   Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementIdentity', next: 'agreementDelegation' }),
-  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementDelegation', next: 'agreementPlan' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementDelegation', next: 'agreementIdentityAccept' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementIdentityAccept', next: 'agreementContextAccept' }),
+  Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'agreementContextAccept', next: 'agreementPlan' }),
   Object.freeze({ status: 'agreement_pending', stage: 'agreement-signing', completed: 'agreementPlan', next: 'agreementSubmit' }),
   Object.freeze({ status: 'agreement_pending', stage: ['agreement-signing', 'agreement-anchored'], completed: 'agreementSubmit', next: 'agreementCommitPending' }),
   Object.freeze({ status: 'awaiting_approval', stage: 'seller-committed', completed: 'agreementSubmit', next: 'approval' }),
@@ -119,8 +123,9 @@ export const PURCHASE_STEPS = Object.freeze([
 
 // The record step name for a completed local step, so a stop names a value the result writer admits.
 const RECORD_STEP_OF = Object.freeze({
-  prepare: 'prepare', agreementIdentity: 'agreement-identity', agreementDelegation: 'agreement-delegation',
-  agreementPlan: 'agreement-plan', agreementSubmit: 'agreement-submit', approve: 'payment-approval',
+  prepare: 'prepare', agreementBeginRequest: 'agreement-begin-request', agreementBeginAccept: 'agreement-begin-accept',
+  agreementIdentity: 'agreement-identity', agreementDelegation: 'agreement-delegation',
+  agreementIdentityAccept: 'agreement-identity-accept', agreementContextAccept: 'agreement-context-accept', agreementPlan: 'agreement-plan', agreementSubmit: 'agreement-submit', approve: 'payment-approval',
   reportWalletResult: 'payment-report', 'verify-deal-poll': 'verify-deal-poll',
 });
 
@@ -160,7 +165,9 @@ const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(() => res
 
 /**
  * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
- * `prepare` through the closed `PURCHASE_STEPS` table: Agreement identity, delegation, plan and submit; the approval
+ * `prepare` through the closed `PURCHASE_STEPS` table: the delegated seller session's begin request and accept, Agreement
+ * identity, delegation, the session's identity accept and context accept, plan and submit (the wallet signs the begin,
+ * delegation and identity messages once each, and the plan reuses the identity signature); the approval
  * challenge and its exact-content wallet transfer; one `reportWalletResult`; a bounded active `verifyDeal` poll every
  * two seconds; then one passive readback through `passiveReadback.service`. The token comes only from
  * `buyer.soleRetainedPurchase()` after `prepare`; the 14-minute window starts at the monotonic reading before `prepare`
@@ -186,6 +193,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
   let operation = null, completed, token = null, operationId = null;
   let delegationMessage = null, identityMessage = null, agreementRequest = null, handoffPayload = null;
+  let beginMessage = null, presentationSignature = null;
   let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
   const attempted = new Set();
@@ -278,7 +286,19 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
         attempted.add(next);
       }
       try {
-        if (next === 'agreementIdentity') {
+        if (next === 'agreementBeginRequest') {
+          currentStep = 'agreement-begin-request';
+          const answer = await activeCall(() => buyer.service.agreementBeginRequest({ operationId, token, address: selection.walletAddress }));
+          operation = answer.operation;
+          beginMessage = answer.message;
+          stepOf('agreement-begin-request'); completed = 'agreementBeginRequest';
+        } else if (next === 'agreementBeginAccept') {
+          currentStep = 'agreement-begin-accept';
+          const buyerProofSignature = await sign(beginMessage);
+          const answer = await activeCall(() => buyer.service.agreementBeginAccept({ operationId, token, buyerProofSignature }));
+          operation = answer.operation;
+          stepOf('agreement-begin-accept'); completed = 'agreementBeginAccept';
+        } else if (next === 'agreementIdentity') {
           currentStep = 'agreement-identity';
           const answer = await activeCall(() => buyer.service.agreementIdentity({ operationId, token, address: selection.walletAddress }));
           operation = answer.operation;
@@ -291,10 +311,21 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           operation = answer.operation;
           identityMessage = answer.message;
           stepOf('agreement-delegation'); completed = 'agreementDelegation';
+        } else if (next === 'agreementIdentityAccept') {
+          currentStep = 'agreement-identity-accept';
+          presentationSignature = await sign(identityMessage);
+          const answer = await activeCall(() => buyer.service.agreementIdentityAccept({ operationId, token, presentationSignature }));
+          operation = answer.operation;
+          stepOf('agreement-identity-accept'); completed = 'agreementIdentityAccept';
+        } else if (next === 'agreementContextAccept') {
+          currentStep = 'agreement-context-accept';
+          const answer = await activeCall(() => buyer.service.agreementContextAccept({ operationId, token }));
+          operation = answer.operation;
+          stepOf('agreement-context-accept'); completed = 'agreementContextAccept';
         } else if (next === 'agreementPlan') {
           currentStep = 'agreement-plan';
-          const identitySignature = await sign(identityMessage);
-          const answer = await activeCall(() => buyer.service.agreementPlan({ operationId, token, signature: identitySignature }));
+          // The client checks that the plan's presentation is the one the identity accept saved.
+          const answer = await activeCall(() => buyer.service.agreementPlan({ operationId, token, signature: presentationSignature }));
           operation = answer.operation;
           agreementRequest = answer.request;
           stepOf('agreement-plan'); completed = 'agreementPlan';
@@ -308,6 +339,12 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           operation = answer.operation;
           const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
           if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
+          const tuple = operation?.state?.protocol?.commitment?.anchoredB64;
+          if (tuple) {
+            const commitment = JSON.parse(Buffer.from(tuple, 'base64').toString('utf8'));
+            const hash = commitment.anchorReceipt.transactionRef.value;
+            if (CREATE_HASH.test(hash)) record.transaction('agreement-submit', hash);
+          }
           assertActive();
           stepOf('agreement-submit'); completed = 'agreementSubmit';
         } else if (next === 'agreementCommitPending') {

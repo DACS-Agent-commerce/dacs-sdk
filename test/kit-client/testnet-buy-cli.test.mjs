@@ -624,6 +624,8 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   const help = terminal();
   assert.equal(await runTestnetBuy({ argv: ['--help'], io: help.io, clock: cliClock() }), 0);
   assert.match(help.written(), /same state directory/);
+  assert.match(help.written(), /session-key/);
+  assert.match(help.written(), /"delegatedSessions".*"encryptionKeyPath".*seller-session-key\.json/);
 });
 
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
@@ -718,9 +720,9 @@ test('signals after prepare retain passive readback, one seller shutdown and one
   let effects = 0, stopped = 0, written = 0;
   buyer.service.prepare = async (request) => ({ operation: { id: RETAINED_ID, accountId: request.accountId,
     status: 'agreement_pending', state: { protocol: { stage: 'identity' } } } });
-  buyer.service.agreementIdentity = async () => {
+  buyer.service.agreementBeginRequest = async () => {
     process.emit('SIGINT');
-    return { operation: { id: RETAINED_ID, status: 'agreement_pending', state: { protocol: { stage: 'identity' } } }, delegation: { message: 'TEST-delegation' } };
+    return { operation: { id: RETAINED_ID, status: 'agreement_pending', state: { protocol: { stage: 'identity' } } }, message: 'TEST-begin-message' };
   };
   buyer.wallet.request = async () => { effects += 1; throw new Error('unexpected effect'); };
   const verify = buyer.passive.verifyDeal.bind(buyer.passive);

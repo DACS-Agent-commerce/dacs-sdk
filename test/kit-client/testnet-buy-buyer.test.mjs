@@ -22,6 +22,8 @@ import { composeTestnetBuyer, createKeystoreReaders, createSelectionBinder, deli
 import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { READBACK_DEADLINE_MS, READBACK_PASSIVE_METHODS, readbackPurchase } from '../../scripts/testnet-buy/steps.mjs';
 import { BUYER, SELLER, SESSION, bindWireProfile } from './fixtures.mjs';
+import { protocolSupport } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
+import { fixtureListing } from '../../packages/dacs-client/test/fixtures/listings.mjs';
 import { LOCAL } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { api, scriptedNode, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { queuedOwner } from '../../packages/dacs-client/test/helpers/queued-owner.mjs';
@@ -1007,4 +1009,15 @@ test('closing the composed buyer locks its wallet, stops every member and a late
   const valid = await openReadbackFor(world, { now: () => READBACK_NOW + 6_000 });
   assert.ok(valid.tokenWindowEnd > 0);
   await valid.close();
+});
+
+test("the composed buyer's native terms pass the wallet network check for the TP-1 chain domain", async (t) => {
+  const world = await composedBuyer(t);
+  const listing = fixtureListing(SELLER, { now: T0, publicEndpoint: ORIGIN });
+  assert.equal(protocolSupport(listing).supported, true, 'the fixture Listing is the supported fixed-price pipeline');
+  const domain = { mode: 'public-chain-read', network: wire.TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: world.buyer.binding.profile.chainIdentity };
+  const prepared = await world.buyer.protocol.prepareTerms({ verification: { listing }, domain });
+  assert.equal(prepared.state.stage, 'identity');
+  assert.ok(prepared.terms.sellerTransport, 'the terms declare the seller transport');
+  assert.equal(prepared.terms.sellerAgent, ORIGIN);
 });

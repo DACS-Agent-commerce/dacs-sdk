@@ -39,6 +39,10 @@ const USAGE_LINES = [
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',
+  'Before buying, run dacs-seller session-key --data-dir <seller-data-dir> and set this member in seller.json',
+  'using the absolute path to the key in that directory.',
+  '  "delegatedSessions": { "encryptionKeyPath": "<seller-data-dir>/seller-session-key.json" }',
+  '',
   'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
   'journal and idempotency key, so it cannot protect against a second payment.',
 ].join('\n');

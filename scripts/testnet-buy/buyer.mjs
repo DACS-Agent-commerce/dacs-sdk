@@ -461,8 +461,9 @@ export async function composeTestnetBuyer(options) {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped: latch.stopped, fetchImpl, now, feeCeilingOs,
       receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sourceCapability.chainReader(), listingVerifier: verifier,
       service: { kind: 'fixed-text' }, buyerAccess,
-      dacsProtocol: { walletAgreement: { rpcUrl, network: 'testnet', sourceCapability, journal, walletFactory: paidFactory },
-        nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
+      // Agreement and payment must use the signing wallet's binding. The delivery reader also declares seller publications.
+      dacsProtocol: { walletAgreement: { rpcUrl, network: TP1_APPROVED_IDENTITY_RECORD.network, sourceCapability: composition.transport, journal, walletFactory: paidFactory },
+        nativeSellerCommitment, nativeAgreementPayment: composition.transport, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
     return Object.freeze({
