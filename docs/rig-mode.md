@@ -1,0 +1,103 @@
+# Private Demos rig
+
+Use this profile for repeatable purchases with valueless coins on the private four-node host3 network. **Rig output is not testnet evidence.** It says nothing about the deployed TP-1 build, its operators, its stewards, mainnet, or the value of an asset.
+
+With no selector, the seller and buy driver use the SDK's approved TP-1 pins. There is no environment switch. Each selected process writes a warning with the canonical file's SHA-256 to stderr. The buy driver captures its child seller's stderr in the run directory.
+
+## Before the first run
+
+Use an isolated checkout on host3 with Node 22.22.2 or newer in the 22 line, or Node 24.15 or newer in the 24 line. Use dedicated seller and buyer identities, a new seller directory and a separate keystore funded only on the rig. Never reuse TP-1 state, secrets or evidence. Keep the entire run directory outside Git.
+
+Start the private nodes from the intended node build. Wait for two confirmed blocks. Obtain the actual deployed artifact and the node's enrollment attestation **public** key file from the operator. The file contains the raw 32-byte public key encoded as unpadded base64url. The signing key stays on the node. Confirm the genesis, build and node operator independently before trusting the file. The generator observes one node and cannot authenticate an HTTP peer or prove the binary it runs.
+
+From the SDK root, set `RIG` to an absolute, private location. Set `RPC_PORT` to the actual host3 node port, `NODE_ARTIFACT` to the deployed artifact path and `STAMP_PUBLIC_FILE` to the attestation public file. Run the following in Bash.
+
+```bash
+umask 077
+mkdir -p "$RIG"
+npm ci
+npm run build
+npm run host:build
+
+RPC="http://127.0.0.1:$RPC_PORT"
+PROFILE="$RIG/network.json"
+node scripts/rig/make-profile.mjs --rpc "$RPC" --keys "$RIG/signers" \
+  --artifact "$NODE_ARTIFACT" --enrollment "$STAMP_PUBLIC_FILE" --out "$PROFILE"
+sha256sum "$PROFILE"
+```
+
+The generator expects a bare origin without a trailing slash. Only canonical literal loopback addresses and RFC 1918 IPv4 addresses are admitted. DNS names, credentials, paths, query strings, redirects and public addresses are refused. HTTP is for this controlled network only. Never map a local origin to a public chain.
+
+The generator creates or reloads two separate Ed25519 keys in a real, owner-only 0700 directory. Key files must be regular, single-link, owner-only 0600 files. It signs the deployment and the non-production native DEM rail, and creates a new 0600 profile without overwriting an existing file. Preserve the exact bytes without formatting or adding a newline. Compare the digest through a trusted channel. The file contains its own trust roots, so anyone who can replace it can choose new roots.
+
+The version 1 document pins the exact `getChainIdentity` triple, block two, the numeric signature-domain chain ID, allowed origins, deployment and deployer, rail and steward, and enrollment key. A chain ID in the identity response can be text or null. The numeric ID comes separately from `getNetworkInfo`. The deployment pins the canonical RPC root, reported version, commit, dirty flag, artifact digest and native operations. The seller checks its exact deployment endpoint. Live reads compare the reported build fields and any reported artifact digest. Deployment evidence expires after 30 days.
+
+The SDK rejects the approved TP-1 genesis, fixture and release-refused identities, and mainnet or production chain names. The snapshot specifies **no mainnet genesis hashes**. Add confirmed hashes to the shared refusal list in `src/wire/approval.ts` before using a new release. A private IP or a chain name alone cannot identify every network. Never run this against mainnet.
+
+## Configure the seller
+
+Use the [seller setup guide](../packages/dacs-seller/README.md) for the account, listing terms, service, receipt fee ceilings, approvals and proxy. Run the checkout's seller CLI.
+
+```bash
+SELLER="$RIG/seller"
+mkdir -p "$SELLER"
+node packages/dacs-seller/bin/dacs-seller.mjs init --data-dir "$SELLER"
+node packages/dacs-seller/bin/dacs-seller.mjs session-key --data-dir "$SELLER"
+```
+
+Edit `$SELLER/seller.json`. Merge these fields using the real absolute path and RPC port.
+
+```json
+{
+  "networkProfile": { "kind": "rig", "file": "/absolute/rig/network.json" },
+  "rpcUrl": "http://127.0.0.1:53550/",
+  "listener": { "mode": "proxy", "host": "127.0.0.1", "port": 8787 }
+}
+```
+
+Omit `rpcChainIdentity` and `enrollmentAttestationKey` to use the profile's values. Explicit values must match. The buy driver starts the seller itself and accepts a loopback proxy listener and policy approval only. Keep the public HTTPS seller origin, TLS proxy and directory rules in place. Configure a dedicated development directory and HTTPS routes that publish only the rig listing. The exception for private HTTP applies only to node RPC. Do not publish rig data into a TP-1 directory.
+
+The node's enrollment service must attest the buyer for this listing and profile. Use the same TP-1 protocol tuple, the rig genesis as `chainIdentity` and `rig/<64-character profile hash>` as `pinVersion`. The SDK retains the request, nonce, signature, block and participant checks. Fund both identities using the private network's provisioning process. Then publish and check the listing.
+
+```bash
+node packages/dacs-seller/bin/dacs-seller.mjs listing publish --data-dir "$SELLER"
+node packages/dacs-seller/bin/dacs-seller.mjs doctor --data-dir "$SELLER"
+```
+
+## Enroll the seller locally and buy
+
+Verify the seller claim and listing independently. Set `SELLER_CLAIM`, `LISTING_ID`, `LISTING_VERSION`, `DIRECTORY_ORIGIN`, `BUYER_ADDRESS`, `FEE_CEILING_OS` and the absolute `KEYSTORE` path. Use the [buyer keystore format](../packages/dacs-client/README.md). Provide a new owner-only `$RIG/policy.json` with the following fields and the actual buyer HTTPS origin. The policy's use string is the existing approval protocol value.
+
+```json
+{"use":"live-testnet","origin":"https://buyer.example.org","purpose":"approve purchase","challengeTtlMs":300000,"handoffTtlMs":900000}
+```
+
+The enrollment command records local operator approval of the named seller. It does not enroll the buyer on the node. Choose a new run path for each new purchase. Run in a terminal and answer the wallet and approval prompts there.
+
+```bash
+node scripts/rig/make-enrollment.mjs --network-profile "$PROFILE" \
+  --seller-claim "$SELLER_CLAIM" --out "$RIG/seller-enrollment.json"
+
+RUN="$RIG/buy-001"
+common=(--network-profile "$PROFILE" --state-dir "$RUN" --rpc "$RPC/" \
+  --transport-authority rig-buyer --keystore "$KEYSTORE" --buyer-address "$BUYER_ADDRESS" \
+  --seller-enrollment-file "$RIG/seller-enrollment.json" --purchase-policy "$RIG/policy.json")
+node scripts/testnet-buy.mjs buy "${common[@]}" --seller-data-dir "$SELLER" \
+  --directory-origin "$DIRECTORY_ORIGIN" --listing-id "$LISTING_ID" \
+  --listing-version "$LISTING_VERSION" --seller-claim "$SELLER_CLAIM" \
+  --fee-ceiling-os "$FEE_CEILING_OS" --result "$RUN.result.json"
+```
+
+After an interruption or unknown outcome, use the same state and profile before considering another purchase.
+
+```bash
+node scripts/testnet-buy.mjs readback "${common[@]}" --result "$RUN.readback.json"
+```
+
+## Evidence and reset
+
+Rig results and local evidence carry `networkProfile` with `kind` equal to `rig` and `hash` equal to the canonical SHA-256. Databases carry the stamp in store metadata or signed state. Wire artifacts use the profile-bound pin version so their signature schemas remain unchanged. Preserve complete databases, journals and receipts. Do not copy individual rows, strip stamps or count rig runs toward TP-1 acceptance.
+
+A new deployment, genesis, block two, signer, origin or regenerated file can change the digest. Resolve outstanding purchases first. Create fresh state and enrollment for a new digest. Keep prior runs with their original profiles. To return to TP-1 use the original TP-1 directory and enrollment and omit the selector on both sides.
+
+Run `node --test test/rig/*.test.mjs` after building to exercise the fake node, profile refusals, evidence separation and buyer and seller composition. Those tests never broadcast a funded purchase.
