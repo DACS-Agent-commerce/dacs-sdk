@@ -426,6 +426,46 @@ probe('README buyer host inputs: option refusals in order, approve, the local re
   assert.deepEqual(host.purposes, { APPROVE_PURCHASE: 'approve-purchase' });
   assert.equal(host.feeCeilingOs, '50000000000');
 });
+const buyerProtocolPath = '@kynesyslabs/dacs-client/host/buyer-protocol-inputs';
+probe('README buyer protocol inputs bind wallet access, both transports and the receipt limits to one session',
+  [buyerProtocolPath, 'createBuyerProtocolInputs', '{hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs}',
+    'sourceCapability', 'walletAgreement.sourceCapability', 'nativeAgreementPayment', 'buyerAccess', 'receiptFeeCeilings',
+    'buyerMandateCapOs', 'receipt_fee_ceiling_mismatch', 'buyer_mandate_cap_required', 'buyer_mandate_cap_malformed',
+    'session_wallet_invalid', 'buyerAccess.assertWallet', 'buyer_access_closed', 'close()'], async t => {
+  const { createBuyerProtocolInputs } = await import(buyerProtocolPath);
+  const { isDevnetAgreementTransport, isDevnetSettlementTransport } = await import('@kynesyslabs/dacs-client/node-wallet');
+  const { keystoreDir, keystoreWorld } = await import('./helpers/keystore-world.mjs');
+  const admissionDouble = await loadAdmissionDouble();
+  t.after(() => admissionDouble.setPurchaseAdmission('held'));
+  const { db } = database(t), feeCeilingOs = client.PAID_WRITE_FEE_CEILING_OS;
+  const ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(), handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now: () => NOW });
+  const hostInputs = client.createBuyerHostInputs({ db, ops, selection: { listingId: 'TEST_listing' },
+    publicOrigin: 'https://buyer.test', feeCeilingOs, stopped: () => false, approval: () => false, enrollment: { entriesFor: () => [] } });
+  const wallet = await keystoreWorld(t, keystoreDir(t).file(), { approve: hostInputs.approve, listings: hostInputs.listings,
+    purchases: hostInputs.purchases, participantImplementations: hostInputs.participantImplementations, feeCeilingOs });
+  const session = await wallet.build();
+  const options = { hostInputs, session, owner: wallet.passOwner, journal: wallet.journal,
+    directoryOrigin: 'https://directory.test', buyerMandateCapOs: '100000000000' };
+  const refuses = (change, message) => assert.rejects(createBuyerProtocolInputs({ ...options, ...change }), { name: 'TypeError', message });
+  await refuses({ buyerMandateCapOs: undefined }, 'buyer_mandate_cap_required');
+  await refuses({ buyerMandateCapOs: '01' }, 'buyer_mandate_cap_malformed');
+  await refuses({ hostInputs: Object.freeze({ ...hostInputs, feeCeilingOs: '1' }) }, 'receipt_fee_ceiling_mismatch');
+  await refuses({ session: { ...session, wallet: { getPublicAccount: () => null } } }, 'session_wallet_invalid');
+  const inputs = await createBuyerProtocolInputs(options);
+  try {
+    assert.ok(Object.isFrozen(inputs));
+    assert.equal(inputs.buyerMandateCapOs, options.buyerMandateCapOs);
+    assert.deepEqual(inputs.receiptFeeCeilings, { payFeeCeilingOs: feeCeilingOs, anchorFeeCeilingOs: feeCeilingOs });
+    assert.ok(isDevnetAgreementTransport(inputs.sourceCapability));
+    assert.ok(isDevnetSettlementTransport(inputs.sourceCapability));
+    inputs.buyerAccess.assertWallet(client.normalizeDemosAddress(session.wallet.getPublicAccount().address));
+    assert.throws(() => inputs.buyerAccess.assertWallet(PAYEE), { code: 'buyer_access_closed' });
+  } finally {
+    const closing = inputs.close();
+    assert.equal(inputs.close(), closing);
+    await closing;
+  }
+});
 probe('README buyer enrollment and paid-send authorizer: the opener refuses before any read, and one answer makes one permit',
   ['openBuyerEnrollment({endpoint, transportAuthority, claim, listingPin, trustedNode})', 'transport_mismatch', 'createPaidSendAuthorizer({approval, stopped})',
     'authorizePaidSend(wallet, request, {feeCeilingOs})', 'preparePaidWrite', 'approval(preview.content)', 'authorizePaidWrite', 'writes_stopped', 'paid_send_declined',
