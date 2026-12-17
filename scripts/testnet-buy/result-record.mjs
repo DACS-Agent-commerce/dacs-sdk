@@ -12,8 +12,9 @@ const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 // The one next step after an unknown outcome: read back from the same state directory before any new buy.
 const UNKNOWN_OUTCOME_ACTION = 'readback_same_state_dir_before_new_buy';
 const STEPS = new Set([
-  'seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify', 'prepare', 'agreement-identity',
-  'agreement-delegation', 'agreement-plan', 'agreement-submit', 'payment-approval', 'payment-handoff', 'payment-report',
+  'seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify', 'prepare', 'agreement-begin-request',
+  'agreement-begin-accept', 'agreement-identity', 'agreement-delegation', 'agreement-identity-accept', 'agreement-context-accept',
+  'agreement-plan', 'agreement-submit', 'payment-approval', 'payment-handoff', 'payment-report',
   'verify-deal-poll', 'readback', 'seller-stop',
 ]);
 const OUTCOMES = new Set(['ok', 'refused', 'incomplete', 'unknown']);
