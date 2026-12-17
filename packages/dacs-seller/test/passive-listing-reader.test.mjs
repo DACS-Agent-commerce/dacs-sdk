@@ -355,23 +355,50 @@ test('an aborted signal refuses before any read, and an abort during the read st
   assert.ok(during.node.calls.at(-1).startsWith('GET '), 'the storage read is the last one started');
 });
 
-test('a canonical HTTPS root reaches the observer and Listing readback; plain http, even for the approved testnet address, is refused by the reader and the passive adapter before any read', async (t) => {
-  const { published, node, read } = readerWorld(t, { endpoint: HTTPS_ROOT });
-  assert.deepEqual((await read()).listing, published.listing);
-  assert.equal(node.calls[0], 'getBlockByNumber');
-  assert.ok(node.calls.includes(`GET /storage-program/${published.native.storageAddress}`));
-  assert.deepEqual([...new Set(node.requests.map(({ origin }) => `${origin}/`))], [HTTPS_ROOT]);
-  assert.deepEqual([...new Set(node.requests.map(({ redirect }) => redirect))], ['error'], 'every read refuses a redirect');
+const approvedRoots = [HTTP_ROOT, 'http://localhost:53550/', HTTPS_ROOT];
 
-  const refusedNode = scriptedNode(publishedListing());
-  for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
-    assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: refusedNode.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(refusedNode, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
+function checkPublishedRead(result, published, node, endpoint, redirect) {
+  const { receipt } = result;
+  assert.equal(result.finality, 'not-established');
+  assert.equal(result.evidenceMode, PASSIVE_MODE);
+  assert.equal(result.demosEvidence.chainIdentity, CHAIN);
+  assert.equal(receipt.writer, seller.claim);
+  assert.equal(receipt.logicalAddress, published.logicalAddress);
+  assert.equal(receipt.nativeAddress, published.native.storageAddress);
+  assert.equal(receipt.transactionRef.value, published.projection.hash);
+  assert.equal(receipt.contentHash, published.projection.content.data[1].metadata.contentHash);
+  assert.ok(node.calls.includes(`GET /storage-program/${published.native.storageAddress}`));
+  for (const request of node.requests) {
+    assert.equal(request.origin, new URL(endpoint).origin);
+    assert.equal(request.redirect, redirect);
   }
-  assert.deepEqual(refusedNode.calls, []);
+}
+
+test('the passive Listing reader authenticates a Listing over approved testnet HTTP and HTTPS roots', async (t) => {
+  for (const endpoint of approvedRoots) {
+    const { published, node, read } = readerWorld(t, { endpoint });
+    const result = await read();
+    assert.ok(Object.isFrozen(result));
+    assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'status']);
+    assert.equal(result.status, 'present');
+    assert.deepEqual(result.listing, published.listing);
+    assert.equal(node.calls[0], 'getBlockByNumber');
+    checkPublishedRead(result, published, node, endpoint, 'error');
+  }
 });
 
-test('an endpoint that is not a canonical HTTPS root, or a redirect, refuses before any read', async (t) => {
+test('the passive adapter authenticates a Listing over approved testnet HTTP and HTTPS roots', async () => {
+  for (const rpcUrl of approvedRoots) {
+    const published = publishedListing(), node = scriptedNode(published);
+    const adapter = passiveAdapter(node, { rpcUrl });
+    const result = await adapter.read(published.logicalAddress, { expectedWriter: seller.claim, expectedArtifactKind: 'Listing',
+      signedProjection: published.projection, nativeAddress: published.native.storageAddress });
+    assert.deepEqual(result.artifact, published.listing);
+    checkPublishedRead(result, published, node, rpcUrl, 'manual');
+  }
+});
+
+test('passive HTTP admission preserves pin, root, record and redirect refusals', async (t) => {
   for (const chainIdentity of [undefined, 'd'.repeat(64)]) {
     for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
       assert.throws(() => createNodeTransportOwner({ endpoint, transportAuthority: 'TEST-direct-owner', fetchImpl: async () => assert.fail('no read'), chainIdentity }),
@@ -379,27 +406,29 @@ test('an endpoint that is not a canonical HTTPS root, or a redirect, refuses bef
     }
   }
   const node = scriptedNode(publishedListing());
-  for (const endpoint of ['https://rpc.example.invalid/rpc', 'https://u:p@rpc.example.invalid/', 'https://rpc.example.invalid/?q=1', 'https://rpc.example.invalid/#f',
-    'https://RPC.example.invalid/', 'https://rpc.example.invalid', 'http://203.0.113.7:53550/rpc']) {
-    assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: node.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
+  for (const scheme of ['http', 'https']) {
+    const root = `${scheme}://rpc.example.invalid/`;
+    for (const endpoint of [root + 'rpc', root + '?q=1', root + '#f', root.replace('rpc', 'RPC'),
+      root.slice(0, -1), root.replace('rpc', 'u:p@rpc')]) {
+      assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: node.fetch }), { code: 'transport_mismatch' }, endpoint);
+      assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }),
+        { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS or approved testnet HTTP root endpoint' }, endpoint);
+    }
+    for (const fetchImpl of [undefined, 'TEST-not-a-function']) {
+      assert.throws(() => createPassiveListingReader({ endpoint: root, fetchImpl }), { code: 'transport_mismatch' });
+    }
+    assert.doesNotThrow(() => passiveAdapter(node, { rpcUrl: root }));
+    for (const [identityRecord, code] of [[{ ...RECORD, chainIdentity: 'd'.repeat(64) }, 'tp1_identity_unapproved'],
+      [{ ...RECORD, chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, 'tp1_identity_fixture'], [null, 'tp1_identity_unapproved']]) {
+      assert.throws(() => passiveAdapter(node, { rpcUrl: root, identityRecord }), { code }, String(identityRecord?.chainIdentity));
+    }
+    assert.deepEqual(node.calls, []);
+    const redirected = readerWorld(t, { endpoint: root });
+    redirected.node.respond = () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example.invalid/' } });
+    await refusal(redirected.read());
+    assert.deepEqual(redirected.node.calls, ['getBlockByNumber'], 'the redirected identity read is the only request');
+    assert.deepEqual(redirected.node.requests.map(({ redirect }) => redirect), ['error']);
   }
-  assert.throws(() => createPassiveListingReader({ endpoint: HTTPS_ROOT, fetchImpl: 'TEST-not-a-function' }), { code: 'transport_mismatch' });
-  assert.deepEqual(node.calls, []);
-
-  // The passive adapter admits an https root under the approved identity record; any other record refuses before the endpoint is judged.
-  assert.doesNotThrow(() => passiveAdapter(node, { rpcUrl: HTTPS_ROOT }));
-  for (const [identityRecord, code] of [[{ ...RECORD, chainIdentity: 'd'.repeat(64) }, 'tp1_identity_unapproved'],
-    [{ ...RECORD, chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, 'tp1_identity_fixture'], [null, 'tp1_identity_unapproved']]) {
-    assert.throws(() => passiveAdapter(node, { rpcUrl: HTTPS_ROOT, identityRecord }), { code }, String(identityRecord?.chainIdentity));
-  }
-  assert.deepEqual(node.calls, []);
-
-  const redirected = readerWorld(t);
-  redirected.node.respond = () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example.invalid/' } });
-  await refusal(redirected.read());
-  assert.deepEqual(redirected.node.calls, ['getBlockByNumber'], 'the redirected identity read is the only request');
-  assert.deepEqual(redirected.node.requests.map(({ redirect }) => redirect), ['error']);
 });
 
 test('close ends the reader: a later read rejects transport_closed', async (t) => {

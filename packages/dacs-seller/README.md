@@ -1922,7 +1922,10 @@ must send the public `Host`, or it is answered 421.
   65,536 bytes and 10,000 ms. Neither opens a wallet, key or journal.
 - `createPassiveListingReader({ endpoint, fetchImpl })`
   (`src/devnet-demo/passive-listing-reader.mjs`) opens one read-only connection
-  (a canonical https root; plain http is refused `transport_mismatch`) and returns `{ readPublishedListing, close() }`. `readPublishedListing({ logicalAddress,
+  at a canonical HTTPS root or an HTTP root pinned to the SDK-approved testnet.
+  Other endpoints and a missing or non-function `fetchImpl` cause
+  `transport_mismatch` before any read. The reader returns
+  `{ readPublishedListing, close() }`. `readPublishedListing({ logicalAddress,
   writer, signedProjection, nativeAddress, signal })` checks the node's chain
   against the approved identity record, then reads the writer's Listing CREATE
   and authenticates it against the included transaction and the signed
@@ -1931,8 +1934,9 @@ must send the public `Host`, or it is answered 421.
   labels a live receipt has, but this read establishes no finality. It refuses
   `writer-required`, `invalid` or `indeterminate` (cause kept, also for a node
   on another chain or an answer that carries the simulation marker), the
-  signal's abort reason, and `transport_closed` after `close()`. Each reply is
-  limited to 1 MiB, each name-index page to 50 rows and each read to 10 s. It
+  signal's abort reason, and `transport_closed` after `close()`. Identity replies are
+  limited to 4 MiB and adapter replies to 1 MiB. Each name-index page holds
+  at most 50 rows and each read has a 10 s deadline. It
   never writes, signs or recovers, and keeps nothing after it closes. `fetchImpl`
   is required, with no default (a missing or non-function value refuses
   `transport_mismatch` before any read); the simulation marker is refused on
