@@ -4,13 +4,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
-import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
@@ -533,7 +532,8 @@ test('the private key handle signs and seals only for a live row under the curre
 
 // The public retirement entry, run from the packed package in the consumer made by `npm run seller:prepare`:
 // `retireNow` records one report for a live key and one for a damaged key, keeps both rows and the records across a clean
-// restart, and reads no node, buyer or journal source. The same run under the shipped guard, with no loader, refuses first.
+// restart, and reads no node, buyer or journal source. The same installed package with its guard switch at the documented
+// refusing value, started with no loader, refuses first.
 test('retireNow keeps a live key and durable report without any retirement source read', { timeout: INSTALLED_RUN_TIMEOUT_MS * 3 }, (t) => {
   assert.ok(process.env.DACS_SELLER_SMOKE_DIR, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const app = realpathSync(process.env.DACS_SELLER_SMOKE_DIR);
@@ -546,16 +546,14 @@ test('retireNow keeps a live key and durable report without any retirement sourc
   const register = join(work, 'register-kit-guard-fixture.mjs');
   writeFileSync(register, `import { registerKitGuardFixture } from ${JSON.stringify(new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href)};\n`
     + `registerKitGuardFixture([${JSON.stringify(installedGuard)}]);\n`);
-  // Records every file the child opens, so the run can prove the retirement call opened nothing under the wire journal. The
-  // guard fixture preloads are left out of the child; any other preload this process was started with stays.
+  // Records every file the child opens, so the run can prove the retirement call opened nothing under the wire journal.
   const recorder = join(work, 'record-data-opens.mjs');
   writeFileSync(recorder, `import fs from 'node:fs';\nimport fsp from 'node:fs/promises';\nimport { syncBuiltinESMExports } from 'node:module';\n`
     + `import { resolve } from 'node:path';\nconst opened = (globalThis.__TEST_DATA_OPENS = []);\n`
     + `const record = (original) => (path, ...rest) => { if (typeof path === 'string') opened.push(resolve(path)); return original(path, ...rest); };\n`
     + `for (const [target, names] of [[fs, ['open', 'openSync', 'readFile', 'readFileSync', 'createReadStream']], [fsp, ['open', 'readFile']]]) `
     + `for (const name of names) target[name] = record(target[name]);\nsyncBuiltinESMExports();\n`);
-  const inherited = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !/kit-guard-fixture|package-under-test-guard/.test(option));
-  const nodeOptions = [...inherited, `--import=${pathToFileURL(register).href}`, `--import=${pathToFileURL(recorder).href}`].join(' ');
+  const nodeOptions = [`--import=${pathToFileURL(register).href}`, `--import=${pathToFileURL(recorder).href}`].join(' ');
   const run = spawnSync(process.execPath, [join(work, 'installed-seller-host.mjs'), '--retirement-probe'],
     { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: nodeOptions } });
   assert.equal(run.status, 0, `the installed retirement run failed\n${run.stdout}\n${run.stderr}`);
@@ -610,12 +608,24 @@ test('retireNow keeps a live key and durable report without any retirement sourc
     assert.deepEqual(out.reads[after], out.reads[before], `${after} reads nothing`);
   }
 
-  // The installed guard is served off by the test-only loader, as a re-held build ships it, so the installed entry refuses
-  // before a directory, lock, session or report.
-  const off = spawnSync(process.execPath, [join(work, 'installed-seller-host.mjs')],
-    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: heldNodeOptions([installedGuard]) } });
+  // The shipped switch admits. The same installed package with only that switch at its documented refusing value, 'off', and started
+  // clean, with no loader or option, reads it and refuses before a directory, lock, session or report.
+  const installedPackage = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const held = join(work, 'held-consumer'), heldPackage = join(held, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const guardFile = join(heldPackage, 'src', 'kit-operation-guard.mjs');
+  const switchLine = /^(export const KIT_OPERATION_GUARD = )'testnet-tp1';$/m;
+  cpSync(installedPackage, heldPackage, { recursive: true, filter: (source) => basename(source) !== 'node_modules' });
+  if (existsSync(join(installedPackage, 'node_modules'))) symlinkSync(join(installedPackage, 'node_modules'), join(heldPackage, 'node_modules'));
+  for (const helper of ['installed-seller-host.mjs', 'signed-buyer-driver.mjs']) copyFileSync(join(work, helper), join(held, helper));
+  assert.match(readFileSync(join(installedPackage, 'src', 'kit-operation-guard.mjs'), 'utf8'), switchLine, 'the shipped switch admits');
+  writeFileSync(guardFile, readFileSync(guardFile, 'utf8').replace(switchLine, "$1'off';"));
+  const off = spawnSync(process.execPath, [join(held, 'installed-seller-host.mjs')],
+    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work } });
   assert.equal(off.status, 0, `the guard-off run failed\n${off.stdout}\n${off.stderr}`);
-  assert.deepEqual(JSON.parse(off.stdout.trim().split('\n').at(-1)).guardOff,
+  const refused = JSON.parse(off.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(refused.environment, { execArgv: [], nodeOptions: null }, 'the child has no loader or option');
+  assert.equal(realpathSync(join(app, refused.packageRoot)), realpathSync(heldPackage), 'the child loaded the package with the off switch');
+  assert.deepEqual(refused.guardOff,
     { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } });
 });
 
