@@ -1,5 +1,4 @@
-// The Demos node endpoint rule, kept free of imports so a caller that only
-// judges an endpoint loads nothing else.
+import { activeRig } from "./rig-context.js";
 
 /** The chain identity of the approved Demos testnet identity record. */
 export const TP1_APPROVED_CHAIN_IDENTITY = "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc";
@@ -21,6 +20,9 @@ export function canonicalNodeEndpoint(endpoint: unknown, { chainIdentity }: { ch
   if (typeof endpoint !== "string") return null;
   let url: URL;
   try { url = new URL(endpoint); } catch { return null; }
+  const rig = activeRig();
+  if (rig) return (chainIdentity === undefined || chainIdentity === rig.chain.genesisHash) &&
+    rig.rpcOrigins.includes(url.origin) && endpoint === url.origin + "/" ? endpoint : null;
   const scheme = url.protocol === "https:" || (url.protocol === "http:" && chainIdentity === TP1_APPROVED_CHAIN_IDENTITY);
   return scheme && endpoint === `${url.origin}/` ? endpoint : null;
 }

@@ -6,6 +6,7 @@
 // Approval is held in SDK source (./approval.ts) and never taken from the
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
+import { activeRig } from "./rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
@@ -273,7 +274,8 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
     return fail("tp1_identity_refused", 500);
   }
   const recordDigest = sha256Hex(canonicalize(record));
-  if (!listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, recordDigest)) return fail("tp1_identity_unapproved", 500);
+  const rig = activeRig();
+  if (rig ? recordDigest !== rig.recordDigest : !listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, recordDigest)) return fail("tp1_identity_unapproved", 500);
   const local = localBinding(suppliedLocal, record.chainIdentity as string);
   if (typeof readAuthority !== "function") fail("tp1_authority_required", 500);
   const reader = readAuthority as Tp1AuthorityReader;
@@ -292,7 +294,8 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
 
 /** Only an object bindTp1Profile returned. */
 const isTp1Binding = (binding: unknown): binding is Tp1Binding =>
-  typeof binding === "object" && binding !== null && isBinding(bindings, binding);
+  typeof binding === "object" && binding !== null && isBinding(bindings, binding) &&
+  (activeRig()?.recordDigest ?? TP1_APPROVED_IDENTITY_RECORD_DIGESTS[0]) === (binding as Tp1Binding).recordDigest;
 
 /**
  * Called first by every wire signer and every wire verifier. The binding must

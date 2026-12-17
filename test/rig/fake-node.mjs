@@ -1,0 +1,35 @@
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { makeProfile } from '../../scripts/rig/make-profile.mjs';
+
+export async function fakeNode(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
+  const chain = { chainId: 'private-test', genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
+  const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
+  const info = { chainId: 7, nodeVersion, forks: { signatureDomain: { activated: true } } };
+  const block = (number, previousHash) => ({ number, id: number + 1, status: 'confirmed', hash: sha256Hex('block ' + number), content: { previousHash } });
+  const first = block(1, chain.genesisHash), second = block(2, first.hash);
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const { message, data } = JSON.parse(Buffer.concat(parts)).params[0];
+    const response = { getChainIdentity: chain, getNetworkInfo: info, getBlockByNumber: [null, first, second][data?.blockNumber] }[message];
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(response ? { result: 200, response, require_reply: false, extra: '' }
+      : { result: 400, response: 'error', require_reply: false, extra: 'Block number not provided' }));
+  });
+  t.after(async () => { server.close(); server.closeAllConnections(); await rm(dir, { recursive: true, force: true }); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const rpc = 'http://127.0.0.1:' + server.address().port;
+  const options = { rpc, keys: join(dir, 'keys'), out: join(dir, 'profile.json'), enrollment: join(dir, 'stamp'), artifact: join(dir, 'artifact') };
+  await writeFile(options.artifact, 'test executable');
+  await writeFile(options.enrollment, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x);
+  const hash = await makeProfile(options);
+  return { dir, chain, info, first, second, options, hash, endpoint: rpc + '/' };
+}

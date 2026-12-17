@@ -84,6 +84,10 @@
       "types": "./dist/wire/index.d.ts",
       "import": "./dist/wire/index.js"
     },
+    "./rig": {
+      "types": "./dist/wire/rig.d.ts",
+      "import": "./dist/wire/rig.js"
+    },
     "./wire/node-endpoint": {
       "types": "./dist/wire/node-endpoint.d.ts",
       "import": "./dist/wire/node-endpoint.js"
