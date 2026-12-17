@@ -37,26 +37,33 @@ test('resumeProof signs the selected authenticated hint scope and refuses a miss
   assert.equal(w.state.signs.length, signs, 'nothing is signed for a missing or malformed scope');
 });
 
-test('wire authentication refuses another job before signing', async (t) => {
+for (const [label, patch] of [
+  ['approval reference', { approvalRef: {} }], ['route proof', { proofForRoute() {} }],
+  ['committed route', { committedRoute() {} }], ['unknown option', { extraUnknown: true }],
+  ['evidence callback', { evidence: 'invalid' }], ['stop callback', { assertNotStopped: 'invalid' }],
+]) test(`wire authentication refuses malformed fixture ${label} before signing`, async (t) => {
   const w = await world(t);
-  await assert.rejects(w.auth.request(DACS_SELLER_HTTP_PATHS.state, { jobId: 'other-job' }, '{"jobId":"other-job"}'), { code: 'peer_job_mismatch' });
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, ...patch }), TypeError);
   assert.equal(w.state.signs.length, 0);
 });
 
-test('ready retained routes skip capability decisions and still check the current request', async (t) => {
+for (const [label, configure] of [
+  ['symbol option', (options) => ({ ...options, [Symbol('unknown')]: true })],
+  ['inherited options', (options) => Object.create(options)],
+  ['non-plain options', (options) => Object.assign(new Date(0), options)],
+]) test(`wire authentication refuses fixture ${label} before signing`, async (t) => {
   const w = await world(t);
-  const { context, proposals, commitments, commitmentSignature } = DACS_SELLER_HTTP_PATHS;
-  for (const path of [context, proposals, commitments, commitmentSignature]) {
-    const body = { jobId: w.job.jobId, scope: { jobId: w.job.jobId } };
-    const text = JSON.stringify(body);
-    let decisions = 0, checks = 0;
-    const retained = { decide: async () => { decisions += 1; return null; }, authorizeCurrent: () => { checks += 1; } };
-    const signed = await w.auth.request(path, body, text, { retained });
-    assert.equal(signed.continuation, null, path);
-    assert.deepEqual({ decisions, checks }, { decisions: 0, checks: 1 }, path);
-    const signs = w.state.signs.length, cause = new Error('TEST request changed');
-    retained.authorizeCurrent = () => { throw cause; };
-    await assert.rejects(w.auth.request(path, body, text, { retained }), (error) => error === cause, path);
-    assert.equal(w.state.signs.length, signs, path);
-  }
+  assert.throws(() => w.signedPeerAuthentication(configure(w.options)), TypeError);
+  assert.equal(w.state.signs.length, 0);
+});
+
+test('wire authentication keeps its three-member interface with optional callbacks', async (t) => {
+  const w = await world(t);
+  let checks = 0;
+  const authentication = w.signedPeerAuthentication({ ...w.options, evidence: () => ({}), assertNotStopped: () => { checks++; } });
+  assert.deepEqual(Object.keys(authentication).sort(), ['request', 'resumeProof', 'verifyResponse']);
+  assert.equal(Object.isFrozen(authentication), true);
+  await authentication.request(DACS_SELLER_HTTP_PATHS.proposals, { jobId: w.job.jobId }, JSON.stringify({ jobId: w.job.jobId }));
+  assert.ok(checks > 0);
+  assert.equal(w.state.signs.length, 1);
 });

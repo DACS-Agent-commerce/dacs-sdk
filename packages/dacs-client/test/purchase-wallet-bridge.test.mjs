@@ -19,7 +19,7 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 const { createPurchaseWalletBridge } = await import('@kynesyslabs/dacs-client/purchase/wallet-bridge');
 const { DemosSr2BridgeError } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../src/devnet-demo/commitment-consumer.mjs');
-const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs?stored-flow');
+const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await import('./helpers/keystore-world.mjs');
@@ -265,7 +265,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const { db, ops, op } = share ?? purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey);
   const handBack = (answer, stage) => ({ disposition: answer.disposition, stage, reason: answer.reason });
   let feeReads = 0;
-  globalThis[Symbol.for('TEST-stored-request-flows')] = {
+  globalThis[Symbol.for('TEST-wallet-protocol-flow')] = {
     payment: null, evidence: null, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
     answer: async () => { throw new Error('TEST-seller-offline'); },
     async exchange({ anchorAdapter }) {

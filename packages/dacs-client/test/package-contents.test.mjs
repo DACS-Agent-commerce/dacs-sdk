@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -77,22 +77,26 @@ test('the packed source reader and delivery options are recorded by the client r
   assert.throws(() => validateFiles(client, manifest, files.filter(path => path !== 'src/dacs/sr2-receipts.mjs')), /missing packed target: \.\/src\/dacs\/sr2-receipts\.mjs/);
 });
 
-test('the packed client ships the private keyless brand module, and its installed root exposes neither the registrations nor the internal registry factory', t => {
+test('the packed client ships no session key or wire authentication module, and retains the keyless brand module', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const removed = ['src/dacs/seller-session-keys.mjs', 'src/dacs/seller-wire-authentication.mjs'];
   assert.ok(entryPointClosure().includes('src/dacs/keyless-brands.mjs'));
   assert.ok(manifest.files.includes('src/dacs/keyless-brands.mjs'));
-  for (const retired of ['src/dacs/seller-wire-authentication.mjs', 'src/dacs/session-delegation-revision.mjs']) {
+  for (const retired of removed) {
     assert.equal(entryPointClosure().includes(retired), false);
     assert.equal(manifest.files.includes(retired), false);
+    assert.equal(existsSync(join(packageDir, retired)), false);
   }
+  assert.equal(entryPointClosure().includes('src/dacs/session-delegation-revision.mjs'), false);
+  assert.equal(manifest.files.includes('src/dacs/session-delegation-revision.mjs'), false);
+  assert.equal(existsSync(join(packageDir, 'src/dacs/keyless-brands.mjs')), true);
   const { app, run } = installPackedPair(t);
+  for (const retired of removed) assert.equal(existsSync(join(app, 'node_modules/@kynesyslabs/dacs-client', retired)), false, retired);
+  assert.equal(existsSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs')), true);
   writeFileSync(join(app, 'keyless-brands.mjs'), `
     import assert from 'node:assert/strict';
-    import { existsSync } from 'node:fs';
     const client = await import('@kynesyslabs/dacs-client');
-    for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
-    assert.equal('createSellerSessionKeys' in client, false, 'createSellerSessionKeys');
-    assert.ok(existsSync(new URL('./node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs', import.meta.url)));
+    for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeys', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
     assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
   `);
   run(process.execPath, ['keyless-brands.mjs'], app);

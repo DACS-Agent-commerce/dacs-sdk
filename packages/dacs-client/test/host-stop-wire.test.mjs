@@ -70,6 +70,24 @@ test('a stop seen when a request starts stores no bytes and counts no attempt, a
   assert.equal(s.fetches.length, 1); assert.equal(s.record(P).attempts, 1);
 });
 
+test('a stopped delegated purchase reaches the stop guard and sends no command', async (t) => {
+  t.mock.restoreAll();
+  // The control: the same delegated setup, not stopped, reaches the seller's proposal command.
+  const control = await delegatedBuyerWorld(t, { paid: true }), flow = await plannedPurchase(control);
+  await flow.p.call('agreementSubmit', { agreementSignature: control.walletSign(control.stored(flow.p.id).state.protocol.planned.agreementMessage) });
+  assert.equal(control.commandSends(PATHS.proposals).length, 1, 'the control reaches the proposal');
+  // The stop turns on inside the seller exchange, after the delegated setup and before the proposal is dispatched.
+  const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+  const before = w.commandSends().length;
+  w.changeNext(PATHS.state, (answer) => { w.setStopped(true); return answer; });
+  const result = await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  const row = result.operation;
+  assert.equal(row.status, 'agreement_pending');
+  assert.equal(row.state.protocol.sellerSuspension.cause, 'writes_stopped');
+  assert.equal(row.state.protocol.attempts.at(-1).reason, 'proposal-publication: host stop refused: writes_stopped');
+  assert.deepEqual(w.commandSends().slice(before).filter(({ route }) => [PATHS.proposals, PATHS.commitments, PATHS.payments].includes(route)), [], 'no proposal, commitment or payment command was sent');
+});
+
 test('a stop that turns on inside the agreement exchange signs nothing, fetches nothing, records the suspension, and submitAgreement resolves with an indeterminate agreement note', async (t) => {
   t.mock.restoreAll();
   const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
