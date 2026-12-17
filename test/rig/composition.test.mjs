@@ -89,3 +89,28 @@ test('embedded wallet accepts HTTP only for the selected rig declaration', async
   assert.throws(() => createDevnetAgreementWalletTransport(profile, { relayOrigin }));
   await assert.rejects(createRigAgreementWalletTransport(profile, { relayOrigin }));
 });
+
+test('buy driver opens a keystore, native source, receipt reader and passive service with rig admission', async t => {
+  const { addressOfFixture, keystoreDir, PASSPHRASE } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
+  const { composeTestnetBuyer } = await import('../../scripts/testnet-buy/buyer.mjs');
+  const { createRunLatch, validatePurchasePolicy, openPurchasePolicy } = await import('../../scripts/testnet-buy/limits.mjs');
+  const { makeEnrollment } = await import('../../scripts/rig/make-enrollment.mjs');
+  const { dir, options, endpoint, hash } = await fakeNode(t);
+  const seller = 'did:demos:agent:' + '3'.repeat(64), sellerEnrollmentFile = join(dir, 'enrollment.json');
+  await makeEnrollment({ file: options.out, claim: seller, out: sellerEnrollmentFile }, quiet);
+  const keystorePath = keystoreDir(t).file(), buyerAddress = await addressOfFixture(t);
+  await withRigProfile(options.out, async () => {
+    const policy = validatePurchasePolicy({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300000,
+      handoffTtlMs: 900000, origin: 'https://buyer.example.com' });
+    await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
+    const buyer = await composeTestnetBuyer({ stateDir: dir, mode: 'buy', rpcUrl: endpoint, transportAuthority: 'buyer',
+      keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '50000000000', latch: createRunLatch(),
+      approval: { approve: async () => false }, clock: { now: Date.now, setTimer: setTimeout, clearTimer: clearTimeout }, now: Date.now,
+      directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile,
+      selection: { listingId: 'rig-listing', version: 1, seller } });
+    try {
+      assert.equal(buyer.binding.profile.pinVersion, 'rig/' + hash);
+      assert.ok(buyer.openPassiveService());
+    } finally { await buyer.close(); }
+  }, quiet);
+});

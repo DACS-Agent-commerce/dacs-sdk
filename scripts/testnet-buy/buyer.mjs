@@ -436,9 +436,9 @@ export async function composeTestnetBuyer(options) {
     const expected = { network: networkIdentityRecord().network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
       endpoint: local.endpoint, transportAuthority: local.transportAuthority };
     const sourceCapability = createDevnetDeliveryTransport({ admission, expected, transportOwner: owner, journal, boundary: composition.effectBoundary,
-      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(activeRig() ? { ...TP1_DELIVERY_SOURCE_OPTIONS,
-        fallback: { ...TP1_DELIVERY_SOURCE_OPTIONS.fallback, documentation: networkIdentityRecord().provenance.documentation },
-        reviewedBlockTwoHash: activeRig().blockTwoHash } : TP1_DELIVERY_SOURCE_OPTIONS),
+      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(activeRig() ? Object.freeze({ ...TP1_DELIVERY_SOURCE_OPTIONS,
+        fallback: Object.freeze({ ...TP1_DELIVERY_SOURCE_OPTIONS.fallback, documentation: networkIdentityRecord().provenance.documentation }),
+        reviewedBlockTwoHash: activeRig().blockTwoHash }) : TP1_DELIVERY_SOURCE_OPTIONS),
       settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM', authority: token },
       deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: token } });
     closers.push(() => sourceCapability.close());
