@@ -25,6 +25,7 @@ test('npm pack ships every package entry point, their reviewed import closure an
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const [pack] = JSON.parse(result.stdout);
   const files = pack.files.map(file => file.path).sort();
+  assert.ok(files.includes('src/drive-completed-public-purchase.mjs'));
   for (const path of files) {
     if (path === 'src/public/portal/embedded-wallet/sdk-provider.mjs') continue; // the session's one reviewed portal module
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
