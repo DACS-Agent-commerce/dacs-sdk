@@ -348,8 +348,7 @@ function admitListener(listener, listing) {
 // `seller_session_key_invalid` before the lock. The host copies it before locking and seals delegated keys with it in the transport store.
 // Keys are reported at startup and after each periodic sweep. The copy is zeroed on start failure, or after the store closes and before unlocking.
 // Delegated hosts serve `/dacs/v1/sessions/begin`: wallet proof gets a session claim signed by the seller's read-only role; ordinary hosts return not found.
-// Direct nonpublic Base requests refuse 403 seller_session_identity_required. `/dacs/v1/sessions/commands` serves state, buyer-copy, context,
-// proposal, commitment, payment and bundle commands through the delegated command path.
+// Direct nonpublic Base requests refuse 403 seller_session_identity_required; `/dacs/v1/sessions/commands` serves state, buyer-copy, context, proposal, commitment, payment and bundle commands.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
