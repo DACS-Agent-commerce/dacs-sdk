@@ -17,9 +17,9 @@ import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore
   from '@kynesyslabs/dacs-client';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
-import { TP1_DELIVERY_SOURCE_OPTIONS, createDevnetDeliveryTransport } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
+import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
-import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, admitTp1Authority, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
+import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
 
 const SECRET_FILE = 'handoff-secret';
@@ -407,24 +407,18 @@ export async function composeTestnetBuyer(options) {
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: mode === 'buy' ? 'create' : 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
+      deliverySource: { ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
+        settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM' },
+        deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3 } },
       identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: readers.listings, purchases: readers.purchases,
       participantImplementations: readers.participantImplementations, approve: approval.approve, stopped: latch.stopped, feeCeilingOs, clock: { now } });
     closers.push(() => composition.close());
-    const { binding } = composition;
+    const { binding, transport: sourceCapability, deliveryAuthority: token } = composition;
     const walletAddress = composition.wallet.getPublicAccount().address;
     const accountId = localAccounts?.accountId ?? `local:${walletAddress}`;
     const admission = { binding, currentLocal: owner.currentLocal };
     const directory = createDirectoryClient({ origin: directoryOrigin, fetchImpl });
     const verifier = createListingVerifier({ admission, directory, chain: listingChain, now });
-    const token = await admitTp1Authority({ binding, currentLocal: owner.currentLocal });
-    const local = owner.currentLocal();
-    const expected = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
-      endpoint: local.endpoint, transportAuthority: local.transportAuthority };
-    const sourceCapability = createDevnetDeliveryTransport({ admission, expected, transportOwner: owner, journal, boundary: composition.effectBoundary,
-      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
-      settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM', authority: token },
-      deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: token } });
-    closers.push(() => sourceCapability.close());
     const receipts = createAuthenticatedReceiptReader({ rpcUrl, fetchImpl, now, sourceCapability });
     const readDelivery = async (input) => {
       if (typeof input?.logicalAddress !== 'string' || typeof input?.deliveryBinding !== 'object') return { status: 'rejected', reason: 'the delivery read scope differs' };
@@ -461,9 +455,8 @@ export async function composeTestnetBuyer(options) {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped: latch.stopped, fetchImpl, now, feeCeilingOs,
       receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sourceCapability.chainReader(), listingVerifier: verifier,
       service: { kind: 'fixed-text' }, buyerAccess,
-      // Agreement and payment must use the signing wallet's binding. The delivery reader also declares seller publications.
-      dacsProtocol: { walletAgreement: { rpcUrl, network: TP1_APPROVED_IDENTITY_RECORD.network, sourceCapability: composition.transport, journal, walletFactory: paidFactory },
-        nativeSellerCommitment, nativeAgreementPayment: composition.transport, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
+      dacsProtocol: { walletAgreement: { rpcUrl, network: TP1_APPROVED_IDENTITY_RECORD.network, sourceCapability, journal, walletFactory: paidFactory },
+        nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
     return Object.freeze({

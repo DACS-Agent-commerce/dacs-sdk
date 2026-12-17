@@ -306,7 +306,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     const outcome = incomplete || inProgress || verified ? 'incomplete' : (rows[0]?.result ?? 'unknown');
     const code = incomplete ? rows[0]?.code : (inProgress ? 'purchase_in_progress' : (verified ? 'payment_only' : rows[0]?.code));
     record.step('readback', outcome, code, rows[0]?.causeCode);
-    record.stop = { reason: latch.reason() ?? (incomplete ? 'unknown-outcome' : 'none') };
+    // Keep an incomplete read's recovery instruction even if closing the buyer fails.
+    if (incomplete) latch.stop('unknown-outcome');
+    record.stop = { reason: latch.reason() ?? 'none' };
   } finally {
     try { await opened.close(); }
     catch (cause) { refusalRecord(record, 'readback', { code: 'buyer_close_failed', cause }, latch); }

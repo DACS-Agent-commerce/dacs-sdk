@@ -8,6 +8,13 @@ export async function installPaidWorldSeams({ mock }) {
   installFactoryStandIns();
   register('./testnet-buy-https-loader.mjs', import.meta.url, { data: { url: client('seller-https-connector').href } });
   const seams = { endpointProofs: [], calls: [], protocolOptions: [], receiptReaders: [], freshAnswer: null, omitProtocolOption: null };
+  // The fixture node keeps the original signed broadcasts. Supply only the pointer here.
+  // The buyer still verifies the signature, execution, block and native program through its own reader.
+  const readback = client('buyer-chain-readback');
+  const chain = await import(readback);
+  mock.module(readback, { namedExports: { ...chain, signedCreateFor(address, { retained } = {}) {
+    return chain.signedCreateFor(address, { retained }) ?? seams.nodeCreate(address);
+  } } });
   const verification = client('verification');
   const real = await import(verification);
   mock.module(verification, { namedExports: { ...real, createListingVerifier(options) {
@@ -55,6 +62,7 @@ export async function installPaidWorldSeams({ mock }) {
   const approval = new URL('../../scripts/testnet-buy/approval.mjs', import.meta.url);
   const factory = await import(approval);
   mock.module(approval, { namedExports: { ...factory, createPaidApprovedWalletFactory(options) {
+    seams.walletTransport = options.session.transport;
     const paid = factory.createPaidApprovedWalletFactory(options);
     if (!seams.refused) return paid;
     const refusal = options.approval.approvedWalletFactory(options);

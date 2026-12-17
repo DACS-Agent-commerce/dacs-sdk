@@ -370,6 +370,12 @@ Then it reads the file once and refuses:
 - a composition stage's own error;
 - `keystore_address_mismatch`, after closing the composition, when the wallet is not `expectedAddress`.
 
+For a purchase that reads seller evidence, pass `deliverySource` to `openKeystoreWalletSession`.
+Spread `TP1_DELIVERY_SOURCE_OPTIONS` into it and add the `settlementPublication` and `deliveryPublication` declarations without `authority`.
+The session checks the source settings against the approved node policy and supplies the same admitted authority to both declarations.
+Use its returned `transport` for the Agreement, native payment and receipt reads so the wallet signs the same binding the buyer verifies.
+Without this option the wallet uses its Agreement transport.
+
 Messages never echo the path, the passphrase or the decipher's error. It writes, caches and logs nothing, never creates or rewrites a keystore, and zero-fills every phrase copy it makes. Its session needs a current effect pass for every transaction signature and every `confirmTx` and `broadcastTx` body (`effect_pass_required`, before anything is signed or sent). A plain `passContext()` pass is enough, and no option turns the rule off.
 
 A keystore buyer pays only for content it approved beforehand, in three steps. Outside any effect pass, `preparePaidWrite` (below) gives the exact content, and the host shows `content` and gets the user's approval of those bytes. Then `authorizePaidWrite(prepared, content)`, on the composition (for its default wallet) and on each wallet view, resolves an opaque one-use permit. Inside its effect pass, the host sends the same request once, on the view that prepared it, with `wallet.request(request, {paidApproval: permit})`. The wallet's approval step compares its complete approval request with the approved `content` and spends the permit. Before the inner transaction signature, the session compares the content Demos finalized with `signedContent`, and the pass's fee ceiling with the approved `feeCeilingOs`; a higher or a lower ceiling is refused too. Any difference fails `paid_approval_mismatch` with nothing signed or sent. The host's `approve` callback is not asked for this write; it still answers the keystore session's other approvals, such as a `sign` request.
@@ -425,7 +431,7 @@ A token is the object `admitTp1Authority` returns; the label is its serialized f
 | Seller composition members | `wallet`, `walletFactory`, `internalCauseOf`, `effectPass`, `runInEffectPass`, `close`, `transport`, `observer`, `paymentEvidenceAdapter`, `withheldReopen` |
 | Buyer composition members (`createNodeWalletSession`) | `wallet`, `walletFactory`, `internalCauseOf`, `effectPass`, `runInEffectPass`, `effectBoundary`, `transport`, `close`, `withheldReopen` |
 | `composeNodeWalletSession` members | the buyer composition's members and `binding` |
-| `openKeystoreWalletSession` members | the `composeNodeWalletSession` members, `preparePaidWrite` and `authorizePaidWrite`; each wallet view also has both |
+| `openKeystoreWalletSession` members | the `composeNodeWalletSession` members and `deliveryAuthority` when `deliverySource` is set. The session and each wallet view expose `preparePaidWrite` and `authorizePaidWrite` |
 
 | Adapter member | Class under the hold |
 |---|---|
