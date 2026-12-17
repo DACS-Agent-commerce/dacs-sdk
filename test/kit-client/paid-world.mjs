@@ -26,6 +26,7 @@ import { createRunRecord, readbackPurchase, runPurchase } from '../../scripts/te
 import { assertSellerChainHandoff, createSellerFixtureNode } from './seller-child.mjs';
 import { createScriptedTerminal } from './testnet-buy-terminal.mjs';
 
+const SESSION_PATHS = new Set(['begin', 'bootstrap', 'identity', 'commands'].map((route) => '/dacs/v1/sessions/' + route));
 const DIRECTORY = 'https://directory.example.com';
 const POLICY = { use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 };
 
@@ -102,13 +103,21 @@ function transport(world) {
     const { pathname: path, origin, search } = new URL(url);
     const call = { origin, path, method: init.method ?? 'GET' };
     world.calls.push(call);
-    if (origin === new URL(relay.endpoint).origin) return node.fetch(url, init);
+    if (origin === new URL(relay.endpoint).origin) {
+      assert.ok((call.method === 'POST' && path === '/') || (call.method === 'GET' && path.startsWith('/storage-program/stor-')));
+      return node.fetch(url, init);
+    }
     if (origin === DIRECTORY) {
-      if (directory.status === 'absent') return Response.json({}, { status: 404 });
+      assert.equal(call.method, 'GET');
+      if (directory.status === 'absent') {
+        return path === '/api/dacs/listings' ? Response.json({ listings: [] }) : Response.json({}, { status: 404 });
+      }
       if (path === '/api/dacs/listings') return Response.json({ listings: [{ ...summary, status: directory.status }] });
       if (path.startsWith('/api/dacs/listings/')) return Response.json(verification.listing);
     }
     if (origin === config.publicOrigin) {
+      assert.ok((call.method === 'GET' && path === '/.well-known/dacs-seller.json')
+        || (call.method === 'POST' && SESSION_PATHS.has(path)));
       world.sellerCalls.push(call);
       const response = await forward(started.host.url + path + search, init);
       call.status = response.status;
@@ -149,10 +158,8 @@ export function countedPassive(world, member) {
 export function observeBuyer(world, buyer) {
   const { service } = buyer;
   return { ...buyer, service: { ...service, async prepare(input) {
-
     const result = await service.prepare(input);
     world.prepared.push(result.operation);
-
     return result;
   }, async reportWalletResult(input) {
     world.reporting = true;
@@ -180,6 +187,7 @@ async function openBuyer(t, world) {
 export async function createPaidWorld(t, { seams, refused = false }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
+  // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
   const phrase = entropyToMnemonic(new Uint8Array(32).fill(7), wordlist);
   const { address: buyerAddress, privateKey } = await deriveWalletIdentity(phrase);
   privateKey.fill(0);
@@ -244,6 +252,7 @@ export function assertPaidResult(world, record) {
   assert.equal(record.purchaseId, world.prepared[0].id);
   assert.equal(world.active.at(-1)?.verification.outcome, 'verified');
   assert.equal(world.active.at(-1).operation.status, 'settled_verified');
+  assert.ok(['delivery-ready', 'delivered'].includes(world.active.at(-1).operation.state.protocol.stage));
   assert.deepEqual(world.passive, [record.purchaseId]);
   assert.deepEqual(world.status, [record.purchaseId]);
   assertPaymentOnly(record.readback);

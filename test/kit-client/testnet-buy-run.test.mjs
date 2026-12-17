@@ -458,7 +458,7 @@ for (const field of ['accountId', 'walletAddress', 'protocol']) {
 
 for (const boundary of ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
   'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'TEST-begin-message', 'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message', 'TEST-anchor-message', 'TEST-approval-message', 'sendTransaction', 'reportWalletResult', 'verifyDeal']) {
-  test(`a response crossing the deadline at ${boundary} starts no later signature, send or report`, async () => {
+  test(`when ${boundary} crosses the token deadline the buyer starts no further signature, send or report`, async () => {
     const clock = testClock(1_000), buyer = happyBuyer();
     buyer.on('agreementPlan', () => ({ operation: operation('agreement_pending', 'agreement-signing'), request: {
       agreementMessage: 'TEST-agreement-message', anchorMessage: 'TEST-anchor-message' } }));

@@ -7,7 +7,7 @@ const client = (name) => new URL(`../../packages/dacs-client/src/dacs/${name}.mj
 export async function installPaidWorldSeams({ mock }) {
   installFactoryStandIns();
   register('./testnet-buy-https-loader.mjs', import.meta.url, { data: { url: client('seller-https-connector').href } });
-  const seams = { calls: [], protocolOptions: [], receiptReaders: [], freshAnswer: null, omitProtocolOption: null };
+  const seams = { endpointProofs: [], calls: [], protocolOptions: [], receiptReaders: [], freshAnswer: null, omitProtocolOption: null };
   const verification = client('verification');
   const real = await import(verification);
   mock.module(verification, { namedExports: { ...real, createListingVerifier(options) {
@@ -20,6 +20,16 @@ export async function installPaidWorldSeams({ mock }) {
       // The standard rail reader cannot resolve the fixture's DEM rail.
       return request.fresh && seams.freshAnswer ? seams.freshAnswer(answer) : answer;
     } };
+  } } });
+
+  const transport = client('source-demo-seller-transport');
+  const seller = await import(transport);
+  mock.module(transport, { namedExports: { ...seller, createSourceDemoSellerTransport(options) {
+    seams.endpointProofs.length = 0;
+    return seller.createSourceDemoSellerTransport({ ...options, endpointProofFor(claim) {
+      seams.endpointProofs.push(claim);
+      return options.endpointProofFor(claim);
+    } });
   } } });
 
   const protocol = client('protocol-purchases');
