@@ -558,6 +558,7 @@ test('retireNow keeps a live key and durable report without any retirement sourc
     { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: nodeOptions } });
   assert.equal(run.status, 0, `the installed retirement run failed\n${run.stdout}\n${run.stderr}`);
   const out = JSON.parse(run.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(out.environment, { execArgv: [], nodeOptions }, 'the child runs with only its own two loaders');
 
   // Two claims, one report each, and the live row's claim, scope, status, generation and revision unchanged.
   assert.match(out.claims.intact, /^did:demos:agent:[0-9a-f]{64}$/);
