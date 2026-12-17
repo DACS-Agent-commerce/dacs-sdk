@@ -380,7 +380,7 @@ if (retirementProbe) {
 
   const retirement = { claims, report, damagedReport, state, stateAfterRestart, persisted, reportsAfterRestart, reportsAfterRetire, refusals,
     reportsBeforeRefusals, reportsAfterRefusals, killed, closed, reportsUnderKill, swept,
-    reads: { beforeRetire, afterRetire, beforeSweep, afterSweep, beforeRetireDamaged, afterRetireDamaged }, keyRows: keyRowCount() };
+    reads: { beforeRetire, afterRetire, beforeSweep, afterSweep, beforeRetireDamaged, afterRetireDamaged }, keyRows: keyRowCount(), environment: out.environment };
   retirement.keyPrinted = [encryptionKey.toString('hex'), encryptionKey.toString('base64'), encryptionKey.toString('base64url')]
     .some((text) => JSON.stringify(retirement).includes(text));
   out.retirement = retirement;
