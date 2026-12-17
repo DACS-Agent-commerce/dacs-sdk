@@ -168,6 +168,28 @@ function flippedSignature(header) {
   return encode({ ...value, envelope: { ...value.envelope, signature: signature.toString('base64url') } });
 }
 
+test('answered command handoffs retain the seller answer class without changing the saved answer', async () => {
+  const { answeredHandoffEntry } = await import('../src/dacs/delegated-commands.mjs');
+  const { context, contextChallenge, payments } = DACS_SELLER_HTTP_PATHS;
+  for (const [route, status, answer, expected] of [
+    [context, 200, { disposition: 'present' }, 'result'],
+    [context, 409, { error: 'job_closed', message: 'closed' }, 'definite'],
+    [context, 408, { error: 'peer_expired', message: 'expired' }, 'unknown'],
+    [context, 500, { error: 'operation_uncertain', message: 'uncertain' }, 'unknown'],
+    [context, 503, { error: 'seller_effect_pending', message: 'pending' }, 'unknown'],
+    [context, 429, { error: 'rate_limited', message: 'wait' }, 'failed-bootstrap'],
+    [contextChallenge, 429, { error: 'rate_limited', message: 'wait' }, 'definite'],
+    [payments, 503, { error: 'seller_stopped', message: 'stopped', cause: 'explicit_resume_required' }, 'suspended'],
+  ]) {
+    const outer = { request: { requestId: 'TEST-command' }, result: { answer } };
+    const entry = answeredHandoffEntry({ route, stage: 'pending' }, { listingPin: {} }, Buffer.from(JSON.stringify(outer)), status);
+    assert.equal(entry.answerClass, expected, `${route} ${status}`);
+    assert.equal(entry.stage, 'answered');
+    assert.deepEqual(entry.answer, outer);
+    if (status !== 200) assert.equal(entry.refusal.status, status);
+  }
+});
+
 test('the buyer refuses a foreign or changed command answer before transcript retention', async (t) => {
   await t.test('each of the four routes returns the authenticated status and exact bytes', async (t) => {
     const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
