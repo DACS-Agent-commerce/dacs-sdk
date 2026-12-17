@@ -36,6 +36,7 @@ test('result bytes stay unchanged without a selector and rig approvals cannot be
     return line;
   };
   const original = await output();
+  assert.equal(original, '{"format":"dacs-testnet-buy-result/v1","startedAt":"1970-01-01T00:00:00.000Z","endedAt":"1970-01-01T00:00:00.001Z","purchaseId":null,"steps":[],"transactions":[],"readback":[],"stop":{"reason":"none"},"seller":{"exitCode":null}}\n');
   const header = { format: SELLER_LEDGER_HEADER_FORMAT, journals: Object.fromEntries(SELLER_ISSUANCE_JOURNALS.map(name => [name, 'd'.repeat(32)])), recordedAt: 1 };
   const plain = JSON.stringify(header);
   assert.doesNotThrow(() => parsePolicyLedger(plain));
@@ -85,4 +86,31 @@ test('both driver verbs accept a single explicit selector and reject foreign ori
     assert.equal(await runTestnetBuy({ argv: [command, ...flags, ...buy], io }), 2);
     assert.deepEqual(messages, [`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`, 'rig_profile_invalid\n']);
   }
+});
+
+test('file receipt store preserves the permit on rig and rejects it under TP-1', async t => {
+  const { readFile } = await import('node:fs/promises');
+  const { canonicalize, sha256Hex, createFsSellerReceiptStore } = await import('@kynesyslabs/dacs');
+  const { dir, options, hash } = await fakeNode(t);
+  const receipts = join(dir, 'receipts');
+  const txHash = sha256Hex('rig tx'), jobId = 'job-rig', observedAt = 5000, settlementId = 'demos:' + txHash;
+  const evidenceInput = { evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success',
+    paymentTxRefs: [{ kind: 'demos', txHash, blockNumber: 1 }], paymentAmount: { amount: '1', currency: 'DEM' },
+    settlementFinality: { model: 'bft-final', finalityObservedAt: observedAt }, observedAt };
+  const evidenceHash = sha256Hex(canonicalize(evidenceInput));
+  const authorization = { jobId, phaseIndex: 1, agreementHash: sha256Hex('agreement'),
+    listingRef: { listingId: 'listing-rig', version: 1, contentHash: sha256Hex('listing') },
+    railId: 'demos-native:DEM', railRegistryVersion: 1,
+    commitment: { ref: 'dacs3:commitment:' + jobId, contentHash: sha256Hex('commitment'), finalizedAt: 0, signer: 'did:demos:agent:commitment-authority' },
+    settlementIdentity: { kind: 'demos', txHash, blockNumber: 1, includedAt: observedAt }, settlementId, evidenceHash, evidenceInput, payoutBindingTier: 1 };
+  const open = () => createFsSellerReceiptStore({ dir: receipts });
+  const permit = await withRigProfile(options.out, async () => {
+    const result = await (await open()).claim({ settlementId, jobId, phaseIndex: 1, observedAt, evidenceHash, authorization });
+    assert.equal(result.status, 'claimed');
+    const data = JSON.parse(await readFile(join(receipts, 'seller-receipts.json'), 'utf8'));
+    assert.deepEqual(data.networkProfile, { kind: 'rig', hash });
+    assert.equal((await (await open()).inspectPermit(result.permitId)).status, 'available');
+    return result.permitId;
+  }, quiet);
+  await assert.rejects(async () => (await open()).inspectPermit(permit), /network_profile_mismatch/);
 });
