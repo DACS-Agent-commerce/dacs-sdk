@@ -4,12 +4,12 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { withSeller } from './seller-stand-in.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
 
 const api = await import('../../src/index.mjs');
-const { forwardDiscovery } = await import('./discovery-connector-loader.mjs');
+const { answerDiscovery } = await import('./discovery-connector-loader.mjs');
 const { createCompletedSellerPorts, readSource } = await import('./completed-purchase-seller.mjs');
 const { scriptedNode, WORLD_TIME } = await import('./completed-purchase-node.mjs');
 const { startSellerHost } = await import('../../../dacs-seller/src/host.mjs');
@@ -269,7 +269,15 @@ async function build(options = {}) {
       if (events.fault === 'signature' && route === 'begin') response.headers.set('x-dacs-session-answer', 'invalid');
       return response;
     };
-    forwardDiscovery(t, reachHost);
+    const { listingId, listingVersion: version } = seller.resources.listing;
+    answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, now, publicEndpoint: sellerOrigin,
+      signer: { claim: writer.claim, sign: writer.signBytes },
+      listingPin: { listingId, version, contentHash: contentHash(seller.resources.listing) },
+      gate: async ({ origin, path, method }) => {
+        assert.equal(origin, sellerOrigin);
+        assert.equal(path, DACS_SELLER_DISCOVERY_PATH);
+        assert.equal(method, 'GET');
+      } });
     let buyerScope;
     const world = { seller, node, events, close: t.close, fee: amount => { events.fee = amount; },
       counts: () => ({ payments: [...node.applied.values()].filter(tx => tx.content.type === 'native').length,
