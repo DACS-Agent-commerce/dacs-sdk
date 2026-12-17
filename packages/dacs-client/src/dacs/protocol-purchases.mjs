@@ -58,6 +58,7 @@ import {
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
+import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -1648,11 +1649,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const holder = holderOf(operation), seller = sellerFor(holder), read = { operation, listing: p.listing, buyerBundle: p.buyerBundle, generatedAt: p.challengeScope.generatedAt };
     const ask = () => (reaskOf ? seller.reaskContext(reaskOf) : seller.request(DACS_SELLER_HTTP_PATHS.context));
     let answer = null, resolved;
-    if (usesDemDeliveryContext(operation)) {
-      // The resolver turns a seller error into a held context; rethrow it so the command refusal stays separate from a resolved context.
+    if (usesDemDeliveryContext(operation) || isAgreementContextRouteResolver(agreementContext)) {
+      // A transport failure leaves the command pending for retry. Only a verified answer can settle the context.
       let sendError = null;
       const route = () => ask().then((value) => { answer = value; return value; }, (error) => { sendError = error; throw error; });
-      resolved = await resolveDemDeliveryBuyerContext(demDeliveryContext, { ...read, writable: writableCheck(operation), route });
+      resolved = usesDemDeliveryContext(operation)
+        ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { ...read, writable: writableCheck(operation), route })
+        : await resolveAgreementContext(agreementContext, { ...read, sendContextBody: route });
       if (sendError) throw sendError;
     } else {
       answer = await ask();
@@ -1786,11 +1789,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const generatedAt = planGeneratedAt(operation, intentGeneratedAt);
     const writable = writableCheck(operation);
     if (!usesAgreementContext(operation)) return savePlan(operation, buyerBundle, planAgreement({ jobId: operation.terms.protocol.jobId, listing: p.listing, buyerBundle, generatedAt }));
-    // A route capability's context request, through this plan step's own seller session: its request records advance `operation`.
+    // Delegated purchases read the accepted answer or ask again after an unknown outcome.
     const route = (body) => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
     const resolved = isDelegated(operation) ? await acceptedSellerContext(operation)
       : usesDemDeliveryContext(operation) ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { operation, listing: p.listing, buyerBundle, generatedAt, writable, route })
-        : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt });
+        : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt,
+          ...(isAgreementContextRouteResolver(agreementContext) ? { sendContextBody: route } : {}) });
     // Re-read after the await: an exact plan saved meanwhile is never replaced.
     const current = ops.get(operation.accountId, operation.id);
     const changed = current?.status !== 'agreement_pending' || current.termsHash !== operation.termsHash;
@@ -2571,6 +2575,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     available,
     actionsAdmitted: false,
     nativePaymentReadbackAvailable: Boolean(nativePayment),
+    agreementContextConfigured: Boolean(agreementContext),
+    agreementContextCapabilityAvailable: Boolean(agreementContext || demDeliveryContext),
     // Chain readback: the buyer's own chain reader, for the
     // operator's buyer driver; the operator-action hold, for its key sweep.
     ...(chainReadback ? { chainReadback } : {}),

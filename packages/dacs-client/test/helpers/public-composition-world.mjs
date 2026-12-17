@@ -57,8 +57,8 @@ function shippedHostAdapters({ db, store, wallet, now }) {
 
 const vetRef = (jobId, party) => ({ anchor: { kind: 'storage-program', locator: compositeVerificationAddress(jobId, party) }, contentHash: 'c'.repeat(64), signer: THIRD_PARTY_SIGNER });
 
-// The operator's present answer for exactly the scope it was asked about.
-function presentAnswer({ scope, buyerIdentityBundle }, listing) {
+/** The operator's present answer for exactly the scope it was asked about, with Vet refs signed by a third party. */
+export function presentAnswer({ scope, buyerIdentityBundle }, listing) {
   return { disposition: 'present', value: { scope, input: { jobId: scope.jobId, generatedAt: scope.generatedAt, selectedRail: scope.rail,
     verifiedListing: { disposition: 'verified', listing, pin: scope.listingPin },
     buyer: { identityBundle: buyerIdentityBundle, vetRecordRef: vetRef(scope.jobId, scope.buyer) },
@@ -69,7 +69,7 @@ function presentAnswer({ scope, buyerIdentityBundle }, listing) {
 /**
  * Builds the composed world. `publicEndpoint` is the chain Listing's seller endpoint, whose discovery reads the seller answers
  * (`ready()` is the readiness it signs) and which `counters.sellerLookups` counts; `contextGate` (a Promise) holds the
- * operator's context read; `demDeliveryContext` (a capability) replaces the operator context. `unpaid` composes the default
+ * operator's context read; `demDeliveryContext` (a capability) replaces the operator context, and `withoutContext` leaves out both. `unpaid` composes the default
  * configuration instead: no native payment, no payment evidence and no seller transport. `passiveOnly` builds both factories
  * read-only; `native` replaces the native source world (a `passiveNativeWorld` over another journal, say). With `shippedAdapters`,
  * the world runs on a fresh schema with the package's own operations, accounts and challenges adapters under the local account,
@@ -78,9 +78,9 @@ function presentAnswer({ scope, buyerIdentityBundle }, listing) {
  * function of the world's `{ payer, payee }` returning the native world. `accountsFor(accounts)` replaces the service's accounts
  * provider, `buyerAccess` the protocol's counting buyer-access capability, and `nonceSlotProof` sets that service setting.
  */
-export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, unpaid = false, stopped,
+export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, withoutContext = false, unpaid = false, stopped,
   passiveOnly = false, native: nativeOption = passiveNativeWorld(), shippedAdapters = false, feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, accountsFor = (accounts) => accounts,
-  buyerAccess, nonceSlotProof } = {}) {
+  buyerAccess, nonceSlotProof, operatorContext, clock = () => NOW } = {}) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile; its gate, failure and call count still apply.
   const authority = createAuthorityFixture();
@@ -115,7 +115,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   discovery = answerDiscovery(t, { binding, local: currentLocal(), signer: { claim: seller.claim, sign: seller.signBytes }, publicEndpoint, now: () => NOW, ready,
     listingPin: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) } });
   const contextReads = { count: 0 };
-  const agreementContext = { authority: OPERATOR_CONTEXT_AUTHORITY, resolve: async (request) => { contextReads.count++; await contextGate; return presentAnswer(request, listing); } };
+  const agreementContext = operatorContext ?? { authority: OPERATOR_CONTEXT_AUTHORITY, resolve: async (request) => { contextReads.count++; await contextGate; return presentAnswer(request, listing); } };
   // Prepare admits only terms that declare a seller transport, which needs native payment and its evidence. The buyer's
   // identity step uses the saved begin claim and expiry; no test here reaches a seller or reads payment evidence.
   const unused = (what) => () => { throw new Error(`TEST ${what} not in scope`); };
@@ -133,13 +133,13 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
         nativeSellerCommitment: commitment,
         ...(unpaid ? {} : { nativeAgreementPayment: native.source, sellerTransport,
           nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }) }),
-        ...(demDeliveryContext ? { demDeliveryContext } : { agreementContext }) } });
+        ...(withoutContext ? {} : demDeliveryContext ? { demDeliveryContext } : { agreementContext }) } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: accountsFor(accounts), verifier, chain, protocol,
       challenges, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, ...(nonceSlotProof ? { nonceSlotProof } : {}) }, now, purposes, admission, stopped, feeCeilingOs,
       ...(passiveOnly ? { passiveOnly } : {}) });
     return { protocol, service };
   };
-  const { protocol, service } = compose(adapters, () => NOW);
+  const { protocol, service } = compose(adapters, clock);
   const rebuild = ({ now = () => NOW } = {}) => {
     if (!shippedAdapters) throw new Error('rebuild needs a world built with shippedAdapters');
     const rebuilt = shippedHostAdapters({ db, store, wallet, now });

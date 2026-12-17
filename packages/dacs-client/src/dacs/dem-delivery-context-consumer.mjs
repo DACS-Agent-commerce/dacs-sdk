@@ -12,7 +12,7 @@
 import { canonicalize, compositeVerificationAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { claimForAddress } from '../signatures.mjs';
 import { DEM_RAIL } from './listing.mjs';
-import { agreementContextScope } from './agreement-context-consumer.mjs';
+import { agreementContextScope, WIRE_SCOPE_KEYS } from './agreement-context-consumer.mjs';
 import { listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { heldContextMembers, refusalAnswer } from './bootstrap-outcome.mjs';
 import { SellerRefusedError, SellerUnavailableError } from './seller-http.mjs';
@@ -29,8 +29,6 @@ export const DEM_DELIVERY_CONTEXT_SOURCE = 'dacs-chatgpt-plugin/dem-delivery-con
 const capabilities = new WeakMap();
 const HEX64 = /^[0-9a-f]{64}$/;
 const INPUT_KEYS = ['buyer', 'generatedAt', 'jobId', 'payoutBindings', 'selectedRail', 'seller', 'verifiedListing'];
-// The purchase scope the seller's context route takes and echoes: the local scope less its account and operation ids.
-const WIRE_SCOPE_KEYS = ['source', 'wallet', 'jobId', 'buyer', 'buyerBundleHash', 'seller', 'listingPin', 'rail', 'payee', 'price', 'generatedAt'];
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exactKeys = (value, keys) => object(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };

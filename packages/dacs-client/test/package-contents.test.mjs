@@ -30,11 +30,14 @@ test('npm pack ships every package entry point, their reviewed import closure an
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
   assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());
-  for (const path of ['src/dacs/seller-agent-error.mjs', 'src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-session-limits.mjs']) {
+  for (const path of ['src/dacs/seller-agent-error.mjs', 'src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-session-limits.mjs',
+    'src/dacs/seller-session-keys.mjs', 'src/wallet/keyless-effect-boundary.mjs', 'src/dacs/approval-answer.mjs']) {
     assert.ok(!files.includes(path), `${path} stays outside the buyer closure`);
   }
   for (const path of ['src/dacs/purchase-admission-state.mjs', 'src/public-admission.mjs', 'src/host-stop.mjs',
-    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs']) assert.ok(files.includes(path), `${path} ships`);
+    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/child-approval-step.mjs',
+    'src/host/approval-channel.mjs', 'src/host/paid-send-authorizer.mjs', 'src/host/buyer-enrollment.mjs']) assert.ok(files.includes(path), `${path} ships`);
+  assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
 });
 
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {
@@ -62,7 +65,8 @@ test('the packed source reader and delivery options are recorded by the client r
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
   const client = policy.packages.find(entry => entry.name === manifest.name);
-  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs']]) {
+  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs'],
+    ['./host/verified-enrollment-reader', './src/host/verified-enrollment-reader.mjs']]) {
     assert.equal(manifest.exports[entry], target);
     assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
     assert.ok(client.requiredExports.includes(entry), `${entry} is a required release export`);

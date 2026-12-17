@@ -142,8 +142,8 @@ const isBlockedIpv6 = (host) => {
   return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00;
 };
 
-// Why `origin` is not a bare public HTTPS origin, or null. URL parsing normalizes IP literals before the checks.
-function originProblem(origin) {
+/** Returns why an origin is not bare public HTTPS, or null; shared by policy and directory admission. */
+export function originProblem(origin) {
   if (typeof origin !== 'string' || !URL.canParse(origin)) return 'is not a URL';
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.origin !== origin) return 'must be a bare HTTPS origin with no credentials, path, query or fragment';

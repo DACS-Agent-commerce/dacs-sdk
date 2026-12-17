@@ -49,6 +49,18 @@ const NOT_SOURCE_STORES = /^(?:seller-key\.json|seller-state\.lock|(?:seller\/)?
 const lockPath = (world) => join(world.dataDirectory, SELLER_STATE_LOCK_FILE);
 const listenerCounts = () => STOP_SIGNALS.map((name) => process.listenerCount(name));
 const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+// Resolves once the listening child no longer reports readiness. A connection the closing listener refuses counts as
+// drained: the stop can close it between one poll and the next.
+async function waitUntilNotReady(host) {
+  for (;;) {
+    try {
+      if (await routeStatus(host, '/ready') !== 200) return;
+    } catch (error) {
+      if (error?.code === 'ECONNREFUSED' || error?.code === 'ECONNRESET' || error?.code === 'EPIPE') return;
+      throw error;
+    }
+  }
+}
 
 // Every file and directory under `directory` with its mode and bytes, links not followed.
 const snapshot = (directory) => readdirSync(directory, { recursive: true }).sort().map((name) => {
@@ -409,7 +421,7 @@ test('SIGTERM drains within the bound, lets committed work finish, closes journa
   await readback.reached;
   const stoppedAt = performance.now();
   child.signal('SIGTERM');
-  while (await routeStatus(host, '/ready') === 200);
+  await waitUntilNotReady(host);
   readback.release();
   assert.equal(await answer, 503, 'the committed context request ended with the host\'s own answer');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);

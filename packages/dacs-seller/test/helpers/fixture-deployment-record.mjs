@@ -20,17 +20,20 @@ const RECORD_FILES = Object.freeze({ record: 'deployment-record.json', digest: '
 /**
  * Signs the reviewed build's evidence for `rpcUrl` observed at `now` with the fixture deployer key and writes the three record
  * files, mode 0600, into `directory` (made private when absent), in the packaged forms: the canonical envelope bytes with no
- * trailing newline, their lowercase SHA-256 hex, and the raw public key's lowercase hex as a JSON string. Checks the bytes with
+ * trailing newline, their lowercase SHA-256 hex, and the raw public key's lowercase hex as a JSON string. The observation is
+ * stamped on the whole second `now` falls in, the resolution of the seller clock that verifies the record: a stamp inside the
+ * current second can read as later than that clock in the same second and be refused as from the future. Checks the bytes with
  * the real verifier first. Returns `{ recordBytes, digest, publicKeyHex, paths: { record, digest, key } }`. Throws the verifier's
  * refusal, or `TEST-fixture-deployment-record:endpoint` when the verified endpoint is not `rpcUrl`.
  */
 export function makeFixtureDeploymentRecord({ rpcUrl, now, directory }) {
   const signer = testWallet(DEPLOYMENT_SIGNER_TAG), publicKeyHex = signer.address.slice(2);
-  const payload = shippedBuildEvidence({ endpoint: rpcUrl, observedAt: now });
+  const observedAt = Math.floor(now / 1000) * 1000;
+  const payload = shippedBuildEvidence({ endpoint: rpcUrl, observedAt });
   const value = signer.signBytes(Buffer.from(SIGNED_PREFIX + canonicalize(payload))).toString('base64url');
   const recordBytes = Buffer.from(canonicalize({ schema: RECORD_SCHEMA, payload, signature: { algorithm: 'ed25519', value } }));
   const digest = sha256Hex(recordBytes);
-  const verified = verifyDeploymentRecord(recordBytes, { digest, publicKey: publicKeyHex, clock: { now: () => now }, maxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, testnetOnly: true });
+  const verified = verifyDeploymentRecord(recordBytes, { digest, publicKey: publicKeyHex, clock: { now: () => observedAt }, maxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, testnetOnly: true });
   if (verified.endpoint !== rpcUrl) throw new Error('TEST-fixture-deployment-record:endpoint');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   chmodSync(directory, 0o700);

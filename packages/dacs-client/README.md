@@ -74,7 +74,7 @@ The stop option: `createProtocolPurchases` and `createPurchaseService` take an o
 
 The read-only option: `passiveOnly: true` on `createProtocolPurchases` and `createPurchaseService` builds a composition that can only read.
 - `admission` is still required, and the construction checks run in this order: admission, the Node floor, `stopped`, then `passiveOnly`. Any value other than `true` or absent throws `TypeError('passive_only_invalid')` before the factory runs.
-- The object carries the thirteen passive readers and the non-function members (`available`, `actionsAdmitted`, `nativePaymentReadbackAvailable` and, with a source capability, `chainReadback`). Every active name is absent, so calling one throws `TypeError` before any read or write.
+- The object carries the thirteen passive readers and the non-function members (`available`, `actionsAdmitted`, `nativePaymentReadbackAvailable`, `agreementContextConfigured`, `agreementContextCapabilityAvailable` and, with a source capability, `chainReadback`). Every active name is absent, so calling one throws `TypeError` before any read or write. `agreementContextConfigured` is true when `dacsProtocol.agreementContext` is configured. `agreementContextCapabilityAvailable` is true when either Agreement context kind is configured; it does not say the protocol can prepare an Agreement purchase.
 - The service's `status`, `portalOperation`, `portalEvidence` and `verifyDeal` return the diagnostic projection on every call, also after the hold lifts: `portalOperation` reports an elapsed approval as `expired` without saving it, `status` and `portalEvidence` give no approval link, and `verifyDeal` returns diagnostic readback without attaching a hash, settling or continuing the purchase. `nativePaymentLaneRead` has no projection and returns its retained lane readback record, and `verifyDealPassive` answers `unavailable`.
 - `stopped` stays optional, and no reader calls it in this mode. The protocol's source readers and `chainReadback` change no journal record and send only read-only node calls. Each node read takes and releases the source journal's `devnet/source-read/<bindingId>` lock, which advances the journal's lock fence and leaves no lock row.
 
@@ -190,6 +190,23 @@ Active: `propose`, `agreementState`, `commit`, `submitPayment`, `bundleRequest`,
 
 Passive: `origin` (a string)
 
+### createAgreementContextResolver
+
+`createAgreementContextResolver({ authority })` returns the frozen `{ authority, resolve }` that `createProtocolPurchases` takes as `dacsProtocol.agreementContext`. `authority` is the operator's label: one lowercase line of at most 120 characters, with no default. Any other authority throws `TypeError('agreement_context_authority_invalid')`, and any other option throws `TypeError`. Building it reads, writes and sends nothing.
+
+```javascript
+const agreementContext = createAgreementContextResolver({ authority: 'operator:seller-route' });
+const purchases = createProtocolPurchases({ ...options, dacsProtocol: { sellerTransport, sellerEndpoint, agreementContext } });
+const service = createPurchaseService({ ...serviceOptions, protocol: purchases });
+```
+
+For a delegated purchase, call `agreementContextAccept` after identity acceptance. The seller signs the request with its session key. The buyer needs no further wallet signature for the context step.
+- The resolver checks that the authenticated answer echoes the purchase scope without the local account and operation ids, names the purchase's seller and matches its job. The plan step validates the Agreement input and binds the configured authority and the full local scope.
+- If the response is lost, retry the context step. It resends the stored command unchanged. If a signed answer leaves the outcome unknown, the plan step can ask again with a new command linked to the earlier one.
+- A host stop, a transport error or a refused command reaches the caller of the context step. A Vet refusal or a mismatch in the authenticated context leaves the purchase pending and the plan step refuses with `agreement_context_held`.
+- Only the installed resolver receives the seller route. A delegated purchase with an operator-written provider uses the authenticated seller answer directly. A local provider read receives only the request.
+- The plan step refuses a Vet record ref signed by the party it names. The packaged seller host signs the seller's Vet ref with the seller's own wallet, so no Agreement is planned against it with this resolver; `createDemDeliveryContextRouteCaller` accepts that signer.
+
 ### createPurchaseEvidenceRecorder
 
 `import { createPurchaseEvidenceRecorder } from '@kynesyslabs/dacs-client/purchase/evidence-recorder'`. It records the transaction hash, nonce and state a wallet reported for a delivery, and reads back what the journal retains for that delivery's CREATE. It can cause nothing: it signs, sends, continues and asks a wallet for nothing.
@@ -290,6 +307,14 @@ It resolves a frozen `{ listingId, version, seller, listing, contentHash, anchor
 Limits, fixed for every call: at most 9 requests across the Directory and the chain (the tenth is refused before it is sent), 15 s for the whole call, 2 s for each Directory or chain request, and replies of at most 500,000 bytes for a Directory page, 32,768 for a Listing detail, 2,097,152 for a genesis block and 131,072 for a storage program. A request that ignores its abort signal cannot hold the call past 15 s.
 
 The factory throws, and `verify` rejects with, a `ReadOnlyListingError` whose `code` is `listing_read_unavailable` and whose `reason`, also its message, is one of `listing_input_invalid`, `listing_not_found`, `listing_directory_unavailable`, `listing_read_timeout`, `listing_read_limit`, `listing_chain_identity_mismatch`, `listing_anchor_mismatch`, `listing_catalog_stale` or `listing_standard_invalid`. A timed-out request reports `listing_read_timeout` and an oversized reply `listing_read_limit`, wherever they happen. Any other failed chain read reports `listing_chain_identity_mismatch` before the identity is confirmed, and `listing_anchor_mismatch` while reading the Listing. The error has no `cause` and carries no node text, URL or reply body.
+
+## Verified enrollment reader
+
+`@kynesyslabs/dacs-client/host/verified-enrollment-reader` exports `openVerifiedEnrollmentReader`. It reads a participant's enrollment for one seller and Listing from the operator's node, and accepts only answers the pinned node key signed. It loads no seller module, no `better-sqlite3` and no native addon. The seller package's `openVerifiedEnrollmentReader` is this same function. The subpath also exports `parseTrustedNodePin` and `verifyEnrollmentAnswer`, the proof checks the reader applies.
+
+`openVerifiedEnrollmentReader({endpoint, transportAuthority, fetchImpl, claim, listingPin, trustedNode, clock})` takes the node endpoint, transport authority and `fetchImpl` as `createNodeTransportOwner` takes them, the seller's `claim`, its Listing's full `listingPin` `{listingId, version, contentHash}`, the operator's `trustedNode` pin `{chainIdentity, publicKey}` (required, with no default; `publicKey` is the node's raw Ed25519 key as 43 base64url characters) and an optional `clock` `{now()}`. It opens synchronously and returns a frozen `{entriesFor(participantClaim, {sessionId, signal}), close()}`. It throws `OperationError` `enrollment_invalid` for a malformed pin, seller claim or Listing pin and `enrollment_unverified` for a pin naming another chain, before any read.
+
+`entriesFor` sends a fresh nonce with each read and keeps no answer. It resolves every entry the node signed for the participant, revoked ones included, at a block the reader itself read on the same connection. Only a signed complete empty set gives `[]`. Calls run one at a time, each within one 10 s deadline that includes its wait; a caller `signal` ends the call. It rejects `OperationError` with the original error as `cause`: `enrollment_invalid` (a missing participant claim or a malformed answer), `enrollment_unverified` (a bad signature, or an answer for another request, chain or block), `enrollment_timeout`, `enrollment_too_large` (over 1 MiB, 16 entries, 1024 members or 32 levels), `enrollment_connection_changed` (a changed connection or chain, or `close()`) or `enrollment_unavailable` (a failed read or a caller abort). `close()` is idempotent; it ends the active and queued calls and closes the connection.
 
 ## Node wallet session
 
@@ -550,6 +575,27 @@ const challenges = createPurchaseChallenges({
 - The account id is derived from the wallet: `local:` followed by the normalized address, one `accounts` row per wallet. A saved row for that wallet that does not match refuses `local_account_mismatch`.
 - `issue` needs an account id (`challenge_account_required`). Every challenge is signed under the one `origin` the host passes at construction; an `origin` given to `issue` refuses `challenge_origin_not_accepted`. `purchaseApprovalChallengeText` rebuilds the signed text from the fields `issue` returns and that origin.
 - `verifyAndConsume` reads, checks and consumes a challenge in one store transaction, so a challenge is consumed at most once, and only for a signature by its own wallet.
+
+### Buyer host inputs and approvals
+
+These root exports serve a buyer host that runs its purchase driver as a child process and keeps the approval decision in the parent.
+
+`createBuyerHostInputs({db, ops, selection: {listingId}, publicOrigin, feeCeilingOs, stopped, approval, enrollment})` returns the frozen members a keystore wallet session and the purchase factories take before the wallet exists. Every option is required, and any other option is refused.
+- `approve(request)` asks `approval(request)` on every call and answers true only for the answer `true`. While `stopped()` answers anything but false, it answers false without asking. A failure of `approval` reaches the caller unchanged. It serves `sign` and other non-paid requests; a keystore paid send needs a permit (below).
+- `listings.isRegistered(sellerClaim)` is true when the store holds a purchase of that seller for the selected listing, so it is false before the first purchase. `purchases.findByJobId(jobId)` returns the stored operation as `ops.get` gives it, or null. `participantImplementations.entriesFor(claim)` returns the `enrollment` source's list, or `[]` for any other answer, and passes its failure on. A key that is empty, longer than 256 characters or holds `/` reads nothing.
+- `sessionPolicyFor(operation)` returns `{expiresAt}`, the purchase's saved approval deadline, so a restart keeps the same deadline; another listing's purchase throws `listing_not_selected`. `endpointProofFor` always throws `endpoint_proof_unavailable`: no seller request is signed through it.
+- `transportAuthority` is `BUYER_HOST_TRANSPORT_AUTHORITY` (`dacs-client-buyer-host`), the label for both the wallet's node connection and the enrollment opener. `config` is `{demAmountEncoding: 'os-string', publicOrigin}`, `purposes` is `{APPROVE_PURCHASE: 'approve-purchase'}`, and `feeCeilingOs` is the value passed in.
+- It reads no network, chain, key, file or setting. Construction throws `TypeError` with the first failing check: `buyer_host_inputs_options_invalid`, `db_required`, `ops_required`, `selection_invalid` (a listing id that `createDirectoryClient` would refuse), `public_origin_invalid` (anything but a bare `https` origin), `fee_ceiling_required`, `stop_seam_invalid`, `approval_required` or `enrollment_required`.
+
+`openBuyerEnrollment({endpoint, transportAuthority, claim, listingPin, trustedNode})` resolves the verified enrollment reader above for one seller's Listing, over an `https` node and the buyer host label. It rejects `transport_mismatch` for another endpoint scheme or label, and otherwise the reader's own refusals, before any read. The caller closes it.
+
+The approval channel carries the child's approval requests to the parent over one socket at stdio slot 4.
+- `openHostApprovalChannel({stopped, answer})` resolves `{attach(start), close()}`. `attach(start)` returns a one-use launcher `(file, args, options)`: it calls `start` with the four stdio slots of `options.stdio` plus a fresh socket at slot 4 and returns the child unchanged. Each request is passed once to `answer(request)`; the child gets `true` only for the answer `true` while `stopped()` answers false, checked before the ask and again before the reply. Without `answer`, every request is refused and nothing is asked.
+- One child is attached at a time: a second `attach` refuses `approval_child_attached` until the first child exits, and then the next child gets its own socket and request ids. An answer that arrives after its child exited, or after `close()`, is dropped. A failed launch frees the channel. `close()` refuses waiting requests, closes every socket and resolves once they are closed; it does not end a child. After it, `attach` refuses `approval_channel_closed`, and a stop refuses `writes_stopped`.
+- `openChildApprovalStep({fd, stopped})` is the child's end: `approval(request)` sends one request line and resolves true only for the parent's exact answer `true`. A stop, a closed or broken socket, a malformed or unknown answer frame and `close()` resolve false.
+- Each request's canonical JSON is at most 256 KiB (262,144 bytes), in a frame of at most 262,208 bytes; answer frames are at most 4,096 bytes. Limits count UTF-8 bytes including the closing line feed, and content is never cut. The child rejects larger content `approval_request_too_large` and content that is not JSON `approval_request_invalid`, before writing; the parent closes a socket that sends a larger frame.
+
+`createPaidSendAuthorizer({approval, stopped})` returns `authorizePaidSend(wallet, request, {feeCeilingOs})`. Each call makes one `preparePaidWrite` preview on the wallet view, asks `approval(preview.content)` once, and only for the answer `true` returns that view's one-use permit from `authorizePaidWrite`. The host then sends the request once on the same view, with the permit as its paid approval. It rejects `writes_stopped` while stopped (checked before the preview and after the answer), `paid_send_declined` for any other answer or a failed ask, `TypeError(paid_send_input_invalid)` for a wallet or fee ceiling it cannot use, and the wallet's own errors. It keeps no answer or permit, so a second paid send asks again.
 
 ### Database admission
 
