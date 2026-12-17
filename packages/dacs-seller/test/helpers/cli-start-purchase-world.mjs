@@ -287,11 +287,11 @@ function answerAsks(world) {
  *   ask's decision. With `manual.watch = false` before `start()`, asks are left for the test to answer;
  * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
  * - `onSigned(tx)` observes each signed transaction when supplied.
- * - `start({ beforeBuild, afterFactory, delegatedSessions, publishSignedCreates })` starts a host over the data directory with the real factory at T0,
+ * - `start({ beforeBuild, afterFactory, delegatedSessions })` starts a host over the data directory with the real factory at T0,
  *   the revocation stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called and awaited on the
  *   factory's result before the host takes it. `delegatedSessions`, when given, is the host's session option, so the host serves
- *   the session routes and refuses direct purchase requests. With `publishSignedCreates`, the seller includes its signed
- *   CREATEs in commit and payment answers. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close(), abortJob(jobId) }`:
+ *   the session routes and refuses direct purchase requests.
+ *   It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close(), abortJob(jobId) }`:
  *   the host, the factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding,
  *   the buyer driver, and the operator's abort of one job through the compensation entry the host gave its `beforeListen` hook.
  *   The host is closed after the test when `close()` was not called.
@@ -321,7 +321,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
   };
-  world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions, publishSignedCreates = false } = {}) => {
+  world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
     standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
@@ -332,7 +332,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
-      return publishSignedCreates ? { ...result, publishSignedCreates } : result;
+      return result;
     }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); },
     ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);

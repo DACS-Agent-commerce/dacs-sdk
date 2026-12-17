@@ -642,6 +642,23 @@ for (const origin of ['https://localhost', 'https://sub.localhost', 'https://exa
   });
 }
 
+test('an incomplete restart readback keeps the same-directory recovery action when closing the buyer fails', async (t) => {
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  cells.readback = async () => ({
+    accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 0,
+    service: passiveService(), close: async () => { throw new Error('close failed'); },
+  });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.purchaseId, RETAINED_ID);
+  assert.equal(record.steps[0].outcome, 'incomplete');
+  assert.equal(record.steps.at(-1).code, 'buyer_close_failed');
+  assert.equal(record.stop.reason, 'unknown-outcome');
+  assert.equal(record.stop.action, 'readback_same_state_dir_before_new_buy');
+});
+
 for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped', 'unenrolled', 'revoked', 'different-seller']) {
   test(`restart readback classifies ${scenario} before any disallowed chain read`, async (t) => {
     const entries = scenario === 'unenrolled' ? [] : [{ ...ENTRY, revoked: scenario === 'revoked' }];

@@ -23,6 +23,34 @@ async function purchase(t, omitProtocolOption = null) {
   return { world, buyer, options, prepare: () => buyer.service.prepare(input) };
 }
 
+test('Agreement and native payment use the same delivery source as receipt reads', async (t) => {
+  const { options } = await purchase(t);
+  const { sourceCapability } = seams.receiptReaders.at(-1).options;
+  assert.ok(sourceCapability.deliveryPublication);
+  assert.equal(seams.walletTransport, sourceCapability);
+  assert.equal(options.dacsProtocol.walletAgreement.sourceCapability, sourceCapability);
+  assert.equal(options.dacsProtocol.nativeAgreementPayment, sourceCapability);
+});
+
+test('the paid buyer and seller have distinct wallet addresses', async (t) => {
+  const { buyer, world } = await purchase(t);
+  assert.equal(buyer.walletAddress, world.options.buyerAddress);
+  assert.notEqual(buyer.walletAddress, world.signer.address);
+});
+
+test('the paid buyer verifies seller CREATEs from the shared node without signed CREATEs in command answers', async (t) => {
+  const world = await createPaidWorld(t, { seams });
+  const { record } = await world.run();
+  assertPaidResult(world, record);
+  assert.ok(world.nodeCreates.has('FinalityCommitmentRecord'));
+  assert.ok(world.nodeCreates.has('Deliverable'));
+  assert.ok(world.nodeCreates.has('SettlementEvidence'));
+  const { delegatedCommandHandoffs } = world.active.at(-1).operation.state.protocol;
+  const entries = Object.values(delegatedCommandHandoffs);
+  assert.ok(entries.length > 0);
+  for (const entry of entries) assert.equal(Object.hasOwn(entry.answer.result.answer, 'publicSignedCreates'), false);
+});
+
 async function refusedPrepare(t, omitted, code) {
   const { world, buyer, prepare } = await purchase(t, omitted);
   await assert.rejects(prepare, { code });

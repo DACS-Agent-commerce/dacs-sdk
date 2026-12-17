@@ -76,7 +76,7 @@ async function startDelegated(world) {
   const encryptionKey = await readSellerSessionKey({ dataDirectory, filePath: config.delegatedSessions.encryptionKeyPath });
   const count = sellerAgentCalls().length;
   try {
-    const started = await world.start({ delegatedSessions: { encryptionKey }, publishSignedCreates: true });
+    const started = await world.start({ delegatedSessions: { encryptionKey } });
     assert.ok(started.host.sessions);
     assert.equal(sellerAgentCalls().length, count + 1);
     const builds = sessionBuilds.filter(({ args }) => args[0].lease.dataDirectory === dataDirectory);
@@ -196,6 +196,7 @@ export async function createPaidWorld(t, { seams, refused = false }) {
     config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) } }),
     onSigned(tx) { if (tx.content.type === 'native') nativeSignatures.push(tx.hash); },
   });
+  assert.notEqual(buyerAddress, world.signer.address);
   const pki = createLoopbackTestCa(join(root, 'ca'));
   const caFile = join(root, 'ca.pem');
   await writeFile(caFile, pki.ca, { mode: 0o600 });
@@ -206,6 +207,14 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   const verification = await chainListing(world);
   const directory = { status: 'active', set(status) { this.status = status; } };
   Object.assign(seams, { verification, directory, refused, freshAnswer: null });
+  world.nodeCreates = new Set();
+  seams.nodeCreate = (address) => {
+    const matches = world.node.broadcasts.filter((tx) => tx.content.type === 'storageProgram'
+      && tx.content.data[1].metadata.logicalAddress === address && world.node.applied.has(tx.hash));
+    if (matches.length !== 1) return undefined;
+    world.nodeCreates.add(matches[0].content.data[1].metadata.artifactKind);
+    return structuredClone(matches[0]);
+  };
   answerBuyerReads(world);
   const started = await startDelegated(world);
   world.prompts = [];
