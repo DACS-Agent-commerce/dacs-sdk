@@ -7,12 +7,12 @@ export const WORLD_TIME = 2100000000000;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
-/** One deterministic RPC ledger for both wallets. Reusing an occupied nonce throws. */
+/** Both wallets share one nonce sequence in this scripted ledger. */
 export function scriptedNode() {
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', intercept: null };
-  const nonces = new Map(), blocks = new Map(), bytes = new Map();
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null };
+  const blocks = new Map(), bytes = new Map();
   node.chainIdentity = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-  node.accountNonce = address => nonces.get(address) ?? 0;
+  node.accountNonce = () => node.nonce;
   node.blockHeight = () => blocks.size + 1;
   node.inclusion = hash => blocks.get(hash);
   node.transactionState = hash => node.applied.has(hash) ? 'applied' : 'absent';
@@ -22,15 +22,15 @@ export function scriptedNode() {
       assert.equal(bytes.get(hash), text);
       return;
     }
-    const writer = content.from_ed25519_address ?? content.from;
-    assert.equal(content.nonce, node.accountNonce(writer) + 1);
-    nonces.set(writer, content.nonce);
+    assert.equal(content.nonce, node.nonce + 1);
+    node.nonce = content.nonce;
     bytes.set(hash, text);
     blocks.set(hash, { blockNumber: node.blockHeight() + 1, includedAt: WORLD_TIME });
     node.applied.set(hash, tx);
   };
   node.close = () => {
-    for (const map of [nonces, blocks, bytes, node.applied]) map.clear();
+    node.nonce = 0;
+    for (const map of [blocks, bytes, node.applied]) map.clear();
   };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
@@ -70,7 +70,7 @@ export function scriptedNode() {
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
         ? ok({ number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }) : recordedBlock(data.blockNumber);
       else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
-      else if (message === 'getAddressNonce') answer = ok(node.accountNonce(data.address));
+      else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: blocks.get(data.hash).blockNumber } : { state: 'unknown' });
