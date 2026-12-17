@@ -343,7 +343,10 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   if (file === undefined) return run();
   try {
     return withRigProfile(file, () => {
-      if (canonicalNodeEndpoint(parsed.values.rpc) === null) throw usageError('unapproved rig RPC');
+      if (canonicalNodeEndpoint(parsed.values.rpc) === null) {
+        errorOutput.write('rig_profile_invalid\n');
+        return RUN_USAGE_EXIT;
+      }
       return run();
     }, errorOutput);
   } catch {

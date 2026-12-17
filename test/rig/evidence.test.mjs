@@ -19,7 +19,7 @@ test('wallet journal refuses cross-network opens and reopens only for its rig', 
   }, quiet);
   assert.throws(() => open('open'), { code: 'journal-integrity' });
   const other = await fakeNode(t);
-  withRigProfile(other.options.out, () => assert.throws(() => open('open'), { code: 'journal-integrity' }), quiet);
+  await withRigProfile(other.options.out, () => assert.throws(() => open('open'), { code: 'journal-integrity' }), quiet);
   await withRigProfile(options.out, async () => {
     const store = open('open');
     try { assert.deepEqual(await store.get('receipt'), { received: true }); } finally { store.close(); }

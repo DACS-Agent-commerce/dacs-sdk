@@ -1,4 +1,4 @@
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig, assertPrivateChain } from '@kynesyslabs/dacs/rig';
 // The node's own chain-identity read, for the network binder's stabilised-genesis policy. It sends one
 // `getChainIdentity` call and returns the binder's read receipt. The binder checks the answer; nothing here
 // trusts it, caches it or reads another node.
@@ -19,6 +19,7 @@ export function chainIdentityRead({ context, post, signal, now }) {
     const answer = await post({ method: 'nodeCall', params: [{ message: 'getChainIdentity', data: {} }] }, {}, { signal });
     const rig = activeRig();
     if (rig) {
+      assertPrivateChain(answer?.response?.genesisHash, answer?.response?.chainId);
       const info = await post({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }, {}, { signal });
       const build = rig.deployment.payload, live = info?.response?.nodeVersion;
       if (info?.result !== 200 || info.require_reply !== false || info.extra !== '' || info.response?.chainId !== rig.signatureChainId ||

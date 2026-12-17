@@ -1,4 +1,13 @@
-import { activeRig } from "../internal/rig-context.js";
+// Keep the standalone RPC endpoint checker dependency-free. The selector
+// connects this reader only after validating an explicit profile. It accepts
+// neither an injected reader nor caller-supplied pins.
+import type { RigProfile } from "../internal/rig-context.js";
+
+let readScope: (() => RigProfile | undefined) | undefined;
+export async function connectRigScope(): Promise<void> {
+  readScope ??= (await import("../internal/rig-context.js")).activeRig;
+}
+export const endpointRig = (): RigProfile | undefined => readScope?.();
 
 /** The chain identity of the approved Demos testnet identity record. */
 export const TP1_APPROVED_CHAIN_IDENTITY = "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc";
@@ -20,7 +29,7 @@ export function canonicalNodeEndpoint(endpoint: unknown, { chainIdentity }: { ch
   if (typeof endpoint !== "string") return null;
   let url: URL;
   try { url = new URL(endpoint); } catch { return null; }
-  const rig = activeRig();
+  const rig = endpointRig();
   if (rig) return (chainIdentity === undefined || chainIdentity === rig.chain.genesisHash) &&
     rig.rpcOrigins.includes(url.origin) && endpoint === url.origin + "/" ? endpoint : null;
   const scheme = url.protocol === "https:" || (url.protocol === "http:" && chainIdentity === TP1_APPROVED_CHAIN_IDENTITY);
