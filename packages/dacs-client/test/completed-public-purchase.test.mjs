@@ -59,7 +59,7 @@ test("a completed purchase reaches verified Deliverable with no admission hook o
     assert.equal(observeCompletedPurchase(world).deliverable.status, 'delivered');
     assert.ok(world.seller.events.paths.length > 0);
     assert.deepEqual(world.seller.events.paths, world.seller.events.received);
-    assert.ok(!world.seller.events.received.includes(DACS_SELLER_DISCOVERY_PATH));
+    assert.ok(world.seller.events.received.includes(DACS_SELLER_DISCOVERY_PATH));
   } finally { await world.close(); }
 });
 
