@@ -48,6 +48,12 @@ async function runStartCommand(input) {
   return runStart(input);
 }
 
+// `session-key`, whose module, which reads and publishes the delegated sessions key, loads only when it runs.
+async function runSessionKeyCommand(input) {
+  const { runSessionKey } = await import('./session-key.mjs');
+  return runSessionKey(input);
+}
+
 // `backup`, whose modules, which read the start's store inventory, load only when it runs.
 async function runBackupCommand(input) {
   const { runBackup } = await import('./backup.mjs');
@@ -62,6 +68,7 @@ const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effe
   doctor: Object.freeze({ run: runDoctorCommand, effect: false }),
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
   start: Object.freeze({ run: runStartCommand, effect: true }),
+  'session-key': Object.freeze({ run: runSessionKeyCommand, effect: false }),
   status: Object.freeze({ run: runStatusCommand, effect: false }),
   approvals: Object.freeze({ run: runApprovalsCommand, effect: false, operands: true }),
   backup: Object.freeze({ run: runBackupCommand, effect: false, options: Object.freeze(['--output']) }) });
@@ -78,6 +85,7 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '                   --running also checks the certificate and signed discovery the public origin serves\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
+  + '  session-key      create the key that seals delegated session keys, or keep the one already there\n'
   + '  status           print the seller\'s state, read-only\n'
   + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
   + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
@@ -183,6 +191,7 @@ function refusalReport(error) {
  * code: 0 success, 1 refusal or failed check (reported on stderr as bounded
  * JSON), 2 usage error. Unknown commands and options, an option the command does not take, and words after a command that takes
  * no operands, are refused before any file is opened, as is `listing publish` (kit_operation_guard_off) while the operation guard is off.
+ * `session-key` creates the delegated sessions key file, or keeps the one already there, and prints only its path.
  * `identity` is the wallet identity seam (`generateWalletMnemonic`, `validateMnemonic`,
  * `deriveWalletIdentity`) that `init`, `doctor`, `listing publish` and `start` need; without it they refuse `seller_identity_unavailable`
  * (`doctor` reports it as a failed check).

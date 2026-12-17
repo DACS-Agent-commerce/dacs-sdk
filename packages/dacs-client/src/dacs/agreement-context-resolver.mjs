@@ -1,7 +1,7 @@
 // The installed operator Agreement context provider: the seller's signed answer on its context route.
 //
-// A host passes `createAgreementContextResolver({ authority })` as `dacsProtocol.agreementContext`. The plan step gives a resolver
-// built here one way to reach the seller, `sendContext()`, which sends the plan's fixed context body through the purchase's own
+// A host passes `createAgreementContextResolver({ authority })` as `dacsProtocol.agreementContext`. The context step gives a resolver
+// built here one way to reach the seller, `sendContext()`, which asks for the purchase's fixed context through the purchase's own
 // authenticated seller session and stored request record. The resolver adds no transport, signer, retry or limit of its own: it
 // checks that the seller's answer is present and echoes the scope and seller the purchase sent, and the plan step's consumer then
 // checks the Agreement input itself (agreement-context-consumer.mjs).
@@ -12,7 +12,7 @@ import { heldContextMembers, refusalAnswer } from './bootstrap-outcome.mjs';
 import { isRecord } from './chain.mjs';
 import { SellerRefusedError, SellerUnavailableError } from './seller-http.mjs';
 
-// The resolve functions this module built: only those are given the plan step's seller route.
+// The resolve functions this module built: only those are given the context step's seller route.
 const routeResolvers = new WeakSet();
 // The transport's failure causes the resolver names, with what each says; any other cause is unavailable.
 const FAILURE_REFUSALS = Object.freeze({
@@ -26,7 +26,7 @@ const refuse = (code, detail, cause) => markContextRefusal(new OperationError(co
 
 /**
  * Creates the operator Agreement context provider that asks the seller's context route. Returns the frozen `{ authority, resolve }`
- * that `createProtocolPurchases` takes as `dacsProtocol.agreementContext`. Each plan step sends one durable seller request through
+ * that `createProtocolPurchases` takes as `dacsProtocol.agreementContext`. The context step sends a durable seller request through
  * the purchase's own seller session; nothing is sent again within a call, and no wallet message is signed. `authority` is the
  * operator's label: one lowercase line of at most 120 characters, with no default. Throws
  * TypeError('agreement_context_authority_invalid') for any other authority and TypeError('agreement context resolver option is not
@@ -41,11 +41,11 @@ export function createAgreementContextResolver({ authority, ...others } = {}) {
   return Object.freeze({ authority, resolve });
 }
 
-/** True only for an Agreement context whose `resolve` createAgreementContextResolver built: the plan step gives only it the seller route. */
+/** True only for an Agreement context whose `resolve` createAgreementContextResolver built: the context step gives only it the seller route. */
 export const isAgreementContextRouteResolver = (config) => routeResolvers.has(config?.resolve);
 
-// request: the plan step's `{ scope, buyerIdentityBundle }`, its scope with the local account and operation ids.
-// route: `{ sendContext }`, which sends the plan step's fixed body and resolves the seller's verified answer.
+// request: the purchase's `{ scope, buyerIdentityBundle }`, its scope with the local account and operation ids.
+// route: `{ sendContext }`, which asks for the purchase's context and resolves the seller's verified answer.
 async function resolveFromSeller(request, route) {
   assertRequest(request, route);
   let answer;
@@ -66,7 +66,7 @@ function assertRequest(request, route) {
   }
 }
 
-// A refusal of the purchase's own (a host stop, a session key to approve again, a changed stored request) passes through unchanged.
+// A refusal of the purchase's own (a host stop or a changed stored command) passes through unchanged.
 function sellerFailure(error) {
   if (error instanceof OperationError) throw error;
   if (error instanceof SellerRefusedError) {

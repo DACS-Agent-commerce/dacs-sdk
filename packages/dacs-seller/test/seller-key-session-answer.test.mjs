@@ -4,10 +4,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { TEST_CONNECTION } from './helpers/wire-authority-fixture.mjs';
+import { bindTp1Profile, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { createSellerAuthorityReader } from '../src/dacs/authority-reader.mjs';
+import { signSessionAnswer } from '../src/dacs/seller-session-answer.mjs';
+import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { JOB, T0, challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { countedKeyRoles } from './helpers/counted-key-roles.mjs';
-import { SELLER, refusalOf, verifiesUnder, walletFor } from './helpers/seller-key-fixture.mjs';
+import { SELLER, importSellerKey, keyFixture, openOptions, refusalOf, verifiesUnder, walletFor } from './helpers/seller-key-fixture.mjs';
 
 const { SESSION_ANSWER_DOMAIN } = await import('../src/seller-key.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -26,6 +29,67 @@ const payloadOf = (evidence, body, change = {}) => ({ version: '1', seller: SELL
   issuedAt: evidence.issuedAt, expiresAt: evidence.expiresAt, ...change });
 const bytesOf = (payload) => Buffer.from(SESSION_ANSWER_DOMAIN + canonicalize(payload), 'utf8');
 const without = (value, key) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
+
+async function beforeAdmission(t) {
+  const { openSellerKey } = await importSellerKey();
+  const options = openOptions(keyFixture(t, { seedByte: CHALLENGE_SELLER_SEED }));
+  let key = await openSellerKey(options);
+  t.after(() => key.close());
+  const pin = { listingId: 'TEST-listing', version: '1', contentHash: sha256Hex('TEST-listing') };
+  const state = { connected: true, scope: null };
+  const confirmed = authorityReader();
+  const readAuthority = createSellerAuthorityReader({
+    connectionAuthority: (scope) => state.connected ? confirmed(scope) : undefined,
+    identityRecord: TP1_APPROVED_IDENTITY_RECORD, claim: key.claim, listingPin: pin,
+    bootstrap: { current: () => state.scope }, retainedJob: () => null,
+    participantImplementations: { entriesFor: async (claim) => [{ claim, revoked: false, evidence: 'TEST-enrollment',
+      profile: FIXTURE_PROFILE, modules: TESTNET_PROFILE_TP1.tuple }] },
+  });
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority });
+  const wire = { get signer() { return key; }, readSigner: (purpose, body, live, evidence) => key.readOnlyAnswerSigner({
+    purpose, body, live, evidence, binding, local: TEST_CONNECTION,
+  }) };
+  const answer = (path, status) => signSessionAnswer({ wire, publicEndpoint: ENDPOINT, path, requestId: REQUEST_ID,
+    requestBytes: REQUEST_BYTES, status, bodyBytes: Buffer.from(status === 200 ? SUCCESS_BODY : REFUSAL_BODY),
+    jobId: JOB, buyer: BUYER.claim, now: () => T0 });
+  const reopen = async () => { key.close(); key = await openSellerKey(options); };
+  return { state, wire, answer, reopen, scope: { jobId: JOB, buyer: BUYER.claim, seller: key.claim, listingPin: pin } };
+}
+
+for (const path of ['/dacs/v1/sessions/begin', IDENTITY]) {
+  test(`session answer ${path} signs after reopening the seller key before job admission`, async (t) => {
+    const { reopen, answer } = await beforeAdmission(t);
+    await reopen();
+    assert.equal(JSON.parse(await answer(path, 200)).status, 200);
+  });
+  for (const status of [200, 422]) {
+    test(`session answer ${path} status ${status} signs before job admission with fresh connection authority`, async (t) => {
+      const { state, answer } = await beforeAdmission(t);
+      const proof = JSON.parse(await answer(path, status)), { signature, ...payload } = proof;
+      assert.ok(verifiesUnder(walletFor(CHALLENGE_SELLER_SEED), bytesOf(payload), Buffer.from(signature, 'base64url')));
+      state.connected = false;
+      await assert.rejects(answer(path, status), { code: 'seller_key_role_refused' });
+    });
+  }
+}
+
+test('bootstrap session answers still require the request participant scope before job admission', async (t) => {
+  const { state, scope, answer } = await beforeAdmission(t);
+  for (const status of [200, 422]) {
+    await assert.rejects(answer('/dacs/v1/sessions/bootstrap', status), { code: 'seller_key_role_refused' });
+    state.scope = scope;
+    assert.equal(JSON.parse(await answer('/dacs/v1/sessions/bootstrap', status)).status, status);
+    state.scope = null;
+  }
+});
+
+test('an early session answer rechecks connection authority after its signing role was acquired', async (t) => {
+  const { state, wire } = await beforeAdmission(t);
+  const evidence = evidenceOf();
+  const signer = await wire.readSigner('session-answer', SUCCESS_BODY, undefined, evidence);
+  state.connected = false;
+  await assert.rejects(signer.sign(bytesOf(payloadOf(evidence, SUCCESS_BODY))), { code: 'seller_key_role_refused' });
+});
 
 async function roleWorld(t) {
   const roles = await countedKeyRoles(t, { seedByte: CHALLENGE_SELLER_SEED });

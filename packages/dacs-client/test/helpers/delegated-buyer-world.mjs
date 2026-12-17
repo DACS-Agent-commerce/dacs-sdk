@@ -47,6 +47,7 @@ const { commandRows } = await import('../../../dacs-seller/test/helpers/delegate
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
+const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -63,8 +64,6 @@ const ANSWER_HEADERS = ['content-type', 'x-dacs-session-answer', 'x-dacs-seller-
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
 // The key a test names a request by: the path, or for a seller command the Base route it carries.
 const routeOf = (record) => (record.path === COMMANDS_PATH ? JSON.parse(record.body.toString('utf8')).body.route : record.path);
-// A session claim of the right form for the counting signer double; nothing ever signs with it.
-const SIGNER_CLAIM = `did:demos:agent:${'d'.repeat(64)}`;
 const PUBLIC_ORIGIN = 'https://portal.example.invalid';
 const APPROVE_PURPOSE = 'TEST-approve';
 const APPROVAL_TTL_MS = 5 * 60 * 1000;
@@ -280,9 +279,10 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `relayed(route)` (each `{ host, answer }` the front relayed) and `deadlines(route)` (the deadline of each send the connector made);
  * - `failWrites(match)`: until `failWrites(null)`, a store transition whose `{ state, event, data }` matches throws, as a process
  *   stopped at that write; `events(id)` lists the purchase's stored events;
+ * - `holdAuthority(answered = 0)`: the next `answered` authority reads of the binding answer, and every later one never does;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
- * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
+ * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
  * - `connector`: the buyer's pinned connector, through the front;
@@ -293,6 +293,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
  * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
+ * `makeService(options, factory)` builds each protocol service with its normal options, allowing tests to retain the composition.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
@@ -316,10 +317,11 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
  * `paidHost` is spread into the paid host world's options (`{ commitOnSignature: true }` composes its host with commitment on
  * signature). `configure(dacsProtocol)` is called once with the composed `dacsProtocol`, and its result is the one both protocols get
- * at every open, restarts included.
+ * at every open, restarts included. `sessionLifetimeMs` (default `SESSION_LIFETIME_MS`) is how long after the buyer's clock the
+ * expiry policy puts each begin scope's expiry.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed } = {}) {
+export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -337,13 +339,17 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   native = host.native;
   const { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
-  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
+  // While `answeredReads` is set, that many more authority reads answer and every later one waits unanswered.
+  const readAuthority = authorityReader();
+  let answeredReads = null;
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION },
+    readAuthority: (scope) => (answeredReads !== null && answeredReads-- <= 0 ? new Promise(() => {}) : readAuthority(scope)) });
   const support = purchaseSupport(listing), listingPinOf = listingPin(listing);
   // The Listing verifier the purchase factory reads before a new purchase's first signature is the world's chain Listing.
   const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing }) };
   // Start reads the seller's signed discovery document at the Listing's endpoint; this world's host serves it.
   answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, signer: { claim: seller, sign: native.sellerKey.signBytes }, listingPin: listingPinOf, publicEndpoint: endpoint, now: () => native.clock() });
-  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, proofCalls = 0, jobs = FIRST_JOB;
+  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
@@ -379,12 +385,12 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const deadlines = [];
   const connector = { send: (options) => { deadlines.push({ route: routeOf(options), deadlineMs: options.deadlineMs }); return pinned.send(options); } };
 
-  // The transport: the delegated resolver names the Listing's endpoint; the signer double only counts.
+  // The transport: the delegated resolver names the Listing's endpoint.
   let resolveEndpoint = () => ({ endpoint });
-  const sessionSignerFor = () => { signerCalls++; return { claim: SIGNER_CLAIM, sign() { throw new Error('TEST the session signer double never signs'); } }; };
   const delegatedCommandsFor = (operation) => resolveEndpoint(operation);
-  const optional = { both: { sessionSignerFor, delegatedCommandsFor }, 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
-  const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
+  const optional = { 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
+  if (!optional) throw new TypeError('TEST unknown resolvers');
+  const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + sessionLifetimeMs }),
     endpointProofFor: () => { proofCalls++; throw new OperationError('endpoint_proof_unavailable', 'TEST a delegated purchase never reads the endpoint proof'); }, effectBoundary: requestBoundary(t, admission).boundary });
   const source = passiveNativeWorld();
   // The buyer wallet's Agreement CREATE: a stand-in that reads each CREATE back at once under a made-up finalized receipt and verifies
@@ -430,7 +436,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     const coordinates = createCoordinateStore({ db, now });
     const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol,
       listingVerifier, service: { kind: 'fixed-text' }, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
-    const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
+    const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: makeService(options, createProtocolPurchases), internalProtocol: makeService(options, createInternalProtocolPurchases) }));
     if (fixtureReceipts) for (const built of [protocol, internalProtocol]) useFixtureReceiptReadProfile(built.chainReadback);
     // A paid purchase is approved through real challenges over the purchase's own Listing terms.
     const approval = paid ? { verifier: { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: listingPin(listing).contentHash, checks: [],
@@ -512,7 +518,6 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     storeCalls: () => ({ ...calls }),
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
     signatures: () => signed,
-    signerCalls: () => signerCalls,
     endpointProofCalls: () => proofCalls,
     walletSign: (message) => { signed++; return buyerKey.signBytes(Buffer.from(message, 'utf8')).toString('base64url'); },
     gate: (path, kind) => gates.set(path, kind),
@@ -524,6 +529,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
       return { reached, release };
     },
     failWrites: (match) => { writeFault = match; },
+    holdAuthority: (answered = 0) => { answeredReads = answered; },
     events: (id) => current.raw.history(id),
     relayed: (route) => relayed.filter((entry) => entry.route === route),
     deadlines: (route) => deadlines.filter((entry) => entry.route === route).map((entry) => entry.deadlineMs),
@@ -537,4 +543,22 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     restart: () => { current.db.close(); current = open(); },
     post: (path, body) => fetchAsHost({ authority: new URL(endpoint).host })(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }),
   };
+}
+
+/**
+ * Runs a DEM delivery context purchase of `w` through the public service to its saved Agreement plan: the begin and delegation
+ * exchanges, the identity acceptance, the context acceptance and the plan step. Returns `{ p, signature }`, where `signature` is
+ * the wallet presentation signature the plan takes; the purchase then waits for the Agreement signature.
+ */
+export async function plannedPurchase(w) {
+  const p = w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const identity = await p.call('agreementIdentity', { address: w.address });
+  const delegation = await p.call('agreementDelegation', { delegationSignature: w.walletSign(identity.delegation.message) });
+  const signature = w.walletSign(delegation.message);
+  await p.call('agreementIdentityAccept', { presentationSignature: signature });
+  await p.call('agreementContextAccept');
+  await p.call('agreementPlan', { signature });
+  return { p, signature };
 }

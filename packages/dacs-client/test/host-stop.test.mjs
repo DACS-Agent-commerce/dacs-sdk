@@ -64,7 +64,7 @@ const callsOfHold = (lines) => lines.map((line, index) => ({ line, next: lines[i
   .filter(({ line }) => line.includes('assertPurchaseActionsAdmitted()') && !line.startsWith('import '));
 const sourceFiles = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? sourceFiles(join(dir, entry.name)) : entry.name.endsWith('.mjs') ? [join(dir, entry.name)] : []);
 
-test('inside both purchase factories no hold check stands without the host stop except the three held-only checks, and every seller request record and wire authentication is built with the stop check of its factory', () => {
+test('inside both purchase factories no hold check stands without the host stop except the three held-only checks, and every seller request record is built with the stop check of its factory', () => {
   const heldOnly = ({ line }) => line.trim() === 'if (diagnostic()) assertPurchaseActionsAdmitted();';
   const withStop = ({ line, next }) => line.includes('hostStop.assert()') || next.includes('hostStop.assert()');
   const service = callsOfHold(readSource('purchases.mjs'));
@@ -73,13 +73,13 @@ test('inside both purchase factories no hold check stands without the host stop 
   const protocol = callsOfHold(readSource('dacs/protocol-purchases.mjs'));
   assert.ok(protocol.length >= 2);
   assert.deepEqual(protocol.filter((call) => !withStop(call)), []);
-  const wire = callsOfHold(readSource('dacs/seller-wire-authentication.mjs'));
-  assert.equal(wire.length, 3);
-  assert.deepEqual(wire.filter(({ next }) => !next.includes('assertNotStopped(path)') && !next.includes('assertNotStopped(payload.path)')), []);
   const constructions = sourceFiles(sourceDirectory).flatMap((file) => readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('createSellerRequestRecords({') && !line.startsWith('export function')));
-  assert.equal(constructions.length, 4);
+  assert.equal(constructions.length, 3);
   assert.deepEqual(constructions.filter((line) => !line.includes('hostStop')), []);
-  const authentications = readSource('dacs/protocol-purchases.mjs').join('\n').match(/createSellerWireAuthentication\(\{[^]*?job: \{/g) ?? [];
-  assert.equal(authentications.length, 1);
-  assert.ok(authentications.every((text) => text.includes('assertNotStopped: requestRecords.assertNotStopped')));
+  const commandClients = readSource('dacs/protocol-purchases.mjs').join('\n').match(/createSellerSessionCommandClient\(\{[^]*?\}\)/g) ?? [];
+  const scan = (source) => source.match(/createSellerSessionCommandClient\(\{[^]*?\}\)/g) ?? [];
+  const guarded = (calls) => calls.length > 0 && calls.every((text) => text.includes('assertNotStopped: requestRecords.assertNotStopped'));
+  assert.equal(guarded(commandClients), true);
+  assert.equal(guarded(scan('createSellerSessionCommandClient({\n assertNotStopped: requestRecords.assertNotStopped })')), true);
+  assert.equal(guarded(scan('createSellerSessionCommandClient({\n endpoint })')), false);
 });

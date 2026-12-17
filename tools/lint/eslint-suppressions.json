@@ -14,11 +14,6 @@
       "count": 2
     }
   },
-  "packages/dacs-client/src/dacs/protocol-purchases.mjs": {
-    "no-unused-vars": {
-      "count": 3
-    }
-  },
   "packages/dacs-client/src/dacs/purchase-protocol.mjs": {
     "no-unused-vars": {
       "count": 1

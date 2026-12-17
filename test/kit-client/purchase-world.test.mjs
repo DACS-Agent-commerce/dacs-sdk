@@ -17,12 +17,27 @@ import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-b
 import { fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
 import { MAX_EVENT_FRAME_BYTES, NOW, assertSourcePins, beginCompletedPurchase, completedWorld, completedWorldBuyer, completedWorldFixture, disposeInReverse,
-  driveCompletedPurchase, fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, reachSellerHost, readBuyerEvents, recordHostRequests,
+  driveCompletedPurchase, drivePurchase, fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, reachSellerHost, readBuyerEvents, recordHostRequests,
   savedOperation, sellerAuthorityOf, sellerCapabilities, signAsBuyer, submitCompletedAgreement, worldPaths, worldWireContext } from './client-purchase.mjs';
 import { APPROVED_TP1_SELLER_LABEL, sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 const ALL_FOUR = ['wallet', 'host', 'journal', 'database'];
 const OTHER_TP1_LABEL = `TP1-${'0123456789abcdef'.repeat(2)}`;
+
+test('the purchase driver always completes delegated admission before planning', async () => {
+  const calls = [], operation = { id: 'TEST-purchase' }, failure = new Error('TEST-plan');
+  const steps = ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan'];
+  const service = Object.fromEntries(steps.map((step) => [step, async () => {
+    calls.push(step);
+    if (step === 'agreementPlan') throw failure;
+    return { message: 'TEST-presentation', delegation: { message: 'TEST-delegation' } };
+  }]));
+  const result = await drivePurchase({ prepare: async () => ({ operation }), service,
+    ops: { handoffTokenFor: () => 'TEST-handoff', get: () => operation } });
+  assert.deepEqual(calls, steps);
+  assert.equal(result.retained, operation);
+  assert.equal(result.failure.error, failure);
+});
 
 // A node with its seller host started, and the buyer and fixture of a world over it, on the kit's clock.
 async function startedFixture(t, nodeOptions) {

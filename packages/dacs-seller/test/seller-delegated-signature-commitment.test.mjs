@@ -12,7 +12,7 @@ import { delegatedHostWorld, transportPath, withDatabase } from './helpers/deleg
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { JOURNAL_LEASE_MS, proposeJob, stubAgent, world } from './helpers/wire-routes-world.mjs';
 
-const { proposals: PROPOSALS, commitmentSignature: SIGNATURE } = DACS_SELLER_HTTP_PATHS;
+const { proposals: PROPOSALS, commitments: COMMITMENTS, commitmentSignature: SIGNATURE } = DACS_SELLER_HTTP_PATHS;
 const NOT_BOOLEAN = { name: 'TypeError', message: 'commitOnSignature must be boolean' };
 // What a refused signature commitment must leave as it was: no proof read, row, signature or agent run.
 const effects = (w) => ({ proofReads: w.counts.proofReads, delegatedSignatures: w.counts.delegatedSignatures, responseSignatures: w.counts.responseSignatures,
@@ -110,45 +110,47 @@ test('a signature commitment whose projection text is missing, not a string, not
     }
   });
 
-  await t.test('on the direct route: a bad text reserves nothing, a text is parsed with its key order, and an object projection is taken as before', async (t) => {
-    const w = await world(t), job = await proposeJob(w, 'signature-text'), bodies = [];
-    assert.equal((await job.post()).status, 200);
-    w.agent.commitOnSignature = async (body) => { bodies.push(body); return { status: 'committed', jobId: body.jobId }; };
-    const scope = { jobId: job.jobId, agreementHash: job.agreementHash }, text = JSON.stringify({ z: 1, a: { y: 2, b: 3 } });
-    for (const bad of [7, '{"z":', '[1]', 'null']) {
-      const rows = w.rows(), refused = await w.post(SIGNATURE, { jobId: job.jobId, agreement: {}, signedProjectionText: bad }, scope);
-      assert.deepEqual([refused.status, refused.body.error], [400, 'bad_request'], String(bad));
-      assert.deepEqual(w.rows(), rows, `${bad}: nothing was reserved`);
-    }
-    const both = await w.post(SIGNATURE, { jobId: job.jobId, agreement: {}, signedProjection: {}, signedProjectionText: text }, scope);
-    assert.deepEqual([both.status, both.body.error, bodies.length], [400, 'bad_request', 0], 'both members');
-    assert.equal((await w.post(SIGNATURE, { jobId: job.jobId, agreement: {}, signedProjectionText: text }, scope)).status, 200);
-    assert.deepEqual(Object.keys(bodies[0]), ['jobId', 'agreement', 'signedProjection'], 'the agent takes the projection, not its text');
-    assert.equal(JSON.stringify(bodies[0].signedProjection), text, 'with the text\'s key order');
-    const objectJob = await proposeJob(w, 'signature-object');
-    assert.equal((await objectJob.post()).status, 200);
-    const objectBody = { jobId: objectJob.jobId, agreement: {}, signedProjection: { z: 1 } };
-    assert.equal((await w.post(SIGNATURE, objectBody, { jobId: objectJob.jobId, agreementHash: objectJob.agreementHash })).status, 200);
-    assert.deepEqual(bodies[1], objectBody, 'an object projection reaches the agent unchanged');
-  });
+  for (const [route, method, extra] of [[SIGNATURE, 'commitOnSignature', { agreement: {} }], [COMMITMENTS, 'commit', {}]]) {
+    await t.test(`${route}: a bad text reserves nothing, a text is parsed with its key order, and an object projection is taken as before`, async (t) => {
+      const w = await world(t), job = await proposeJob(w, 'signature-text'), bodies = [];
+      assert.equal((await job.post()).status, 200);
+      w.agent[method] = async (body) => { bodies.push(body); return { status: 'committed', jobId: body.jobId }; };
+      const scope = { jobId: job.jobId, agreementHash: job.agreementHash }, text = JSON.stringify({ z: 1, a: { y: 2, b: 3 } });
+      for (const bad of [7, '{"z":', '[1]', 'null']) {
+        const rows = w.rows(), refused = await w.post(route, { jobId: job.jobId, ...extra, signedProjectionText: bad }, scope);
+        assert.deepEqual([refused.status, refused.body.error], [400, 'bad_request'], String(bad));
+        assert.deepEqual(w.rows(), rows, `${bad}: nothing was reserved`);
+      }
+      const both = await w.post(route, { jobId: job.jobId, ...extra, signedProjection: {}, signedProjectionText: text }, scope);
+      assert.deepEqual([both.status, both.body.error, bodies.length], [400, 'bad_request', 0], 'both members');
+      assert.equal((await w.post(route, { jobId: job.jobId, ...extra, signedProjectionText: text }, scope)).status, 200);
+      assert.deepEqual(Object.keys(bodies[0]), ['jobId', ...Object.keys(extra), 'signedProjection'], 'the agent takes the projection, not its text');
+      assert.equal(JSON.stringify(bodies[0].signedProjection), text, 'with the text\'s key order');
+      const objectJob = await proposeJob(w, 'signature-object');
+      assert.equal((await objectJob.post()).status, 200);
+      const objectBody = { jobId: objectJob.jobId, ...extra, signedProjection: { z: 1 } };
+      assert.equal((await w.post(route, objectBody, { jobId: objectJob.jobId, agreementHash: objectJob.agreementHash })).status, 200);
+      assert.deepEqual(bodies[1], objectBody, 'an object projection reaches the agent unchanged');
+    });
 
-  await t.test('a reserved text request whose answer was lost reconciles with the parsed projection and answers the same commitment', async (t) => {
-    const w = await world(t), job = await proposeJob(w, 'signature-reconcile'), text = JSON.stringify({ z: 1, a: 2 }), reconciled = [];
-    assert.equal((await job.post()).status, 200);
-    const body = { jobId: job.jobId, agreement: {}, signedProjectionText: text }, scope = { jobId: job.jobId, agreementHash: job.agreementHash };
-    w.agent.retains = true;
-    w.agent.commitOnSignature = async () => { throw new Error('TEST the answer is lost after the commitment'); };
-    const lost = await w.post(SIGNATURE, body, scope);
-    assert.deepEqual([lost.status, lost.body.error], [503, 'operation_uncertain'], 'the first answer is lost');
-    w.agent.reconcileTransport = async ({ request, body: given, transport }) => {
-      reconciled.push(given);
-      transport.claim();
-      await transport.settle({ disposition: 'present', status: 200, value: { status: 'committed', jobId: request.jobId }, settle: true });
-    };
-    w.state.time += JOURNAL_LEASE_MS;
-    const retried = await w.post(SIGNATURE, body, scope);
-    assert.deepEqual([retried.status, retried.body], [200, { status: 'committed', jobId: job.jobId }], 'the commitment, not operation_uncertain');
-    assert.equal(reconciled.length, 1, 'the retry reconciled the reserved request');
-    assert.deepEqual([Object.hasOwn(reconciled[0], 'signedProjectionText'), JSON.stringify(reconciled[0].signedProjection)], [false, text], 'the agent takes the parsed projection');
-  });
+    await t.test(`${route}: a reserved text request whose answer was lost reconciles with the parsed projection and answers the same commitment`, async (t) => {
+      const w = await world(t), job = await proposeJob(w, 'signature-reconcile'), text = JSON.stringify({ z: 1, a: 2 }), reconciled = [];
+      assert.equal((await job.post()).status, 200);
+      const body = { jobId: job.jobId, ...extra, signedProjectionText: text }, scope = { jobId: job.jobId, agreementHash: job.agreementHash };
+      w.agent.retains = true;
+      w.agent[method] = async () => { throw new Error('TEST the answer is lost after the commitment'); };
+      const lost = await w.post(route, body, scope);
+      assert.deepEqual([lost.status, lost.body.error], [503, 'operation_uncertain'], 'the first answer is lost');
+      w.agent.reconcileTransport = async ({ request, body: given, transport }) => {
+        reconciled.push(given);
+        transport.claim();
+        await transport.settle({ disposition: 'present', status: 200, value: { status: 'committed', jobId: request.jobId }, settle: true });
+      };
+      w.state.time += JOURNAL_LEASE_MS;
+      const retried = await w.post(route, body, scope);
+      assert.deepEqual([retried.status, retried.body], [200, { status: 'committed', jobId: job.jobId }], 'the commitment, not operation_uncertain');
+      assert.equal(reconciled.length, 1, 'the retry reconciled the reserved request');
+      assert.deepEqual([Object.hasOwn(reconciled[0], 'signedProjectionText'), JSON.stringify(reconciled[0].signedProjection)], [false, text], 'the agent takes the parsed projection');
+    });
+  }
 });

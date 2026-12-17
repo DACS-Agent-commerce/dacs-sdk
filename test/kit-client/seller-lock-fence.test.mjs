@@ -6,7 +6,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { transportPath, withDatabase } from '../../packages/dacs-seller/test/helpers/delegated-custody-fixture.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
 import { PUBLIC_ORIGIN } from './disposition-world.mjs';
@@ -18,9 +19,8 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// The seller's fixed answer to a payments request whose effect it could not finish, and to a retry while that attempt stays open.
+// An unsigned uncertain answer leaves the command pending for a byte-identical retry.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
-const PENDING_ANSWER = Object.freeze({ status: 503, error: 'seller_effect_pending', delivery: false });
 const RECHECKS = 2;
 
 const deliverableAddress = (jobId) => `dacs4:deliverable:${jobId}`;
@@ -37,6 +37,18 @@ function answerOf(entry) {
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
 // The buyer's purchase state for the operation `prepared` names.
 const buyerState = async (cut) => (await cut.world.buyer.call({ type: 'state', operationId: cut.prepared.operationId, token: cut.prepared.token })).state;
+const completedPayment = (cut) => cut.completed.payments.find((entry) => entry.route === PAYMENTS_PATH);
+// A retained uncertain command need not send a derived header; its journal keeps the signed internal request.
+const derivedNonce = (cut, entry) => {
+  const command = JSON.parse(entry.request.body);
+  const rows = withDatabase(transportPath(cut.world.install.dataDirectory), (db) => db.prepare(
+    'SELECT nonce, envelope FROM delegated_command_requests WHERE requestId = ? AND jobId = ? AND bodyHash = ? AND route = ?')
+    .all(command.requestId, command.body.jobId, command.bodyHash, PAYMENTS_PATH));
+  assert.equal(rows.length, 1, 'one retained command matches the exact payment request');
+  assert.equal(typeof rows[0].nonce, 'string', 'the retained command carries its derived nonce');
+  assert.equal(JSON.parse(rows[0].envelope).payload.nonce, rows[0].nonce, 'the signed internal request binds the retained nonce');
+  return rows[0].nonce;
+};
 
 // The checks both tests make on the cut: the world as set up, the seller's state at the pause, and what the fenced holder left.
 async function assertFencedFirstHolder(cut) {
@@ -49,6 +61,12 @@ async function assertFencedFirstHolder(cut) {
   assert.equal(route.publicOrigin, listing.seller.publicEndpoint);
   assert.equal(credit.balanceOs, credit.creditDem * OS_PER_DEM, 'the node reads back exactly the credited balance');
   assert.equal(cut.opened.buyerAddress, buyerIdentity.address, 'the buyer world signs with the derived identity');
+
+  const { requests } = await world.buyer.call({ type: 'requests' });
+  for (const path of [DACS_SELLER_SESSION_PATHS.begin, DACS_SELLER_SESSION_PATHS.bootstrap, DACS_SELLER_SESSION_PATHS.identity]) {
+    assert.ok(requests.some((entry) => entry.route === path), `the buyer used ${path}`);
+  }
+  assert.ok(requests.filter((entry) => entry.route === PAYMENTS_PATH).every((entry) => entry.request.header === null && JSON.parse(entry.request.body).body.route === PAYMENTS_PATH), 'payments used delegated commands');
 
   // The pause was reached by the seller's own nonce read, after the job's session held its delivery intent.
   assert.equal(cut.prepared?.type, 'prepared', JSON.stringify(cut.prepared));
@@ -74,6 +92,11 @@ async function assertFencedFirstHolder(cut) {
   assert.equal(completed?.type, 'complete', JSON.stringify(completed));
   assert.equal(completed.outcome.code, FIRST_CLAIM_STOP_CODE, JSON.stringify(completed.outcome));
   assert.deepEqual(completed.payments.map((entry) => [entry.route, answerOf(entry)]), [[PAYMENTS_PATH, UNCERTAIN_ANSWER]]);
+  assert.equal(completed.payments[0].verified, null, 'the unsigned uncertain answer is not authenticated');
+  const command = JSON.parse(completed.payments[0].request.body);
+  const pending = (await buyerState(cut)).commandHandoffs[command.requestId];
+  assert.equal(pending.stage, 'pending', 'an unsigned answer cannot complete the command');
+  assert.equal(Buffer.from(pending.bodyB64, 'base64url').toString('utf8'), completed.payments[0].request.body);
 
   // The fenced holder wrote, broadcast and decided nothing more, and kept its intent with no result.
   assert.deepEqual(createsSince(atPause.snapshot, afterAnswer.snapshot), []);
@@ -111,12 +134,20 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const cut = await runFenceCut(t), { world, atPause, afterAnswer, prepared } = cut;
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
-  // Each explicit recheck reaches the seller, which answers that the fenced attempt's effect is still pending, and nothing moves.
+  const initialPayment = completedPayment(cut);
+  const initialNonce = derivedNonce(cut, initialPayment);
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-    assert.ok(payments.length > 0, `recheck ${attempt} reached the seller`);
-    assert.deepEqual(payments.map(answerOf), payments.map(() => PENDING_ANSWER), `recheck ${attempt}`);
+    assert.equal(payments.length, 1, `recheck ${attempt} retries the pending payment command once`);
+    assert.deepEqual(payments[0].request, initialPayment.request, 'the same command ID and exact saved bytes are retried');
+    assert.deepEqual(answerOf(payments[0]), UNCERTAIN_ANSWER);
+    assert.equal(payments[0].verified, null, 'the retry still has no authenticated answer');
+    const requestId = JSON.parse(initialPayment.request.body).requestId;
+    const pending = (await buyerState(cut)).commandHandoffs[requestId];
+    assert.equal(pending.stage, 'pending');
+    assert.equal(Buffer.from(pending.bodyB64, 'base64url').toString('utf8'), initialPayment.request.body);
+    assert.equal(derivedNonce(cut, initialPayment), initialNonce, 'the retained signed request keeps its nonce');
     assert.deepEqual(approved, [], `recheck ${attempt} asked for no approval`);
     const now = cut.read();
     assert.deepEqual(createsSince(atPause.snapshot, now.snapshot), [], `recheck ${attempt} added no CREATE`);

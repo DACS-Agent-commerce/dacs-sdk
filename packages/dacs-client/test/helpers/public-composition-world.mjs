@@ -80,7 +80,7 @@ export function presentAnswer({ scope, buyerIdentityBundle }, listing) {
  */
 export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, withoutContext = false, unpaid = false, stopped,
   passiveOnly = false, native: nativeOption = passiveNativeWorld(), shippedAdapters = false, feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, accountsFor = (accounts) => accounts,
-  buyerAccess, nonceSlotProof } = {}) {
+  buyerAccess, nonceSlotProof, operatorContext, clock = () => NOW } = {}) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile; its gate, failure and call count still apply.
   const authority = createAuthorityFixture();
@@ -115,13 +115,12 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   discovery = answerDiscovery(t, { binding, local: currentLocal(), signer: { claim: seller.claim, sign: seller.signBytes }, publicEndpoint, now: () => NOW, ready,
     listingPin: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) } });
   const contextReads = { count: 0 };
-  const agreementContext = { authority: OPERATOR_CONTEXT_AUTHORITY, resolve: async (request) => { contextReads.count++; await contextGate; return presentAnswer(request, listing); } };
+  const agreementContext = operatorContext ?? { authority: OPERATOR_CONTEXT_AUTHORITY, resolve: async (request) => { contextReads.count++; await contextGate; return presentAnswer(request, listing); } };
   // Prepare admits only terms that declare a seller transport, which needs native payment and its evidence. The buyer's
-  // identity step names the session key and its expiry; no test here reaches a seller or reads payment evidence, so the
-  // session never signs and the endpoint proof and evidence source never run.
+  // identity step uses the saved begin claim and expiry; no test here reaches a seller or reads payment evidence.
   const unused = (what) => () => { throw new Error(`TEST ${what} not in scope`); };
   const session = createEphemeralWallet();
-  const sellerTransport = createSourceDemoSellerTransport({ authority: AUTHORITY, sessionSignerFor: () => ({ claim: session.claim, sign: unused('session signing') }),
+  const sellerTransport = createSourceDemoSellerTransport({ authority: AUTHORITY,
     sessionPolicyFor: () => ({ expiresAt: NOW + 1_800_000 }), endpointProofFor: unused('endpoint proof'), effectBoundary: readOnlyBoundary });
   const evidenceSource = createDevnetSettlementTransport({ boundary: readOnlyBoundary, journal: native.journal,
     settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: AUTHORITY },
@@ -140,7 +139,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
       ...(passiveOnly ? { passiveOnly } : {}) });
     return { protocol, service };
   };
-  const { protocol, service } = compose(adapters, () => NOW);
+  const { protocol, service } = compose(adapters, clock);
   const rebuild = ({ now = () => NOW } = {}) => {
     if (!shippedAdapters) throw new Error('rebuild needs a world built with shippedAdapters');
     const rebuilt = shippedHostAdapters({ db, store, wallet, now });
@@ -151,8 +150,15 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   // Prepares a purchase, has the buyer sign the seller session delegation, and saves the accepted delegation and the presentation
   // request the bootstrap leaves over a seller challenge (no test here reaches a seller, so none is asked); returns what
   // agreementPlan needs, with the buyer's presentation signature.
+  const saveBegin = (operation) => {
+    const protocol = operation.state.protocol;
+    return ops.transition(operation.id, operation.status, operation.status, { state: { ...operation.state, protocol: { ...protocol,
+      sessionBegin: { claim: session.claim, scope: { expiresAt: NOW + 1_800_000 } }, revision: (protocol.revision ?? 0) + 1,
+      progressGeneration: (protocol.progressGeneration ?? protocol.revision ?? 0) + 1 } }, event: 'TEST-begin-saved', data: {} });
+  };
   const preparedWithIdentity = async () => {
-    const { operation } = await prepare();
+    const { operation: prepared } = await prepare();
+    const operation = saveBegin(prepared);
     const token = ops.handoffTokenFor(operation.id);
     const { operation: requested, delegation } = await service.agreementIdentity({ operationId: operation.id, token, address: wallet.address });
     const sessionDelegation = { payload: delegation.payload, signature: wallet.signBytes(Buffer.from(delegation.message, 'utf8')).toString('base64url') };
@@ -181,7 +187,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   };
   const rows = () => JSON.stringify(['operations', 'operation_events', 'write_coordinates', 'wallet_nonce_consumptions', 'approvals']
     .map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
-  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, preparedWithIdentity, seed, rows, tableCounts, contextReads, wallet,
+  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, rows, tableCounts, contextReads, wallet,
     accountId, rebuild };
 }
 

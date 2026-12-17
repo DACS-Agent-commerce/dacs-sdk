@@ -7,6 +7,7 @@ import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/da
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 import { EXPLICIT_RESUME_REQUIRED, sellerFailureCause } from './seller-http.mjs';
+import { classifySellerAnswer } from './seller-response-class.mjs';
 import { admitNewSessionRequest } from './seller-session-records.mjs';
 
 /** The most UTF-16 code units of stored strings one purchase row keeps in its handoff entries: 64 MiB. */
@@ -123,7 +124,7 @@ function withSignedCreates(answer) {
  * A refusal (any `status` outside 2xx) is kept as well, with `refusal: {status, error, message}`, and must answer exactly a nonempty
  * public code and message. The one other refusal kept is the seller's withheld payment: a 503 on the payment route answering
  * `seller_stopped`, a nonempty message and the cause `explicit_resume_required`, kept with `refusal.cause`. The seller sends
- * each signed CREATE of an answer as its signed JSON text, which is kept as sent.
+ * each signed CREATE of an answer as its signed JSON text, which is kept as sent. The seller answer table class is kept as `answerClass`.
  * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not one
  * of those closed shapes, or a signed CREATE is not the JSON text of an object.
  */
@@ -136,9 +137,10 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
     && answer.cause === EXPLICIT_RESUME_REQUIRED;
   if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
   withSignedCreates(answer);
+  const { answerClass } = classifySellerAnswer({ status, signed: true, body: answer }, { path: entry.route, dispatched: true, continuation: false, newPurchase: false });
   const kept = { ...request, listingPin: { ...request.listingPin } };
   return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
-    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), stage: 'answered' };
+    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), answerClass, stage: 'answered' };
 }
 
 /**

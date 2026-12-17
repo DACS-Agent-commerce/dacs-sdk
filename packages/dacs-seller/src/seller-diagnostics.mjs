@@ -8,6 +8,8 @@ const DIAGNOSTIC_CODES = new Set([
   'seller_diagnostic_unknown', 'runtime_unsupported', 'commitment_failed',
   'seller_key_unavailable', 'seller_key_location_invalid', 'seller_key_format_invalid',
   'seller_key_derivation_failed', 'seller_key_claim_mismatch', 'seller_key_role_refused', 'seller_key_closed',
+  // The delegated sessions key (cli/session-key.mjs): absent, refused by the loader, malformed, or outside the data directory.
+  'seller_session_key_missing', 'seller_session_key_unavailable', 'seller_session_key_format_invalid', 'seller_session_key_location_invalid',
   'party_vet_writer_failed', 'party_vet_store_failed',
   'seller_policy_ledger_unreadable', 'seller_policy_sign_authorization_failed',
   'conflict', 'binding-changed', 'indeterminate', 'invalid', 'buyer_access_closed',

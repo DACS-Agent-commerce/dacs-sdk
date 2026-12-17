@@ -27,7 +27,7 @@ const { createProtocolPurchases, protocolStageHelp }=await import('../src/dacs/p
 const { SellerRefusedError }=await import('../src/dacs/seller-http.mjs');
 const { createSourceDemoSellerTransport }=await import('../src/dacs/source-demo-seller-transport.mjs');
 // A paid purchase always declares its seller transport. The seller client and its wire authentication are stand-ins here.
-const sellerTransport=createSourceDemoSellerTransport({authority:'TEST-review',sessionSignerFor:()=>({}),sessionPolicyFor:()=>({}),endpointProofFor:()=>({}),effectBoundary:readOnlyBoundary});
+const sellerTransport=createSourceDemoSellerTransport({authority:'TEST-review',delegatedCommandsFor:()=>({endpoint:'https://seller.invalid'}),sessionPolicyFor:()=>({}),endpointProofFor:()=>({}),effectBoundary:readOnlyBoundary});
 // The seller is a real key pair so payment evidence can carry a real signature.
 const keyPair=seedByte=>{const seed=new Uint8Array(32).fill(seedByte),hex=Buffer.from(rawPublicKey(publicKeyFromSeed(seed))).toString('hex');return {key:privateKeyFromSeed(seed),hex,claim:'did:demos:agent:'+hex};};
 const sellerKeys=keyPair(17),otherKeys=keyPair(23);
@@ -95,10 +95,15 @@ function coordinator(t, { status='settled_verified', stage='delivered', retained
  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer','TEST','TEST-buyer',new Date().toISOString());
  const terms={buyer:{wallet:BUYER},seller:{payee:SELLER,claim:SELLER},price:{amountOs:'2500000000'},listing:pin,network:'testnet',rail:'demos-native:DEM',domain:{mode:'public-chain-read',chainIdentity:CHAIN},protocol:{transportBinding:sourceCapability.transportBinding,jobId:JOB,profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',sellerAgent:'https://seller.invalid',sellerCommitment:DEVNET_NATIVE_COMMITMENT_MARKER,sellerAgreementProjection:'public-signed-create',nativePayment:NATIVE_AGREEMENT_PAYMENT,nativePaymentEvidence:NATIVE_PAYMENT_EVIDENCE,sellerTransport:sellerTransport.declaration}};
  const protocol={stage,signatures:{agreement:'TEST-signature'},planned:{plan:{agreementHash},anchorAddress:logicalAddress},listing,agreement:{artifact:agreement,hash:agreementHash,ref:{anchor:{locator:logicalAddress}},anchorReceipt:receipt,signedProjection:{hash:txHash}},
+   sessionCommandCapability:{token:'TEST-session-capability',scope:{},generation:1,expiresAt:Date.now()+3600000},
+   sessionDelegation:{payload:{version:'1',kind:'seller-session-delegation',buyer:BUYER,sessionPublicKey:'a'.repeat(64),seller:SELLER,listingPin:pin,jobId:JOB,notBefore:1,expiresAt:Date.now()+3600000,profile:'TEST'},signature:'TEST-signature'},
+   sessionBegin:{scope:{jobId:JOB,buyer:BUYER,seller:SELLER,listingPin:pin,contextScopeHash:CHAIN,agreementHash:null,route:'/dacs/v1/sessions/begin',expiresAt:Date.now()+3600000}},
+   agreementBinding:{agreementHash},
    ...(retainedDelivery?{delivery:{...delivery,report},nativeEvidence:{status:'verified'},paymentEvidence:{ref:{contentHash:'d'.repeat(64)}}}:{}),...protocolPatch};
  const op=ops.createIdempotent({accountId:'TEST-buyer',kind:'purchase',idempotencyKey:'TEST',request:{},status,terms,termsHash:CHAIN,state:{protocol},expiresAt:new Date(Date.now()+3600000).toISOString()}).operation;
  const nativeEvidence=createNativePaymentEvidenceConsumer({rpcUrl:sourceCapability.pins.endpoint,sourceCapability});
  const service=createProtocolPurchases({db,ops,coordinates:{unresolvedForSender:()=>[]},dacsProtocol:{walletAgreement:walletConfig,nativeSellerCommitment:commitment,nativeAgreementPayment:sourceCapability,nativePaymentEvidence:nativeEvidence,sellerTransport},listingVerifier,service:{kind:'fixed-text'},store,buyerAccess,feeCeilingOs:'50000000000',chain:{getTransactionFees:async()=>1n},receiptFeeCeilings:{payFeeCeilingOs:'1000',anchorFeeCeilingOs:'2000'},buyerMandateCapOs:'100000000000'});
+ state.commitmentReadback=protocolPatch.commitment?async()=>({status:'verified',...protocolPatch.commitment}):undefined;
  return {op,ops,service};
 }
 test('host chain-readback bookkeeping keeps its source and records a repeated hold once', t => {
@@ -123,16 +128,20 @@ for(const [label,error] of errors)test(`delivered purchase recheck: ${label}`,as
  else {assert.deepEqual(stored.state.protocol.delivery,op.state.protocol.delivery);assert.deepEqual(stored.state.protocol.paymentEvidence,op.state.protocol.paymentEvidence);assert.equal(stored.state.protocol.stage,'delivered');}
 });
 test('malformed seller CREATE pointer cannot terminate the purchase',async t=>{
- let reads=0;state.adapter={read:async()=>{reads++;throw Error('must not read');},verifyReceipt:async()=> 'valid'};
+ let reads=0,commits=0;state.adapter={read:async()=>{reads++;throw Error('must not read');},verifyReceipt:async()=> 'valid'};
  const address=finalityCommitmentAddress(JOB);
- state.seller={origin:'https://seller.invalid',commit:async()=>({publicSignedCreates:{[address]:{hash:'b'.repeat(64),content:{from:BUYER,data:['storageProgram',{metadata:{logicalAddress:address,artifactKind:'FinalityCommitmentRecord'}}]},signature:{type:'ed25519',data:'00'}}}})};
+ state.seller={origin:'https://seller.invalid',commit:async()=>{commits++;return {publicSignedCreates:{[address]:{hash:'b'.repeat(64),content:{from:BUYER,data:['storageProgram',{metadata:{logicalAddress:address,artifactKind:'FinalityCommitmentRecord'}}]},signature:{type:'ed25519',data:'00'}}}}}};
  state.anchored={disposition:'anchored',result:{agreement,agreementHash,agreementRef:{anchor:{locator:logicalAddress}},anchorReceipt:receipt}};
  const {op,ops,service}=coordinator(t,{status:'agreement_pending',stage:'agreement-anchored'});
  const result=await service.submitAgreement(op);
  assert.equal(reads,0);
+ assert.equal(commits,1,'the stand-in was asked for the commitments route once');
  assert.equal(result.status,'agreement_pending');
  assert.equal(ops.get(op.accountId,op.id).status,'agreement_pending');
  assert.equal(result.state.protocol.stage,'agreement-anchored');
+ const handoffs=Object.values(ops.get(op.accountId,op.id).state.protocol.delegatedCommandHandoffs??{});
+ assert.ok(handoffs.some(entry=>entry.route==='/dacs/v1/commitments'&&entry.stage==='answered'),'the commitment answer passed the envelope check');
+ assert.doesNotMatch(JSON.stringify(ops.history(op.id)),/seller_command_answer_invalid/);
  const attempt=ops.history(op.id).findLast(e=>e.type==='protocol_commitment');
  assert.equal(attempt.data.outcome,'indeterminate');
  assert.match(attempt.data.sellerAnswerDiagnostic,/Listing seller/,JSON.stringify(attempt));
@@ -161,6 +170,7 @@ function paymentReader(artifact=paymentArtifact){
  return createNativePaymentEvidenceConsumer({rpcUrl:sourceCapability.pins.endpoint,sourceCapability});
 }
 const paymentRequest=()=>({agreement,writer:SELLER,txHash,blockNumber:10,committedAt:transferTime-1000,signedProjection:paymentProjection});
+const seededCommitment={contentHash:'a'.repeat(64),signer:SELLER,committedAt:transferTime-1000};
 const freshChanges=[['time',{includedAt:transferTime+1000}],['transaction',{txHash:'b'.repeat(64)}],['block',{blockNumber:11}],['payer',{payer:'a'.repeat(64)}],['payee',{payee:'e'.repeat(64)}],['amount',{amountOs:'1'}]];
 for(const [label,change] of freshChanges){
  test(`fresh transfer ${label} mismatch is indeterminate`,async()=>{
@@ -171,7 +181,7 @@ for(const [label,change] of freshChanges){
  for(const holding of [false,true])test(`fresh transfer ${label} mismatch: ${holding?'preserve delivery':'first read stays held'}`,async t=>{
   state.observeTransfer=async()=>({...transfer(),...change});paymentReader();
   state.seller={origin:'https://seller.invalid',submitPayment:async()=>({status:'accepted',delivery:{status:holding?'delivered':'pending'},signedProjection:paymentProjection})};
-  const {op,ops,service}=coordinator(t,{retainedDelivery:holding,stage:holding?'delivered':'awaiting-claim',protocolPatch:{commitment:{committedAt:transferTime-1000},chainReadback:{[evidenceAddress]:paymentProjection}}});
+  const {op,ops,service}=coordinator(t,{retainedDelivery:holding,stage:holding?'delivered':'awaiting-claim',protocolPatch:{commitment:seededCommitment,chainReadback:{[evidenceAddress]:paymentProjection}}});
   await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
   const stored=ops.get(op.accountId,op.id);
   assert.equal(stored.status,'settled_verified');
@@ -215,7 +225,7 @@ test('real SDK verifier rejects a payment artifact changed after signing',async(
 test('present native payment evidence records the source outcome',async t=>{
  state.observeTransfer=async()=>transfer();paymentReader();
  state.seller={origin:'https://seller.invalid',submitPayment:async()=>({status:'accepted',delivery:{status:'pending'},signedProjection:paymentProjection})};
- const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:{committedAt:transferTime-1000},chainReadback:{[evidenceAddress]:paymentProjection}}});
+ const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:seededCommitment,chainReadback:{[evidenceAddress]:paymentProjection}}});
  await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
  assert.equal(ops.get(op.accountId,op.id).state.protocol.stage,'payment-evidenced');
  assert.equal(ops.history(op.id).at(-1).data.outcome,'verified-source-native-read');
@@ -224,7 +234,7 @@ test('present native payment evidence records the source outcome',async t=>{
 test('a definite refusal on payments of a verified on-chain payment leaves status and stage held and opens no refund or cancel path',async t=>{
  state.observeTransfer=async()=>transfer();paymentReader();
  state.seller={origin:'https://seller.invalid',submitPayment:async()=>{throw new SellerRefusedError('peer_operation_mismatch','the job is bound elsewhere',409);}};
- const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:{committedAt:transferTime-1000},chainReadback:{[evidenceAddress]:paymentProjection}}});
+ const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:seededCommitment,chainReadback:{[evidenceAddress]:paymentProjection}}});
  await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
  const stored=ops.get(op.accountId,op.id);
  assert.equal(stored.status,'settled_verified');
@@ -232,6 +242,21 @@ test('a definite refusal on payments of a verified on-chain payment leaves statu
  const history=JSON.stringify(ops.history(op.id));
  assert.match(history,/the job is bound elsewhere/);
  assert.doesNotMatch(history,/payment_failed|cancel|refund/i);
+});
+
+test('a seeded commitment the chain no longer confirms is refused before any payments command',async t=>{
+ state.observeTransfer=async()=>transfer();paymentReader();
+ let payments=0;
+ state.seller={origin:'https://seller.invalid',submitPayment:async()=>{payments++;return {status:'accepted',delivery:{status:'pending'},signedProjection:paymentProjection};}};
+ const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:seededCommitment,chainReadback:{[evidenceAddress]:paymentProjection}}});
+ state.commitmentReadback=async()=>({status:'indeterminate',reason:'TEST commitment withheld'});
+ await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
+ assert.equal(payments,0,'no payments command was admitted');
+ const stored=ops.get(op.accountId,op.id),handoffs=Object.values(stored.state.protocol.delegatedCommandHandoffs??{});
+ assert.deepEqual(handoffs.filter(entry=>entry.route==='/dacs/v1/payments'),[]);
+ assert.equal(stored.status,'settled_verified');
+ const last=ops.history(op.id).filter(event=>event.type==='protocol_native-evidence').at(-1);
+ assert.deepEqual({outcome:last.data.outcome,code:last.data.code},{outcome:'held',code:'commitment_unverified'});
 });
 
 // The retained Agreement CREATE intent a resumed purchase keeps; the wallet bridge's resume answers each case.

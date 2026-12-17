@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_DISCOVERY_FORMAT } from '@kynesyslabs/dacs/wire';
 import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { walletFor, verifiesUnder } from './helpers/seller-key-fixture.mjs';
 import { ENDPOINT, NOW, PATHS, buyer, pendingIdentity, requestBytesOf, reservedBegin, seller, sessionAnswerWorld, signSessionAnswer } from './helpers/session-answer-world.mjs';
@@ -21,11 +22,11 @@ const rawRow = (w, requestId) => withDatabase(w.path, (db) => db.prepare('SELECT
   .get(requestId));
 const capabilityCount = (w) => withDatabase(w.path, (db) => db.prepare('SELECT count(*) AS count FROM seller_delegated_capabilities').get().count);
 const completeIdentity = (w, id) => w.complete(PATHS.identity, id.requestId, id.requestBytes);
-/** Lets the role's signing-time authority read for `jobId` wait until `release()`; `entered` resolves once it waits. */
-function holdAuthority(w, jobId) {
+/** Lets the role's signing-time discovery authority read wait until `release()`; `entered` resolves once it waits. */
+function holdAuthority(w) {
   let release, enter;
   const open = new Promise((resolve) => { release = resolve; }), entered = new Promise((resolve) => { enter = resolve; });
-  w.control.answer = (scope) => { if (scope.sessionId !== jobId) return undefined; enter(); return open; };
+  w.control.answer = (scope) => { if (scope.sessionId !== DACS_SELLER_DISCOVERY_FORMAT) return undefined; enter(); return open; };
   return { entered, release };
 }
 /** Flips one byte of the sealed answer of `jobId`'s capability through a separate connection. */
@@ -110,7 +111,7 @@ test('session answer completion returns the winner when another completion lands
   // The winner's proof is a real signature, made a millisecond later than the loser's will be, so the two headers differ.
   const winnerHeader = await signSessionAnswer({ wire: w.wire, publicEndpoint: ENDPOINT, path: PATHS.identity, requestId: id.requestId, requestBytes: id.requestBytes,
     status, bodyBytes, jobId: id.jobId, buyer: buyer.claim, now: () => NOW + 1 });
-  const hold = holdAuthority(w, id.jobId);
+  const hold = holdAuthority(w);
   const completing = completeIdentity(w, id);
   await hold.entered;
   const winner = w.custody.internals.transaction((tx) => w.answers.completeAnswerRow({ tx, seller: seller.claim, requestId: id.requestId, expectedRevision: revision,
@@ -128,11 +129,11 @@ test('a failed signature or lost lease leaves the session answer pending and ret
   const id = await pendingIdentity(w);
   const pending = rawRow(w, id.requestId);
   assert.equal(pending.proofHeader, null);
-  w.control.answer = (scope) => { if (scope.sessionId === id.jobId) throw new Error('TEST the authority refused'); };
+  w.control.answer = (scope) => { if (scope.sessionId === DACS_SELLER_DISCOVERY_FORMAT) throw new Error('TEST the authority refused'); };
   await assert.rejects(completeIdentity(w, id), UNAVAILABLE, 'a failed signature');
   assert.deepEqual(rawRow(w, id.requestId), pending);
 
-  const hold = holdAuthority(w, id.jobId);
+  const hold = holdAuthority(w);
   const losing = completeIdentity(w, id);
   await hold.entered;
   w.stop(true);

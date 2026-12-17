@@ -95,7 +95,7 @@ const storedText = s => Buffer.from(s.record(P).bodyB64, 'base64url').toString()
 async function staysSuspendedAfterRestart(s, held) {
   s.restart(); s.w.requests.reopen();
   const signs = s.w.state.signs.length, fetches = s.fetches.length;
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), errorCode('invalid_state'));
   const { service, request, counters } = stoppedService(s, () => false);
   await service.verifyDeal(request);
@@ -151,7 +151,7 @@ test('a stop observed before the first signature, and separately before dequeue,
   await service.protocolRecheck({ ...request, resumeSuspensionId: held[0].id });
   assert.equal(suspension(first), undefined); assert.equal(events(first, 'seller_resumed').length, 1);
   // The request is signed through the effect boundary over the reopened journal.
-  const authentication = first.w.createSellerWireAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
+  const authentication = first.w.signedPeerAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
   await first.client({ authentication }).propose(bodyFor(P));
   assert.equal(first.fetches.length, 1);
 });
@@ -337,7 +337,7 @@ test('a signature returning after a stop is retained and never sent by automatic
   const s = await storedWorld(t, { paid: true }), control = s.w.requests.control;
   const signer = s.w.options.sessionSigner;
   const sessionSigner = { claim: signer.claim, sign: bytes => { control.stopped = true; return signer.sign(bytes); } };
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, sessionSigner });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), error => error instanceof OperationError && error.code === 'writes_stopped');
   assert.equal(s.w.state.signs.length, 1); assert.equal(s.fetches.length, 0);
   assert.deepEqual(await effectStates(s), ['signed', 'signed-held']);
@@ -395,7 +395,7 @@ test("a re-hold observed before signing, and a stop seam that fails, times out o
     const control = s.w.requests.control, clock = controlledClock();
     control.clock = clock; s.w.requests.reopen();
     control.onStop = () => new Promise(() => {});
-    const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+    const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
     const sending = s.client({ authentication }).propose(bodyFor(P));
     await settleUntil(() => control.stopCalls === 1);
     clock.advance(AUTHORITY_READ_DEADLINE_MS);
@@ -631,13 +631,13 @@ const MEMBER_TABLE = {
     active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionBeginAccept',
-      'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
+      'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
     value: ['actionsAdmitted', 'agreementContextCapabilityAvailable', 'agreementContextConfigured', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
   service: {
     passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],
     active: ['agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
-      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'sessionRenewal', 'sessionRenewalAccept'],
+      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult'],
     value: ['actionsAdmitted'],
   },
 };
@@ -897,63 +897,4 @@ test("with a supplied source capability, passiveOnly readIssued, readIssuedPayme
   assert.ok(j.locks.length > 0);
   for (const lock of j.locks) assert.match(lock, /^withWalletLock devnet\/source-read\//);
   assert.ok(j.fence() > fenceBefore);
-});
-
-// The host stop of the services `challengeOnce` builds.
-const worldStop = { value: false };
-const requestRows = (s) => JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null);
-const CHALLENGE_PATH = PATHS.contextChallenge;
-// A new purchase's first request on the durable challenge route, through the protocol service built with the host stop. `during`
-// is where `act(world)` runs: 'prepareRoute' (inside the request's discovery read) or 'signing' (inside the signing pass's Listing
-// read). Resolves the world, the request's outcome, and its request rows, key calls, POSTs and dispatch history right after it.
-async function challengeOnce(t, during, act) {
-  // Loaded only here: its loader serves the protocol entry the flows drive, which the earlier tests do not use.
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  let outcome, rows, signs, posts, history;
-  const { s } = await sellerFlow(t, 'route', (world, state) => {
-    const verifier = world.p.factory.listingVerifier, verify = verifier.verify.bind(verifier);
-    let reads = 0;
-    if (during === 'signing') verifier.verify = async (query) => { const answer = await verify(query); if (++reads === 2) act(world); return answer; };
-    if (during === 'prepareRoute') world.w.state.discoveryGate = () => act(world);
-    state.exchange = async ({ seller }) => {
-      outcome = await seller.request(CHALLENGE_PATH, bodyFor(CHALLENGE_PATH)).then(() => 'sent', (error) => error);
-      rows = requestRows(world); signs = world.w.state.signs.length; posts = world.fetches.length; history = JSON.stringify(await world.w.requests.records());
-      return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-first-request' };
-    };
-  }, {}, { stopped: () => worldStop.value });
-  return { s, outcome, rows, signs, posts, history };
-}
-
-test('host stop during first new-purchase signing records durable suspension through `refused(error)`, with zero key calls and POSTs; an admitted control reaches signing', async (t) => {
-  t.after(() => { worldStop.value = false; });
-  worldStop.value = false;
-  const stopped = await challengeOnce(t, 'signing', () => { worldStop.value = true; });
-  assert.ok(hostStopRefusal('writes_stopped')(stopped.outcome), String(stopped.outcome));
-  assert.equal(suspension(stopped.s)?.cause, 'writes_stopped');
-  assert.deepEqual({ rows: stopped.rows, signs: stopped.signs, posts: stopped.posts }, { rows: 'null', signs: 0, posts: 0 });
-  worldStop.value = false;
-  const control = await challengeOnce(t, 'signing', () => {});
-  assert.equal(control.outcome, 'sent');
-  assert.deepEqual({ signs: control.signs, posts: control.posts, suspended: suspension(control.s) }, { signs: 1, posts: 1, suspended: undefined });
-});
-
-test('a host stop and, separately, an admission re-hold during `prepareRoute` and during signing of a first new-purchase request (before `reserve`) each call the `preview` handle\'s `refused(error)`, which records the purchase suspension for the durable route; no attempt row, counter or dispatch history exists afterwards, and key calls and POSTs are zero; a proof-expiry refusal at the same point records no suspension; removing the handle call loses the suspension and fails', async (t) => {
-  t.after(() => { worldStop.value = false; setPurchaseAdmission('held'); });
-  const emptyHistory = '[]';
-  for (const during of ['prepareRoute', 'signing']) {
-    for (const [kind, act, expected] of [['stop', () => { worldStop.value = true; }, 'writes_stopped'], ['re-hold', () => setPurchaseAdmission('held'), 'profile_not_admitted']]) {
-      worldStop.value = false;
-      const run = await challengeOnce(t, during, act);
-      const label = `${kind} during ${during}`;
-      assert.ok([run.outcome, run.outcome?.cause].some((value) => value?.code === expected), `${label}: ${run.outcome?.code}`);
-      assert.equal(suspension(run.s)?.cause, expected, label);
-      assert.deepEqual({ rows: run.rows, signs: run.signs, posts: run.posts, history: run.history }, { rows: 'null', signs: 0, posts: 0, history: emptyHistory }, label);
-    }
-  }
-  // A proof-expiry refusal at the same point: the discovery answer read during the request is already expired; nothing is suspended.
-  worldStop.value = false;
-  const expired = await challengeOnce(t, 'prepareRoute', (world) => { world.w.state.discoveryAge = 600_000; });
-  assert.ok(expired.outcome instanceof Error, String(expired.outcome));
-  assert.equal(suspension(expired.s), undefined);
-  assert.deepEqual({ rows: expired.rows, posts: expired.posts }, { rows: 'null', posts: 0 });
 });

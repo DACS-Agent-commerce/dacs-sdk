@@ -7,6 +7,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
     'readBoundSellerConfig', 'sellerApprovalFromConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
+  // The session key command writes one local key file and signs and sends nothing.
+  'src/cli/session-key.mjs': { effect: {}, pure: ['readSellerSessionKey', 'runSessionKey'] },
   // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
   'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
   // The backup's name classifier only judges relative paths; it reads and writes nothing.
@@ -459,7 +461,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner': { role: [], effect: { '()': ['storageWriteRpcSigner'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule': { role: [], effect: {}, pure: ['()'] },
   'src/util/immutable-readbacks.mjs#createImmutableReadbacks': { role: [], effect: {}, pure: ['delete', 'get', 'put'] },
-  'src/host.mjs#startSellerHost': { role: [], effect: {}, pure: ['close', 'drain', 'idle', 'phase'] },
+  'src/host.mjs#startSellerHost': { role: [], effect: {},
+    pure: ['close', 'drain', 'idle', 'phase', 'sessions.begin', 'sessions.reports', 'sessions.retireNow', 'sessions.state', 'sessions.sweep'] },
   'src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider': { role: [],
     effect: { resolveBuyer: ['agreementContextProvider.resolveBuyer', 'effectBoundary'], recoverBuyer: ['agreementContextProvider.recoverBuyer'],
       resolveSeller: ['agreementContextProvider.resolveSeller', 'effectBoundary'], resumeWithheldVet: ['agreementContextProvider.resumeWithheldVet'] },

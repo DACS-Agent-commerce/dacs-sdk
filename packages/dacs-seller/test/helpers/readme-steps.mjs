@@ -39,6 +39,7 @@ const SHELL_LINES = new Map([
   ['sudo install -d -m 0700 -o dacs-seller -g dacs-seller /var/lib/dacs-seller', ['privileged-ci', PRIVILEGED]],
   ['sudo install -m 0600 -o dacs-seller -g dacs-seller <seller-key-file> /var/lib/dacs-seller/seller-key.json', ['privileged-ci', PLACEHOLDERS]],
   [`sudo -u dacs-seller ${BIN} init --data-dir /var/lib/dacs-seller`, ['privileged-ci', PRIVILEGED]],
+  [`sudo -u dacs-seller ${BIN} session-key --data-dir /var/lib/dacs-seller`, ['privileged-ci', PRIVILEGED]],
   [`sudo -u dacs-seller ${BIN} listing publish --data-dir /var/lib/dacs-seller`, ['privileged-ci', PRIVILEGED]],
   [`sudo install -m 0644 ${TEMPLATES}/dacs-seller.service /etc/systemd/system/dacs-seller.service`, ['privileged-ci', PRIVILEGED]],
   [`sudo install -m 0644 ${TEMPLATES}/Caddyfile /etc/caddy/Caddyfile`, ['privileged-ci', CADDY]],

@@ -1,8 +1,12 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
-import { storedWorld, PATHS, bodyFor, errorCode, reader, suspension } from './helpers/stored-request-fixture.mjs';
-import { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
+// Seller source loads after the kit guard fixture; every other module loads after both.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } = await import('@kynesyslabs/dacs/wire');
+const { storedWorld, PATHS, bodyFor, errorCode, reader, suspension } = await import('./helpers/stored-request-fixture.mjs');
+const { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } = await import('./helpers/wire-client-fixture.mjs');
+const { delegatedStoredWorld } = await import('./helpers/stored-request-flows.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
@@ -125,26 +129,33 @@ test('verifyDeal on a durably suspended purchase returns its readback, with cont
 });
 
 test('every save path keeps the suspension record and the stored request records', async t => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  for (const kind of ['agreement', 'commit', 'replay', 'payment', 'signature']) {
-    const { s, service, result, commitmentAddress } = await sellerFlow(t, kind, (s, state) => {
-      state.fetch = async (_url, init) => { s.fetches.push(init); const reply = await s.reply(init); stop(s); return reply; };
-    });
-    const held = suspension(s), requests = s.p.get().state.protocol.sellerRequests;
-    assert.ok(held, kind); assert.ok(Object.keys(requests).length, kind);
-    assert.equal(result.state.protocol.revision, s.p.get().state.protocol.revision, kind);
-    if (kind === 'replay') assert.ok(s.p.get().state.protocol.chainReadback[commitmentAddress]);
-    await service.holdChainReadback(s.p.get(), 'TEST-retired');
-    assert.deepEqual(suspension(s), held, kind); assert.deepEqual(s.p.get().state.protocol.sellerRequests, requests, kind);
-  }
-  const s = await storedWorld(t); await assert.rejects(stopped(s).propose(bodyFor(P)), isSuspended);
-  const held = suspension(s), records = s.p.get().state.protocol.sellerRequests;
-  await s.p.service.identityRequest(s.p.get(), s.w.buyer.address);
-  assert.deepEqual(suspension(s), held); assert.deepEqual(s.p.get().state.protocol.sellerRequests, records);
-  s.patch({ stage: 'delivered', delivery: { status: 'delivered' } }, 'settled_verified');
-  await s.p.service.holdChainReadback(s.p.get(), 'TEST-key-retired');
-  assert.ok(s.p.get().state.protocol.chainReadbackHeld);
-  assert.deepEqual(suspension(s), held); assert.deepEqual(s.p.get().state.protocol.sellerRequests, records);
+  t.mock.restoreAll();
+  // The seller's state answer turns the stop on inside the exchange: the suspension and the request records are saved together.
+  const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+  w.changeNext(PATHS.state, (answer) => { w.setStopped(true); return answer; });
+  await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  const held = w.stored(p.id).state.protocol.sellerSuspension, requests = w.stored(p.id).state.protocol.sellerRequests;
+  assert.equal(held.cause, 'writes_stopped');
+  assert.ok(Object.keys(requests).length);
+  // Another save path keeps both: a final delivered purchase missing a pointer holds that pointer.
+  w.seedProtocol(p.id, { stage: 'delivered', delivery: { status: 'delivered' } });
+  w.writeStore("UPDATE operations SET status = 'settled_verified' WHERE id = ?", p.id);
+  await w.internalProtocol.holdChainReadback(w.stored(p.id), 'TEST-key-retired');
+  assert.ok(w.stored(p.id).state.protocol.chainReadbackHeld);
+  assert.deepEqual(w.stored(p.id).state.protocol.sellerSuspension, held);
+  assert.deepEqual(w.stored(p.id).state.protocol.sellerRequests, requests);
+
+  // A completed purchase keeps every request record after another path records a suspension and a later save runs.
+  const full = await delegatedBuyerWorld(t, { paid: true }), flow = await plannedPurchase(full);
+  await flow.p.call('agreementSubmit', { agreementSignature: full.walletSign(full.stored(flow.p.id).state.protocol.planned.agreementMessage) });
+  const records = full.stored(flow.p.id).state.protocol.sellerRequests;
+  full.seedProtocol(flow.p.id, { sellerSuspension: { id: 'TEST-suspension', cause: 'seller_stopped', path: PATHS.proposals, at: T0 } });
+  const seeded = full.stored(flow.p.id).state.protocol.sellerSuspension;
+  full.seedProtocol(flow.p.id, { stage: 'delivered', delivery: { status: 'delivered' } });
+  full.writeStore("UPDATE operations SET status = 'settled_verified' WHERE id = ?", flow.p.id);
+  await full.internalProtocol.holdChainReadback(full.stored(flow.p.id), 'TEST-retired');
+  assert.deepEqual(full.stored(flow.p.id).state.protocol.sellerSuspension, seeded);
+  assert.deepEqual(full.stored(flow.p.id).state.protocol.sellerRequests, records);
 });
 
 test('no retry is sent until the suspension write is durable, and a failed write stops retries with its cause', async t => {
@@ -215,20 +226,6 @@ test('a re-hold seen from an older snapshot is recorded on the latest row, with 
     assert.equal(protocol.sellerSuspension?.cause, 'profile_not_admitted', `${queued}`);
     assert.equal(protocol.signatures?.agreement, queued ? 'TEST-queued-contribution' : undefined, `${queued}`);
   }
-});
-
-test("a suspension recorded after verifyDeal's entry check stops the continuation before any request is signed (signer counter 0)", async t => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs'); let flow;
-  await assert.rejects(sellerFlow(t, 'agreement', (s, state) => {
-    flow = s; const exchange = state.exchange;
-    state.exchange = args => { stop(s); return exchange(args); };
-  }), errorCode('invalid_state'));
-  assert.equal(flow.w.state.signs.length, 0); assert.equal(flow.fetches.length, 0);
-  const s = await storedWorld(t, { paid: true }); const { service, request } = reader(s);
-  s.w.state.gate = async () => { s.w.state.gate = null; stop(s); };
-  const result = await service.verifyDeal(request);
-  assert.deepEqual(result.operation.state.protocol.sellerSuspension, suspension(s));
-  assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
 });
 
 test('a cut between clearing the suspension and the resumed send sends nothing until the next readback replay; a re-hold in the gap records a new suspension', async t => {
@@ -394,23 +391,6 @@ test('a stopped public protocolRecheck or agreementSubmit given {operationId, to
   }
 });
 
-test('a stopped public sessionRenewal or sessionRenewalAccept given {operationId, token} suspends queued work before it refuses, and lifting the stop alone starts none of it', async t => {
-  for (const method of ['sessionRenewal', 'sessionRenewalAccept']) {
-    const s = await storedWorld(t, { paid: true }); queueWork(s);
-    const journal = s.p.config.walletAgreement.journal, lock = journal.withWalletLock, agreementLanes = [];
-    journal.withWalletLock = (key, work) => { if (key.startsWith('plugin/agreement/')) agreementLanes.push(key); return lock(key, work); };
-    const stop = { now: true }, { service, request } = await stoppedReader(s, () => stop.now, { publicService: true });
-    const portal = { operationId: request.operationId, token: request.token };
-    await assert.rejects(service[method](portal), hostStopRefusal('writes_stopped'));
-    const held = suspension(s);
-    assert.equal(held?.cause, 'writes_stopped', method);
-    stop.now = false;
-    const outcome = await service.verifyDeal(request).then(() => 'resolved', error => error);
-    assert.deepEqual(agreementLanes, [], method); assert.equal(outcome, 'resolved', method);
-    assert.deepEqual(suspension(s), held, method); assert.equal(s.fetches.length, 0, method);
-  }
-});
-
 test('a stopped token action whose token does not authenticate records nothing, even with the purchase\'s accountId; a stopped cancel suspends by account', async t => {
   for (const method of ['protocolRecheck', 'agreementSubmit', 'cancel']) {
     const s = await storedWorld(t, { paid: true }); queueWork(s);
@@ -437,4 +417,46 @@ test('a stop that turns on while agreementSubmit waits on its network check susp
   assert.equal(stop.now, true);
   assert.equal(w.ops.get(ACCOUNT_ID, p.operation.id).state.protocol.sellerSuspension?.cause, 'writes_stopped');
   assert.equal(w.counters.sellerLookups, 0);
+});
+
+
+test('a delegated suspended payment waits through recheck and reopen for its matching explicit resume', async (t) => {
+  t.mock.restoreAll();
+  const s = await delegatedStoredWorld(t, { sendControl: true }), { w, purchase: p } = s;
+  await p.call('agreementSubmit', { agreementSignature: s.signature() });
+  await w.handOff(p);
+  w.approval.script.push('refuse');
+  let received;
+  const hostAnswer = new Promise((resolve) => { received = resolve; });
+  w.changeNext(PATHS.payments, (answer) => { received(); return answer; });
+  await p.call('reportWalletResult', { txHash: w.buyerPays(p) });
+  await hostAnswer;
+  if (!s.p.get().state.protocol.sellerSuspension) await p.call('protocolRecheck');
+  const protocol = s.p.get().state.protocol, held = protocol.sellerSuspension;
+  const [id, entry] = Object.entries(protocol.delegatedCommandHandoffs).find(([, saved]) => saved.route === PATHS.payments);
+  assert.deepEqual([held.cause, held.path, entry.stage], ['explicit_resume_required', PATHS.payments, 'answered']);
+  assert.equal(protocol.sellerRequests[`session:${id}`].lastClass, 'suspended');
+  const paidNonce = w.native.node.accountNonce(w.address);
+  s.snapshot();
+  await p.call('protocolRecheck');
+  s.restart();
+  await p.call('protocolRecheck');
+  await p.call('protocolRecheck', { resumeSuspensionId: 'TEST-another-suspension' });
+  assert.deepEqual(s.commandSends(), [], 'readback and a nonmatching act send no commands');
+  assert.deepEqual(s.p.get().state.protocol.sellerSuspension, held);
+  const scope = await w.withheldScope(p.jobId);
+  await p.call('protocolRecheck', { resumeSuspensionId: held.id });
+  const [resume] = s.commandSends(PATHS.payments);
+  assert.equal(s.commandSends(PATHS.payments).length, 1);
+  assert.notEqual(resume.requestId, id);
+  const resumed = s.p.get().state.protocol.delegatedCommandHandoffs[resume.requestId];
+  assert.deepEqual([resumed.stage, resumed.resumeOf, resumed.resumeSuspension.id], ['answered', id, held.id]);
+  assert.deepEqual(resumed.explicitResumeScope, scope);
+  assert.deepEqual(JSON.parse(Buffer.from(resumed.bodyB64, 'base64url')).body, JSON.parse(Buffer.from(entry.bodyB64, 'base64url')).body);
+  assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
+  assert.equal(w.native.node.applied.filter((item) => item.artifactKind === 'Deliverable').length, 1);
+  const sends = w.commandSends().length;
+  await p.call('protocolRecheck', { resumeSuspensionId: held.id });
+  assert.equal(w.commandSends().length, sends, 'a repeated act sends no second resume');
+  assert.equal(w.native.node.accountNonce(w.address), paidNonce, 'the buyer pays once');
 });

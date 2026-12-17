@@ -52,8 +52,9 @@ test('a Listing whose seller endpoint is not a public origin refuses prepare and
 test('a new purchase\'s Start reads the seller\'s discovery once, before any wallet message, and a seller that is not ready refuses it with no message', async (t) => {
   admitted(t);
   const ready = await compositionWorld(t);
-  const { operation } = await ready.prepare();
+  const { operation: prepared } = await ready.prepare();
   assert.equal(ready.counters.sellerLookups, 0, 'prepare reads no discovery');
+  const operation = ready.saveBegin(prepared);
   const { delegation } = await ready.service.agreementIdentity({ operationId: operation.id, token: ready.ops.handoffTokenFor(operation.id), address: ready.wallet.address });
   assert.ok(delegation.message, 'a ready seller yields the delegation message');
   assert.equal(ready.counters.sellerLookups, 1);

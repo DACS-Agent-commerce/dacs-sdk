@@ -24,7 +24,7 @@ import { FIXTURE_ENROLLMENT_KEY } from '../../packages/dacs-seller/test/helpers/
 import { disposeInReverse, MANDATE_CAP_OS, readBuyerEvents } from './client-purchase.mjs';
 import { dispositionCounts, pairCreatesWithApprovals } from './disposition-counts.mjs';
 import { checkSeedSignature, flippedSignatureValue, httpsJson, nodeRead, openRejectionWorld, PUBLIC_ORIGIN, runConflictSigner, seedConflictingEvidence,
-  sendConflictTransfer } from './disposition-world.mjs';
+  sendConflictTransfer, waitForChildProgress } from './disposition-world.mjs';
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
 const INSTALLED_TEST_TIMEOUT_MS = 900_000;
@@ -60,7 +60,7 @@ async function rejectPurchase() {
   const before = node.snapshot();
   const { result, approved } = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' });
-    const ids = await buyer.waitFor('identifiers', from);
+    const ids = await waitForChildProgress(buyer, 'drive', from, buyer.waitFor('identifiers', from), driving);
     if (ids?.type !== 'identifiers') return { drive: await driving };
     const seed = await seedConflictingEvidence({ node, dataDirectory: install.dataDirectory, rpcUrl: node.rpcUrl, caFile: node.caFile, work: world.signerWork, loader: world.signerLoader,
       sellerClaim, jobId: ids.jobId, railId: ids.railId, phaseIndex: ids.phaseIndex, terms: ids.terms, otherTransferHash: transfer.hash, otherBlockNumber: transfer.blockNumber,
@@ -97,7 +97,8 @@ async function crashAndResume() {
   const { result: cut } = await world.approving(async () => {
     const from = buyer.messages.length;
     buyer.send({ type: 'complete' });
-    const prepared = await buyer.waitFor('prepared', from), held = await Promise.race([holding, buyer.exited.then(() => null)]);
+    const prepared = await waitForChildProgress(buyer, 'complete', from, buyer.waitFor('prepared', from));
+    const held = await waitForChildProgress(buyer, 'complete', from, holding);
     return { prepared, held, killed: await buyer.kill(), requestsAtKill: proxy.requests.length };
   });
   const ledgerPath = join(world.install.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
@@ -140,10 +141,13 @@ function paymentLines(text, paymentHash) {
 // request is a native transaction with neither, at the top of the request or nested.
 function assertPaymentLinesFindInserted(ledger, paymentHash) {
   const first = JSON.parse(ledger.split('\n')[0]);
+  // A seller's own SettlementEvidence or Deliverable CREATE may name the payment (its receipt carries the native transfer); the check
+  // counts only the other lines, exactly as the assertion above does.
+  const evidence = (line) => ['SettlementEvidence', 'Deliverable'].includes(JSON.parse(JSON.parse(line).requestBytes ?? 'null')?.content?.artifactKind);
   for (const request of [{ content: { action: 'native DEM transfer' } }, { content: { txHash: paymentHash } }, { content: { type: 'native', amount: 1 } },
     { transaction: { content: { type: 'native' } } }]) {
     const inserted = JSON.stringify({ ...first, requestBytes: JSON.stringify(request) });
-    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).length, 1, JSON.stringify(request));
+    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).filter((line) => !evidence(line)).length, 1, JSON.stringify(request));
   }
 }
 
@@ -205,12 +209,14 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   const { requests } = await buyer.call({ type: 'requests' });
   assert.ok(requests.every((entry) => entry.port === Number(new URL(route.url).port) && entry.host === new URL(PUBLIC_ORIGIN).host));
   assert.deepEqual([requests[0].route, requests[0].response.status], [DACS_SELLER_DISCOVERY_PATH, 200]);
-  assert.equal(requests.find((entry) => entry.request.header !== null).verified, true, 'the first signed answer verifies');
+  assert.equal(requests.find((entry) => entry.response.header !== null).verified, true, 'the first signed command answer verifies');
 
   // The commit answer carried the seller's signed commitment CREATE, which the buyer authenticated: it passed agreement_pending.
-  const commitAnswer = requests.map((entry) => JSON.parse(Buffer.from(entry.response.body, 'base64').toString('utf8'))).find((body) => body.publicSignedCreates);
+  const commitAnswer = requests.map((entry) => JSON.parse(Buffer.from(entry.response.body, 'base64').toString('utf8'))).map((body) => body.result?.answer ?? body)
+    .find((body) => body?.publicSignedCreates);
   const commitment = run.afterAnswer.creates.find((create) => create.artifactKind === 'FinalityCommitmentRecord');
-  assert.equal(commitAnswer.publicSignedCreates[finalityCommitmentAddress(ids.jobId)].hash, commitment.hash);
+  const signedCommitment = commitAnswer.publicSignedCreates[finalityCommitmentAddress(ids.jobId)];
+  assert.equal((typeof signedCommitment === 'string' ? JSON.parse(signedCommitment) : signedCommitment).hash, commitment.hash);
   assert.notEqual((await stateOf(buyer)).status, 'agreement_pending');
   assert.deepEqual([drive.paymentsRequests, drive.httpStatus], [1, 200], 'the committed payments request passed the proof check and reached the seller');
 
@@ -229,7 +235,7 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.ok(run.approved.every(({ status }) => status === 0), 'every held write was approved');
 });
 
-test('Policy mode: without seller access, on another origin or without the commitment receipt reader, no seller request is sent', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+test('Policy mode: without seller access or on another origin no seller request is sent, and without the receipt reader a delegated start reaches the seed point', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const closers = [];
   t.after(() => disposeInReverse(closers));
   const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) }), { buyer } = world;
@@ -241,25 +247,25 @@ test('Policy mode: without seller access, on another origin or without the commi
   const controlDirectory = dirname(world.paths.dbPath), sent = (await buyer.call({ type: 'requests' })).requests.length;
   const controlPaths = (name) => ({ dbPath: join(controlDirectory, `${name}.sqlite`), journalPath: join(controlDirectory, `${name}-wallet.sqlite`), buyerEventsPath: join(controlDirectory, `${name}.bin`) });
   assert.equal((await buyer.call({ type: 'open', access: 'none', paths: controlPaths('no-access') })).sentAtOpen, 0);
-  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller signer/);
+  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller host/);
   const otherOrigin = controlPaths('other-origin');
   await assert.rejects(buyer.call({ type: 'open', access: 'wrong-origin', paths: otherOrigin }), /sellerAccess\.sellerRoute\.publicOrigin must match fixture\.sellerPublicEndpoint/);
   assert.deepEqual(Object.values(otherOrigin).map(existsSync), [false, false, false]);
   assert.equal((await buyer.call({ type: 'requests' })).requests.length, sent, 'neither control sent a seller request');
 
+  // A delegated command takes its authority from the session, not from a continued buyer request, so the proof's receipt reader is
+  // not needed: the start and the plan reach the seed point. The drive is stopped there, before any payments command.
   await buyer.call({ type: 'open', access: 'no-reader' });
-  const unread = await world.approving(async () => {
+  const { result: { ids, outcome } } = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' }).then(() => null, (error) => error);
-    if ((await buyer.waitFor('identifiers', from))?.type === 'identifiers') buyer.send({ type: 'seeded' });
-    return driving;
+    const identifiers = await waitForChildProgress(buyer, 'drive', from, buyer.waitFor('identifiers', from));
+    if (identifiers?.type === 'identifiers') buyer.send({ type: 'stop' });
+    return { ids: identifiers, outcome: await driving };
   });
-  // The report observed the payment, then its payments request failed at the buyer's own signing step.
-  const saved = JSON.parse(unread.result.message.slice(unread.result.message.indexOf('{')));
-  assert.equal(saved.stage, 'payment-observed');
-  assert.match(JSON.stringify(saved), /"causeCode":"client-sign"/);
+  assert.equal(ids?.type, 'identifiers', `the delegated start and the plan reached the seed point without the receipt reader: ${JSON.stringify(outcome)}`);
   const { requests } = await buyer.call({ type: 'requests' });
-  assert.equal(requests.filter((entry) => entry.route === PAYMENTS_PATH).length, 0, 'no payments request was sent');
-  assert.ok(requests.some((entry) => entry.response?.status === 200 && entry.verified === true), 'the earlier signed requests reached the seller');
+  assert.equal(requests.filter((entry) => entry.route === PAYMENTS_PATH).length, 0, 'no payments command was sent');
+  assert.ok(requests.some((entry) => entry.response?.status === 200 && entry.verified === true), 'the earlier signed command answers reached the seller');
 });
 
 test('Policy mode: the first payments answer comes from the seller for the exact request and exposes no private cause', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -268,9 +274,9 @@ test('Policy mode: the first payments answer comes from the seller for the exact
   // The seller's own signed HTTP 200 rejection of the exact request the buyer signed.
   assert.deepEqual([drive.httpStatus, drive.answer.status, drive.answer.reason], [200, REJECTION.status, REJECTION.reason]);
   assert.deepEqual([drive.wire.payload.path, drive.wire.payload.jobId, drive.wire.payload.seller, drive.wire.status], [PAYMENTS_PATH, ids.jobId, sellerClaim, 200]);
-  assert.deepEqual(JSON.parse(Buffer.from(drive.wire.body, 'base64').toString('utf8')), drive.answer);
+  assert.deepEqual(JSON.parse(Buffer.from(drive.wire.body, 'base64').toString('utf8')), drive.outer);
   assert.equal(drive.verified, true);
-  assert.deepEqual([drive.receipt.principal, drive.receipt.audience, canonicalize(drive.receipt.body)], [sellerClaim, world.buyerIdentity.claim, canonicalize(drive.answer)]);
+  assert.deepEqual([drive.receipt.principal, drive.receipt.audience, canonicalize(drive.receipt.body)], [sellerClaim, world.buyerIdentity.claim, canonicalize(drive.outer)]);
   const { codes } = await buyer.call({ type: 'variants' });
   assert.deepEqual(codes.altered, { verified: false, code: 'peer_response_mismatch' }, 'one changed body byte is refused');
   assert.deepEqual(codes.flippedHeader, { verified: false, code: 'wire_json_rejected' }, 'one changed header byte is refused');
@@ -350,16 +356,16 @@ test('Policy mode: same-process passive reconciliation keeps the genuine first r
 
   assert.deepEqual([state.nativeEvidence.sellerStatus, state.nativeEvidence.reason], [REJECTION.status, REJECTION.reason], 'the first answer is kept as it was');
 
-  // The stored signed request, sent again as it was within its signed lifetime, is refused by the seller as a replay, in a
-  // signed answer for that same request: it is no second outcome.
-  const { replay } = run;
-  assert.deepEqual([replay.status, replay.verified, replay.receipt.messageHash], [409, true, drive.receipt.messageHash]);
-  assert.deepEqual(JSON.parse(Buffer.from(replay.body, 'base64').toString('utf8')), { error: 'peer_request_replayed', message: 'peer_request_replayed' });
+  // The stored command, sent again as it was, is refused unsigned: it is no second signed outcome and carries no finality.
+  const { replay } = run, replayBody = JSON.parse(Buffer.from(replay.body, 'base64').toString('utf8'));
+  assert.deepEqual([replay.status, replay.verified, replay.receipt], [503, false, undefined]);
+  assert.equal(typeof replayBody.error, 'string', 'the replay is an unsigned error, not a seller answer');
+  assert.equal(replayBody.result, undefined);
 
-  // The buyer's own recheck, in the world that made the purchase, sends the seller one new signed payments request, keeps the
-  // receipt and settles nothing.
+  // The buyer's own recheck, in the world that made the purchase, reuses the saved signed rejection and sends no new payments
+  // command; it keeps the receipt and settles nothing.
   const recheck = await buyer.call({ type: 'recheck' });
-  assert.equal(recheck.paymentsRequests, 1);
+  assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, 0]);
   assertUnsettled(recheck.state, drive);
   assert.deepEqual(recheck.state, state);
   assert.deepEqual(await stateOf(buyer), state);
@@ -406,23 +412,21 @@ test('Policy mode: a passive answer that is not the authenticated signed rejecti
   assert.deepEqual([codes.unsigned.verified, codes.resigned.verified, codes.altered.verified], [false, false, false]);
   assert.deepEqual([codes.unsigned.code, codes.resigned.code, codes.altered.code], ['peer_envelope_invalid', 'peer_signature_invalid', 'peer_response_mismatch']);
 
-  // Each copy is served in place of the seller's answer to the new signed payments request the recheck sends, in the world that
-  // made the purchase; the purchase stays as it was.
+  // The recheck reuses the saved rejection and sends no new payments command, so a copy offered for one is never served: the
+  // purchase stays as it was.
   for (const variant of [undefined, 'unsigned', 'resigned', 'altered']) {
     const recheck = await buyer.call({ type: 'recheck', variant });
-    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [1, 0], variant ?? 'genuine');
+    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, variant === undefined ? 0 : 1], variant ?? 'genuine');
     assertUnsettled(recheck.state, drive);
     assert.deepEqual(recheck.state, state, variant ?? 'genuine');
   }
 
-  // A reply held past the buyer's own request deadline ends the recheck the same way, with the timeout as its recorded cause, and so
-  // does the held reply's later release. The buyer reopens on the same files with a one second seller request timeout: the purchase
-  // itself waits longer than that for the operator's approvals.
+  // A held reply is never waited for, since no command is sent, and its later release changes nothing. The buyer reopens on the
+  // same files with a one second seller request timeout: the purchase itself waits longer than that for the operator's approvals.
   await buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: HELD_REPLY_REQUEST_TIMEOUT_MS });
   assert.deepEqual(await stateOf(buyer), state, 'the reopened buyer reads the same purchase');
   const held = await buyer.call({ type: 'recheck', variant: 'held' });
-  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 1, 0]);
-  assert.equal(held.outcome.result?.attempt?.causeCode, 'timeout', 'the recheck ended when the held reply ran into its deadline');
+  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 0, 1]);
   assert.deepEqual(held.state, state);
   assert.deepEqual((await buyer.call({ type: 'release' })).state, state, 'the late reply changes nothing');
   assert.deepEqual(await stateOf(buyer), state);
@@ -538,9 +542,17 @@ test('Policy mode: a fresh buyer process resumes without another payment, sendTr
   const status = await nodeRead(world.node, 'getTransactionStatus', { hash: crashTx.hash });
   assert.deepEqual([resumed.status.protocol.payment?.txHash, resumed.status.protocol.payment?.blockNumber, status.state], [crashTx.hash, status.blockNumber, 'included']);
 
-  // Seller approvals are the unique reservation-linked sign decisions, as they were at the crash.
-  const reservations = signDecisions(ledgerRows()).map((row) => row.reservationId);
-  assert.deepEqual([reservations, counted.sellerApprovals], [signDecisions(atCrash.rows).map((row) => row.reservationId), atCrash.counts.sellerApprovals]);
+  // Seller approvals are unique reservation-linked sign decisions. A recovered payment lets the seller's own SettlementEvidence and
+  // Deliverable CREATEs follow, so every decision the resumed process adds pairs with one of those CREATEs; nothing else is added.
+  const rows = ledgerRows(), reservations = signDecisions(rows).map((row) => row.reservationId);
+  assert.equal(counted.sellerApprovals, reservations.length);
+  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId));
+  const added = signDecisions(rows).filter((row) => !atCrashReservations.has(row.reservationId)), sellerAddress = addressForClaim(world.sellerClaim);
+  const resumedCreates = createsSince(atCrash.snapshot, world.node.snapshot());
+  assert.ok(resumedCreates.every((create) => create.from === sellerAddress && ['SettlementEvidence', 'Deliverable'].includes(create.artifactKind)),
+    JSON.stringify(resumedCreates));
+  const pairing = pairCreatesWithApprovals(resumedCreates, rows);
+  assert.deepEqual([added.map((row) => row.reservationId).sort(), pairing.pairs.length], [pairing.pairs.map(({ approval }) => approval.reservationId).sort(), resumedCreates.length]);
   assert.equal(new Set(reservations).size, reservations.length);
 
   // The resumed report's recheck is the observation of that hash and carries no send result.
@@ -560,9 +572,9 @@ test('Policy mode: resumed seller CREATEs pair one for one with SettlementEviden
   assert.deepEqual([pairing.pairs.length, pairing.unpairedCreates, pairing.unpairedApprovals], [sellerCreates.length, [], []]);
 
   // The sign decisions made since the crash are exactly those of the resumed CREATEs.
-  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId));
+  const atCrashReservations = new Set(signDecisions(atCrash.rows).map((row) => row.reservationId)), resumedHashes = new Set(resumedCreates.map((create) => create.hash));
   assert.deepEqual(signDecisions(rows).filter((row) => !atCrashReservations.has(row.reservationId)).map((row) => row.reservationId).sort(),
-    pairing.pairs.filter(({ create }) => resumedCreates.includes(create)).map(({ approval }) => approval.reservationId).sort());
+    pairing.pairs.filter(({ create }) => resumedHashes.has(create.hash)).map(({ approval }) => approval.reservationId).sort());
 });
 
 test('Policy mode: resumed operation keeps job, Agreement and original payment hash', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -581,7 +593,8 @@ test('Policy mode: resumed operation keeps job, Agreement and original payment h
   assert.deepEqual(resumed.status.protocol.payment, { txHash: crashTx.hash, nonce: crashTx.content.nonce, payer: buyerIdentity.address, payee: addressForClaim(sellerClaim),
     amount: String(credit.priceOs), blockNumber });
   assert.deepEqual(resumed.status.protocol.paymentRecovery, { txHash: crashTx.hash, nonce: crashTx.content.nonce, source: 'retained-native-journal' });
-  assert.deepEqual([resumed.status.status, resumed.status.protocol.stage], ['settled_verified', 'payment-observed']);
+  // A recovered payment's seller delivery follows the recovered transfer, so the resumed operation reaches delivery-ready.
+  assert.deepEqual([resumed.status.status, resumed.status.protocol.stage], ['settled_verified', 'delivery-ready']);
 });
 
 test('Policy mode: resumed public statuses and private ledger disclose no seller cause or payment approval', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -608,9 +621,10 @@ test('Policy mode: resumed public statuses and private ledger disclose no seller
   assert.deepEqual(counts(), counted);
   assert.deepEqual(signDecisions(ledgerRows()), decisions);
 
-  // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
+  // No ledger line asks for a native transfer. The seller's own evidence CREATEs may name the recovered payment; nothing else may.
   const ledger = readFileSync(ledgerPath, 'utf8');
-  assert.deepEqual(paymentLines(ledger, crashTx.hash), []);
+  const naming = paymentLines(ledger, crashTx.hash).map((line) => JSON.parse(JSON.parse(line).requestBytes ?? 'null'));
+  assert.deepEqual(naming.filter((request) => !['SettlementEvidence', 'Deliverable'].includes(request?.content?.artifactKind) || isNativeTransfer(request)), []);
   assertPaymentLinesFindInserted(ledger, crashTx.hash);
 
   // Without the commitment's sign decision, or without that decision's confirmation link, its CREATE pairs with nothing.

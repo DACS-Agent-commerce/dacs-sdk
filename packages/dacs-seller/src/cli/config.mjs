@@ -9,11 +9,12 @@ import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
 import { SellerConfigError } from './config-error.mjs';
 
-// The size limit of seller.json, the format string it carries and the names of the three files in the data directory:
-// the key, the config and the approval ledger both seller approvers share.
+// The size limit of seller.json, the format string it carries and the names of the four files in the data directory:
+// the seller key, the delegated sessions key, the config and the approval ledger both seller approvers share.
 export const CONFIG_MAX_BYTES = 65_536;
 export const SELLER_CONFIG_FORMAT = 'dacs-seller-config/v1';
 export const SELLER_KEY_FILE = 'seller-key.json';
+export const SELLER_SESSION_KEY_FILE = 'seller-session-key.json';
 export const SELLER_CONFIG_FILE = 'seller.json';
 export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
 const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -25,7 +26,7 @@ const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity'];
+const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
 // An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
 const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
@@ -166,6 +167,12 @@ function receiptFeeCeilings(value) {
   requireValue(ceilings !== null && RECEIPT_FEE_CEILING_KEYS.every((key) => ceilings[key] !== '0'), 'receiptFeeCeilings');
   return ceilings;
 }
+// The delegated sessions setting names only the session key file, a fixed file in the seller's data directory.
+function delegatedSessionsConfig(value, dataDirectory) {
+  closed(value, ['encryptionKeyPath'], 'delegatedSessions');
+  absolutePath(value.encryptionKeyPath, 'delegatedSessions.encryptionKeyPath');
+  requireValue(value.encryptionKeyPath === join(dataDirectory, SELLER_SESSION_KEY_FILE), 'delegatedSessions.encryptionKeyPath');
+}
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
@@ -182,6 +189,7 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.dataDirectory, 'dataDirectory');
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
+  if (Object.hasOwn(config, 'delegatedSessions')) delegatedSessionsConfig(config.delegatedSessions, config.dataDirectory);
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
   // The root is judged first, so an http root under another pin is refused as the rpcUrl.
   if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);

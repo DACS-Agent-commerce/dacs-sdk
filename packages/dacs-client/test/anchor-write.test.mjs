@@ -53,6 +53,7 @@ test('prepare saves the anchor CREATE\'s write coordinates in the purchase\'s ow
 test('the anchor write id is already readable when the buyer is first asked for a signature, and it does not change through the identity step', async (t) => {
   const world = await admittedWorld(t);
   const { operation } = await world.prepare();
+  world.saveBegin(operation);
   const before = world.ops.get(world.accountId, operation.id);
   const id = readAnchorReservedWriteId(before);
   const { delegation } = await world.service.agreementIdentity({ operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), address: world.wallet.address });
@@ -83,7 +84,7 @@ test('the anchor write record is unchanged when the wallet bridge is asked for t
       await anchorAdapter.anchorAgreement({ artifact: s.made.agreement, agreementHash: s.made.agreementHash, logicalAddress: fixedPriceAgreementLogicalAddress(terms.protocol.jobId) });
       return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'TEST-anchor-asked' };
     };
-  }, { walletAgreement: { bridgeFor: () => bridge } }, {}, { network: 'testnet' }).then(() => ({}), (error) => ({ error }));
+  }, { walletAgreement: { bridgeFor: () => bridge } }, {}).then(() => ({}), (error) => ({ error }));
   assert.equal(outcome.error, undefined);
   assert.deepEqual(bridgeCalls.map(({ call }) => call), ['anchor'], 'the first CREATE is asked through anchor, once');
   const expected = { id: saved.reservedWriteId, bytes: canonicalize(saved) };

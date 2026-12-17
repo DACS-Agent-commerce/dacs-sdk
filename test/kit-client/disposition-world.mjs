@@ -27,8 +27,9 @@ import { freePort } from '../../packages/dacs-seller/test/helpers/caddy-harness.
 import { cliFixtureLoader } from '../../packages/dacs-seller/test/helpers/cli-fixture-loader.mjs';
 import { startSharedInstalledPurchaseNode } from '../../packages/dacs-seller/test/helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../../packages/dacs-seller/test/helpers/fixture-deployment-record.mjs';
-import { FIXTURE_ENROLLMENT_KEY, approvingAsks, childEnvironment, installedUnitText, preparePaidPurchase, prepareInstalledSeller, rewriteSellerStartConfig, runSellerUserChild,
-  startFromUnit } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
+import { FIXTURE_ENROLLMENT_KEY, approvingAsks, childEnvironment, installedUnitText, preparePaidPurchase, prepareInstalledSeller, rewriteSellerStartConfig, runInstalledBin,
+  runSellerUserChild, startFromUnit } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
+import { SELLER_SESSION_KEY_FILE } from '../../packages/dacs-seller/src/cli/config.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
 import { staleSetupReason } from '../../scripts/prepare-seller-consumer.mjs';
 import { startBuyerRpcProxy } from './buyer-rpc-proxy.mjs';
@@ -103,13 +104,14 @@ const listenerGet = (url, path) => new Promise((resolve, reject) => {
 
 /**
  * Starts the packed unit's start line (startFromUnit) for `dataDirectory` under `loader`, with `faultPreload` (an absolute path)
- * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH. Resolves once the seller wrote
- * its `listening:` line: `{ pid, stdout, signal(name), exited, argv, close() }` (`stdout` the output so far; `close()` stops a
- * running child with SIGTERM and resolves its exit). Throws when the executable is not the installed seller package's or the
- * child exits before it listens.
+ * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH.
+ * Resolves once the seller wrote its `listening:` line: `{ pid, stdout, stderr, signal(name), exited,
+ * argv, close() }` (`stdout` and `stderr` the output so far; `close()` stops a running child with SIGTERM and resolves its
+ * exit). Throws when the executable is not the installed seller package's or the child exits before it listens.
  */
 export async function startDispositionChild({ unitText, app, work, dataDirectory, loader, faultPreload, faultReportPath }) {
-  const env = faultPreload === undefined ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS} --import=${pathToFileURL(faultPreload).href}`,
+  const preloads = faultPreload === undefined ? '' : ` --import=${pathToFileURL(faultPreload).href}`;
+  const env = preloads === '' ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS}${preloads}`,
     ...(faultReportPath === undefined ? {} : { [FAULT_REPORT_VARIABLE]: faultReportPath }) };
   const running = await startFromUnit({ unitText, app, work, dataDirectory, loader: { ...loader, env } });
   const close = async () => { if (running.child.exitCode === null && running.child.signalCode === null) running.signal('SIGTERM'); return running.exited; };
@@ -117,7 +119,7 @@ export async function startDispositionChild({ unitText, app, work, dataDirectory
   if (!running.argv.some((word) => word.startsWith(`${installed}/`))) { await close(); throw new Error('TEST-disposition-child:not-the-installed-seller'); }
   const listening = new Promise((resolve) => { running.child.stdout.on('data', () => { if (LISTENING_LINE.test(running.stdout)) resolve(true); }); });
   if (!(await Promise.race([listening, running.exited.then(() => false, () => false)]))) throw new Error(`TEST-disposition-child:exited:${running.stderr}`);
-  return { pid: running.pid, get stdout() { return running.stdout; }, signal: running.signal, exited: running.exited, argv: running.argv, close };
+  return { pid: running.pid, get stdout() { return running.stdout; }, get stderr() { return running.stderr; }, signal: running.signal, exited: running.exited, argv: running.argv, close };
 }
 
 // Polls the listener's /ready until it answers 200, for at most READY_TIMEOUT_MS; resolves that answer.
@@ -131,7 +133,7 @@ async function readyAnswer(url) {
 // A buyer or signer child started with `entry` under `env`: `messages` collects its stdout lines, `waitFor(type, from)` resolves
 // the first message at or after index `from` whose type is `type` or `failed` (null once the child ended without one), `call`
 // sends a command and waits for its answer, and `kill()` ends a child still running with SIGKILL and resolves its exit.
-function startLineChild(entry, env) {
+export function startLineChild(entry, env) {
   const child = spawn(process.execPath, ['--input-type=module', '--eval', entry], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const messages = [], waiters = [];
   let stderr = '', ended = false;
@@ -156,6 +158,14 @@ function startLineChild(entry, env) {
   };
   const kill = () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); return exited; };
   return { pid: child.pid, messages, send, waitFor, call, exited, kill, endInput: () => child.stdin.end() };
+}
+
+/** Waits for a checkpoint only while the child's command is running; terminal replies and exit report why it did not arrive. */
+export function waitForChildProgress(child, command, from, progress, completion = child.waitFor(command, from)) {
+  const ended = (answer) => {
+    throw new Error(`TEST-child:${command}:ended-before-checkpoint:${JSON.stringify(answer?.outcome ?? answer?.error ?? answer)}`);
+  };
+  return Promise.race([progress.then((answer) => answer === null || answer?.type === 'failed' ? ended(answer) : answer), completion.then(ended)]);
 }
 
 // A run-time signer lane: its address and wallet signer. The phrase and the derived private key are not kept.
@@ -273,7 +283,8 @@ function startDispositionBuyer({ work, loader, init }) {
  * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
  * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
  * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
- * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's).
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's). Both seller and buyer use
+ * delegated sessions.
  */
 export async function openRejectionWorld({ close, beforeReply }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
@@ -287,9 +298,14 @@ export async function openRejectionWorld({ close, beforeReply }) {
   close('install', () => install.close());
   const { dataDirectory, listing } = install, sellerClaim = listing.seller.identity.presentedBy;
   assert.match(sellerClaim, /^did:demos:agent:[0-9a-f]{64}$/, 'TEST-seller-claim');
+  // The seller's delegated sessions key comes from the shipped command, and seller.json names only its path.
+  const sessionKeyPath = join(dataDirectory, SELLER_SESSION_KEY_FILE);
+  const sessionKey = await runInstalledBin({ app, work: directory, loader: prepareLoader, args: ['session-key', '--data-dir', dataDirectory] });
+  assert.equal(sessionKey.status, 0, sessionKey.stderr);
+  assert.equal(sessionKey.stdout, `session key: ${sessionKeyPath}\n`);
   const listenerPort = await freePort();
-  await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory, config: { ...install.config, listener: { ...install.config.listener, port: listenerPort } } },
-    env: prepareLoader.env, mode: 'same-user' });
+  await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory, config: { ...install.config, listener: { ...install.config.listener, port: listenerPort },
+    delegatedSessions: { encryptionKeyPath: sessionKeyPath } } }, env: prepareLoader.env, mode: 'same-user' });
   const startConfig = await rewriteSellerStartConfig({ dataDirectory, loader: prepareLoader, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS });
   const fixtureRecord = makeFixtureDeploymentRecord({ rpcUrl: node.rpcUrl, now: Date.now(), directory: privateDirectory(directory, 'deployment-record') });
   const buyerIdentity = await generateWalletMnemonic().then(async (mnemonic) => {

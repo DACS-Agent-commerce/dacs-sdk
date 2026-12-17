@@ -90,10 +90,10 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
       state.signs.push(Buffer.from(bytes));
       return session.sign(bytes);
     } };
-  const { createSellerWireAuthentication } = await import('../../src/dacs/seller-wire-authentication.mjs');
+  const { signedPeerAuthentication } = await import('./signed-peer-authentication.mjs');
   const options = { admission, sessionSigner, delegation, seller: seller.claim, publicEndpoint, endpointProof, job, now: () => state.time, effectBoundary: requests.boundary };
-  const auth = createSellerWireAuthentication(options);
-  return { requests, buyer, seller, session, other, local, state, binding, sellerBinding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
+  const auth = signedPeerAuthentication(options);
+  return { requests, buyer, seller, session, other, local, state, binding, sellerBinding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, signedPeerAuthentication };
 }
 /** A world whose endpoint proof names the fixture purchase's own Listing, so the purchase's seller requests can be signed. */
 export const sellerWorld = (t) => {
@@ -113,18 +113,19 @@ export const request = (w, path = wire.DACS_SELLER_HTTP_PATHS.state) => {
  */
 export async function startWorld(t, { listing = {}, effectClock } = {}) {
   const w = await world(t, { effectClock }), posts = [], answer = challengeSeller(w);
-  const p = await purchase(t, w, { signedListing: fixtureListing(w.seller, { now: T0, ...listing }), seller: async (url, init) => { posts.push(init); return answer(url, init); } });
+  const p = await delegatedPurchase(t, w, { signedListing: fixtureListing(w.seller, { now: T0, ...listing }), seller: async (url, init) => { posts.push(init); return answer(url, init); } });
   return { w, p, posts,
     start: (operation = p.get()) => p.service.identityRequest(operation, w.buyer.address),
     accept: (message, operation = p.get()) => p.service.agreementDelegation(operation, w.buyer.sign(Buffer.from(message, 'utf8')).toString('base64url')) };
 }
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
-export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, sessionSignerFor = () => w.options.sessionSigner } = {}) {
+// delegatedCommandsFor, when given, is the transport's delegated resolver: the purchase then sends seller commands through it.
+export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor } = {}) {
   const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
   const { createProtocolPurchases } = await import('../../src/index.mjs');
   let policies = 0;
   const transport = createSourceDemoSellerTransport({
-    authority: 'TEST-wire', sessionSignerFor, sessionPolicyFor: (op) => {
+    authority: 'TEST-wire', ...(delegatedCommandsFor === undefined ? {} : { delegatedCommandsFor }), sessionPolicyFor: (op) => {
       policies++;
       return policy(op);
     }, endpointProofFor: () => w.endpointProof, effectBoundary: w.options.effectBoundary
@@ -210,3 +211,24 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     }, op, config, factory, discovery, get: () => ops.get(op.accountId, op.id), reopen, policies: () => policies, transport, journalReads: () => journalReads
   };
 }
+
+export const BEGIN_EXPIRES_AT = T0 + 1_800_000;
+/**
+ * A begin exchange the seller answered for the fixture purchase: its saved scope, challenge scope and the seller's session claim,
+ * with the wallet's proof and the body it signed. The body binds the saved scope and its proof payload names that scope's hash.
+ */
+export function savedBegin(w) {
+  const listing = fixtureListing(w.seller, { now: T0 }), listingPin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+  const challengeScope = { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin, generatedAt: T0 };
+  const scope = { buyer: w.buyer.claim, seller: w.seller.claim, jobId: JOB, listingPin, contextScopeHash: sha256Hex(canonicalize(challengeScope)), agreementHash: null,
+    route: wire.DACS_SELLER_SESSION_PATHS.begin, expiresAt: BEGIN_EXPIRES_AT };
+  const proofPayload = { requestId: 'TEST-begin', jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin,
+    scopeHash: sha256Hex(canonicalize(scope)), expiresAt: BEGIN_EXPIRES_AT };
+  const buyerProofMessage = `dacs-session-begin:v1:${canonicalize(proofPayload)}`;
+  const buyerProofSignature = w.buyer.sign(Buffer.from(buyerProofMessage, 'utf8')).toString('base64url');
+  const body = { requestId: 'TEST-begin', scope, challengeScope, buyerProof: { payload: proofPayload, signature: buyerProofSignature } };
+  return { requestId: 'TEST-begin', scope, challengeScope, proofPayload, buyerProofMessage, buyerProofSignature, body, claim: w.session.claim };
+}
+// A purchase whose transport resolves delegated commands to the fixture's unreachable endpoint; unless `begun` is false, its begin is saved.
+export const delegatedPurchase = (t, w, { begun = true, ...options } = {}) => purchase(t, w, { delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }),
+  ...(begun ? { protocolPatch: { sessionBegin: savedBegin(w) } } : {}), ...options });

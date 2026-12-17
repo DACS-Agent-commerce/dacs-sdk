@@ -2,13 +2,14 @@
 // startup and periodic sweep, shutdown, the host's key copy and the private handle the host gives its own routes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
@@ -20,6 +21,7 @@ import { KEY, LIFETIME_MS, NOW, OTHER_KEY, PIN, buyer, builtinCalls, custodyWorl
 import { testWallet } from './helpers/protocol-fixture.mjs';
 
 const WORKER = fileURLToPath(new URL('./helpers/delegated-custody-worker.mjs', import.meta.url));
+const INSTALLED_RUN_TIMEOUT_MS = 120_000;
 const OTHER_BUYER = testWallet(13).claim, OTHER_SELLER = testWallet(14).claim;
 const PROOF_UNAVAILABLE = 'seller_session_retirement_proof_unavailable', RETIREMENT_FAILED = 'seller_session_retirement_failed';
 const refusal = (code, status) => (error) => error?.code === code && (status === undefined || error.status === status) && error.cause === undefined;
@@ -208,6 +210,60 @@ test('a changed buyer access setting between runs keeps uncertain keys and repor
   assert.equal(open.sessions.state(scope.jobId).claim, claim);
   assert.deepEqual(open.sessions.reports().items, [{ jobId: scope.jobId, code: PROOF_UNAVAILABLE, at: NOW, revision: 1 }]);
 });
+
+for (const damaged of [false, true]) for (const drainFirst of [false, true]) {
+  test(`retireNow reports ${damaged ? 'damaged' : 'intact'} keys ${drainFirst ? 'before and after drain' : 'before close'} and refuses reports once close starts`, async (t) => {
+    const world = await delegatedHostWorld(t);
+    const host = await world.start();
+    const jobId = jobOf(1), unknown = jobOf(2);
+    host.sessions.begin({ jobId, buyer: buyer.claim, listingPin: listingPin(world.options.listing), expiresAt: NOW + LIFETIME_MS });
+    if (damaged) withDatabase(world.path, (db) => db.prepare('UPDATE seller_delegated_keys SET ciphertext = ? WHERE jobId = ?').run(Buffer.alloc(48, 1), jobId));
+    const before = keyRows(world.path);
+    const drained = host.sessions.retireNow(jobId);
+    const savedBeforeShutdown = reportRows(world.path);
+    if (drainFirst) {
+      const draining = host.drain();
+      assert.equal(host.phase(), 'draining');
+      assert.deepEqual(host.sessions.retireNow(jobId), drained);
+      await draining;
+      assert.deepEqual(host.sessions.retireNow(jobId), drained);
+      assert.deepEqual(reportRows(world.path), savedBeforeShutdown);
+      assert.throws(() => host.sessions.retireNow(unknown), refusal('seller_session_unknown_job', 404));
+      assert.throws(() => host.sessions.retireNow(null), invalidRequest);
+      assert.deepEqual(keyRows(world.path), before);
+    }
+    assert.equal(drained.code, damaged ? RETIREMENT_FAILED : PROOF_UNAVAILABLE);
+    const closing = host.close();
+    assert.equal(host.phase(), 'draining');
+    try {
+      world.clock.time++;
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+      assert.equal(drained.at, world.clock.time - 1);
+      assert.ok(Object.isFrozen(drained));
+      assert.deepEqual(reportRows(world.path), savedBeforeShutdown);
+      assert.deepEqual(keyRows(world.path), before);
+      assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
+      for (const id of [undefined, 7, '', jobId.toLowerCase(), jobId + jobId, 'A'.repeat(10000)]) {
+        assert.throws(() => host.sessions.retireNow(id), invalidRequest);
+      }
+      const saved = reportRows(world.path);
+      writeFileSync(join(world.dataDirectory, 'KILL'), '');
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+      assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
+      assert.throws(() => host.sessions.retireNow(null), invalidRequest);
+      assert.deepEqual(reportRows(world.path), saved);
+      unlinkSync(join(world.dataDirectory, 'KILL'));
+      assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+    } finally { await closing; }
+    assert.equal(host.phase(), 'closed');
+    assert.throws(() => host.sessions.retireNow(jobId), stoppedRefusal);
+    assert.throws(() => host.sessions.retireNow(unknown), stoppedRefusal);
+    assert.throws(() => host.sessions.retireNow(null), invalidRequest);
+    const restarted = await world.start();
+    assert.equal(restarted.sessions.reports().items.find((row) => row.jobId === jobId).code, drained.code);
+    assert.deepEqual(keyRows(world.path), before);
+  });
+}
 
 test('seller shutdown cancels the retirement sweep before releasing its lock', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });
@@ -473,3 +529,108 @@ test('the private key handle signs and seals only for a live row under the curre
   assert.deepEqual(keyRows(transportPath(world.dataDirectory)), savedRows);
   await openDelegatedRequest({ request, claim: claimA, signature: resigned.signature });
 });
+
+// The public retirement entry, run from the packed package in the consumer made by `npm run seller:prepare`:
+// `retireNow` records one report for a live key and one for a damaged key, keeps both rows and the records across a clean
+// restart, and reads no node, buyer or journal source. The same installed package with its guard switch at the documented
+// refusing value, started with no loader, refuses first.
+test('retireNow keeps a live key and durable report without any retirement source read', { timeout: INSTALLED_RUN_TIMEOUT_MS * 3 }, (t) => {
+  assert.ok(process.env.DACS_SELLER_SMOKE_DIR, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
+  const app = realpathSync(process.env.DACS_SELLER_SMOKE_DIR);
+  assert.equal(staleSetupReason(app), null, 'setup must provision these exact sources, lock and runtime');
+  assert.ok(relativePathIsOutside(join(app, 'node_modules')), 'the consumer is outside the repository');
+  const work = mkdtempSync(join(app, 'retirement-probe-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  for (const helper of ['installed-seller-host.mjs', 'signed-buyer-driver.mjs']) copyFileSync(fileURLToPath(new URL(`./helpers/${helper}`, import.meta.url)), join(work, helper));
+  const installedGuard = pathToFileURL(realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'src', 'kit-operation-guard.mjs'))).href;
+  const register = join(work, 'register-kit-guard-fixture.mjs');
+  writeFileSync(register, `import { registerKitGuardFixture } from ${JSON.stringify(new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href)};\n`
+    + `registerKitGuardFixture([${JSON.stringify(installedGuard)}]);\n`);
+  // Records every file the child opens, so the run can prove the retirement call opened nothing under the wire journal.
+  const recorder = join(work, 'record-data-opens.mjs');
+  writeFileSync(recorder, `import fs from 'node:fs';\nimport fsp from 'node:fs/promises';\nimport { syncBuiltinESMExports } from 'node:module';\n`
+    + `import { resolve } from 'node:path';\nconst opened = (globalThis.__TEST_DATA_OPENS = []);\n`
+    + `const record = (original) => (path, ...rest) => { if (typeof path === 'string') opened.push(resolve(path)); return original(path, ...rest); };\n`
+    + `for (const [target, names] of [[fs, ['open', 'openSync', 'readFile', 'readFileSync', 'createReadStream']], [fsp, ['open', 'readFile']]]) `
+    + `for (const name of names) target[name] = record(target[name]);\nsyncBuiltinESMExports();\n`);
+  const nodeOptions = [`--import=${pathToFileURL(register).href}`, `--import=${pathToFileURL(recorder).href}`].join(' ');
+  const run = spawnSync(process.execPath, [join(work, 'installed-seller-host.mjs'), '--retirement-probe'],
+    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: nodeOptions } });
+  assert.equal(run.status, 0, `the installed retirement run failed\n${run.stdout}\n${run.stderr}`);
+  const out = JSON.parse(run.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(out.environment, { execArgv: [], nodeOptions }, 'the child runs with only its own two loaders');
+
+  // Two claims, one report each, and the live row's claim, scope, status, generation and revision unchanged.
+  assert.match(out.claims.intact, /^did:demos:agent:[0-9a-f]{64}$/);
+  assert.match(out.claims.damaged, /^did:demos:agent:[0-9a-f]{64}$/);
+  assert.deepEqual(Object.keys(out.report).sort(), ['at', 'code', 'jobId', 'revision']);
+  assert.equal(out.report.code, 'seller_session_retirement_proof_unavailable');
+  assert.equal(out.report.revision, 1);
+  assert.ok(Number.isSafeInteger(out.report.at) && out.report.at > 0, 'the report carries the host clock');
+  assert.equal(out.report.jobId, out.state.intact.scope.jobId);
+  for (const [who, claim] of [['intact', out.claims.intact], ['damaged', out.claims.damaged]]) {
+    assert.equal(out.state[who].claim, claim);
+    assert.equal(out.state[who].status, 'live');
+    assert.equal(out.state[who].generation, 0);
+    assert.equal(out.state[who].revision, 1);
+  }
+  assert.deepEqual(out.stateAfterRestart, out.state, 'a restart keeps the row, its generation and its revision');
+  assert.equal(out.damagedReport.jobId, out.state.damaged.scope.jobId);
+  assert.equal(out.damagedReport.code, 'seller_session_retirement_failed');
+  assert.equal(out.damagedReport.revision, 1);
+  assert.equal(out.swept.scanned, 2);
+  assert.equal(out.swept.reported, 2);
+  assert.equal(out.keyRows, 2, 'no key was deleted or added');
+  assert.equal(out.keyPrinted, false, 'no report carries the seller key');
+
+  // The report is on disk before the restart and is the same row after it.
+  const persisted = Object.fromEntries(out.persisted.map((item) => [item.jobId, item]));
+  assert.deepEqual(persisted[out.report.jobId], out.report);
+  assert.equal(persisted[out.damagedReport.jobId].code, 'seller_session_retirement_proof_unavailable', 'the row was still intact at the sweep');
+  const afterRestart = Object.fromEntries(out.reportsAfterRestart.map((item) => [item.jobId, item]));
+  assert.deepEqual(afterRestart[out.report.jobId], out.report);
+  assert.equal(afterRestart[out.damagedReport.jobId].code, 'seller_session_retirement_failed');
+  const afterRetire = Object.fromEntries(out.reportsAfterRetire.map((item) => [item.jobId, item]));
+  assert.deepEqual(afterRetire[out.report.jobId], out.report);
+  assert.deepEqual(afterRetire[out.damagedReport.jobId], out.damagedReport);
+
+  // Every refusal names its cause and writes no report.
+  assert.deepEqual(out.refusals.unknown, { name: 'Error', code: 'seller_session_unknown_job', status: 404, hasCause: false });
+  for (const [reason, refusal] of Object.entries(out.refusals).filter(([name]) => name !== 'unknown')) {
+    assert.deepEqual(refusal, { name: 'Error', code: 'seller_session_request_invalid', status: 400, hasCause: false }, reason);
+  }
+  assert.deepEqual(out.reportsAfterRefusals, out.reportsBeforeRefusals);
+  assert.deepEqual(out.killed, { name: 'Error', code: 'seller_stopped', status: 503, hasCause: false });
+  assert.deepEqual(out.reportsUnderKill.map(({ jobId }) => jobId), out.reportsAfterRefusals);
+  assert.deepEqual(out.closed, { name: 'Error', code: 'seller_stopped', status: 503, hasCause: false });
+
+  // Neither the report nor the sweep asks a node, a buyer source or the wire journal.
+  for (const [before, after] of [['beforeRetire', 'afterRetire'], ['beforeSweep', 'afterSweep'], ['beforeRetireDamaged', 'afterRetireDamaged']]) {
+    assert.deepEqual(out.reads[after], out.reads[before], `${after} reads nothing`);
+  }
+
+  // The shipped switch admits. The same installed package with only that switch at its documented refusing value, 'off', and started
+  // clean, with no loader or option, reads it and refuses before a directory, lock, session or report.
+  const installedPackage = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const held = join(work, 'held-consumer'), heldPackage = join(held, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const guardFile = join(heldPackage, 'src', 'kit-operation-guard.mjs');
+  const switchLine = /^(export const KIT_OPERATION_GUARD = )'testnet-tp1';$/m;
+  cpSync(installedPackage, heldPackage, { recursive: true, filter: (source) => basename(source) !== 'node_modules' });
+  if (existsSync(join(installedPackage, 'node_modules'))) symlinkSync(join(installedPackage, 'node_modules'), join(heldPackage, 'node_modules'));
+  for (const helper of ['installed-seller-host.mjs', 'signed-buyer-driver.mjs']) copyFileSync(join(work, helper), join(held, helper));
+  assert.match(readFileSync(join(installedPackage, 'src', 'kit-operation-guard.mjs'), 'utf8'), switchLine, 'the shipped switch admits');
+  writeFileSync(guardFile, readFileSync(guardFile, 'utf8').replace(switchLine, "$1'off';"));
+  const off = spawnSync(process.execPath, [join(held, 'installed-seller-host.mjs')],
+    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work } });
+  assert.equal(off.status, 0, `the guard-off run failed\n${off.stdout}\n${off.stderr}`);
+  const refused = JSON.parse(off.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(refused.environment, { execArgv: [], nodeOptions: null }, 'the child has no loader or option');
+  assert.equal(realpathSync(join(app, refused.packageRoot)), realpathSync(heldPackage), 'the child loaded the package with the off switch');
+  assert.deepEqual(refused.guardOff,
+    { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } });
+});
+
+// True when `path` resolves above this repository's root.
+function relativePathIsOutside(path) {
+  return !realpathSync(path).startsWith(realpathSync(fileURLToPath(new URL('../../../', import.meta.url))));
+}
