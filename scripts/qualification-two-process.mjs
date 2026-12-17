@@ -282,7 +282,9 @@ async function run(options, context) {
     const node = await ports.assertQualifiedNode({
       nodeRecord: identities.nodeRecord, node: identities.node, env, clock: { now: () => context.now() },
     });
+    remainingSeconds();
     const bindings = await checkedBindings({ identities, graphs, installed, candidate, node });
+    remainingSeconds();
     await publishRunRecord(publisher, options.evidence, runId, installRecord(runId, bindings, imports));
     let result;
     try {

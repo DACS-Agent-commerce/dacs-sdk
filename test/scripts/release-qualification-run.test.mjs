@@ -1333,6 +1333,29 @@ test("a changed installed graph, archive or node digest stops publication", asyn
   }
 });
 
+for (const step of ["node observation", "binding checks"]) {
+  test(`a timeout during ${step} stops install publication`, async t => {
+    const { TWO_PROCESS_RUN_TIMEOUT_MS } = await import("../../scripts/qualification-two-process.mjs");
+    const { context, afterStep, run, runs, closed, disposed } = await twoProcessSetup(t);
+    let checkedDigest = false;
+    afterStep.node = node => {
+      if (step === "node observation") context.now = () => TWO_PROCESS_RUN_TIMEOUT_MS + 1000;
+      return {
+        ...node,
+        get nodeRecordSha256() {
+          checkedDigest = true;
+          if (step === "binding checks") context.now = () => TWO_PROCESS_RUN_TIMEOUT_MS - 999;
+          return node.nodeRecordSha256;
+        },
+      };
+    };
+    await assert.rejects(run(), { code: "two_process_timeout" });
+    assert.equal(checkedDigest, step === "binding checks");
+    await assert.rejects(stat(runs), { code: "ENOENT" });
+    assert.deepEqual([closed, disposed.length], [["channel", 7], 1]);
+  });
+}
+
 test("less than a second left stops imports or node observation and cleanup preserves the timeout", async t => {
   for (const step of ["install", "imports"]) {
     const { context, ports, afterStep, calls, run, closed, disposed, runs } = await twoProcessSetup(t);
