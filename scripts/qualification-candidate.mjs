@@ -22,9 +22,11 @@ function refuse(reason, detail, cause) {
 async function assertCheckoutMatches(cwd, source, env, run) {
   const options = { cwd, env: withoutCredentials(cleanChildEnvironment(env)), seconds: GIT_COMMAND_TIMEOUT_SECONDS };
   async function git(...args) {
-    const result = await run("git", args, options).catch(cause => refuse("source_mismatch", { field: "git" }, cause));
-    if (result.exitCode !== 0 || result.signal || result.timedOut || result.cause) refuse("source_mismatch", { field: "git" }, result.cause ?? result);
-    return result.stdout;
+    try {
+      const result = await run("git", args, options);
+      if (result.exitCode !== 0 || result.signal || result.timedOut || result.cause) throw result.cause ?? result;
+      return result.stdout;
+    } catch (cause) { refuse("source_mismatch", { field: "git" }, cause); }
   }
   const [commit, tree] = (await git("rev-parse", "HEAD", "HEAD^{tree}")).trimEnd().split("\n");
   const status = await git("status", "--porcelain=v1", "--untracked-files=no");
@@ -35,10 +37,12 @@ async function assertCheckoutMatches(cwd, source, env, run) {
   }
 }
 
-async function archiveBytes(path, name, limit = MAX_ARCHIVE_BYTES) {
-  try { return await readNoFollowEvidence(nodeEvidenceFs, path, limit); }
-  catch (cause) {
-    if (cause.code === "evidence_oversized") refuse("archive_mismatch", { name, field: limit === MAX_ARCHIVE_BYTES ? "integrity" : "bytes" }, cause);
+async function archiveBytes(path, name, size) {
+  try {
+    if (await realpath(path) !== path) throw new Error("archive path changed");
+    return await readNoFollowEvidence(nodeEvidenceFs, path, size ?? MAX_ARCHIVE_BYTES);
+  } catch (cause) {
+    if (cause.code === "evidence_oversized") refuse("archive_mismatch", { name, field: size ? "bytes" : "integrity" }, cause);
     refuse("archive_unreadable", { name }, cause);
   }
 }
@@ -58,7 +62,6 @@ async function readFrozenArchive(directory, definition, { packages, version }) {
   if (manifest.name !== name || manifest.version !== version) refuse("archive_mismatch", { name, field: "manifest" });
   return { definition, manifest, tarball, files: [...files.keys()].map(file => file.slice("package/".length)), releasable: true };
 }
-
 /** Returns the frozen release candidate or rejects a checkout, policy or archive mismatch. */
 export async function loadFrozenArtifacts({ releaseSetDirectory, provenance, sourceRoot, env = process.env }, ports = {}) {
   let root, policy;
@@ -72,7 +75,7 @@ export async function loadFrozenArtifacts({ releaseSetDirectory, provenance, sou
       !isRecord(packages) || !equal(Object.keys(packages), names)) refuse("provenance_invalid");
   const artifacts = [];
   for (const definition of policy.packages) artifacts.push(await readFrozenArchive(directory, definition, provenance));
-  const archives = admittedArchivesOf({ packages: names.map(name => ({ name, version, integrity: packages[name].integrity })) });
+  const archives = admittedArchivesOf({ packages: names.map(name => ({ name, version, sha256: packages[name].sha256, integrity: packages[name].integrity })) });
   return Object.freeze({ artifacts, archives, policy, policyDigest: sha256Hex(canonicalize(policy)) });
 }
 
@@ -88,23 +91,24 @@ async function stageVerifiedArchives({ artifacts, archives }, scratch) {
   }
   return staged;
 }
-
 /** Installs verified copies and returns both consumers and their disposer. Rejects unsafe options or failed installs. */
 export async function installCandidateConsumers(input, ports = {}) {
   const { candidate, frozenGraphs, sourceRoot, scratchParent, authority, log } = input;
   if (authority === "production" && Object.hasOwn(input, "execute")) refuse("execute_refused");
   if (!["production", "fixture"].includes(authority) || typeof scratchParent !== "string" || !isAbsolute(scratchParent)) refuse("option_invalid");
   let scratch;
-  const dispose = async () => { if (scratch) await rm(scratch, { recursive: true, force: true }); };
+  const dispose = async () => scratch && rm(scratch, { recursive: true, force: true }).catch(cause => refuse("install_failed", undefined, cause));
   try {
-    const parent = await realpath(scratchParent), path = relative(await realpath(sourceRoot), parent);
+    const parent = await realpath(scratchParent).catch(cause => refuse("option_invalid", undefined, cause));
+    const path = relative(await realpath(sourceRoot), parent);
     if (path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path)) refuse("scratch_in_checkout");
     if (!(await stat(parent)).isDirectory()) refuse("option_invalid");
     scratch = await mkdtemp(join(parent, "dacs-qualify-"));
     const staged = await stageVerifiedArchives(candidate, scratch), receiptsDirectory = join(scratch, "receipts");
     const options = { policy: candidate.policy, sourceRoot, outputDirectory: receiptsDirectory };
     if (authority === "fixture") options.execute = input.execute;
-    await (ports.consume ?? consume)(staged, scratch, log ?? (() => {}), options);
+    try { await (ports.consume ?? consume)(staged, scratch, log ?? (() => {}), options); }
+    catch (cause) { refuse("install_failed", undefined, cause); }
     const graphs = await assertCandidateGraphs({ candidate, frozenGraphs, receiptsDirectory });
     const consumers = Object.fromEntries(phases.map(phase => [phase, join(scratch, "consumer-" + phase)]));
     return { scratch, consumers, receiptsDirectory, graphs, dispose };
@@ -114,7 +118,6 @@ export async function installCandidateConsumers(input, ports = {}) {
     refuse("install_failed", undefined, cause);
   }
 }
-
 /** Returns the two admitted graph identities or rejects changed or unreadable receipts. */
 export async function assertCandidateGraphs({ candidate, receiptsDirectory, frozenGraphs }) {
   if (!isRecord(frozenGraphs) || Object.keys(frozenGraphs).length !== phases.length ||

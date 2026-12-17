@@ -1,13 +1,13 @@
-import { constants, realpathSync } from "node:fs";
+import { constants, existsSync, realpathSync } from "node:fs";
 import { open, realpath, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual as equal } from "node:util";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { assertProductionMode, cleanChildEnvironment, QualificationRunError } from "./qualification-mode-guard.mjs";
 import { consumeImports, publicEntries } from "./release-checks.mjs";
 import { isRecord, validatePolicy } from "./release-policy-rules.mjs";
-
 /** Required version for both parent import passes. */
 export const NODE22_VERSION = "22.22.2";
 /** Required version for the without-native child. */
@@ -55,11 +55,10 @@ async function runNode20Imports({ node20Binary, scratch, env, candidate }, root,
     cwd: consumerRoot, env: withoutCredentials(cleanChildEnvironment(env)), seconds: NODE20_IMPORTS_TIMEOUT_SECONDS, maxOutputBytes: NODE20_OUTPUT_MAX_BYTES,
   });
   const { cause, exitCode, signal, timedOut, stdout } = result;
-  if (cause?.code === "output_oversized" || timedOut || signal || exitCode !== 0 || cause)
-    refuse(cause && cause.code !== "output_oversized" && !timedOut && !signal ? "node20_binary_unavailable" : "node20_imports_failed", cause ?? result);
+  if (cause?.code === "output_oversized" || timedOut || signal || (exitCode !== 0 && !cause)) refuse("node20_imports_failed", cause ?? result);
+  if (cause) refuse("node20_binary_unavailable", cause);
   return checkNode20Result(stdout, manifest);
 }
-
 /** Returns import evidence for both runtimes or rejects invalid policy, imports or child output. */
 export async function runEmptyDirectoryImports(input, ports = {}) {
   const { candidate, installed: { consumers } } = input, nodeVersion = ports.nodeVersion ?? process.versions.node;
@@ -82,12 +81,8 @@ async function readManifest(path) {
   try {
     const info = await file.stat();
     if (!info.isFile() || info.size > NODE20_MANIFEST_MAX_BYTES) refuse();
-    const bytes = Buffer.alloc(info.size);
-    for (let offset = 0; offset < bytes.length;) {
-      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset);
-      if (!bytesRead) refuse();
-      offset += bytesRead;
-    }
+    const bytes = await buffer(file.createReadStream({ autoClose: false, start: 0, end: NODE20_MANIFEST_MAX_BYTES - 1 }));
+    if (bytes.length !== info.size || (await file.stat()).size !== info.size) refuse();
     return admitRawJson(bytes, { maxBytes: NODE20_MANIFEST_MAX_BYTES });
   } finally { await file.close(); }
 }
@@ -110,7 +105,6 @@ function loggedEntry({ name, subpath, listed }, lines) {
   if (imported === rejected || (rejected && !listed)) refuse();
   return { package: name, subpath, outcome: imported ? "imported" : "rejected", code: imported ? null : rejection };
 }
-
 /** Runs the guarded child. Returns zero with one result line or one with a coded stderr refusal. */
 export async function main(argv, io = {}) {
   try {
@@ -124,9 +118,9 @@ export async function main(argv, io = {}) {
     (io.stdout ?? process.stdout).write(JSON.stringify({ nodeVersion: process.versions.node, entries }) + "\n");
     return 0;
   } catch (cause) {
-    const { code, message } = cause instanceof QualificationRunError ? cause : new QualificationRunError("node20_imports_failed", "child import check failed", { cause });
+    const { code, message } = cause instanceof QualificationRunError ? cause : { code: "node20_imports_failed", message: "child import check failed" };
     (io.stderr ?? process.stderr).write(JSON.stringify({ code, message }) + "\n");
     return 1;
   }
 }
-if (process.argv[1] && realpathSync(process.argv[1]) === CHILD_SCRIPT) process.exitCode = await main(process.argv.slice(2));
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === CHILD_SCRIPT) process.exitCode = await main(process.argv.slice(2));

@@ -18,10 +18,5 @@ export function assertProductionMode(input) {
   if (env.NODE_OPTIONS !== undefined)
     throw new QualificationRunError("production_mode_node_options", "unset NODE_OPTIONS before qualification");
 }
-
 /** Returns a copy of the child environment without inherited Node options. */
-export function cleanChildEnvironment(env) {
-  const child = { ...env };
-  delete child.NODE_OPTIONS;
-  return child;
-}
+export const cleanChildEnvironment = env => Object.fromEntries(Object.entries(env).filter(([key]) => key !== "NODE_OPTIONS"));

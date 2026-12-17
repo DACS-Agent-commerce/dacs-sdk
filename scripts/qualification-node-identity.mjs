@@ -1,13 +1,12 @@
+import { isDeepStrictEqual as equal } from "node:util";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { QualificationRunError } from "./qualification-mode-guard.mjs";
-
 /** Outer deadline for opening, binding and observing the node, in milliseconds. */
 export const NODE_READ_DEADLINE_MS = 30_000;
 const EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 const refusal = (reason, cause) => new QualificationRunError("node_" + reason, "qualification node: " + reason.replaceAll("_", " "), { cause });
-const keysAre = (value, names) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(" ") === names;
+const keysAre = (value, names) => value && equal(Object.keys(value).sort(), names.split(" "));
 const sameOperations = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && new Set(a).size === a.length && a.every(op => b.includes(op));
-
 /** Resolves the checkout's live qualification readers or rejects if a module cannot load. */
 export async function loadLivePorts() {
   const { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD: approvedRecord } = await import("@kynesyslabs/dacs/wire");
@@ -72,11 +71,10 @@ async function readLiveObservation(ports, env, clock) {
     const readDeploymentEvidence = ports.createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: EVIDENCE_MAX_AGE_MS, clock });
     return ports.readQualificationObservation({ binding, currentLocal, observer, source, readDeploymentEvidence, clock, signal });
   }
-  try {
-    const pending = observe();
-    pending.catch(() => {});
-    return await Promise.race([pending, deadline]);
-  } catch (cause) {
+  const pending = observe();
+  pending.catch(() => {});
+  try { return await Promise.race([pending, deadline]); }
+  catch (cause) {
     failure = cause instanceof QualificationRunError ? cause : refusal("read_unavailable", cause);
     throw failure;
   } finally {
@@ -84,7 +82,6 @@ async function readLiveObservation(ports, env, clock) {
     try { await connection?.close(); } catch (cause) { if (!failure) throw refusal("close_failed", cause); }
   }
 }
-
 /** Returns the frozen payload and raw digests after a fresh read. Rejects any pin, binding or observation drift. */
 export async function assertQualifiedNode(input, ports) {
   const record = checkRecord(input), { clock, env, nodeRecord } = input;

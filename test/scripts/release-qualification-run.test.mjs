@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { nodeEvidenceFs, PLUGIN_NAMES, QualificationEvidenceError } from "../../scripts/produce-qualification-manifest.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
 import { qualificationGraphIdentities } from "../../scripts/qualification-producer.mjs";
@@ -14,10 +17,6 @@ import {
 } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
 import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
-
-import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { loadPolicy } from "../../scripts/release-checks.mjs";
 import { runReleaseCommand } from "../../scripts/release-command.mjs";
 import { packedArchive } from "./fixtures/publisher-harness.mjs";
@@ -622,6 +621,7 @@ test("loadFrozenArtifacts refuses a missing, resized, altered, linked or misname
   for (const failure of [{ exitCode: 1 }, { timedOut: true }, { signal: "SIGTERM" }, { cause: Error("git") }]) {
     await refuse("source_mismatch", "git", {}, [failure]);
   }
+  await refuse("source_mismatch", "git", {}, git, { runCommand() { throw Error("cannot start git"); } });
   for (const patch of [{ admission: "other" }, { order: [] }, { packages: {} }, change({ bytes: 0 }), change({ bytes: 16 * MEBIBYTE + 1 }),
     change({ sha256: "bad" }), change({ integrity: "bad" })]) await refuse("provenance_invalid", null, patch);
   for (const filename of ["../archive.tgz", "sub\\archive.tgz", "wrong", "nul\0.tgz"]) await refuse("archive_path_invalid", null, change({ filename }));
@@ -671,6 +671,9 @@ test("the production install omits execute and installs both consumers through c
   const before = await readdir(scratchParent);
   for (const execute of [undefined, () => {}]) await assert.rejects(install({ execute }), { code: "candidate_execute_refused" });
   await assert.rejects(install({ authority: "other" }), { code: "candidate_option_invalid" });
+  for (const parent of ["relative", join(scratchParent, "absent")]) {
+    await assert.rejects(install({ scratchParent: parent }), { code: "candidate_option_invalid" });
+  }
   assert.deepEqual(await readdir(scratchParent), before);
   assert.equal(calls.length, 0);
   const installed = await install();
@@ -757,6 +760,13 @@ test("an archive replaced after loading is refused before any install or import,
   assert.equal(calls.length, 0);
   assert.deepEqual(await readdir(scratchParent), before);
   await writeFile(tarball, original);
+  const target = join(workDirectory(t), "renamed");
+  await rename(dirname(tarball), target);
+  await symlink(target, dirname(tarball));
+  await assert.rejects(install(), { code: "candidate_archive_unreadable" });
+  assert.equal(calls.length, 0);
+  await rm(dirname(tarball));
+  await rename(target, dirname(tarball));
   await install({}, async ({ scratch, artifacts }) => {
     await writeFile(tarball, replacement);
     assert.equal(artifacts.length, 5);
@@ -826,6 +836,7 @@ test("the node check refuses before purchase an unapproved chain, an unapproved 
   const { nodeRecord, node } = nodeInput();
   for (const [code, overrides, opens, input = {}, thrown] of [
     ["inputs_invalid", {}, 0, { node: { ...node, extra: true } }],
+    ["inputs_invalid", {}, 0, { node: { "buildIdentity chainIdentity": "", recordSha256: node.recordSha256, version: node.version } }],
     ["inputs_invalid", {}, 0, { nodeRecord: { ...nodeRecord, extra: true } }],
     ["inputs_invalid", {}, 0, createNodeRecordFixture({ extra: true })],
     ["inputs_invalid", {}, 0, createNodeRecordFixture({ liveProof: { authorityClass: "fixture" } })],
@@ -1018,7 +1029,7 @@ test("the Node 20 child refuses a hook, a policy that does not match its digest,
   assert.equal(refusalOf(await run(valid, ["--loader"])).code, "production_mode_hook");
   const outside = workDirectory(t), link = join(outside, "link");
   await symlink(input.scratch, link);
-  for (const contents of ["{", Buffer.alloc(8 * MEBIBYTE + 1), ...[{ extra: 1 }, { consumerRoot: link }, { exclude: [] },
+  for (const contents of ["{", valid.padEnd(8 * MEBIBYTE + 1), ...[{ extra: 1 }, { consumerRoot: link }, { exclude: [] },
     { policy: { ...manifest.policy, plannedVersion: "9.8.7" } }, { artifacts: manifest.artifacts.toReversed() }]
     .map(patch => JSON.stringify({ ...manifest, ...patch }))]) {
     assert.ok(refusalOf(await run(contents)).code);
@@ -1030,6 +1041,13 @@ test("the Node 20 child refuses a hook, a policy that does not match its digest,
   await rm(root, { recursive: true });
   await symlink(outside, root);
   assert.ok(refusalOf(await run(valid)).code);
+  await rm(root);
+  await mkdir(root);
+  const alias = join(outside, "manifest.json");
+  await symlink(path, alias);
+  const stdout = capture(), stderr = capture();
+  const code = await main(["--manifest", alias], { ...cleanContext, stdout, stderr, consumeImports: () => { imports++; } });
+  assert.equal(refusalOf({ code, stdout: stdout.chunks.join(""), stderr: stderr.chunks.join("") }).code, "node20_imports_failed");
   assert.equal(imports, 2);
 });
 

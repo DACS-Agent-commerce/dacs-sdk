@@ -10,8 +10,12 @@ import { strictProvenance } from "./qualification-fixtures.mjs";
 /** Returns a clock fixed at the supplied millisecond. */
 export const fixedClock = (ms) => ({ now: () => ms });
 
-/** Returns a promise with its own completion controls. */
-export const deferred = () => Promise.withResolvers();
+/** Returns a promise with its resolver. */
+export function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 /** Records each command and returns the next scripted result, throwing if the script runs out. */
 export function createRunCommandRecorder(results) {
