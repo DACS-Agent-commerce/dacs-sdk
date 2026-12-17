@@ -224,15 +224,6 @@ export function sellerDelegatedKeyInternals(keyStore, hostLease) {
   return internals;
 }
 
-/** Records one job's retirement report through the host's existing custody, without deleting or signing with its key. */
-export function retireDelegatedKey(custody, jobId, now, readStop) {
-  if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
-  const stop = readStop();
-  if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
-  if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
-  return custody.internals.reportRetirement(jobId, now());
-}
-
 /**
  * The host's custody of delegated session keys over `store`, a transport store made with `delegatedKeys: true`. `encryptionKey`
  * is the host's copy of the seller's key, `seller` the Listing's seller claim and `listingPin` its pin. `lockHeld()` is the state

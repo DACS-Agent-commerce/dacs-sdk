@@ -70,7 +70,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
@@ -104,7 +104,7 @@ import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs'
 import { createDelegatedCommand, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
-import { copyDelegatedKey, openDelegatedCustody, retireDelegatedKey, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
@@ -672,7 +672,13 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
-    const retireNow = (jobId) => retireDelegatedKey(custody, jobId, now, () => readStopPredicate(() => custodyOptions.closing() || custodyOptions.stopped()));
+    const retireNow = (jobId) => {
+      if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
+      const stop = readStopPredicate(() => custodyOptions.closing() || custodyOptions.stopped());
+      if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+      if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
+      return custody.internals.reportRetirement(jobId, now());
+    };
     // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
     // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
     const sessionStore = custody === null ? null : deferredStore(() => sellerSessionStore(custody.internals));
