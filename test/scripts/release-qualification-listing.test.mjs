@@ -36,7 +36,12 @@ function world() {
   const history = { highest: { listing, logicalAddress } };
   const receipt = { contentHash: hash, observedAt: NOW, evidence: { blocks: [1, 2] } };
   const reader = {
-    readPublishedListing(read) { calls.push("read"); return { receipt }; },
+    readPublishedListing({ signal, ...request }) {
+      calls.push("read");
+      assert.deepEqual(request, { logicalAddress, writer: seller.claim });
+      assert.equal(signal.aborted, false);
+      return { receipt };
+    },
     close() { calls.push("close"); },
   };
   const ports = {
