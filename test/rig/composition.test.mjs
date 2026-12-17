@@ -1,0 +1,69 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
+import { assertTp1Binding, bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD as tp1 } from '@kynesyslabs/dacs/wire';
+import { createAuthorityReader } from '@kynesyslabs/dacs-client';
+import { createNodeAuthorityCapability, createNodeTransportOwner, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
+import { readBoundSellerConfig, sellerEnrollmentTrustPin, withSellerProfile } from '../../packages/dacs-seller/src/cli/config.mjs';
+import { readPackagedListingEvidence, sellerNodeConnection } from '../../packages/dacs-seller/src/cli/seller-composition.mjs';
+import { openDoctorNode } from '../../packages/dacs-seller/src/devnet-demo/doctor-node.mjs';
+import { readQualificationObservation } from '../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs';
+import { fakeNode } from './fake-node.mjs';
+
+const quiet = { write() {} };
+test('seller and client independently bind a private node and qualify the signed deployment and rail', async t => {
+  const { dir, endpoint, options, hash } = await fakeNode(t);
+  const config = { format: 'dacs-seller-config/v1', dataDirectory: dir, keyPath: join(dir, 'seller-key.json'),
+    networkProfile: { kind: 'rig', file: options.out }, rpcUrl: endpoint, publicOrigin: null, listener: null, directoryOrigin: null,
+    listing: null, service: null, sellerApproval: null };
+  await writeFile(join(dir, 'seller.json'), JSON.stringify(config));
+  const seller = await withSellerProfile(dir, async () => {
+    const settings = await readBoundSellerConfig(dir);
+    assert.equal(sellerEnrollmentTrustPin(settings).chainIdentity, networkIdentityRecord().chainIdentity);
+    const connection = sellerNodeConnection(settings);
+    const node = openDoctorNode({ rpcUrl: connection.endpoint, sellerClaim: 'did:demos:agent:' + '1'.repeat(64) });
+    try {
+      const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: node.owner.currentLocal(), readAuthority: node.readAuthority });
+      const { railAuthority, readDeploymentEvidence } = await readPackagedListingEvidence();
+      assert.equal(railAuthority.rail.phaseHandler, 'pay-dem');
+      const clock = { now: Date.now };
+      const source = await createQualificationObserverSource({ owner: node.owner, binding, clock });
+      const observation = await readQualificationObservation({ ...source, binding, readDeploymentEvidence, clock });
+      assert.equal(observation.authorityClass, 'live');
+      return binding;
+    } finally { node.close(); }
+  }, quiet);
+  assert.equal(seller.profile.pinVersion, 'rig/' + hash);
+  await assert.rejects(assertTp1Binding(seller, seller.local));
+  await withRigProfile(options.out, async () => {
+    const owner = createNodeTransportOwner({ endpoint, transportAuthority: 'buyer' });
+    try {
+      const authority = createNodeAuthorityCapability({ owner, claim: () => 'did:demos:agent:' + '2'.repeat(64) });
+      const readAuthority = createAuthorityReader({ authority, identityRecord: networkIdentityRecord(), claim: authority.claim,
+        listings: { isRegistered: () => false }, purchases: { findByJobId: () => null }, participantImplementations: { entriesFor: () => [] } });
+      const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: owner.currentLocal(), readAuthority });
+      assert.deepEqual(binding.profile, seller.profile);
+      await assert.rejects(bindTp1Profile({ record: tp1, local: owner.currentLocal(), readAuthority }));
+    } finally { owner.close(); }
+  }, quiet);
+});
+
+test('fresh reads refuse TP-1, mainnet, identity drift, chain continuation drift and build drift', async t => {
+  const { options, chain, info, second, endpoint } = await fakeNode(t);
+  await withRigProfile(options.out, async () => {
+    const node = openDoctorNode({ rpcUrl: endpoint, sellerClaim: 'did:demos:agent:' + '1'.repeat(64) });
+    try {
+      const observe = () => node.observer.observe();
+      await observe();
+      for (const [object, key, value] of [[chain, 'genesisHash', tp1.chainIdentity], [chain, 'chainId', 'mainnet'],
+        [chain, 'genesisDataHash', '0'.repeat(64)], [info, 'chainId', 999], [info.nodeVersion, 'commit', 'a'.repeat(40)], [second, 'hash', 'c'.repeat(64)]]) {
+        const original = object[key];
+        object[key] = value;
+        await assert.rejects(observe);
+        object[key] = original;
+      }
+    } finally { node.close(); }
+  }, quiet);
+});

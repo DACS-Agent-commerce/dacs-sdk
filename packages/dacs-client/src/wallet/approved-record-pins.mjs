@@ -1,15 +1,14 @@
+import { networkIdentityRecord, networkIdentityDigests, activeRig } from '@kynesyslabs/dacs/rig';
 // The pins a node wallet takes from the SDK-approved TP-1 record, and the checks that run before anything is built from them.
-import { createHash } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { admitPublicFactory, notAdmittedError } from '../public-admission.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { withinAuthorityDeadline } from './node-observer.mjs';
 import { DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, DEVNET_NODE2_BLOCK_LAYOUT, TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 
-export const NODE_WALLET_NETWORK = TP1_APPROVED_IDENTITY_RECORD.network;
-const IDENTITY_RECORD_DIGEST = createHash('sha256').update(canonicalize(TP1_APPROVED_IDENTITY_RECORD)).digest('hex');
+export const NODE_WALLET_NETWORK = networkIdentityRecord().network;
 
 /** Throws an `OperationError` whose code and message are `code`, with `cause` when one is given. */
 export const fail = (code, cause) => { throw new OperationError(code, code, undefined, cause === undefined ? undefined : { cause }); };
@@ -43,7 +42,7 @@ export async function checkAdmission({ binding, currentLocal }, owner) {
 // The pins come from the admitted binding alone, and only for the SDK-held approved record.
 export function approvedPins(binding) {
   const { profile, local, recordDigest } = binding ?? {};
-  if (recordDigest !== IDENTITY_RECORD_DIGEST || typeof profile?.chainIdentity !== 'string' || typeof profile.pinVersion !== 'string'
+  if (!networkIdentityDigests().includes(recordDigest) || typeof profile?.chainIdentity !== 'string' || typeof profile.pinVersion !== 'string'
     || typeof local?.endpoint !== 'string' || typeof local.transportAuthority !== 'string') fail('admission_required');
   return { network: NODE_WALLET_NETWORK, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion, endpoint: local.endpoint, transportAuthority: local.transportAuthority };
 }
@@ -55,5 +54,5 @@ export function readExpectedPins(binding, owner) {
 }
 
 // The block-zero fallback, block-one layout and block-two hash the transport reviews the SDK-approved record's node against.
-export const approvedSourcePolicy = () => ({ fallback: { blockZeroUnavailable: 'literal-error', documentation: TP1_APPROVED_IDENTITY_RECORD.provenance.documentation },
-  blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH });
+export const approvedSourcePolicy = () => ({ fallback: { blockZeroUnavailable: 'literal-error', documentation: networkIdentityRecord().provenance.documentation },
+  blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: activeRig()?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH });

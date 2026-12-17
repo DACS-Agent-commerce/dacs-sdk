@@ -1,3 +1,4 @@
+import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
 // The client's Node wallet session, held while purchase actions are held: the reviewed SDK wallet
 // session on Node demosdk, whose only route to the node is the client's native transport in the
 // same process (no socket of its own, no SDK retry, one RPC-authentication stamp source). Every
@@ -8,7 +9,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { assertTp1Binding, bindTp1Profile, canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding, bindTp1Profile, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';
@@ -212,11 +213,11 @@ export function listsWithin(value, limit) {
  */
 export function createNodeAuthorityCapability({ owner, claim } = {}) {
   if (typeof claim !== 'function') throw new TypeError('the wallet claim reader must be a function');
-  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, timeoutMs: AUTHORITY_READ_DEADLINE_MS });
+  const source = createSourceObserver({ record: networkIdentityRecord(), owner, timeoutMs: AUTHORITY_READ_DEADLINE_MS });
   const runQueued = createReadQueue(AUTHORITY_READ_CONCURRENCY);
   async function authorityRpc(body, { signal } = {}) {
     const request = body?.method === 'nodeCall' && body.params?.length === 1 ? body.params[0] : undefined;
-    if (!AUTHORITY_READ_MESSAGES.includes(request?.message)) fail('readonly_only');
+    if (!AUTHORITY_READ_MESSAGES.includes(request?.message) && !(activeRig() && request?.message === 'getChainIdentity')) fail('readonly_only');
     const read = { method: 'nodeCall', params: [{ message: request.message, data: request.data }] };
     const answer = await withinAuthorityDeadline(({ signal: stop }) => runQueued(() => source.post(read, {}, { signal: stop }), stop), signal)
       .catch((error) => (error instanceof OutboundError && error.code === RESPONSE_BYTE_LIMIT ? fail('authority_reply_too_large', error) : Promise.reject(error)));
@@ -677,7 +678,7 @@ async function composeStages({ owner, journal, key, identityRecord, listings, pu
   try {
     const authority = createNodeAuthorityCapability({ owner, claim: () => walletClaim ?? fail('session_not_finalized') });
     const readAuthority = createAuthorityReader({ authority, identityRecord, claim: authority.claim, listings, purchases, participantImplementations });
-    if (new URL(owner.currentLocal().endpoint).protocol !== 'https:') fail('transport_mismatch'); // a plain-http reply carries no authentication
+    if (!activeRig() && new URL(owner.currentLocal().endpoint).protocol !== 'https:') fail('transport_mismatch'); // a plain-http reply carries no authentication
     const binding = await bindTp1Profile({ record: identityRecord, local: owner.currentLocal(), readAuthority });
     const composition = await buildNodeComposition({ ...session, owner, journal, key, admission: { binding, currentLocal: owner.currentLocal } }, false, requirePass);
     try { walletClaim = claimForAddress(composition.wallet.getPublicAccount().address); }
@@ -704,7 +705,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     if (seller && !PAYMENT_EVIDENCE_APPROVAL_MEMBERS.every(name => typeof paymentEvidenceApproval?.[name] === 'function')) fail('invalid_params');
     const { Demos, validateMnemonic } = await loadNodeDemos();
     const expected = readExpectedPins(admission.binding, owner);
-    if (new URL(expected.endpoint).protocol !== 'https:') fail('transport_mismatch');
+    if (!activeRig() && new URL(expected.endpoint).protocol !== 'https:') fail('transport_mismatch');
     const effectBoundary = finalizeEffectBoundary({ owner, journal, admission, stopped, feeCeilingOs, assertLocalEffectAdmission });
     const attempts = new AsyncLocalStorage(), selectedJournal = new AsyncLocalStorage();
     const gate = createEffectGate({ owner, expectedLocal: admission.binding.local, clock, qualify, passRequired: seller || requirePass, jobContextRequired: seller,

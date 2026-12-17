@@ -1,3 +1,4 @@
+import { networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 // Offline SR-2 fixture readback authenticates exact CREATE authorization,
 // confirmed inclusion and native contents. Literal marked loopback replies
 // establish simulated-fixture evidence only, never real consensus or finality:
@@ -13,7 +14,7 @@ import {
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
+import { canonicalNodeEndpoint, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson } from '../util/http.mjs';
 import { addressForClaim } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
@@ -115,7 +116,7 @@ function passiveExpectedIdentity(identityRecord) {
   if (TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(identityRecord?.chainIdentity)) reject('tp1_identity_fixture', 'the simulated fixture chain is not a live chain identity');
   let digest = null;
   try { digest = exactHash(identityRecord); } catch { /* an uncanonical record is not approved */ }
-  if (!TP1_APPROVED_IDENTITY_RECORD_DIGESTS.includes(digest)) reject('tp1_identity_unapproved', 'the identity record is not an SDK-approved record');
+  if (!networkIdentityDigests().includes(digest)) reject('tp1_identity_unapproved', 'the identity record is not an SDK-approved record');
   return identityRecord.chainIdentity;
 }
 

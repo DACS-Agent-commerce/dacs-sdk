@@ -12,13 +12,15 @@ export async function fakeNode(t) {
   const chain = { chainId: 'private-test', genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
   const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
   const info = { chainId: 7, nodeVersion, forks: { signatureDomain: { activated: true } } };
-  const block = (number, previousHash) => ({ number, id: number + 1, status: 'confirmed', hash: sha256Hex('block ' + number), content: { previousHash } });
+  const block = (number, previousHash) => ({ number, id: number + 1, status: 'confirmed', hash: sha256Hex('block ' + number), proposer: null, next_proposer: null,
+    validation_data: {}, attrs: {}, content: { previousHash, ordered_transactions: [], encrypted_transactions_hashes: [], per_address_transactions: {},
+      web2data: {}, timestamp: 1, peerlist: [], l2ps_partecipating_nodes: [], l2ps_banned_nodes: [], native_tables_hashes: {} } });
   const first = block(1, chain.genesisHash), second = block(2, first.hash);
   const server = createServer(async (req, res) => {
     const parts = [];
     for await (const part of req) parts.push(part);
     const { message, data } = JSON.parse(Buffer.concat(parts)).params[0];
-    const response = { getChainIdentity: chain, getNetworkInfo: info, getBlockByNumber: [null, first, second][data?.blockNumber] }[message];
+    const response = { getChainIdentity: chain, getNetworkInfo: info, getBlockByNumber: data?.blockNumber === '0' ? { number: 0, hash: chain.genesisHash } : [null, first, second][data?.blockNumber] }[message];
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(response ? { result: 200, response, require_reply: false, extra: '' }
       : { result: 400, response: 'error', require_reply: false, extra: 'Block number not provided' }));

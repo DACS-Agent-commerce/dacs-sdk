@@ -1,7 +1,8 @@
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The seller host's authority stages, in order: the session's read-only capability, the production reader, the TP-1 binding,
 // and, under the state lock, the effect history, the one effect boundary and the session's finalization.
 import { join } from 'node:path';
-import { TP1_APPROVED_IDENTITY_RECORD, WireError, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { WireError, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { createSellerAuthorityReader } from './authority-reader.mjs';
 import { createBootstrapScopes } from './bootstrap-scope.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
@@ -62,14 +63,14 @@ export async function openSellerStages({ walletSession, participantImplementatio
   let bootstrap, binding;
   try {
     bootstrap = createBootstrapScopes({ sellerClaim, listingPin, retainedJob, maxConcurrent });
-    const reader = createSellerAuthorityReader({ connectionAuthority: walletSession.connectionAuthority, identityRecord: TP1_APPROVED_IDENTITY_RECORD,
+    const reader = createSellerAuthorityReader({ connectionAuthority: walletSession.connectionAuthority, identityRecord: networkIdentityRecord(),
       claim: sellerClaim, listingPin, bootstrap, retainedJob, participantImplementations });
     // Each read gets its own signal, aborted when the read ends or its deadline passes, so the host's enrollment source can stop.
     const readAuthority = (scope) => {
       const read = new AbortController();
       return withinAuthorityDeadline(() => reader(scope, read.signal)).finally(() => read.abort());
     };
-    binding = await withinAuthorityDeadline(() => bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: local(), readAuthority }));
+    binding = await withinAuthorityDeadline(() => bindTp1Profile({ record: networkIdentityRecord(), local: local(), readAuthority }));
   } catch (error) {
     // The binding error is the one reported; a failed close travels with it as `cleanupError` where the error can carry it.
     await close().catch((cleanupError) => { try { Object.defineProperty(error, 'cleanupError', { value: cleanupError }); } catch { /* reported without it */ } });

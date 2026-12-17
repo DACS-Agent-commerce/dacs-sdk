@@ -1,10 +1,10 @@
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The verified enrollment source for one seller and Listing, used by the seller and by buyers. Each call asks the operator's
 // node for a participant's signed enrollment answer (`getParticipantEnrollmentProof`, see `./enrollment-proof.mjs`) with a
 // fresh nonce, and returns only entries the pinned node key signed for that request at a block the reader itself read on
 // the same connection to the approved chain. It keeps no answer between calls, signs and sends nothing, and turns no
 // refusal into an empty list. It loads no seller module and no native module.
 import { randomBytes } from 'node:crypto';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createNodeAuthorityCapability, createNodeObserver, createNodeTransportOwner, fetchBoundedNodeJson, listsWithin } from '../wallet/node-wallet-session.mjs';
 import { parseTrustedNodePin, pinValid, verifyEnrollmentAnswer } from './enrollment-proof.mjs';
 import { OperationError } from '../client-errors.mjs';
@@ -103,7 +103,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   parseTrustedNodePin(trustedNode);
   if (!isNonEmptyString(claim)) throw refusal('enrollment_invalid', 'the seller claim is not a nonempty string');
   if (!pinValid(listingPin)) throw refusal('enrollment_invalid', 'the Listing pin is not {listingId, version, contentHash}');
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: networkIdentityRecord().chainIdentity });
   let observer, capability;
   try {
     observer = createNodeObserver({ owner, clock });
@@ -133,7 +133,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   // The observed connection is the owner's, on the approved chain, and unchanged since `before`.
   async function observeConnection(signal, before = null) {
     const observation = await observer.observe({ signal });
-    if (observation.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
+    if (observation.chainIdentity !== networkIdentityRecord().chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
       (before !== null && (observation.provenance !== before.provenance || observation.chainIdentity !== before.chainIdentity))) {
       throw refusal('enrollment_connection_changed', 'the node connection or chain changed');
     }

@@ -1,3 +1,4 @@
+import { activeRig } from '@kynesyslabs/dacs/rig';
 // Node qualification. A native write is signed and sent only to a serving node whose build is a reviewed one: the host's
 // deployment evidence must name a reviewed build, the bound endpoint and chain, and be current, and the node's own version
 // answer must agree on the connection the write uses. The node's self-report alone never qualifies a build.
@@ -77,6 +78,10 @@ async function readRecordFile(name, signal) {
  * an abort (cause kept), node_build_unverified for any byte that differs from the pins.
  */
 export async function readPackagedDeploymentRecord({ signal } = {}) {
+  if (activeRig()) {
+    signal?.throwIfAborted();
+    return Buffer.from(canonicalize(activeRig().deployment));
+  }
   const record = await readRecordFile('deployment-record.json', signal), digest = await readRecordFile('deployment.sha256', signal);
   const key = await readRecordFile('deployer-public-key.json', signal);
   if (digest.toString('latin1') !== PINNED_DEPLOYMENT_SHA256 || key.toString('latin1') !== JSON.stringify(PINNED_DEPLOYER_PUBLIC_KEY)) unverified('the packaged digest or key file is not the pinned one');
@@ -93,7 +98,9 @@ export function createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMa
   if (!(recordBytes instanceof Uint8Array) || typeof clock?.now !== 'function') throw new TypeError('the verified deployment reader needs recordBytes and a clock');
   return async ({ signal } = {}) => {
     signal?.throwIfAborted();
-    return verifyDeploymentRecord(recordBytes, { digest: PINNED_DEPLOYMENT_SHA256, publicKey: PINNED_DEPLOYER_PUBLIC_KEY, clock,
+    const rig = activeRig();
+    return verifyDeploymentRecord(recordBytes, { digest: rig ? sha256Hex(canonicalize(rig.deployment)) : PINNED_DEPLOYMENT_SHA256,
+      publicKey: rig?.deployerPublicKey ?? PINNED_DEPLOYER_PUBLIC_KEY, clock,
       maxAgeMs: evidenceMaxAgeMs, testnetOnly: PINNED_DEPLOYER_KEY_TESTNET_ONLY });
   };
 }
@@ -116,7 +123,9 @@ function reviewedBuildOf(evidence, binding, clock) {
   if (problem) unverified(problem);
   if (canonicalNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
   if (chainIdentity !== binding.profile.chainIdentity) unverified('the deployment evidence is for another chain');
-  const build = QUALIFIED_NODE_BUILDS.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence[key]));
+  const rig = activeRig();
+  const builds = rig ? [{ ...rig.deployment.payload, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS }] : QUALIFIED_NODE_BUILDS;
+  const build = builds.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence[key]));
   if (!build) unverified('no reviewed node build matches the deployment evidence');
   if (!sameSet(build.qualifiedOperations, QUALIFICATION_OPERATIONS) || !sameSet(evidence.qualifiedOperations, QUALIFICATION_OPERATIONS)) unverified('the deployment evidence does not qualify exactly the native write operations');
   const age = clock.now() - evidence.observedAt;
@@ -131,6 +140,11 @@ async function readServingBuild(observer, binding, signal) {
   const { nodeVersion } = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, NODE_INFO_LIMITS, 'node build') ?? {};
   const version = nodeVersion?.version;
   if (Array.isArray(nodeVersion) || typeof version !== 'string' || version.length < 1 || version.length > MAX_VERSION_LENGTH) unverified('the node build answer has no version');
+  const pin = activeRig()?.deployment.payload;
+  if (pin && (nodeVersion.commit !== pin.commit || nodeVersion.dirty !== pin.dirty ||
+      (nodeVersion.artifactSha256 !== undefined && nodeVersion.artifactSha256 !== pin.artifactSha256))) {
+    throw refusal('node_build_drift', 'the node reports another rig build');
+  }
   return { generation: observed.local.connectionId, version };
 }
 

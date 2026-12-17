@@ -3,6 +3,8 @@
 // the packaged seller started as its own process. The script enforces the run's limits itself, records one closed result
 // record, and never retries a step. `buy` creates the run's state directory; `readback` reads a retained purchase after a
 // crash or an interrupted run through a passive-only service. It adds no package code.
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
+import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -63,10 +65,10 @@ function parseOptions(argv) {
     const flag = rest[index], value = rest[index + 1];
     if (typeof flag !== 'string' || !flag.startsWith('--')) throw usageError(`unexpected argument: ${String(flag)}`);
     const name = flag.slice(2);
-    if (!allowed.has(name)) throw usageError(`unknown option: ${flag}`);
+    if (name !== 'network-profile' && !allowed.has(name)) throw usageError(`unknown option: ${flag}`);
     if (Object.hasOwn(values, name)) throw usageError(`repeated option: ${flag}`);
     if (value === undefined || (typeof value === 'string' && value.startsWith('--'))) throw usageError(`missing value for ${flag}`);
-    if (PATH_OPTIONS.has(name) && !isAbsolute(value)) throw usageError(`${flag} must be an absolute path`);
+    if ((name === 'network-profile' || PATH_OPTIONS.has(name)) && !isAbsolute(value)) throw usageError(`${flag} must be an absolute path`);
     values[name] = value;
   }
   return { command, values };
@@ -336,6 +338,21 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     return RUN_USAGE_EXIT;
   }
 
+  const run = () => runSelected({ parsed, input, output, errorOutput, wallNow, io, clock, fetchImpl, spawnImpl });
+  const file = parsed.values['network-profile'];
+  if (file === undefined) return run();
+  try {
+    return withRigProfile(file, () => {
+      if (canonicalNodeEndpoint(parsed.values.rpc) === null) throw usageError('unapproved rig RPC');
+      return run();
+    }, errorOutput);
+  } catch {
+    errorOutput.write('rig_profile_invalid\n');
+    return RUN_USAGE_EXIT;
+  }
+}
+
+async function runSelected({ parsed, input, output, errorOutput, wallNow, io, clock, fetchImpl, spawnImpl }) {
   const { command, values } = parsed;
   let policy, enrollment;
   try {

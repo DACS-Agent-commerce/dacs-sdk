@@ -1,8 +1,9 @@
+import { networkIdentityRecord, activeRig, withRigProfile, loadRigProfile } from '@kynesyslabs/dacs/rig';
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, isPublicEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { canonicalNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
@@ -26,7 +27,7 @@ const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
+const OPTIONAL_KEYS = ['networkProfile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
 // An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
 const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
@@ -61,7 +62,7 @@ function nodeRoot(rpcUrl, chainIdentity) {
   if (root !== null) return root;
   let protocol;
   try { ({ protocol } = new URL(rpcUrl)); } catch { protocol = null; }
-  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
+  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === networkIdentityRecord().chainIdentity));
   return fail('rpcUrl', undefined, schemeAllowed ? 'rpc_url_not_canonical_root' : 'seller_config_invalid');
 }
 function origin(value, field) {
@@ -174,6 +175,25 @@ function delegatedSessionsConfig(value, dataDirectory) {
   requireValue(value.encryptionKeyPath === join(dataDirectory, SELLER_SESSION_KEY_FILE), 'delegatedSessions.encryptionKeyPath');
 }
 
+function rigSelector(value) {
+  closed(value, ['kind', 'file'], 'networkProfile');
+  requireValue(value.kind === 'rig', 'networkProfile.kind');
+  absolutePath(value.file, 'networkProfile.file');
+  return value;
+}
+
+// Scope the whole command, including lazy imports and server callbacks. The
+// normal config read still validates all fields and checks the chosen digest.
+export async function withSellerProfile(dataDirectory, run, stderr) {
+  let config;
+  try { config = admitRawJson(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)), { maxBytes: CONFIG_MAX_BYTES }); }
+  catch { return run(); } // init, doctor and malformed configs keep their own diagnostics
+  if (!config || !Object.hasOwn(config, 'networkProfile')) return run();
+  const { file } = rigSelector(config.networkProfile);
+  try { return withRigProfile(file, () => run(), stderr); }
+  catch { fail('networkProfile'); }
+}
+
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
   if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
@@ -190,10 +210,18 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
   if (Object.hasOwn(config, 'delegatedSessions')) delegatedSessionsConfig(config.delegatedSessions, config.dataDirectory);
+  if (Object.hasOwn(config, 'networkProfile')) {
+    const { file } = rigSelector(config.networkProfile);
+    const rig = activeRig();
+    requireValue(rig && rig.hash === loadRigProfile(file).hash, 'networkProfile');
+    if (!Object.hasOwn(config, 'rpcChainIdentity')) config.rpcChainIdentity = rig.chain.genesisHash;
+    if (!Object.hasOwn(config, 'enrollmentAttestationKey')) config.enrollmentAttestationKey = rig.enrollmentAttestationKey;
+    requireValue(config.enrollmentAttestationKey === rig.enrollmentAttestationKey, 'enrollmentAttestationKey');
+  } else requireValue(!activeRig(), 'networkProfile');
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
   // The root is judged first, so an http root under another pin is refused as the rpcUrl.
   if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
-  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
+  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === networkIdentityRecord().chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
@@ -252,7 +280,7 @@ export async function readBoundSellerConfig(dataDirectory) {
  */
 export function sellerEnrollmentTrustPin(config) {
   if (!Object.hasOwn(config, 'enrollmentAttestationKey')) fail('enrollmentAttestationKey', undefined, 'seller_config_incomplete');
-  return Object.freeze({ chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, publicKey: config.enrollmentAttestationKey });
+  return Object.freeze({ chainIdentity: networkIdentityRecord().chainIdentity, publicKey: config.enrollmentAttestationKey });
 }
 
 /**

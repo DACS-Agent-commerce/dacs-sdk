@@ -1,3 +1,4 @@
+import { activeRig } from '@kynesyslabs/dacs/rig';
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
 // The caller supplies independently trusted pins, the actual transport owner
@@ -447,7 +448,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return sourceRead(signal,async()=>{
       await makeBinder(false,signal).bind();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
-      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || !SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
+      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message) && !(activeRig() && body?.params?.[0]?.message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
       return fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
     });
   };
@@ -889,6 +890,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     try { info = await node('getNetworkInfo', {}); } catch (cause) {
       throw Object.assign(new Error('the node\'s signature domain could not be read', { cause }), { code:'signature_domain_unreadable' });
     }
+    if (activeRig() && info?.chainId !== activeRig().signatureChainId) fail('identity_mismatch', 'rig signature domain changed');
     const active = info?.forks?.signatureDomain?.activated, chainId = info?.chainId;
     if (typeof active !== 'boolean' || (active && !(Number.isSafeInteger(chainId) && chainId >= 0))) fail('signature_domain_malformed','the node\'s getNetworkInfo does not say whether the signature domain is active, or gives no chain id for it');
     if (!sameContext(await context(), connection)) fail('connection_changed','the connection changed while the signature domain was read');

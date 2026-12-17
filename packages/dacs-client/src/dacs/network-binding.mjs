@@ -1,3 +1,4 @@
+import { activeRig, assertPrivateChain } from '@kynesyslabs/dacs/rig';
 // Read-only, injectable Demos network binding. This module has no fetch, wallet,
 // signer or broadcaster and does not enable any payment profile.
 //
@@ -424,6 +425,15 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
       const deadline = performance.now() + timeoutMs;
       if (saved !== undefined) persisted(saved, { allowExpired: recovery });
       const connection = await context(deadline);
+      const rig = activeRig();
+      if (rig) {
+        const { value } = await readChainIdentity(connection, deadline);
+        assertPrivateChain(value.genesisHash, value.chainId);
+        if (expected.chainIdentity !== rig.chain.genesisHash || expected.pinVersion !== rig.record.pinVersion ||
+            value.genesisHash !== rig.chain.genesisHash || value.chainId !== rig.chain.chainId || value.genesisDataHash !== rig.chain.genesisDataHash) {
+          fail('identity_mismatch', 'The live rig identity differs from the profile');
+        }
+      }
       const { observedIdentity, observedAt, source } = await (stabilised ? observeStabilised : observeLiteralPolicy)(connection, deadline);
       if (observedIdentity !== expected.chainIdentity) fail('identity_mismatch', 'The observed chain differs from the independently reviewed pin');
       if (!sameContext(await context(deadline), connection)) fail('connection_changed', 'The transport changed before the binding fence');

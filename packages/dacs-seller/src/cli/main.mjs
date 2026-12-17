@@ -205,8 +205,11 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
     if (command === 'listing publish') assertKitOperationAdmitted('runListingPublish');
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
-    const status = await commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
+    const run = () => commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
       ...(parsed.running ? { running: true } : {}) });
+    const status = commands === COMMANDS
+      ? await (await import('./config.mjs')).withSellerProfile(dataDirectory, run, stderr)
+      : await run();
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

@@ -1,3 +1,4 @@
+import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
 // The testnet buy driver's buyer: the durable state and its handoff secret, the owner's seller enrollment file, the
 // selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
 // bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
@@ -10,7 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
 import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
   createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer,
   createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore }
@@ -128,6 +129,9 @@ function enrollmentEntry(entry, refuse) {
   if (!hasExactKeys(entry, ENROLLMENT_KEYS)) throw refuse(`entries must have exactly the fields ${ENROLLMENT_KEYS.join(', ')}`);
   const { claim, profile, modules, evidence, revoked } = entry;
   if (parseDemosAgentClaimReference(claim)?.canonicalIdentity !== claim) throw refuse('claim must be a canonical did:demos:agent claim');
+  const rig = activeRig();
+  if (rig ? profile?.chainIdentity !== rig.chain.genesisHash || profile.pinVersion !== rig.record.pinVersion
+    : profile?.pinVersion?.startsWith?.('rig/')) throw refuse('enrollment belongs to a different network profile');
   if (!isTp1WireProfile(profile)) throw refuse('profile must be a TP-1 wire profile');
   if (canonicalize(modules) !== canonicalize(TESTNET_PROFILE_TP1.tuple)) throw refuse('modules must be the TP-1 module tuple');
   if (typeof evidence !== 'string' || evidence === '') throw refuse('evidence must be a nonempty string');
@@ -401,13 +405,13 @@ export async function composeTestnetBuyer(options) {
     const readers = createKeystoreReaders({ selection: binder, purchaseDb: db, sellerEnrollment });
     const challenges = mode === 'buy' ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
     const localAccounts = mode === 'buy' ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
-    const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, fetchImpl });
+    const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: networkIdentityRecord().chainIdentity, fetchImpl });
     const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
     closers.push(() => owner.close());
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: mode === 'buy' ? 'create' : 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
-      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: readers.listings, purchases: readers.purchases,
+      identityRecord: networkIdentityRecord(), listings: readers.listings, purchases: readers.purchases,
       participantImplementations: readers.participantImplementations, approve: approval.approve, stopped: latch.stopped, feeCeilingOs, clock: { now } });
     closers.push(() => composition.close());
     const { binding } = composition;
@@ -418,10 +422,12 @@ export async function composeTestnetBuyer(options) {
     const verifier = createListingVerifier({ admission, directory, chain: listingChain, now });
     const token = await admitTp1Authority({ binding, currentLocal: owner.currentLocal });
     const local = owner.currentLocal();
-    const expected = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
+    const expected = { network: networkIdentityRecord().network, chainIdentity: binding.profile.chainIdentity, pinVersion: binding.profile.pinVersion,
       endpoint: local.endpoint, transportAuthority: local.transportAuthority };
     const sourceCapability = createDevnetDeliveryTransport({ admission, expected, transportOwner: owner, journal, boundary: composition.effectBoundary,
-      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
+      fetchImpl, now, authorityBinding: binding, ...deliverySourceOptions(activeRig() ? { ...TP1_DELIVERY_SOURCE_OPTIONS,
+        fallback: { ...TP1_DELIVERY_SOURCE_OPTIONS.fallback, documentation: networkIdentityRecord().provenance.documentation },
+        reviewedBlockTwoHash: activeRig().blockTwoHash } : TP1_DELIVERY_SOURCE_OPTIONS),
       settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM', authority: token },
       deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: token } });
     closers.push(() => sourceCapability.close());
@@ -531,7 +537,7 @@ export async function openBuyerReadback(options) {
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
-      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: Object.freeze({ isRegistered: () => false }),
+      identityRecord: networkIdentityRecord(), listings: Object.freeze({ isRegistered: () => false }),
       purchases: Object.freeze({ findByJobId: () => null }), participantImplementations: sellerEnrollment,
       approve: async () => false, stopped: () => closed, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, clock: { now } });
     closers.push(() => composition.close());

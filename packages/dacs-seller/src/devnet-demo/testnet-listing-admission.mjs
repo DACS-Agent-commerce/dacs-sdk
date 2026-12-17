@@ -1,3 +1,4 @@
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The approved testnet's per-write Listing admission. Before payment the seller policy holds its two named writes, the seller Vet
 // record and the finality commitment, for manual approval, because no node can yet prove the Listing unrevoked. On the pinned
 // testnet identity only, this module lets the policy approve those two writes after a fresh authenticated read of the seller's
@@ -7,7 +8,6 @@ import { createHash } from 'node:crypto';
 import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalize, encodeAddressSegment, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { logicalListingAddress } from '../dacs/listing.mjs';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
@@ -31,7 +31,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 // True when the session's pins, its transport binding and the host's profile all name the approved testnet, each field checked.
 function pinnedTestnet(session, binding) {
-  const { network, chainIdentity } = TP1_APPROVED_IDENTITY_RECORD, { pins, transportBinding } = session.transport;
+  const { network, chainIdentity } = networkIdentityRecord(), { pins, transportBinding } = session.transport;
   return pins.network === network && transportBinding.network === network && binding.profile.chainIdentity === chainIdentity
     && pins.chainIdentity === chainIdentity && transportBinding.chainIdentity === chainIdentity;
 }
