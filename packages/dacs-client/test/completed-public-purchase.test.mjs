@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { DACS_SELLER_DISCOVERY_PATH } from '@kynesyslabs/dacs/wire';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { openWorld, runCompletedPurchase, runCompletedPurchaseForTest } from './helpers/completed-purchase-world.mjs';
 import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
@@ -58,6 +59,7 @@ test("a completed purchase reaches verified Deliverable with no admission hook o
     assert.equal(observeCompletedPurchase(world).deliverable.status, 'delivered');
     assert.ok(world.seller.events.paths.length > 0);
     assert.deepEqual(world.seller.events.paths, world.seller.events.received);
+    assert.ok(!world.seller.events.received.includes(DACS_SELLER_DISCOVERY_PATH));
   } finally { await world.close(); }
 });
 
@@ -201,22 +203,59 @@ test("an unverified Deliverable cannot become a completed transcript", async t =
   assert.equal(w.counts().payments, 1);
 });
 
+test("verified delivery uses the protocol stage even without a matching delivery status", async t => {
+  const w = await openWorld(t);
+  const { transcript } = await drive(w.change('protocolRecheck', p => { delete p.delivery.status; }));
+  for (const stage of ['delivery-ready', 'delivered']) {
+    for (const status of [undefined, 'pending']) {
+      const result = await drive(w.change('verifyDeal', p => {
+        p.stage = stage;
+        p.delivery.status = status;
+      }));
+      assert.deepEqual(result.transcript.deliverable, { status: stage, payloadHash: transcript.deliverable.payloadHash });
+    }
+  }
+  assert.equal(w.counts().payments, 1);
+});
+
+const invalidTranscript = key => ({ code: 'transcript_invalid', message: new RegExp(key) });
+
 test("a completed transcript refuses extra missing or mismatched keys", async t => {
   const w = await openWorld(t);
   await drive(w.inputs);
-  for (const mutate of [ref => { ref.extra = true; }, ref => delete ref.anchor.kind, ref => delete ref.contentHash]) {
-    await assert.rejects(drive(w.change('verifyDeal', p => mutate(p.planned.draft.parties[0].vetRecordRef))));
+  for (const role of ['buyer', 'seller']) {
+    for (const mutate of [
+      party => { party.vetRecordRef.extra = true; },
+      party => delete party.vetRecordRef.anchor.kind,
+      party => delete party.vetRecordRef.contentHash,
+      party => delete party.vetRecordRef,
+    ]) {
+      const input = w.change('verifyDeal', p => mutate(p.planned.draft.parties.find(row => row.role === role)));
+      await assert.rejects(drive(input), invalidTranscript(role + 'VetRef'));
+    }
   }
+  await assert.rejects(drive(w.change('verifyDeal', p => {
+    const [first, second] = p.planned.draft.parties;
+    first.vetRecordRef = second.vetRecordRef;
+  })), invalidTranscript('sellerVetRef'));
+  await assert.rejects(drive(w.change('verifyDeal', (p, op) => { op.terms.protocol.jobId += 'other'; })), { code: 'payment_unverified' });
 });
 
 test("each of the seven transcript keys refuses an empty or wrongly typed value", async t => {
   const w = await openWorld(t);
-  await drive(w.inputs);
-  for (const mutate of [p => { p.challenge.sessionNonce = ''; }, p => { p.planned.draft.parties[0].vetRecordRef.signer = 0; },
-    p => { p.planned.draft.parties[1].vetRecordRef.anchor.locator = ''; }, p => { p.agreement.anchorReceipt.transactionRef.value = ''; },
-    (p, op, r) => { r.verification.txHash = null; }, p => { p.delivery.payloadHash = []; }, (p, op) => { op.terms.protocol.jobId = ''; }]) {
-    await assert.rejects(drive(w.change('verifyDeal', mutate)));
-  }
+  await assert.rejects(drive(w.change('protocolRecheck', p => { delete p.challenge; })), invalidTranscript('challenge'));
+  for (const [key, mutate] of [
+    ['challenge', p => { p.challenge.sessionNonce = ''; }],
+    ['challenge', p => { p.challenge = null; }],
+    ['buyerVetRef', p => { p.planned.draft.parties.find(row => row.role === 'buyer').vetRecordRef.signer = 0; }],
+    ['sellerVetRef', p => { p.planned.draft.parties.find(row => row.role === 'seller').vetRecordRef.anchor.locator = ''; }],
+    ['agreementCreateTxHash', p => { p.agreement.anchorReceipt.transactionRef.value = ''; }],
+    ['agreementCreateTxHash', p => { delete p.agreement.anchorReceipt; }],
+  ]) await assert.rejects(drive(w.change('verifyDeal', mutate)), invalidTranscript(key));
+  await assert.rejects(drive(w.change('verifyDeal', (p, op, r) => { r.verification.txHash = null; })), { code: 'payment_unverified' });
+  await assert.rejects(drive(w.change('verifyDeal', p => { p.delivery.payloadHash = []; })), { code: 'deliverable_unverified' });
+  await assert.rejects(drive(w.change('verifyDeal', (p, op) => { op.terms.protocol.jobId = ''; })), { code: 'payment_unverified' });
+  assert.equal(w.counts().payments, 1);
 });
 
 test("fixture observation detects a fabricated driver terminal answer or omitted public call", async t => {
