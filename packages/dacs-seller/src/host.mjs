@@ -344,17 +344,12 @@ function admitListener(listener, listing) {
 
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() } (host-phases.mjs),
 // plus `sessions` { begin, state, sweep, reports, retireNow } when `delegatedSessions` is given; `retireNow` records one job's report and deletes no key. Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
-// The optional `delegatedSessions: { encryptionKey }`, a seller-supplied Uint8Array of exactly 32 bytes, makes the host the owner of
-// the session keys buyers delegate to (seller-delegated-keys.mjs). Any other value is refused with a TypeError of code
-// `seller_session_key_invalid` before the lock. The host copies the key before it takes the lock, keeps the keys sealed under that
-// copy in its transport store, and reports every key once at startup and after each periodic sweep. It zero-fills the copy as
-// soon as a start fails, and on close after the store closed and before the lock is released.
-// With `delegatedSessions` the host also serves `POST /dacs/v1/sessions/begin` (seller-delegated-sessions.mjs): a buyer that proves
-// control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
-// not found. Such a host also refuses every direct request to a Base route other than the public ones with 403
-// seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) over its command
-// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes, the two context routes
-// (seller-delegated-context.mjs) and the proposal, commitment, payment and bundle routes (seller-effect-rows.mjs).
+// `delegatedSessions: { encryptionKey }` requires a 32-byte Uint8Array; any other value throws TypeError
+// `seller_session_key_invalid` before the lock. The host copies it before locking and seals delegated keys with it in the transport store.
+// Keys are reported at startup and after each periodic sweep. The copy is zeroed on start failure, or after the store closes and before unlocking.
+// Delegated hosts serve `/dacs/v1/sessions/begin`: wallet proof gets a session claim signed by the seller's read-only role; ordinary hosts return not found.
+// Direct nonpublic Base requests refuse 403 seller_session_identity_required. `/dacs/v1/sessions/commands` serves state, buyer-copy, context,
+// proposal, commitment, payment and bundle commands through the delegated command path.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
