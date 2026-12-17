@@ -67,3 +67,22 @@ test('fresh reads refuse TP-1, mainnet, identity drift, chain continuation drift
     } finally { node.close(); }
   }, quiet);
 });
+
+test('embedded wallet accepts HTTP only for the selected rig declaration', async t => {
+  const { agreementProfileFor } = await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
+  const { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport } =
+    await import('../../packages/dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs');
+  const { options, endpoint } = await fakeNode(t);
+  const relayOrigin = 'https://node-wallet.invalid';
+  const profile = await withRigProfile(options.out, async rig => {
+    const pins = { endpoint, network: rig.record.network, transportAuthority: 'buyer', chainIdentity: rig.chain.genesisHash, pinVersion: rig.record.pinVersion };
+    const valid = agreementProfileFor(pins, relayOrigin);
+    await createRigAgreementWalletTransport(valid, { relayOrigin });
+    for (const change of [{ endpoint: 'https://example.org/' }, { pinVersion: 'wrong' }, { chainIdentity: tp1.chainIdentity }]) {
+      await assert.rejects(createRigAgreementWalletTransport(agreementProfileFor({ ...pins, ...change }, relayOrigin), { relayOrigin }));
+    }
+    return valid;
+  }, quiet);
+  assert.throws(() => createDevnetAgreementWalletTransport(profile, { relayOrigin }));
+  await assert.rejects(createRigAgreementWalletTransport(profile, { relayOrigin }));
+});

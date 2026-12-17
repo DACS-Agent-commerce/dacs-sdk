@@ -157,6 +157,25 @@ const TP1_LABEL = /^TP1-[0-9a-f]{32}$/;
 const isPublicationLabel = (value, fixtureLabel) => typeof value === 'string' && (fixtureLabel.test(value) || TP1_LABEL.test(value));
 // An https root written as `https://<host>/`: no credentials, path, query or fragment. The host is checked after parsing,
 // so letter case in it does not matter.
+// The browser module has no Node dependencies on its normal path. Only
+// a Node wallet in an active rig can register a particular declaration.
+const rigDeclarations = new WeakMap();
+function admittedEndpoint(binding) {
+  const active = rigDeclarations.get(binding);
+  if (!active) return isHttpsRootEndpoint(binding.endpoint);
+  const rig = active();
+  return rig && binding.chainIdentity === rig.chain.genesisHash && binding.pinVersion === rig.record.pinVersion &&
+    rig.rpcOrigins.some(origin => binding.endpoint === origin + '/');
+}
+
+export async function createRigAgreementWalletTransport(profile, options) {
+  const { activeRig } = await import('@kynesyslabs/dacs/rig');
+  if (!activeRig()) throw new EmbeddedWalletError('held_for_review', 'a selected rig is required');
+  const binding = Object.freeze({ ...profile.transportBinding });
+  rigDeclarations.set(binding, activeRig);
+  return createDevnetAgreementWalletTransport({ ...profile, transportBinding: binding }, options);
+}
+
 const isHttpsRootEndpoint = value => {
   if (typeof value !== 'string' || !/^https:\/\/[^/?#@\\\s]+\/$/i.test(value)) return false;
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash; } catch { return false; }
@@ -184,7 +203,7 @@ function readTransport(candidate, relayOrigin = globalThis.location?.origin) {
         || !['http:','https:'].includes(rpc.protocol) || rpc.username || rpc.password || rpc.search || rpc.hash || binding.username || binding.password || binding.search || binding.hash
         || rpc.pathname !== '/portal/api/devnet-native-wallet-rpc' || binding.pathname !== '/portal/api/devnet-native-wallet-binding') return null;
       const bindingKeys=['source','bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority',...(settlement?['settlementPublication']:[]),...(delivery?['deliveryPublication']:[]),...(demo?['demoArtifactPublication']:[])];
-      if(agreement && (!hasKeys(candidate.transportBinding,bindingKeys) || candidate.transportBinding.source !== 'devnet-agreement-transport/v1' || candidate.transportBinding.bindingVersion !== 'dacs-demos-network-binding/v1' || candidate.transportBinding.network !== network || !HASH.test(candidate.transportBinding.bindingId) || !HASH.test(candidate.transportBinding.chainIdentity) || !isHttpsRootEndpoint(candidate.transportBinding.endpoint))) return null;
+      if(agreement && (!hasKeys(candidate.transportBinding,bindingKeys) || candidate.transportBinding.source !== 'devnet-agreement-transport/v1' || candidate.transportBinding.bindingVersion !== 'dacs-demos-network-binding/v1' || candidate.transportBinding.network !== network || !HASH.test(candidate.transportBinding.bindingId) || !HASH.test(candidate.transportBinding.chainIdentity) || !admittedEndpoint(candidate.transportBinding))) return null;
       if(settlement && (!hasKeys(candidate.settlementPublication,['policy','artifactKind','phase','railId','phaseIndex','authority']) || candidate.settlementPublication.policy!==DEVNET_SETTLEMENT_POLICY || candidate.settlementPublication.artifactKind!=='SettlementEvidence' || candidate.settlementPublication.phase!=='pay-dem' || candidate.settlementPublication.railId!=='demos-native:DEM' || candidate.settlementPublication.phaseIndex!==2 || !isPublicationLabel(candidate.settlementPublication.authority,TEST_LABEL) || anchorJson(candidate.transportBinding.settlementPublication)!==anchorJson(candidate.settlementPublication))) return null;
       if(delivery && (!hasKeys(candidate.deliveryPublication,['policy','artifactKind','phase','phaseIndex','authority']) || candidate.deliveryPublication.policy!==DEVNET_DELIVERY_POLICY || candidate.deliveryPublication.artifactKind!=='Deliverable' || candidate.deliveryPublication.phase!=='deliver-storage-program' || !Number.isSafeInteger(candidate.deliveryPublication.phaseIndex) || candidate.deliveryPublication.phaseIndex<0 || !isPublicationLabel(candidate.deliveryPublication.authority,TEST_LABEL) || anchorJson(candidate.transportBinding.deliveryPublication)!==anchorJson(candidate.deliveryPublication))) return null;
       if(demo && (!hasKeys(candidate.demoArtifactPublication,['policy','artifactKinds','authority']) || candidate.demoArtifactPublication.policy!==DEVNET_DEMO_ARTIFACT_POLICY || ![DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some(kinds=>anchorJson(candidate.demoArtifactPublication.artifactKinds)===anchorJson(kinds)) || !isPublicationLabel(candidate.demoArtifactPublication.authority,TEST_RUN_LABEL) || anchorJson(candidate.transportBinding.demoArtifactPublication)!==anchorJson(candidate.demoArtifactPublication))) return null;
