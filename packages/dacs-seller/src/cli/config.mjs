@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig, withRigProfile, loadRigProfile } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, loadRigProfile } from '@kynesyslabs/dacs/rig';
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
@@ -180,18 +180,6 @@ function rigSelector(value) {
   requireValue(value.kind === 'rig', 'networkProfile.kind');
   absolutePath(value.file, 'networkProfile.file');
   return value;
-}
-
-// Scope the whole command, including lazy imports and server callbacks. The
-// normal config read still validates all fields and checks the chosen digest.
-export async function withSellerProfile(dataDirectory, run, stderr) {
-  let config;
-  try { config = admitRawJson(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)), { maxBytes: CONFIG_MAX_BYTES }); }
-  catch { return run(); } // init, doctor and malformed configs keep their own diagnostics
-  if (!config || !Object.hasOwn(config, 'networkProfile')) return run();
-  const { file } = rigSelector(config.networkProfile);
-  try { return withRigProfile(file, () => run(), stderr); }
-  catch { fail('networkProfile'); }
 }
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */

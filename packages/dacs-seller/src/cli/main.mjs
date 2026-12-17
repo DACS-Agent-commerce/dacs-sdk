@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config-error.mjs';
-import { filesystemCause } from './report-limits.mjs';
+import { filesystemCause, readBoundedFile } from './report-limits.mjs';
 import { usageError } from './usage-error.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
@@ -113,6 +113,24 @@ async function canonicalDirectory(value) {
   return canonical;
 }
 
+// Establish the scope before any command opens its stores. The command's
+// normal config read still validates all fields and checks the chosen digest.
+async function withSellerProfile(dataDirectory, run, stderr) {
+  const snapshot = await readBoundedFile(join(dataDirectory, 'seller.json'));
+  if (snapshot.state !== 'ok') return run(); // init and doctor own missing-file diagnostics
+  let config;
+  try { config = (await import('@kynesyslabs/dacs')).admitRawJson(snapshot.bytes, { maxBytes: 65_536 }); }
+  catch { return run(); } // leave malformed input to the normal bounded parser
+  if (!config || !Object.hasOwn(config, 'networkProfile')) return run();
+  const selector = config.networkProfile;
+  const invalid = () => new SellerConfigError('seller_config_invalid', 'networkProfile');
+  if (selector?.kind !== 'rig' || typeof selector.file !== 'string' || Object.keys(selector).length !== 2 ||
+      !isAbsolute(selector.file) || normalize(selector.file) !== selector.file) throw invalid();
+  const { withRigProfile } = await import('@kynesyslabs/dacs/rig');
+  try { return withRigProfile(selector.file, () => run(), stderr); }
+  catch { throw invalid(); }
+}
+
 function parseSyntax(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
   const words = [], values = {};
@@ -207,9 +225,7 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
     const run = () => commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
       ...(parsed.running ? { running: true } : {}) });
-    const status = commands === COMMANDS
-      ? await (await import('./config.mjs')).withSellerProfile(dataDirectory, run, stderr)
-      : await run();
+    const status = await withSellerProfile(dataDirectory, run, stderr);
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

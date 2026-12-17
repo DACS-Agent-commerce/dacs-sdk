@@ -6,8 +6,9 @@ import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
 import { assertTp1Binding, bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD as tp1 } from '@kynesyslabs/dacs/wire';
 import { createAuthorityReader } from '@kynesyslabs/dacs-client';
 import { createNodeAuthorityCapability, createNodeTransportOwner, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
-import { readBoundSellerConfig, sellerEnrollmentTrustPin, withSellerProfile } from '../../packages/dacs-seller/src/cli/config.mjs';
+import { readBoundSellerConfig, sellerEnrollmentTrustPin } from '../../packages/dacs-seller/src/cli/config.mjs';
 import { readPackagedListingEvidence, sellerNodeConnection } from '../../packages/dacs-seller/src/cli/seller-composition.mjs';
+import { main as sellerMain } from '../../packages/dacs-seller/src/cli/main.mjs';
 import { openDoctorNode } from '../../packages/dacs-seller/src/devnet-demo/doctor-node.mjs';
 import { readQualificationObservation } from '../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs';
 import { fakeNode } from './fake-node.mjs';
@@ -19,7 +20,8 @@ test('seller and client independently bind a private node and qualify the signed
     networkProfile: { kind: 'rig', file: options.out }, rpcUrl: endpoint, publicOrigin: null, listener: null, directoryOrigin: null,
     listing: null, service: null, sellerApproval: null };
   await writeFile(join(dir, 'seller.json'), JSON.stringify(config));
-  const seller = await withSellerProfile(dir, async () => {
+  let seller;
+  const run = async () => {
     const settings = await readBoundSellerConfig(dir);
     assert.equal(sellerEnrollmentTrustPin(settings).chainIdentity, networkIdentityRecord().chainIdentity);
     const connection = sellerNodeConnection(settings);
@@ -32,9 +34,10 @@ test('seller and client independently bind a private node and qualify the signed
       const source = await createQualificationObserverSource({ owner: node.owner, binding, clock });
       const observation = await readQualificationObservation({ ...source, binding, readDeploymentEvidence, clock });
       assert.equal(observation.authorityClass, 'live');
-      return binding;
+      seller = binding;
     } finally { node.close(); }
-  }, quiet);
+  };
+  assert.equal(await sellerMain(['start', '--data-dir', dir], { commands: { start: { run } }, stderr: quiet }), 0);
   assert.equal(seller.profile.pinVersion, 'rig/' + hash);
   await assert.rejects(assertTp1Binding(seller, seller.local));
   await withRigProfile(options.out, async () => {
