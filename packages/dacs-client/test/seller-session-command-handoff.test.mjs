@@ -24,6 +24,7 @@ const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const { attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
@@ -848,17 +849,6 @@ async function identified(b, source = DEM_DELIVERY_CONTEXT_SOURCE) {
   const p = b.purchase({ agreementContext: source }), { args } = await runSteps(b, p);
   return { p, args };
 }
-/**
- * The front change that keeps the host's answer to a command and its derived request, replaces the result answer with
- * `replace(answer)` and signs the outer response again with the seller's own key under `status`, so the answer authenticates.
- */
-const resigned = (b, replace, status = 200) => async (answer) => {
-  const derived = decode(answer.headers[DERIVED]), outer = json(answer.body), { binding } = b.admission, { sellerKey } = b.host.native;
-  const text = canonicalize({ ...outer, result: { answer: replace(outer.result.answer) } });
-  const peer = await signWireResponse(derived.envelope.payload, status, text, { signer: { claim: sellerKey.claim, sign: (bytes) => sellerKey.sign(bytes) }, binding,
-    local: b.admission.currentLocal(), purchaseProfile: binding.profile, now: b.now() });
-  return { status, headers: { ...answer.headers, [PEER]: peer }, body: Buffer.from(text) };
-};
 const CLOSED_JOB = () => ({ error: 'context_job_closed', message: 'TEST the context job is closed' });
 
 test('the buyer accepts a delegated seller context through two commands', async (t) => {
@@ -987,7 +977,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
     const signed = STEP_ARGS.agreementIdentityAccept(b, out), saved = () => protocolOf(b, p);
     const otherNonce = (answer) => ({ ...answer, sessionNonce: answer.sessionNonce.startsWith('a') ? 'b'.repeat(64) : 'a'.repeat(64) });
-    b.changeNext(CHALLENGE, resigned(b, otherNonce));
+    b.changeNext(CHALLENGE, resignedAnswer(b, otherNonce));
     const message = 'the seller\'s context challenge differs from the saved challenge; no context was accepted';
     for (const leg of ['the first answer', 'an immediate repeat', 'a repeat after a restart']) {
       if (leg === 'a repeat after a restart') b.restart();
@@ -1007,7 +997,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
   await t.test('an expired context challenge is refused and holds the step', async (t) => {
     const b = await delegatedBuyerWorld(t), held = async (shift) => {
       const p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
-      b.changeNext(CHALLENGE, resigned(b, (answer) => ({ ...answer, expiresAt: b.now() + shift })));
+      b.changeNext(CHALLENGE, resignedAnswer(b, (answer) => ({ ...answer, expiresAt: b.now() + shift })));
       return { p, signed: STEP_ARGS.agreementIdentityAccept(b, out) };
     };
     const { p, signed } = await held(0), message = 'the seller challenge answer is not a 64-hex nonce with an expiry ahead; nothing was signed';
@@ -1086,7 +1076,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     const b = await delegatedBuyerWorld(t);
     for (const source of [AGREEMENT_CONTEXT_SOURCE, DEM_DELIVERY_CONTEXT_SOURCE]) {
       const { p } = await identified(b, source), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
-      b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+      b.changeNext(CONTEXT, resignedAnswer(b, CLOSED_JOB, 409));
       for (const leg of [`${source}: the first send`, `${source}: an immediate repeat`, `${source}: a repeat after a restart`]) {
         if (leg.endsWith('a restart')) b.restart();
         const error = await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, leg);
@@ -1108,28 +1098,39 @@ test('the buyer accepts a delegated seller context through two commands', async 
     return { status, headers: { ...answer.headers, 'x-dacs-seller-peer': peer }, body: Buffer.from(text) };
   };
 
-  await t.test('a saved 5xx refusal of a context command is replayed without a second send', async (t) => {
-    const b = await delegatedBuyerWorld(t), { p } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
-    const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
-    b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
-    for (const leg of ['the first send', 'an immediate repeat', 'a repeat after a restart']) {
-      if (leg.endsWith('a restart')) b.restart();
-      const error = await refusal(p.call('agreementContextAccept'), pending.error, leg);
-      assert.deepEqual([error.details, entryOf(b, p, 'contextAcceptance').refusal, sends()], [{ status: 503 }, { status: 503, ...pending }, 1],
-        `${leg}: the saved refusal is thrown from the entry with nothing sent`);
+  for (const route of [CHALLENGE, CONTEXT]) {
+    for (const status of [400, 403, 409, 429, 500, 503]) {
+      await t.test(`a saved ${status} answer on ${route} is replayed without sending or ending bootstrap`, async (t) => {
+        const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE });
+        const { out } = await runSteps(b, p, 'agreementDelegation');
+        const signed = STEP_ARGS.agreementIdentityAccept(b, out);
+        if (route === CONTEXT) await p.call('agreementIdentityAccept', signed);
+        const rejected = status >= 500 ? { error: 'seller_effect_pending', message: 'TEST the effect is pending' } : CLOSED_JOB();
+        b.changeNext(route, signedRefusalAnswer(b, () => rejected, status));
+        const step = route === CHALLENGE ? 'agreementIdentityAccept' : 'agreementContextAccept';
+        await refusal(p.call(step, signed), rejected.error, 'the first send');
+        const field = route === CHALLENGE ? 'contextChallenge' : 'contextAcceptance';
+        const requestId = protocolOf(b, p)[field].requestId, saved = canonicalize(entryOf(b, p, field)), sent = frontCounts(b);
+        const signatures = b.signatures();
+        for (const restart of [false, true]) {
+          if (restart) b.restart();
+          await p.call('protocolRecheck');
+          const error = await refusal(p.call(step, signed), rejected.error, 'the saved refusal');
+          assert.equal(error.details.status, status);
+          const row = rowBytes(b, p);
+          await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
+          assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+          const current = protocolOf(b, p);
+          assert.equal(current[field].requestId, requestId);
+          assert.equal(canonicalize(current.delegatedCommandHandoffs[requestId]), saved);
+          assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
+          assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
+          assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], ['agreement_pending', 'identity', undefined, undefined]);
+          assert.equal(b.signatures(), signatures, 'no wallet prompt was added');
+        }
+      });
     }
-  });
-
-  await t.test('a saved context refusal keeps the plan step at invalid_state and records no bootstrap end', async (t) => {
-    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
-    b.changeNext(CONTEXT, signedRefusalAnswer(b, CLOSED_JOB, 409));
-    await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, 'the context command');
-    const before = rowBytes(b, p), sent = frontCounts(b);
-    const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), 'invalid_state', 'the plan step');
-    assert.equal(error.message, 'accept the seller context first; no Agreement was planned or signed');
-    assert.deepEqual([rowBytes(b, p), protocolOf(b, p).bootstrapEnd, protocolOf(b, p).stage, frontCounts(b)], [before, undefined, 'identity', sent],
-      'the saved refusal ends no bootstrap and changes nothing');
-  });
+  }
 
   await t.test('the capability token appears in no view, event or refusal', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), refusals = [];
@@ -1148,7 +1149,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     await runSteps(b, early, 'agreementDelegation');
     refusals.push(await refusal(early.call('agreementContextAccept'), 'invalid_state', 'before the identity step'));
     const { p: q } = await identified(b);
-    b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+    b.changeNext(CONTEXT, resignedAnswer(b, CLOSED_JOB, 409));
     refusals.push(await refusal(q.call('agreementContextAccept'), CLOSED_JOB().error, 'a signed refusal'));
     search(p, 'after the refusals');
     search(q, 'the refused purchase');
@@ -1766,7 +1767,7 @@ test('a delegated commitment is read back from each signed CREATE as its signed 
   const b = await delegatedBuyerWorld(t, { paid: true });
   const rewritten = async (rewrite) => {
     const { p, signature } = await planned(b);
-    b.changeNext(COMMITMENTS, resigned(b, (answer) => ({ ...answer, publicSignedCreates: Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, text]) => [address, rewrite(text)])) })));
+    b.changeNext(COMMITMENTS, resignedAnswer(b, (answer) => ({ ...answer, publicSignedCreates: Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, text]) => [address, rewrite(text)])) })));
     await p.call('agreementSubmit', signature);
     return p;
   };
@@ -1925,4 +1926,34 @@ test('a repeated signature commitment answers from its saved entry, and one with
     const [[, answered]] = handoffsOn(b, p, SIGNATURE);
     assert.deepEqual([answered.stage, answered.answer.result.answer.status, b.host.counts.signatureCommitments - commitments], ['answered', 'commitment-held', 1]);
   }); });
+});
+
+test('saved command answers stay immutable through commitment replay, payment recheck and restart', async (t) => {
+  for (const route of [COMMITMENTS, PAYMENTS]) {
+    for (const status of [200, 503]) {
+      await t.test(`${route} answered ${status}`, async (t) => {
+        const b = await delegatedBuyerWorld(t, { paid: true });
+        const { p, signature } = route === COMMITMENTS ? await planned(b) : await paidPurchase(b);
+        const answer = status === 503 ? { error: 'seller_effect_pending', message: 'TEST pending effect' } : { status: 'held' };
+        b.changeNext(route, resignedAnswer(b, () => answer, status));
+        if (route === COMMITMENTS) await p.call('agreementSubmit', signature);
+        else await reportPayment(b, p);
+        const [[requestId, entry]] = handoffsOn(b, p, route), saved = canonicalize(entry);
+        assert.equal(entry.stage, 'answered');
+        const signatures = b.signatures();
+        for (const restart of [false, true]) {
+          if (restart) b.restart();
+          if (route === COMMITMENTS) await p.call('agreementSubmit');
+          await p.call('protocolRecheck');
+          assert.equal(canonicalize(protocolOf(b, p).delegatedCommandHandoffs[requestId]), saved, 'the saved answer is immutable');
+          assert.equal(routeIds(b, route).filter((id) => id === requestId).length, 1, 'the answered command is never sent again');
+          assert.equal(b.signatures(), signatures, 'replay needs no wallet signature');
+          if (route === PAYMENTS && status === 200) assert.ok(handoffsOn(b, p, route).length > 1, 'pending delivery is re-asked under a new ID');
+          for (const [id, later] of handoffsOn(b, p, route)) {
+            if (id !== requestId) assert.equal(later.reaskOf, requestId, 'a delivery re-ask links to the original command');
+          }
+        }
+      });
+    }
+  }
 });

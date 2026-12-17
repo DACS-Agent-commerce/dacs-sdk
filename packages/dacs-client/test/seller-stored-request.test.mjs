@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sha256Hex } from '@kynesyslabs/dacs';
-import { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } from './helpers/stored-request-fixture.mjs';
-import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
+// Seller source loads after the kit guard fixture; every other module loads after both.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { sha256Hex, finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
+const { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } = await import('./helpers/stored-request-fixture.mjs');
+const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
+const wire = await import('@kynesyslabs/dacs/wire');
 const { signatureCommitmentAnchor } = await import('../src/dacs/commit-on-signature.mjs');
 const transport = await import('../src/dacs/seller-http.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const P = PATHS.proposals;
+// The request ID of the last seller command of `p` on `route`, and the seller request record it stands for.
+const handoffId = (w, p, route) => Object.entries(w.stored(p.id).state.protocol.delegatedCommandHandoffs ?? {}).filter(([, entry]) => entry.route === route).at(-1)?.[0];
+const recordOf = (w, p, requestId) => w.stored(p.id).state.protocol.sellerRequests?.[`session:${requestId}`];
 
 test("route, stage, exact body bytes, body hash and attempt id are durable before the first send, written by compare-and-set on the purchase revision", async (t) => {
   const s = await storedWorld(t); const initial = s.p.get().state.protocol.revision ?? 0;
@@ -98,18 +106,29 @@ test("a stored record whose bytes do not match its hash is refused stored_reques
 });
 
 test("keepChainPointers, holdChainReadback, note and save keep every stored request record", async (t) => {
-  const s = await storedWorld(t); await s.client().propose(bodyFor(P)); const before = s.record(P);
-  const op = s.p.get(); s.p.ops.transition(op.id, op.status, op.status, { state: { protocol: { ...op.state.protocol, chainReadback: { TEST: {} } } }, event: 'test_pointer', data: {} });
-  await s.client().commit(s.w.job.jobId); assert.deepEqual(s.record(P), before);
-  const saved = await s.p.service.identityRequest(s.holder.get(), s.w.buyer.address);
-  assert.deepEqual(saved.operation.state.protocol.sellerRequests[P], before);
-  s.patch({ stage: 'delivered', delivery: { status: 'delivered' } }, 'settled_verified');
-  await s.p.service.holdChainReadback(s.p.get(), 'TEST-key-retired');
-  assert.deepEqual(s.record(P), before);
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
-  const replay = await sellerFlow(t, 'replay');
-  assert.ok(replay.result.state.protocol.chainReadback[replay.commitmentAddress]);
-  assert.ok(replay.result.state.protocol.sellerRequests[PATHS.commitments]);
+  const committed = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(committed);
+  const { agreementMessage } = committed.stored(p.id).state.protocol.planned;
+  await p.call('agreementSubmit', { agreementSignature: committed.walletSign(agreementMessage) });
+  const commitmentAddress = finalityCommitmentAddress(committed.stored(p.id).terms.protocol.jobId);
+  // The commitment CREATE and the commitment command are kept with the records the flow made.
+  assert.ok(committed.stored(p.id).state.protocol.chainReadback[commitmentAddress]);
+  assert.ok(Object.values(committed.stored(p.id).state.protocol.sellerRequests).some((record) => record.path === wire.DACS_SELLER_SESSION_PATHS.commands));
+
+  // A direct state write by another path, then a note and save, keep every stored request record.
+  const w = await delegatedBuyerWorld(t, { paid: true }), flow = await plannedPurchase(w);
+  w.changeNext(PATHS.commitments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
+  await flow.p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(flow.p.id).state.protocol.planned.agreementMessage) });
+  const proposal = handoffId(w, flow.p, PATHS.proposals), before = recordOf(w, flow.p, proposal);
+  w.seedProtocol(flow.p.id, { chainReadback: { TEST: {} } });
+  await w.internalProtocol.recheck(w.stored(flow.p.id), null);
+  assert.deepEqual(recordOf(w, flow.p, proposal), before);
+
+  // holdChainReadback keeps the records too: a final delivered purchase missing a pointer holds that pointer.
+  w.seedProtocol(flow.p.id, { stage: 'delivered', delivery: { status: 'delivered' } });
+  w.writeStore("UPDATE operations SET status = 'settled_verified' WHERE id = ?", flow.p.id);
+  await w.internalProtocol.holdChainReadback(w.stored(flow.p.id), 'TEST-key-retired');
+  assert.ok(w.stored(flow.p.id).state.protocol.chainReadbackHeld);
+  assert.deepEqual(recordOf(w, flow.p, proposal), before);
 });
 
 test("a context-shaped body keeps generatedAt when a readback replay sends it again", async (t) => {
@@ -153,10 +172,14 @@ test("a record write by another route during an in-flight effect request does no
 });
 
 test("a stage save from a snapshot that is stale only by another route's request record is saved", async (t) => {
-  const s = await storedWorld(t), snapshot = s.p.get();
-  s.records({ get: () => s.p.get(), set() {} }).start(PATHS.commitments, bodyFor(PATHS.commitments));
-  const saved = await s.p.service.identityRequest(snapshot, s.w.buyer.address);
-  assert.ok(!saved.operation.state.protocol.notSaved); assert.ok(saved.operation.state.protocol.sellerRequests[PATHS.commitments]);
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), p = w.purchase();
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const snapshot = w.stored(p.id);
+  w.requestRecords(p.id).start(PATHS.commitments, bodyFor(PATHS.commitments));
+  const saved = await w.internalProtocol.identityRequest(snapshot, w.address);
+  assert.ok(!saved.operation.state.protocol.notSaved);
+  assert.ok(saved.operation.state.protocol.sellerRequests[PATHS.commitments]);
 });
 
 test("a superseded CREATE after a stored commitments/signature record sends nothing new, the swallowed refusal is recorded, and the ordinary commit carries the current projection", async (t) => {
