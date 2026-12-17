@@ -852,6 +852,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
+      reaskContext: (prior) => contextCommand(pipe, DACS_SELLER_HTTP_PATHS.context, prior),
       propose: (body) => proposalCommand(pipe, body),
       agreementState: async (transportIdentity, { resumeSuspensionId, room } = {}) => {
         await settleProposal(pipe);
@@ -871,9 +872,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
   // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
-  async function contextCommand(pipe, route) {
+  // With `reaskOf`, the ID of a saved answered command whose outcome the seller left unknown, one new command is admitted that records it.
+  async function contextCommand(pipe, route, reaskOf) {
     const field = CONTEXT_COMMAND_FIELDS[route];
-    if (!pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }) });
+    if (reaskOf || !pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }), ...(reaskOf ? { members: { reaskOf } } : {}) });
     return runCommand(pipe, pipe.holder.get().state.protocol[field].requestId, route === DACS_SELLER_HTTP_PATHS.context ? SELLER_REQUEST_POLICY[route].timeoutMs : undefined);
   }
   // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. Before
@@ -1637,22 +1639,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return fromStoredOnStale(operation, (current) => sessionContextAcceptOnce(current));
   }
 
-  async function sessionContextAcceptOnce(operation) {
+  async function sessionContextAcceptOnce(operation, { reaskOf } = {}) {
     const p = requireDelegatedSession(operation);
     if (!usesAgreementContext(operation)) throw new OperationError('invalid_state', 'this purchase has no seller context step; nothing was sent');
     if (!p.contextChallenge?.answer || !p.buyerBundle) throw new OperationError('invalid_state', 'accept the identity presentation first; nothing was sent');
     if (p.contextAcceptance?.resolved) return { operation };
     requireDelegationMargin(operation, 'the Agreement context');
     const holder = holderOf(operation), seller = sellerFor(holder), read = { operation, listing: p.listing, buyerBundle: p.buyerBundle, generatedAt: p.challengeScope.generatedAt };
+    const ask = () => (reaskOf ? seller.reaskContext(reaskOf) : seller.request(DACS_SELLER_HTTP_PATHS.context));
     let answer = null, resolved;
     if (usesDemDeliveryContext(operation)) {
       // The resolver turns a seller error into a held context; rethrow it so the command refusal stays separate from a resolved context.
       let sendError = null;
-      const route = () => seller.request(DACS_SELLER_HTTP_PATHS.context).then((value) => { answer = value; return value; }, (error) => { sendError = error; throw error; });
+      const route = () => ask().then((value) => { answer = value; return value; }, (error) => { sendError = error; throw error; });
       resolved = await resolveDemDeliveryBuyerContext(demDeliveryContext, { ...read, writable: writableCheck(operation), route });
       if (sendError) throw sendError;
     } else {
-      answer = await seller.request(DACS_SELLER_HTTP_PATHS.context);
+      answer = await ask();
       resolved = captureAuthenticatedAgreementContextAnswer(answer, { ...read, authority: operation.terms.seller.claim });
     }
     const current = holder.get();
@@ -1785,7 +1788,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!usesAgreementContext(operation)) return savePlan(operation, buyerBundle, planAgreement({ jobId: operation.terms.protocol.jobId, listing: p.listing, buyerBundle, generatedAt }));
     // A route capability's context request, through this plan step's own seller session: its request records advance `operation`.
     const route = (body) => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
-    const resolved = isDelegated(operation) ? acceptedSellerContext(operation)
+    const resolved = isDelegated(operation) ? await acceptedSellerContext(operation)
       : usesDemDeliveryContext(operation) ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { operation, listing: p.listing, buyerBundle, generatedAt, writable, route })
         : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt });
     // Re-read after the await: an exact plan saved meanwhile is never replaced.
@@ -1829,11 +1832,24 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (current.termsHash !== operation.termsHash) return 'purchase terms changed';
     return Date.parse(current.expiresAt) > now() || 'the purchase approval window elapsed';
   };
-  // A delegated purchase plans from the seller context its context step saved: no provider is asked and nothing is sent.
-  function acceptedSellerContext(operation) {
+  // A delegated purchase plans from the seller context its context step saved: no provider is asked. When the saved context answer is
+  // one the seller left unknown (a signed 408 or 5xx), this plan call asks once more under a new command ID that records the old one;
+  // the old ID is never sent again, and a settled or refused answer is never asked again. An answer that is still unknown refuses.
+  async function acceptedSellerContext(operation) {
+    const stored = () => ops.get(operation.accountId, operation.id).state.protocol;
+    const unknownContextId = (p) => {
+      const id = p.contextAcceptance?.requestId, entry = p.delegatedCommandHandoffs?.[id];
+      return entry?.stage === 'answered' && entry.answerClass === SELLER_ANSWER_CLASS.UNKNOWN ? id : null;
+    };
     const resolved = operation.state.protocol.contextAcceptance?.resolved;
-    if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    return resolved;
+    if (resolved) return resolved;
+    const prior = unknownContextId(operation.state.protocol);
+    if (prior === null) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
+    try { await sessionContextAcceptOnce(operation, { reaskOf: prior }); }
+    catch (error) { if (unknownContextId(stored()) === null || unknownContextId(stored()) === prior) throw error; }
+    const asked = stored().contextAcceptance?.resolved;
+    if (!asked) throw new OperationError('invalid_state', 'the seller context is still not established; no Agreement was planned or signed');
+    return asked;
   }
 
   // The Agreement's generation time. The seller's context route requires the context scope to carry the time the saved

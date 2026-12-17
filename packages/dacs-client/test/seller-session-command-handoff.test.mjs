@@ -1115,14 +1115,27 @@ test('the buyer accepts a delegated seller context through two commands', async 
           await p.call('protocolRecheck');
           const error = await refusal(p.call(step, signed), rejected.error, 'the saved refusal');
           assert.equal(error.details.status, status);
-          const row = rowBytes(b, p);
-          await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
-          assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+          const row = rowBytes(b, p), asked = route === CONTEXT && status >= 500;
+          if (asked) {
+            // An unsettled context answer is asked once more by the plan call, under a new ID that records the newest saved one.
+            const newest = protocolOf(b, p)[field].requestId;
+            b.changeNext(route, signedRefusalAnswer(b, () => rejected, status));
+            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'the answer is still unsettled');
+            const again = protocolOf(b, p)[field].requestId;
+            assert.notEqual(again, newest);
+            assert.equal(protocolOf(b, p).delegatedCommandHandoffs[again].reaskOf, newest, 'the new command records the one it asks again');
+            assert.deepEqual(frontCounts(b), [sent[0], sent[1], sent[2], sent[3] + 1], 'only the one new command was sent');
+            sent[3] += 1;
+            assert.equal(commandsTo(b, route, newest).length, 1, 'the saved command was never resent');
+          } else {
+            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
+            assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+            assert.equal(protocolOf(b, p)[field].requestId, requestId);
+            assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
+            assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
+          }
           const current = protocolOf(b, p);
-          assert.equal(current[field].requestId, requestId);
           assert.equal(canonicalize(current.delegatedCommandHandoffs[requestId]), saved);
-          assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
-          assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
           assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], ['agreement_pending', 'identity', undefined, undefined]);
           assert.equal(b.signatures(), signatures, 'no wallet prompt was added');
         }

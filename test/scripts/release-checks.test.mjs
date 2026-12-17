@@ -1434,6 +1434,24 @@ test("prepare reports a source manifest that does not match its policy pin", { t
   assert.ok(result.errors.includes(`${client.name}: manifest hash differs from its release policy pin`));
 }));
 
+const checkedInManifest = (definition) => JSON.parse(readFileSync(join(repositoryRoot, definition.directory === "." ? "package.json" : `${definition.directory}/package.json`), "utf8"));
+
+test("each pinned preparation manifest hash matches its package's current manifest", () => {
+  const pinned = repositoryPolicy.packages.filter(definition => definition.preparationManifestSha256 !== undefined);
+  assert.ok(pinned.some(definition => definition.name === client.name), "the client manifest is pinned");
+  for (const definition of pinned) {
+    assert.equal(releaseChecks.manifestSha256(checkedInManifest(definition)), definition.preparationManifestSha256, `${definition.name}: update preparationManifestSha256`);
+  }
+});
+
+test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", () => {
+  const checkedIn = checkedInManifest(client);
+  assert.equal(releaseChecks.manifestSha256(checkedIn), client.preparationManifestSha256);
+  // A manifest edited after the pin was recorded no longer hashes to it, whichever entry changed.
+  assert.notEqual(releaseChecks.manifestSha256({ ...checkedIn, files: checkedIn.files.slice(1) }), client.preparationManifestSha256);
+  assert.notEqual(releaseChecks.manifestSha256({ ...checkedIn, files: [...checkedIn.files, "src/dacs/extra.mjs"] }), client.preparationManifestSha256);
+});
+
 test("validatePolicy names a non-array required export list and a missing or unexpected import rejection list", () => {
   const numeric = fixturePolicy(policy => { policy.packages[2].requiredExports = 7; });
   assert.throws(() => validatePolicy(numeric), /@kynesyslabs\/dacs-client: requiredExports must be a non-empty array of at most 64 entries/);
