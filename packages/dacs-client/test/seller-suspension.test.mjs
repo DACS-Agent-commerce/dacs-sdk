@@ -227,20 +227,6 @@ test('a re-hold seen from an older snapshot is recorded on the latest row, with 
   }
 });
 
-test("a suspension recorded after verifyDeal's entry check stops the continuation before any request is signed (signer counter 0)", async t => {
-  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs'); let flow;
-  await assert.rejects(sellerFlow(t, 'agreement', (s, state) => {
-    flow = s; const exchange = state.exchange;
-    state.exchange = args => { stop(s); return exchange(args); };
-  }), errorCode('invalid_state'));
-  assert.equal(flow.w.state.signs.length, 0); assert.equal(flow.fetches.length, 0);
-  const s = await storedWorld(t, { paid: true }); const { service, request } = reader(s);
-  s.w.state.gate = async () => { s.w.state.gate = null; stop(s); };
-  const result = await service.verifyDeal(request);
-  assert.deepEqual(result.operation.state.protocol.sellerSuspension, suspension(s));
-  assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
-});
-
 test('a cut between clearing the suspension and the resumed send sends nothing until the next readback replay; a re-hold in the gap records a new suspension', async t => {
   const s = await storedWorld(t); await assert.rejects(stopped(s).propose(bodyFor(P)), isSuspended);
   const id = suspension(s).id; s.records().resume(id); s.restart();
@@ -397,23 +383,6 @@ test('a stopped public protocolRecheck or agreementSubmit given {operationId, to
     assert.equal(held?.cause, 'writes_stopped', method);
     await assert.rejects(service.protocolRecheck({ ...portal, resumeSuspensionId: held.id }), hostStopRefusal('writes_stopped'));
     assert.deepEqual(suspension(s), held, method);
-    stop.now = false;
-    const outcome = await service.verifyDeal(request).then(() => 'resolved', error => error);
-    assert.deepEqual(agreementLanes, [], method); assert.equal(outcome, 'resolved', method);
-    assert.deepEqual(suspension(s), held, method); assert.equal(s.fetches.length, 0, method);
-  }
-});
-
-test('a stopped public sessionRenewal or sessionRenewalAccept given {operationId, token} suspends queued work before it refuses, and lifting the stop alone starts none of it', async t => {
-  for (const method of ['sessionRenewal', 'sessionRenewalAccept']) {
-    const s = await storedWorld(t, { paid: true }); queueWork(s);
-    const journal = s.p.config.walletAgreement.journal, lock = journal.withWalletLock, agreementLanes = [];
-    journal.withWalletLock = (key, work) => { if (key.startsWith('plugin/agreement/')) agreementLanes.push(key); return lock(key, work); };
-    const stop = { now: true }, { service, request } = await stoppedReader(s, () => stop.now, { publicService: true });
-    const portal = { operationId: request.operationId, token: request.token };
-    await assert.rejects(service[method](portal), hostStopRefusal('writes_stopped'));
-    const held = suspension(s);
-    assert.equal(held?.cause, 'writes_stopped', method);
     stop.now = false;
     const outcome = await service.verifyDeal(request).then(() => 'resolved', error => error);
     assert.deepEqual(agreementLanes, [], method); assert.equal(outcome, 'resolved', method);

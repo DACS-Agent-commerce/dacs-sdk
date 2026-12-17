@@ -1,35 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase as fixturePurchase, request, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
-import { fixtureListing } from './fixtures/listings.mjs';
+import { world, delegatedPurchase as purchase, BEGIN_EXPIRES_AT, request, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
 
 // Seller source loads after the kit guard fixture.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const bytes = p => Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(p));
-const BEGIN_EXPIRES_AT = T0 + 1_800_000;
-/**
- * A begin exchange the seller answered for the fixture purchase: its saved scope, challenge scope and the seller's session claim,
- * with the wallet's proof and the body it signed. The body binds the saved scope and its proof payload names that scope's hash.
- */
-function savedBegin(w) {
-  const listing = fixtureListing(w.seller, { now: T0 }), listingPin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
-  const challengeScope = { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin, generatedAt: T0 };
-  const scope = { buyer: w.buyer.claim, seller: w.seller.claim, jobId: JOB, listingPin, contextScopeHash: sha256Hex(canonicalize(challengeScope)), agreementHash: null,
-    route: wire.DACS_SELLER_SESSION_PATHS.begin, expiresAt: BEGIN_EXPIRES_AT };
-  const proofPayload = { requestId: 'TEST-begin', jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin,
-    scopeHash: sha256Hex(canonicalize(scope)), expiresAt: BEGIN_EXPIRES_AT };
-  const buyerProofMessage = `dacs-session-begin:v1:${canonicalize(proofPayload)}`;
-  const buyerProofSignature = w.buyer.sign(Buffer.from(buyerProofMessage, 'utf8')).toString('base64url');
-  const body = { requestId: 'TEST-begin', scope, challengeScope, buyerProof: { payload: proofPayload, signature: buyerProofSignature } };
-  return { requestId: 'TEST-begin', scope, challengeScope, proofPayload, buyerProofMessage, buyerProofSignature, body, claim: w.session.claim };
-}
-// A purchase whose transport resolves delegated commands to the fixture's unreachable endpoint; unless `begun` is false, its begin is saved.
-const purchase = (t, w, { begun = true, ...options } = {}) => fixturePurchase(t, w, { delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }),
-  ...(begun ? { protocolPatch: { sessionBegin: savedBegin(w) } } : {}), ...options });
 // The seller is unreachable: the delegation is accepted and saved before the bootstrap request is sent, which fails with the
 // fixture connector's own error.
 const UNREACHABLE = /TEST no seller is reachable/;
@@ -146,13 +125,6 @@ test('without a retained plan only the challenge and context routes are signed; 
   assert.equal(w.state.signs.length, 0);
   const signed = await request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge);
   assert.equal(signed.payload.agreementHash, sha256Hex(canonicalize({ jobId: JOB })), 'signed under the scope hash');
-});
-test('a session signer without a claim refuses before a delegation payload is saved', async (t) => {
-  const w = await world(t);
-  w.options = { ...w.options, sessionSigner: { sign() {} } };
-  const p = await fixturePurchase(t, w);
-  await assert.rejects(identity(p), code('seller_delegation_invalid'));
-  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
 });
 test("with an authority reader that answers late, identityRequest resolves to a wallet message holding bytes, never a nested Promise, and only after the binding check", async (t) => {
   const w = await world(t), p = await purchase(t, w);

@@ -2,10 +2,12 @@
 // commitment modes, while the seller drains at its capacity limit, answers are lost and either process restarts between routes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FIXTURE_ENDPOINT, JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, kitEndpointProof, walletSign } from './helpers/composed-recovery-world.mjs';
+import { randomUUID } from 'node:crypto';
+import { delegatedCommandBody } from '../src/dacs/delegated-commands.mjs';
+import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
 import { load } from './helpers/composed-recovery-hooks.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, signSellerSessionDelegation, signWireRequest } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 
 const MODES = [false, true];
 const modeName = (commitOnSignature) => (commitOnSignature ? 'commitment on signature' : 'payment-commit mode');
@@ -17,19 +19,29 @@ const NOT_READY = { code: 'seller_not_ready' };
 const DRAINING = { ready: false, causes: ['kit_capacity_drain'] };
 // A first context request is charged as one general unit after its purchase's allocation, so the exact limit holds one more.
 const CONTEXT_REQUEST_UNIT = 1;
-const SLOT_UNITS = 17, CUTS = 17;
-// Every complete proposals request and its answer log two dispatch rows: started, then acknowledged or unknown.
-const ROWS_PER_ATTEMPT = 2;
+const CUTS = 17;
 
-/** The start leg: a prepared purchase whose delegation the seller accepted. Returns the purchase and the presentation signature. */
-async function start(world, key) {
+/** Prepares a purchase and completes its signed begin exchange. */
+async function begin(world, key) {
   const purchase = await world.purchase(key);
+  const begin = await world.protocol().sessionBeginRequest(purchase.get(), world.buyer.address);
+  await world.protocol().sessionBeginAccept(purchase.get(), walletSign(begin.message));
+  return purchase;
+}
+/** Accepts the wallet delegation and identity; returns the purchase and presentation signature. */
+async function start(world, key) {
+  const purchase = await begin(world, key);
   const { delegation } = await world.protocol().identityRequest(purchase.get(), world.buyer.address);
   const { message } = await world.protocol().agreementDelegation(purchase.get(), walletSign(delegation.message));
-  return { purchase, presentation: walletSign(message) };
+  const presentation = walletSign(message);
+  await world.protocol().sessionIdentityAccept(purchase.get(), presentation);
+  return { purchase, presentation };
 }
 /** The context leg. */
-const plan = (world, { purchase, presentation }) => world.protocol().planRequest(purchase.get(), presentation);
+const plan = async (world, { purchase, presentation }) => {
+  await world.protocol().sessionContextAccept(purchase.get());
+  return world.protocol().planRequest(purchase.get(), presentation);
+};
 /** The first proposals call of a purchase, with the buyer's Agreement signature. */
 const submit = async (world, { purchase }) => {
   const request = await world.protocol().signRequest(purchase.get());
@@ -56,6 +68,7 @@ async function deliver(world, { purchase }) {
   assert.ok(delivered(purchase.get()), `verified delivery: ${JSON.stringify(purchase.get().state.protocol.attempts?.slice(-3))}`);
 }
 const stage = ({ purchase }) => purchase.get().state.protocol.stage;
+const answerOf = (request) => { const body = JSON.parse(request.text); return body.result?.answer ?? body; };
 /** Restarts the client, then the seller, as both processes would after a crash between routes. */
 async function restartBoth(world) {
   world.restart();
@@ -81,7 +94,7 @@ function assertResultBeforeAnchor(world, { purchase }) {
 /** Every complete proposals answer the client received carries the same seller contribution bytes. */
 function assertOneContribution(world) {
   const contributions = world.sent(PATHS.proposals).filter((request) => !request.lost && request.status === 200)
-    .map((request) => JSON.parse(request.text)).filter((answer) => answer.disposition === 'complete').map((answer) => JSON.stringify(answer.contribution));
+    .map(answerOf).filter((answer) => answer.disposition === 'complete').map((answer) => JSON.stringify(answer.contribution));
   assert.ok(contributions.length >= 1, 'a complete proposals answer was received');
   assert.equal(new Set(contributions).size, 1, 'every complete proposals answer carries the byte-identical seller contribution');
 }
@@ -90,7 +103,7 @@ const allocationOf = (capacity, jobId) => capacity.report.allocations.find((allo
 /** The published attempt files in the host's wire journal. */
 const attemptFiles = (world) => world.journalFiles().filter((name) => name.startsWith('o-')).length;
 /** The decoded signed header of a request the client sent: `{ payload, signature, delegation? }`. */
-const envelopeOf = (request) => JSON.parse(Buffer.from(request.init.headers[DACS_SELLER_HTTP_HEADER], 'base64url').toString('utf8'));
+const envelopeOf = (request) => request.envelope ?? JSON.parse(Buffer.from(request.init.headers[DACS_SELLER_HTTP_HEADER], 'base64url').toString('utf8'));
 /** Asserts each Agreement-state read carries only its signed payload and delegation: no capability and no commitment evidence. */
 function assertPlainStateReads(world, requests, label) {
   for (const request of requests.filter((entry) => entry.path === PATHS.state)) {
@@ -100,8 +113,7 @@ function assertPlainStateReads(world, requests, label) {
 }
 
 /**
- * Signs Agreement-state reads for A with the client's own binding, connection and session key, as the client signs its honest read,
- * and posts them to the host past the client. `read(changes)` changes one input: the job, the Listing pin, the Agreement hash or the
+ * Builds Agreement-state commands for A from its retained capability and wallet delegation, and posts them to the host. `read(changes)` changes one input: the job, the Listing pin, the Agreement hash or the
  * delegation (`delegate(wallet, payloadChanges)` signs one).
  */
 async function stateReads(world, { purchase }) {
@@ -109,14 +121,12 @@ async function stateReads(world, { purchase }) {
   const pin = { listingId: row.terms.listing.listingId, version: row.terms.listing.version, contentHash: row.terms.listing.contentHash };
   const buyerContribution = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: world.buyer.claim, algorithm: 'ed25519', sign: world.buyer.signBytes });
   const proposalHash = sha256Hex(canonicalize({ proposalVersion: '1', plan, buyerContribution }));
-  const session = { claim: world.sessionKey.claim, sign: world.sessionKey.signBytes };
   const delegate = (wallet, changes) => signSellerSessionDelegation({ ...p.sessionDelegation.payload, ...changes }, { claim: wallet.claim, sign: wallet.signBytes }, binding, local);
-  const read = async ({ jobId = row.terms.protocol.jobId, listingPin = pin, agreementHash = plan.agreementHash, delegation = p.sessionDelegation } = {}) => {
-    const text = JSON.stringify({ transportIdentity: { jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: delegation.payload.buyer, seller: world.seller.claim, proposalHash } });
-    const endpointProof = await kitEndpointProof({ binding, local, listingPin, ready: false, now: world.clock() });
-    const signed = await signWireRequest({ binding, local, signer: session, delegation, endpointProof, publicEndpoint: FIXTURE_ENDPOINT, path: PATHS.state, jobId, text,
-      seller: world.seller.claim, job: { listingPin, agreementHash, profile: binding.profile }, now: world.clock() });
-    return world.post(PATHS.state, { header: signed.header, text });
+  const read = async ({ jobId = row.terms.protocol.jobId, listingPin = pin, agreementHash = null, delegation = p.sessionDelegation } = {}) => {
+    const payload = { transportIdentity: { jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: delegation.payload.buyer, seller: world.seller.claim, proposalHash } };
+    const state = { ...p, sessionDelegation: delegation, sessionBegin: { ...p.sessionBegin, scope: { ...p.sessionBegin.scope, jobId, listingPin, buyer: delegation.payload.buyer } } };
+    const body = delegatedCommandBody(state, randomUUID(), PATHS.state, payload, agreementHash);
+    return world.post(DACS_SELLER_SESSION_PATHS.commands, { text: canonicalize(body) });
   };
   return { read, delegate, pin, deadline: p.planned.draft.terms.deadline };
 }
@@ -182,21 +192,22 @@ for (const commitOnSignature of MODES) {
 
   test(`a capacity-boundary purchase with lost answers and route restarts completes through verified delivery in both commitment modes (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     const world = await composedWorld(t, { commitOnSignature });
-    // The context: its answer is lost at the limit; after both restarts the retry carries the same bytes under a fresh not-ready proof.
+    // The context answer is lost at the limit; after both restarts the cached signed answer is recovered unchanged.
     const a = await purchaseAtTheLimit(world, { beforePlan: () => world.lose(PATHS.context, { times: 1 }) });
     assert.notEqual(stage(a), 'agreement-signing', 'a lost context answer plans nothing');
-    let reads = world.discovery.reads.length;
+    let reads = world.proofReads.length;
     await restartBoth(world);
     await plan(world, a);
-    assert.ok(world.discovery.reads.length > reads, 'the restarted client read a fresh discovery proof');
+    assert.equal(world.proofReads.length, reads, 'the saved context answer needs no new discovery proof');
     assert.equal(stage(a), 'agreement-signing');
     const contexts = world.sent(PATHS.context);
     assert.equal(contexts.length, 2);
     assert.equal(contexts[1].body, contexts[0].body, 'the context retry carries the stored bytes');
-    assert.deepEqual(kindsOn(world, PATHS.context), ['retry']);
+    assert.deepEqual(contexts[1].envelope, contexts[0].envelope, 'the cached context keeps its authenticated request');
+    assert.deepEqual(kindsOn(world, PATHS.context), [], 'replaying the cached context mints no continuation');
 
-    // A new purchase at the limit is refused before any wallet message.
-    const b = await world.purchase('TEST-b');
+    // A new purchase at the limit is refused before its wallet delegation message.
+    const b = await begin(world, 'TEST-b');
     await assert.rejects(world.protocol().identityRequest(b.get(), world.buyer.address), NOT_READY);
     assert.equal(b.get().state.protocol.delegationMessage, undefined, 'B holds no wallet message');
     await restartBoth(world);
@@ -210,15 +221,18 @@ for (const commitOnSignature of MODES) {
     // The recovery call also anchors and commits, so the commitment answers it gets are lost too.
     if (commitOnSignature) world.lose(PATHS.commitmentSignature, { times: 1 });
     world.lose(PATHS.commitments, { times: 1 });
-    reads = world.discovery.reads.length;
+    reads = world.proofReads.length;
     await restartBoth(world);
     const mark = world.requests.length;
     await recheck(world, a);
-    assert.ok(world.discovery.reads.length > reads, 'the restarted client read a fresh discovery proof');
+    assert.ok(world.proofReads.length > reads, 'the restarted seller read a fresh discovery proof');
     const proposals = world.sent(PATHS.proposals);
-    assert.equal(proposals.length, 2, 'the recovery call sends the stored proposal again');
+    assert.equal(proposals.length, 3, 'the refused saved-ID resend is followed by one fresh proposal command');
+    assert.deepEqual(proposals.slice(1).map((request) => request.status), [403, 200]);
+    assert.notEqual(JSON.parse(proposals[2].body).requestId, JSON.parse(proposals[0].body).requestId);
+    assert.equal(allocationOf(await world.sellerCapacity(), a.purchase.jobId).slots[PATHS.proposals].spent, 1, 'a recovered proposal spends one reservation slot');
     assert.equal(proposals[1].body, proposals[0].body, 'the proposal replay carries the stored bytes');
-    assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', 'retry']);
+    assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', 'next-stage']);
     assertReplayFirst(world, mark, 'proposal replay');
     assertResultBeforeAnchor(world, a);
     assert.equal(stage(a), 'agreement-anchored', 'the lost commit answer leaves the Agreement anchored');
@@ -231,7 +245,8 @@ for (const commitOnSignature of MODES) {
     const commits = world.sent(PATHS.commitments);
     assert.equal(commits.length, 2);
     assert.equal(commits[1].body, commits[0].body, 'the commit retry carries the stored bytes');
-    assert.deepEqual(kindsOn(world, PATHS.commitments), ['next-stage', 'retry']);
+    assert.deepEqual(commits[1].envelope, commits[0].envelope, 'the cached commitment keeps its authenticated request');
+    assert.deepEqual(kindsOn(world, PATHS.commitments), ['next-stage']);
     if (commitOnSignature) {
       assert.equal(world.sent(PATHS.commitmentSignature).length, 1, 'commitments/signature is sent once');
       assert.deepEqual(kindsOn(world, PATHS.commitmentSignature), ['next-stage']);
@@ -271,62 +286,48 @@ for (const commitOnSignature of MODES) {
     assertOneContribution(world);
   });
 
-  test(`after seventeen alternating crash cuts proposal replay posts with a retry capability before the coordinator state read and is admitted as general (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
-    const world = await composedWorld(t, { commitOnSignature });
-    const a = await purchaseAtTheLimit(world);
-    assert.equal(stage(a), 'agreement-signing');
-    const b = await world.purchase('TEST-b');
-    await assert.rejects(world.protocol().identityRequest(b.get(), world.buyer.address), NOT_READY);
-    world.restart();
-    const jobId = a.purchase.jobId, base = await world.sellerCapacity(), baseFiles = attemptFiles(world);
-    const { allocationId } = allocationOf(base, jobId);
-    // Each cut stops the host's proposals reservation before or after its journal reserve, loses the answer and restarts both processes.
-    let capacity = base;
+  test(`seventeen alternating reservation cuts retain a recorded refusal without another charge (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     for (let i = 1; i <= CUTS; i++) {
-      world.cut(i % 2 === 1 ? 'accounting' : 'nonce');
-      world.lose(PATHS.proposals, { times: 1 });
-      await (i === 1 ? submit(world, a) : recheck(world, a));
-      assert.equal(stage(a), 'agreement-signing', `cut ${i}: the call ends pending`);
-      assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0, `cut ${i}: no Agreement CREATE`);
-      await world.restartSeller();
-      world.restart();
-      capacity = await world.sellerCapacity();
-      const allocation = allocationOf(capacity, jobId);
-      assert.equal(allocation.slots[PATHS.proposals].spent, i, `cut ${i}: the proposals slot spent`);
-      assert.equal(allocation.allocationId, allocationId, `cut ${i}: the allocation is the same`);
-      const labels = capacity.results.filter((row) => row.jobId === jobId && row.route === PATHS.proposals).map((row) => row.label);
-      assert.deepEqual([labels.filter((label) => label === 'not-published').length, labels.filter((label) => label === 'no-attempt').length], [Math.ceil(i / 2), Math.floor(i / 2)], `cut ${i}: labels`);
-      assert.equal(attemptFiles(world), baseFiles, `cut ${i}: no attempt is published`);
-      const { used, allotted, free } = capacity.report;
-      assert.deepEqual({ used, allotted, free }, { used: base.report.used + i, allotted: base.report.allotted - i, free: base.report.free }, `cut ${i}: totals`);
+      const kind = i % 2 === 1 ? 'accounting' : 'nonce';
+      await t.test(`cut ${i}: ${kind}`, async (t) => {
+        const world = await composedWorld(t, { commitOnSignature });
+        const a = await purchaseAtTheLimit(world), jobId = a.purchase.jobId;
+        const b = await begin(world, 'TEST-b');
+        await assert.rejects(world.protocol().identityRequest(b.get(), world.buyer.address), NOT_READY);
+        const base = await world.sellerCapacity(), allocationId = allocationOf(base, jobId).allocationId, baseFiles = attemptFiles(world);
+        world.cut(kind);
+        world.lose(PATHS.proposals, { times: 1 });
+        await submit(world, a);
+        assert.equal(stage(a), 'agreement-signing', 'the lost answer leaves the purchase pending');
+        assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0);
+        await restartBoth(world);
+        await recheck(world, a);
+        const proposals = world.sent(PATHS.proposals);
+        assert.equal(proposals.length, 2);
+        assert.equal(proposals[1].body, proposals[0].body, 'recovery sends the saved command bytes');
+        const entries = Object.values(a.purchase.get().state.protocol.delegatedCommandHandoffs).filter((entry) => entry.route === PATHS.proposals);
+        assert.equal(entries.length, 1);
+        assert.deepEqual([entries[0].stage, entries[0].refusal?.status, entries[0].refusal?.error], ['answered', 409, 'peer_request_replayed']);
+        const saved = canonicalize(entries[0]);
+        await restartBoth(world);
+        await recheck(world, a);
+        assert.equal(world.sent(PATHS.proposals).length, 2, 'the recorded refusal is never sent again');
+        assert.equal(canonicalize(Object.values(a.purchase.get().state.protocol.delegatedCommandHandoffs).find((entry) => entry.route === PATHS.proposals)), saved);
+        const capacity = await world.sellerCapacity(), allocation = allocationOf(capacity, jobId);
+        assert.equal(allocation.slots[PATHS.proposals].spent, 1, 'a recovered proposal spends one reservation slot');
+        assert.equal(allocation.allocationId, allocationId);
+        const labels = capacity.results.filter((row) => row.jobId === jobId && row.route === PATHS.proposals).map((row) => row.label);
+        assert.deepEqual(labels, [kind === 'accounting' ? 'not-published' : 'no-attempt']);
+        assert.equal(attemptFiles(world), baseFiles, 'no attempt is published');
+        assert.deepEqual({ used: capacity.report.used, allotted: capacity.report.allotted, free: capacity.report.free },
+          { used: base.report.used + 1, allotted: base.report.allotted - 1, free: base.report.free });
+        assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0);
+        assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'FinalityCommitmentRecord' }).length, 0);
+        assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 0);
+        assert.equal(world.counts.buyerTransferSignatures, 0);
+        assert.equal(a.purchase.get().state.protocol.proposalResult, undefined);
+      });
     }
-    assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', ...Array(CUTS - 1).fill('retry')]);
-
-    // The authorized retry: the stored proposal again, before any state read, admitted as general; the same call anchors and commits.
-    const mark = world.requests.length;
-    await recheck(world, a);
-    const proposals = world.sent(PATHS.proposals);
-    assert.equal(proposals.length, CUTS + 1);
-    assert.ok(proposals.every((request) => request.body === proposals[0].body), 'every proposals POST carries the stored bytes');
-    assert.equal(kindsOn(world, PATHS.proposals).at(-1), 'retry');
-    assertReplayFirst(world, mark, 'the authorized retry');
-    assertResultBeforeAnchor(world, a);
-    assert.equal(stage(a), 'seller-committed');
-    if (commitOnSignature) {
-      const signatures = world.sent(PATHS.commitmentSignature);
-      assert.deepEqual(signatures.map((request) => [request.status, request.lost]), [[200, false]], 'the one commitments/signature answer is already there');
-    }
-    assert.ok(since(world, mark).every((request) => !String(request.text ?? '').includes('seller_state_busy')), 'no seller answer was seller_state_busy');
-    const after = await world.sellerCapacity();
-    assert.equal(after.reservations.filter((row) => row.jobId === jobId && row.route === PATHS.proposals).at(-1).class, 'general', 'the retry is admitted as general');
-    const commitRoutes = commitOnSignature ? 2 : 1;
-    assert.equal(after.report.used, capacity.report.used + 1 + commitRoutes, 'the call spent the proposals unit and one per commitment route');
-    assert.equal(after.report.free, capacity.report.free - 1 + (SLOT_UNITS - 1) * commitRoutes, 'each completed commitment route returns its unspent units');
-    const log = a.purchase.get().state.protocol.sellerDispatchHistory[PATHS.proposals];
-    assert.deepEqual([log.registered, log.rows.length], [CUTS + 1, (CUTS + 1) * ROWS_PER_ATTEMPT], 'within the 32 attempts and 64 rows');
-    assert.ok(a.purchase.get().state.protocol.proposalResult, 'the proposal result is saved');
-    assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1, 'the Agreement is anchored');
-    assertOneContribution(world);
   });
 
   test(`after lost-answer restart replay precedes coordinator state reads, which use no capability or evidence; the kit admits the first pre-proposal read without a fabricated Agreement (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
@@ -342,21 +343,21 @@ for (const commitOnSignature of MODES) {
     const { read, delegate, pin, deadline } = await stateReads(world, a);
     const otherPin = { ...pin, contentHash: sha256Hex('TEST another Listing') };
     const cases = [
-      ['wrong buyer', async () => read({ delegation: await delegate(world.otherBuyer, { buyer: world.otherBuyer.claim }) }), { status: 409, error: 'peer_agreement_party_mismatch' }],
-      ['wrong job', async () => read({ jobId: JOB2, delegation: await delegate(world.buyer, { jobId: JOB2 }) }), { status: 409, error: 'peer_delegation_agreement_required' }],
-      ['wrong pin', async () => read({ listingPin: otherPin, delegation: await delegate(world.buyer, { listingPin: otherPin }) }), { status: 500, error: 'tp1_participant_profile_mismatch' }],
-      ['wrong Agreement hash', () => read({ agreementHash: sha256Hex('TEST another plan') }), { status: 409, error: 'peer_agreement_mismatch' }],
-      ['wrong deadline', async () => read({ delegation: await delegate(world.buyer, { expiresAt: deadline + 1000 }) }), { status: 409, error: 'peer_delegation_deadline' }],
+      ['wrong buyer', async () => read({ delegation: await delegate(world.otherBuyer, { buyer: world.otherBuyer.claim }) }), { status: 409, error: 'seller_session_request_conflict' }],
+      ['wrong job', async () => read({ jobId: JOB2, delegation: await delegate(world.buyer, { jobId: JOB2 }) }), { status: 409, error: 'seller_session_request_conflict' }],
+      ['wrong pin', async () => read({ listingPin: otherPin, delegation: await delegate(world.buyer, { listingPin: otherPin }) }), { status: 409, error: 'seller_session_request_conflict' }],
+      ['wrong Agreement hash', () => read({ agreementHash: sha256Hex('TEST another plan') }), { status: 403, error: 'session_scope_refused' }],
+      ['wrong deadline', async () => read({ delegation: await delegate(world.buyer, { expiresAt: deadline + 1000 }) }), { status: 409, error: 'seller_session_request_conflict' }],
     ];
     for (const [label, send, expected] of cases) rows = await assertRefusedBeforeHandler(world, a, label, send, expected, rows);
-    // The context revalidation, missing and then failed: the host's planned-Agreement reader asks it, and refuses.
+    // The delegated read refuses when its retained context cannot be recovered or no longer matches.
     const recoveries = { count: 0 };
     const counting = (answer) => async (body) => { if (body?.scope?.jobId === jobId) recoveries.count++; return answer(body); };
     const changed = (body) => ({ disposition: 'present', value: { scope: structuredClone(body.scope), input: { jobId } } });
     for (const [label, recoverBuyer] of [['context revalidation missing', counting(() => null)], ['context revalidation failed', counting(changed)]]) {
       await world.restartSeller({ context: { recoverBuyer } });
       const asked = recoveries.count;
-      rows = await assertRefusedBeforeHandler(world, a, label, () => read(), { status: 409, error: 'peer_delegation_agreement_required' }, rows);
+      rows = await assertRefusedBeforeHandler(world, a, label, () => read(), { status: 503, error: 'seller_source_unavailable' }, rows);
       assert.ok(recoveries.count > asked, `${label}: the read reached the context revalidation`);
     }
     await world.restartSeller({ context: {} });
@@ -370,7 +371,7 @@ for (const commitOnSignature of MODES) {
     assert.ok(paths.indexOf(PATHS.state) >= 0 && paths.indexOf(PATHS.state) < paths.indexOf(PATHS.proposals), `the first state read precedes the first proposals POST (${paths.join(', ')})`);
     const admitted = first[paths.indexOf(PATHS.state)];
     assert.deepEqual([admitted.status, admitted.lost], [200, false]);
-    const state = JSON.parse(admitted.text);
+    const state = answerOf(admitted);
     assert.deepEqual([state.proposal ?? null, state.contribution ?? null], [null, null], 'the first read holds no proposal and no contribution');
     assert.ok(world.stateHandlerCalls.slice(handled).includes(jobId), 'the host\'s read handler answered it');
     assertPlainStateReads(world, first, 'the first call');
@@ -382,8 +383,9 @@ for (const commitOnSignature of MODES) {
     mark = world.requests.length;
     await recheck(world, a);
     const proposals = world.sent(PATHS.proposals);
-    assert.equal(proposals.at(-1).body, proposals[0].body, 'the replay carries the stored bytes');
-    assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', 'retry']);
+    assert.equal(proposals[1].body, proposals[0].body, 'the saved-ID replay carries the stored bytes');
+    assert.deepEqual(JSON.parse(proposals.at(-1).body).body.payload, JSON.parse(proposals[0].body).body.payload, 'the fresh-ID proposal keeps the same payload');
+    assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', 'next-stage']);
     assertReplayFirst(world, mark, 'the replay');
     assertPlainStateReads(world, since(world, mark), 'the recovery call');
     assertResultBeforeAnchor(world, a);

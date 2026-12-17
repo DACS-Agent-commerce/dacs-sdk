@@ -251,7 +251,7 @@ test('a route caller without the protocol route refuses before any effect', asyn
   assert.equal(checks, 0, 'not even the write check runs');
 });
 
-test('a saved indeterminate context answer stays held on explicit context and plan calls', async (t) => {
+test('a saved indeterminate context answer replays on the context call and is re-asked once under a new ID on the plan call', async (t) => {
   const w = await routeWorld(t);
   const flow = await w.start();
   // The seller did the work, but its signed answer says the outcome is not established.
@@ -269,14 +269,35 @@ test('a saved indeterminate context answer stays held on explicit context and pl
   assertNothingPlanned(w, flow.p, 'recheck');
   const original = Object.entries(rechecked.state.protocol.delegatedCommandHandoffs).find(([, entry]) => entry.route === CONTEXT);
   const saved = canonicalize(original[1]);
+  assert.equal(original[1].answerClass, 'unknown', 'the saved answer keeps its class');
   for (const restart of [false, true]) {
     if (restart) w.restart();
     await assert.rejects(flow.p.call('agreementContextAccept'), code(uncertain.error));
-    await assert.rejects(flow.p.call('agreementPlan', { signature: flow.signature }), code('invalid_state'));
-    const operation = w.stored(flow.p.id), entries = operation.state.protocol.delegatedCommandHandoffs;
-    assert.equal(contextSends(w).length, sent, 'neither call sends a new context command');
-    assert.equal(canonicalize(entries[original[0]]), saved, 'the original answer is immutable');
-    assert.equal(Object.values(entries).filter((entry) => entry.route === CONTEXT).length, 1);
+    assert.equal(contextSends(w).length, sent, 'a repeated context call replays the saved answer and sends nothing');
+    assert.equal(canonicalize(w.stored(flow.p.id).state.protocol.delegatedCommandHandoffs[original[0]]), saved, 'the original answer is immutable');
     assertNothingPlanned(w, flow.p, 'explicit replay');
   }
+  const contextEntries = () => Object.entries(w.stored(flow.p.id).state.protocol.delegatedCommandHandoffs).filter(([, entry]) => entry.route === CONTEXT);
+  // The plan call asks once more under a new ID that records the old one; an answer that is still unknown refuses the plan.
+  w.changeNext(CONTEXT, resignedAnswer(w, () => uncertain, 503));
+  await assert.rejects(flow.p.call('agreementPlan', { signature: flow.signature }), code('invalid_state'));
+  assert.equal(contextSends(w).length, sent + 1, 'the plan call sent one new context command');
+  let entries = contextEntries();
+  assert.equal(entries.length, 2);
+  const second = entries.find(([id]) => id !== original[0]);
+  assert.equal(second[1].reaskOf, original[0], 'the new command records the one it asks again');
+  assert.notEqual(second[0], original[0], 'the old ID is never sent again');
+  assert.equal(canonicalize(w.stored(flow.p.id).state.protocol.delegatedCommandHandoffs[original[0]]), saved, 'the original answer is immutable');
+  assertNothingPlanned(w, flow.p, 'first plan call');
+  // After a restart the next plan call asks again from the newest entry, and a settled answer plans.
+  w.restart();
+  const { operation } = await flow.p.call('agreementPlan', { signature: flow.signature });
+  assert.equal(contextSends(w).length, sent + 2);
+  entries = contextEntries();
+  assert.equal(entries.length, 3);
+  assert.equal(entries.find(([id]) => id !== original[0] && id !== second[0])[1].reaskOf, second[0], 'it asks again from the newest entry');
+  assert.ok(operation.state.protocol.planned, 'the Agreement is planned');
+  // A settled answer is never asked again.
+  await flow.p.call('agreementPlan', { signature: flow.signature });
+  assert.equal(contextSends(w).length, sent + 2, 'a settled context answer sends nothing');
 });

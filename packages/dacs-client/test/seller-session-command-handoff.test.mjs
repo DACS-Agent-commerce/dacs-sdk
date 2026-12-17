@@ -168,6 +168,28 @@ function flippedSignature(header) {
   return encode({ ...value, envelope: { ...value.envelope, signature: signature.toString('base64url') } });
 }
 
+test('answered command handoffs retain the seller answer class without changing the saved answer', async () => {
+  const { answeredHandoffEntry } = await import('../src/dacs/delegated-commands.mjs');
+  const { context, contextChallenge, payments } = DACS_SELLER_HTTP_PATHS;
+  for (const [route, status, answer, expected] of [
+    [context, 200, { disposition: 'present' }, 'result'],
+    [context, 409, { error: 'job_closed', message: 'closed' }, 'definite'],
+    [context, 408, { error: 'peer_expired', message: 'expired' }, 'unknown'],
+    [context, 500, { error: 'operation_uncertain', message: 'uncertain' }, 'unknown'],
+    [context, 503, { error: 'seller_effect_pending', message: 'pending' }, 'unknown'],
+    [context, 429, { error: 'rate_limited', message: 'wait' }, 'failed-bootstrap'],
+    [contextChallenge, 429, { error: 'rate_limited', message: 'wait' }, 'definite'],
+    [payments, 503, { error: 'seller_stopped', message: 'stopped', cause: 'explicit_resume_required' }, 'suspended'],
+  ]) {
+    const outer = { request: { requestId: 'TEST-command' }, result: { answer } };
+    const entry = answeredHandoffEntry({ route, stage: 'pending' }, { listingPin: {} }, Buffer.from(JSON.stringify(outer)), status);
+    assert.equal(entry.answerClass, expected, `${route} ${status}`);
+    assert.equal(entry.stage, 'answered');
+    assert.deepEqual(entry.answer, outer);
+    if (status !== 200) assert.equal(entry.refusal.status, status);
+  }
+});
+
 test('the buyer refuses a foreign or changed command answer before transcript retention', async (t) => {
   await t.test('each of the four routes returns the authenticated status and exact bytes', async (t) => {
     const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
@@ -550,15 +572,6 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     }
   });
 
-  await t.test('a delegated purchase never asks for a session signer', async (t) => {
-    const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
-    const { args } = await runSteps(b, p);
-    await p.call('agreementContextAccept');
-    const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
-    assert.equal(typeof request.agreementMessage, 'string', 'the Agreement is planned');
-    assert.deepEqual([b.signerCalls(), b.signatures()], [0, 3], 'no session signer is asked and the wallet signs three messages');
-  });
-
   await t.test('a delegated begin, bootstrap, identity and context command complete without reading the endpoint proof', async (t) => {
     const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
     await runSteps(b, p);
@@ -578,14 +591,14 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     const b = await delegatedBuyerWorld(t, { resolvers: 'none' }), p = b.purchase(), row = rowBytes(b, p);
     const error = await refusal(p.call('agreementBeginRequest', { address: b.address }), 'seller_agent_unavailable', 'the begin request');
     assert.equal(error.message, 'this purchase has no delegated seller channel; nothing was sent');
-    await assert.rejects(p.call('agreementIdentity', { address: b.address }), TypeError);
+    await refusal(p.call('agreementIdentity', { address: b.address }), 'seller_delegation_invalid');
     assert.deepEqual([rowBytes(b, p), b.signatures(), b.records(p.id).length, frontCounts(b)], [row, 0, 0, [0, 0, 0, 0]]);
   });
 
   await t.test('a resolver that is not a function is a TypeError', () => {
     const options = { authority: 'TEST-resolver-check', sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: { signerFor() {} } };
     assert.doesNotThrow(() => createSourceDemoSellerTransport(options));
-    for (const name of ['delegatedCommandsFor', 'sessionSignerFor']) assert.throws(() => createSourceDemoSellerTransport({ ...options, [name]: { endpoint: 'TEST' } }), TypeError, name);
+    assert.throws(() => createSourceDemoSellerTransport({ ...options, delegatedCommandsFor: { endpoint: 'TEST' } }), TypeError);
     for (const name of ['sessionPolicyFor', 'endpointProofFor']) {
       assert.throws(() => createSourceDemoSellerTransport(without(options, name)), { name: 'TypeError', message: 'seller transport requires policy and endpoint proof resolvers' });
     }
@@ -822,21 +835,6 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     const begin = protocolOf(b, p).sessionBegin;
     assert.deepEqual([frontCounts(b), begin.claim, begin.refusal], [[0, 0, 0, 0], undefined, undefined]);
   });
-
-  await t.test('a delegated purchase refuses both renewal methods without asking for a session signer', async (t) => {
-    const b = await delegatedBuyerWorld(t), p = b.purchase();
-    await runSteps(b, p, 'agreementDelegation');
-    const message = 'this purchase uses a session key held by the seller, so there is no client session key to renew; nothing was signed or sent';
-    const counts = () => [b.signerCalls(), b.signatures(), b.records(p.id).length, frontCounts(b)];
-    const before = counts(), row = rowBytes(b, p);
-    assert.equal((await refusal(p.call('sessionRenewal'), 'invalid_state', 'a renewal request')).message, message);
-    assert.deepEqual([counts(), rowBytes(b, p)], [before, row]);
-    const { payload } = protocolOf(b, p).sessionDelegation;
-    b.seedProtocol(p.id, { pendingSessionDelegation: { payload: { ...payload, sessionPublicKey: 'e'.repeat(64) } } });
-    const seeded = rowBytes(b, p), delegationSignature = b.walletSign('TEST renewed delegation'), pending = counts();
-    assert.equal((await refusal(p.call('sessionRenewalAccept', { delegationSignature }), 'invalid_state', 'a renewal acceptance')).message, message);
-    assert.deepEqual([counts(), rowBytes(b, p), b.signerCalls()], [pending, seeded, 0]);
-  });
 });
 
 // ---- The context steps of a delegated purchase ----
@@ -965,7 +963,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     assert.deepEqual(resolved.input.buyer.identityBundle, protocolOf(b, p).buyerBundle);
     await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
     const { source, authority } = protocolOf(b, p).agreementContext;
-    assert.deepEqual([source, authority, commandsTo(b, CONTEXT).length, b.signerCalls()], [DEM_DELIVERY_CONTEXT_SOURCE, 'TEST-delegated-buyer-context', contexts + 1, 0]);
+    assert.deepEqual([source, authority, commandsTo(b, CONTEXT).length], [DEM_DELIVERY_CONTEXT_SOURCE, 'TEST-delegated-buyer-context', contexts + 1]);
 
     const plain = b.purchase();
     await runSteps(b, plain);
@@ -1117,14 +1115,27 @@ test('the buyer accepts a delegated seller context through two commands', async 
           await p.call('protocolRecheck');
           const error = await refusal(p.call(step, signed), rejected.error, 'the saved refusal');
           assert.equal(error.details.status, status);
-          const row = rowBytes(b, p);
-          await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
-          assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+          const row = rowBytes(b, p), asked = route === CONTEXT && status >= 500;
+          if (asked) {
+            // An unsettled context answer is asked once more by the plan call, under a new ID that records the newest saved one.
+            const newest = protocolOf(b, p)[field].requestId;
+            b.changeNext(route, signedRefusalAnswer(b, () => rejected, status));
+            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'the answer is still unsettled');
+            const again = protocolOf(b, p)[field].requestId;
+            assert.notEqual(again, newest);
+            assert.equal(protocolOf(b, p).delegatedCommandHandoffs[again].reaskOf, newest, 'the new command records the one it asks again');
+            assert.deepEqual(frontCounts(b), [sent[0], sent[1], sent[2], sent[3] + 1], 'only the one new command was sent');
+            sent[3] += 1;
+            assert.equal(commandsTo(b, route, newest).length, 1, 'the saved command was never resent');
+          } else {
+            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
+            assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
+            assert.equal(protocolOf(b, p)[field].requestId, requestId);
+            assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
+            assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
+          }
           const current = protocolOf(b, p);
-          assert.equal(current[field].requestId, requestId);
           assert.equal(canonicalize(current.delegatedCommandHandoffs[requestId]), saved);
-          assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
-          assert.deepEqual(frontCounts(b), sent, 'no new command or session request was sent');
           assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], ['agreement_pending', 'identity', undefined, undefined]);
           assert.equal(b.signatures(), signatures, 'no wallet prompt was added');
         }
@@ -1176,6 +1187,22 @@ test('the buyer accepts a delegated seller context through two commands', async 
     assert.deepEqual([entry.stage, entry.answer, protocolOf(b, p).contextAcceptance.resolved, recordOf(b, p, 'contextAcceptance').answer], ['pending', undefined, undefined, undefined]);
     await p.call('agreementContextAccept');
     assert.deepEqual([commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length, entryOf(b, p, 'contextAcceptance').stage], [2, 'answered'], 'the same request is sent again');
+  });
+
+  await t.test('a repeated context step replays an unsettled signed answer without sending the command again', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    b.changeNext(CONTEXT, resignedAnswer(b, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
+    const send = async (leg) => {
+      const error = await refusal(p.call('agreementContextAccept'), 'seller_effect_pending', leg);
+      assert.deepEqual([error.message, error.details], ['TEST the seller effect is pending', { status: 503 }], `${leg}: the saved answer is thrown`);
+    };
+    await send('the first send');
+    const requestId = protocolOf(b, p).contextAcceptance.requestId;
+    assert.deepEqual([entryOf(b, p, 'contextAcceptance').stage, entryOf(b, p, 'contextAcceptance').answerClass], ['answered', 'unknown'], 'the unsettled answer is kept with its class');
+    await send('an immediate repeat');
+    b.restart();
+    await send('a repeat after a restart');
+    assert.equal(commandsTo(b, CONTEXT, requestId).length, 1, 'the saved answer is replayed without a send');
   });
 });
 
@@ -1601,7 +1628,7 @@ test('a paid delegated purchase asks the wallet for exactly three signatures, in
   b.restart();
   await reportPayment(b, p);
   assert.deepEqual([b.commandSends(PAYMENTS).length, b.host.counts.baseCalls.submitDelegatedPayment], [1, 1], 'the payment went after the restart');
-  assert.deepEqual([b.signatures() - 1, b.signerCalls(), session()], [3, 0, saved], 'beside the Agreement signature, no step asked the wallet or a session signer again');
+  assert.deepEqual([b.signatures() - 1, session()], [3, saved], 'beside the Agreement signature, no step asked the wallet again');
 });
 
 test('the saved payment entries equal the authenticated answers and hold no token', async (t) => {
@@ -1926,6 +1953,26 @@ test('a repeated signature commitment answers from its saved entry, and one with
     const [[, answered]] = handoffsOn(b, p, SIGNATURE);
     assert.deepEqual([answered.stage, answered.answer.result.answer.status, b.host.counts.signatureCommitments - commitments], ['answered', 'commitment-held', 1]);
   }); });
+});
+
+test('ordinary delegated commitments retain the signed CREATE text through dispatch and restart', async (t) => {
+  for (const retry of [false, true]) await t.test(retry ? 'retained retry' : 'first dispatch', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await planned(b);
+    if (retry) b.gate(COMMITMENTS, 'lose-request');
+    await p.call('agreementSubmit', signature);
+    const projection = protocolOf(b, p).agreement.signedProjection, text = JSON.stringify(projection);
+    assert.notEqual(text, canonicalize(projection), 'the wallet CREATE has noncanonical key order');
+    const first = commandsTo(b, COMMITMENTS).at(-1);
+    assert.deepEqual(bodyOf(first).body.payload, { jobId: p.jobId, signedProjectionText: text });
+    if (retry) {
+      b.restart();
+      await p.call('protocolRecheck');
+      const sends = commandsTo(b, COMMITMENTS);
+      assert.equal(sends.length, 2, 'the retained commitment is retried once');
+      assert.equal(sends[1].body.toString('utf8'), first.body.toString('utf8'), 'retry keeps the original request bytes');
+    }
+    assert.equal(protocolOf(b, p).stage, 'seller-committed');
+  });
 });
 
 test('saved command answers stay immutable through commitment replay, payment recheck and restart', async (t) => {

@@ -26,6 +26,28 @@ const fromContinuation = (context) => context.parentURL?.split('?')[0].endsWith(
  * step, then the synchronous last checks, then the first byte. The client writes its dispatch rows in those two steps.
  */
 export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL?.split('?')[0].endsWith(HOST) && specifier.endsWith('/seller-endpoint-proof.mjs')) {
+    const real = JSON.stringify((await nextResolve(specifier, context)).url);
+    return served(`export * from ${real};
+      import { createSellerEndpointProof as actual } from ${real};
+      export const createSellerEndpointProof = (options) => actual({ ...options, readDiscovery: (...args) => {
+        ${STATE}?.proofReads.push(args);
+        return options.readDiscovery(...args);
+      } });`);
+  }
+  if (context.parentURL?.endsWith('/src/dacs/protocol-purchases.mjs') && specifier.endsWith('/seller-session-command-client.mjs')) {
+    const real = JSON.stringify((await nextResolve(specifier, context)).url);
+    return served(`export * from ${real};
+      import { createSellerSessionCommandClient as actual } from ${real};
+      export const createSellerSessionCommandClient = (options) => {
+        const client = actual(options);
+        return Object.freeze({ ...client, command(input) {
+          const started = client.command(input);
+          ${STATE}?.commandStarted?.(input.body, started);
+          return started;
+        } });
+      };`);
+  }
   if (specifier.endsWith(RIG) && context.parentURL?.startsWith('data:')) {
     // The real rig under a query, which this case does not match again.
     const real = `${(await nextResolve(specifier, context)).url}?transmit-order`;
@@ -40,7 +62,7 @@ export async function resolve(specifier, context, nextResolve) {
         },
       });`);
   }
-  if (!fromContinuation(context)) return nextResolve(specifier, context);
+  if (!fromContinuation(context) && !context.parentURL?.endsWith('/seller-endpoint-proof.mjs')) return nextResolve(specifier, context);
   if (specifier === '@kynesyslabs/dacs/wire') {
     const real = JSON.stringify((await nextResolve(specifier, context)).url);
     return served(`export * from ${real};

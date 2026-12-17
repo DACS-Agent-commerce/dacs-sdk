@@ -104,7 +104,6 @@ const REPORT_TEXT = 'A report bought through the composed client and seller kit.
 const SELLER_ARTIFACT_KINDS = ['FinalityCommitmentRecord', 'CompositeVerificationRecord', 'Deliverable', 'SettlementEvidence'];
 const CONTRIBUTION_SEPARATORS = [core.ARTIFACT_SEPARATORS.AgreementDocument, core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument];
 const HOOK_STATE = Symbol.for('TEST-composed-recovery');
-const SELLER_CLIENT_TAP = Symbol.for('TEST-seller-client-tap');
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const envelope = (response) => ({ result: 200, response, require_reply: false, extra: null });
@@ -397,7 +396,9 @@ function countingSigner(world, base) {
     return base.sign(bytes);
   } };
   signer.integritySigner = integrityRoleOf(signer);
-  signer.readOnlyAnswerSigner = readOnlyRoleOf(signer);
+  const ordinaryAnswer = readOnlyRoleOf(signer);
+  signer.readOnlyAnswerSigner = (request) => request.purpose === 'session-answer'
+    ? Object.freeze({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) }) : ordinaryAnswer(request);
   return signer;
 }
 
@@ -532,16 +533,16 @@ export async function composedWorld(t, { commitOnSignature }) {
   // The purchase service also reads the wall clock for approval expiry, so the wall clock is the world's clock too.
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   let time = NOW;
-  const hooks = { kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [] };
+  const hooks = { proofReads: [], kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [] };
   const world = {
     commitOnSignature, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
-    signatureCommitments: new Map(), kinds: hooks.kinds, stateHandlerCalls: hooks.stateHandlerCalls,
+    proofReads: hooks.proofReads, signatureCommitments: new Map(), kinds: hooks.kinds, stateHandlerCalls: hooks.stateHandlerCalls,
     counts: { buyerTransferSignatures: 0, sellerEvidenceSignatures: 0, challengesIssued: 0, sellerContributionSignatures: new Map() },
     clock: () => time,
   };
   globalThis[HOOK_STATE] = Object.assign(hooks, { wrapCoordinator: (factory) => (options) => cutCoordinator(hooks, factory(options)) });
   t.after(() => { delete globalThis[HOOK_STATE]; });
-  const f = await contextHostFixture(t);
+  const f = await contextHostFixture(t, { startHost: (options) => kit.host.startSellerHost({ ...options, delegatedSessions: { encryptionKey: new Uint8Array(32).fill(0x5a) } }) });
   world.advance = (ms) => { time += ms; f.advance(ms); t.mock.timers.tick(ms); };
   const binding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
   world.admission = { binding, currentLocal: () => ({ ...TEST_CONNECTION }) };
@@ -588,10 +589,13 @@ export async function composedWorld(t, { commitOnSignature }) {
   const hostFetch = fetchAsHost({ authority: new URL(f.config.listing.seller.publicEndpoint).host });
   const toHost = (url, init) => hostFetch(url.replace(FIXTURE_ENDPOINT, host.url), init);
   const fetchImpl = async (url, init = {}) => {
-    const path = new URL(url).pathname, entry = { path, init, payload: init.headers?.[wire.DACS_SELLER_HTTP_HEADER] ? payloadOf(init) : null, body: init.body, status: null, lost: false };
+    const wirePath = new URL(url).pathname, command = wirePath === wire.DACS_SELLER_SESSION_PATHS.commands ? JSON.parse(init.body) : null;
+    const path = command?.body.route ?? wirePath, entry = { path, init, payload: init.headers?.[wire.DACS_SELLER_HTTP_HEADER] ? payloadOf(init) : null, body: init.body, status: null, lost: false };
     requests.push(entry);
     const response = await toHost(url, init);
     entry.status = response.status;
+    const derived = response.headers.get('x-dacs-derived-request');
+    if (derived) entry.envelope = JSON.parse(Buffer.from(derived, 'base64url').toString('utf8')).envelope;
     const left = losses.get(path) ?? 0;
     if (left > 0) { losses.set(path, left - 1); entry.lost = true; entry.text = await response.text(); return LOST_ANSWER(); }
     entry.text = await response.clone().text();
@@ -605,27 +609,21 @@ export async function composedWorld(t, { commitOnSignature }) {
   world.discovery = forwardDiscovery(t, (url, init) => toHost(url, init));
   /** Posts a signed request to the host as it is, bypassing the client: `{ status, body }`. */
   world.post = async (path, signed) => {
-    const response = await toHost(`${FIXTURE_ENDPOINT}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: signed.header }, body: signed.text });
+    const response = await toHost(`${FIXTURE_ENDPOINT}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(signed.header ? { [wire.DACS_SELLER_HTTP_HEADER]: signed.header } : {}) }, body: signed.text });
     return { status: response.status, body: JSON.parse(await response.text()) };
   };
 
   // The buyer: the client factory and purchase service over one SQLite file, rebuilt on every client restart.
   world.buyerWallet = buyerWallet(world);
-  globalThis[SELLER_CLIENT_TAP] = (sellerClient) => {
-    if (sellerClient.commitOnSignature) {
-      const send = sellerClient.commitOnSignature;
-      sellerClient.commitOnSignature = (jobId, agreement, signedProjection) => {
-        const started = send(jobId, agreement, signedProjection);
-        world.signatureCommitments.set(signedProjection?.hash, started);
-        return started;
-      };
+  hooks.commandStarted = (body, started) => {
+    if (body.body.route === wire.DACS_SELLER_HTTP_PATHS.commitmentSignature) {
+      const projection = JSON.parse(body.body.payload.signedProjectionText);
+      world.signatureCommitments.set(projection.hash, started);
     }
-    return sellerClient;
   };
-  t.after(() => { delete globalThis[SELLER_CLIENT_TAP]; });
   world.sessionKey = testWallet(SESSION_KEY_TAG);
   const proof = await kitEndpointProof({ binding, local: TEST_CONNECTION, listingPin: host.listingPin, ready: true, now: NOW });
-  const sellerTransport = client.createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: () => ({ claim: world.sessionKey.claim, sign: world.sessionKey.signBytes }),
+  const sellerTransport = client.createSourceDemoSellerTransport({ authority: 'TEST-wire', delegatedCommandsFor: () => ({ endpoint: FIXTURE_ENDPOINT }),
     endpointProofFor: () => proof, sessionPolicyFor: () => ({ expiresAt: world.clock() + DELEGATION_LIFETIME_MS }), effectBoundary: requestBoundary(t, world.admission).boundary });
   const support = kit.purchaseSupport(f.config.listing);
   world.seller = seller;
