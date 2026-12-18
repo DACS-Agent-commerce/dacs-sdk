@@ -1,3 +1,4 @@
+import { fixtureApproval, seedApproval } from './helpers/approval-reader.mjs';
 // The public purchase wallet bridge over the real storage-anchor bridge, the real Node wallet session, the durable
 // wallet journal and a scripted node; the purchase service test replaces only its seller exchange and readers.
 import assert from 'node:assert/strict';
@@ -261,7 +262,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
   // The exchange below stands in for the seller, and the seller command client answers the commit command offline.
   const sessionKey = 'a'.repeat(64);
-  const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wallet-bridge', delegatedCommandsFor: () => ({ endpoint: 'https://seller.invalid' }), sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: readOnlyBoundary });
+  const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wallet-bridge', delegatedCommandsFor: () => ({ endpoint: 'https://seller.invalid', approval }), sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: readOnlyBoundary });
   const { db, ops, op } = share ?? purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey);
   const handBack = (answer, stage) => ({ disposition: answer.disposition, stage, reason: answer.reason });
   let feeReads = 0;
@@ -286,6 +287,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
   // The seller session delegation this admission would scope is never reached: the exchange above stands in for the seller.
   const admission = { binding: {}, currentLocal: () => ({}) };
+  const approval = fixtureApproval({ db, binding: admission.binding, approvedAt: T0 });
   // The exchange above also stands in for the Listing reads: none is made.
   const listingVerifier = { verify: () => assert.fail('no Listing read') };
   const service = createProtocolPurchases({ db, ops, admission, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport },
@@ -302,7 +304,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
   const seller = artifact.parties.find(party => party.role === 'seller').primaryClaim, payout = artifact.terms.payoutBindings[0];
-  const terms = { buyer: { wallet: '0x' + input.writer.slice('did:demos:agent:'.length) }, seller: { claim: seller, payee: payout.payeeAddress },
+  const terms = { approvalExpiresAt: new Date(T0 + 3600000).toISOString(), buyer: { wallet: '0x' + input.writer.slice('did:demos:agent:'.length) }, seller: { claim: seller, payee: payout.payeeAddress },
     price: { amountOs: '1000000000' }, listing: { ...artifact.listingRef }, network: walletAgreement.network, rail: payout.railId,
     protocol: { transportBinding: walletAgreement.sourceCapability.transportBinding, jobId: artifact.jobId, profile: OFFLINE_AGREEMENT_PROFILE, wireProfile: 'TEST-wire-profile',
       sellerAgent: 'https://seller.invalid', sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: 'public-signed-create', sellerTransport: sellerTransport.declaration } };
@@ -315,6 +317,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
     state: { protocol }, expiresAt: new Date(T0 + 3600000).toISOString() }).operation;
+  seedApproval(db, op, {}, T0);
   return { db, ops, op };
 }
 

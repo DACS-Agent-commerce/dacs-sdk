@@ -612,7 +612,7 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
       const error = await refusal(p.call(step, args), code, step);
       assert.equal(error.message, message);
       assert.deepEqual([rowBytes(b, p), frontCounts(b), b.records(p.id).length], [row, sent, records], `${step}: nothing saved or sent`);
-      b.setEndpoint(() => ({ endpoint: listed }));
+      b.setEndpoint(() => ({ endpoint: listed, approval: b.reader }));
     };
     const changed = 'the seller agent endpoint changed since this purchase was prepared; nothing was signed or paid';
     const otherOrigin = () => ({ endpoint: 'https://other-seller.invalid/dacs' });
@@ -896,7 +896,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     b.setEndpoint(() => ({ endpoint: 'https://other-seller.invalid/dacs' }));
     await unchanged(p, () => p.call('agreementContextAccept'), 'seller_agent_changed', 'an endpoint changed after identity');
     assert.equal(protocolOf(b, p).contextAcceptance, undefined);
-    b.setEndpoint(() => ({ endpoint: listed }));
+    b.setEndpoint(() => ({ endpoint: listed, approval: b.reader }));
 
     // The process stops after the request records admit the challenge command and before its ID is saved; the endpoint then changes.
     const q = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), earlier = await runSteps(b, q, 'agreementDelegation'), signed = STEP_ARGS.agreementIdentityAccept(b, earlier.out);
@@ -907,7 +907,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     b.setEndpoint(() => ({ endpoint: 'https://other-seller.invalid/dacs' }));
     await unchanged(q, () => q.call('agreementIdentityAccept', signed), 'seller_agent_changed', 'a restart after the capability with a changed endpoint');
     assert.deepEqual([typeof protocolOf(b, q).sessionCommandCapability.token, protocolOf(b, q).contextChallenge], ['string', undefined]);
-    b.setEndpoint(() => ({ endpoint: listed }));
+    b.setEndpoint(() => ({ endpoint: listed, approval: b.reader }));
     // The admitted request was never sent: the step completes with one challenge under a new ID.
     const challenges = commandsTo(b, CHALLENGE).length;
     await q.call('agreementIdentityAccept', signed);
@@ -2004,3 +2004,284 @@ test('saved command answers stay immutable through commitment replay, payment re
     }
   }
 });
+
+const withdrawn = { current: false, code: 'approval_withdrawn' };
+const withdraw = (b, p) => b.writeStore('INSERT INTO approval_withdrawals VALUES (?,?)', p.id, new Date(b.now()).toISOString());
+const beginMethods = (b, p) => b.control.calls.filter(call => call.id === p.id).map(call => call.method);
+
+test('begin checks withdrawal before recording and again before writing', async t => {
+  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 30000 }), local = b.admission.currentLocal();
+  for (const [point, code, reads] of [
+    ['before', 'approval_withdrawn', 1], ['write', 'approval_withdrawn', 2], ['stop', 'writes_stopped', 1],
+    ['local', 'tp1_local_binding_changed', 2], ['expiry', 'session_key_expired', 1], ['terminal', 'approval_terminal', 1],
+    ['return', 'approval_withdrawn', 3],
+  ]) {
+    const p = b.purchase(), sent = b.sent(BEGIN).length;
+    const run = runSteps(b, p, 'agreementBeginAccept', { agreementBeginAccept() {
+      if (point === 'before') withdraw(b, p);
+      if (point === 'write') b.beforeConnect(() => withdraw(b, p));
+      if (point === 'stop') b.beforeConnect(() => b.setStopped(true));
+      if (point === 'local') b.beforeConnect(() => b.setLocal(OTHER_LOCAL));
+      if (point === 'expiry') b.advanceBoth(30000);
+      if (point === 'terminal') b.seedProtocol(p.id, { sellerSessionFinalAt: b.now() });
+      if (point === 'return') b.control.change = (method, id, answer) => beginMethods(b, p).length === 3 ? withdrawn : answer;
+    } });
+    const error = await refusal(run, code, point);
+    b.setStopped(false);
+    b.setLocal(local);
+    b.control.change = null;
+    const { sessionBegin, sellerRequests, sellerSuspension } = protocolOf(b, p);
+    const attempt = sellerRequests?.[`session:${sessionBegin.requestId}`];
+    assert.deepEqual(beginMethods(b, p), Array(reads).fill('readBeginState'));
+    assert.equal(b.sent(BEGIN).length - sent, Number(point === 'return'));
+    assert.equal(sessionBegin.claim, undefined);
+    if (point === 'stop') assert.equal(sellerSuspension.cause, code);
+    else if (reads === 1) assert.equal(attempt, undefined);
+    else if (point === 'return') assert.deepEqual([attempt.lastClass, attempt.answer], [UNKNOWN, undefined]);
+    else assert.deepEqual([error.dispatched, attempt.clearAttempts, attempt.lastClass], [false, 1, NOT_SENT]);
+  }
+
+  const p = b.purchase(), { args } = await runSteps(b, p, 'agreementBeginAccept');
+  const { claim, ...signed } = protocolOf(b, p).sessionBegin, records = b.records(p.id), sent = frontCounts(b);
+  assert.equal(beginMethods(b, p).length, 3);
+  for (const close of [true, false]) {
+    b.seedProtocol(p.id, { sessionBegin: signed });
+    let calls = 0;
+    b.control.change = (method, id, answer) => ++calls === 2 && close ? withdrawn : answer;
+    const replay = p.call('agreementBeginAccept', args.agreementBeginAccept);
+    if (close) await assert.rejects(replay, { code: withdrawn.code });
+    else await replay;
+    assert.deepEqual([calls, frontCounts(b), b.records(p.id), protocolOf(b, p).sessionBegin.claim], [2, sent, records, close ? undefined : claim]);
+  }
+});
+
+const firstPair = (b, p) => ({ approvedAt: b.now(), approvedAmountOs: b.stored(p.id).terms.price.amountOs });
+const snapshotOf = (b, p) => protocolOf(b, p).sessionBegin.approvalSnapshot;
+async function bootstrapCall(b) {
+  const p = b.purchase(), { out } = await runSteps(b, p, 'agreementIdentity');
+  const args = STEP_ARGS.agreementDelegation(b, out);
+  return { p, call: () => p.call('agreementDelegation', args) };
+}
+const changedPair = answer => {
+  const signedDelegation = { ...answer.signedDelegation, signature: 'different' };
+  return { ...answer, signedDelegation, rev: sha256Hex(canonicalize(signedDelegation)) };
+};
+
+test('delegated requests check the selected approval before writing and returning', async t => {
+
+  const sentinel = new Error('read failed'), unreadable = 'approval_unreadable';
+  for (const begin of [true, false]) {
+    const b = await delegatedBuyerWorld(t);
+    for (const [change, code = unreadable] of [
+      ...['approval_missing', 'approval_withdrawn', 'approval_terminal', unreadable].map(code => [() => ({ current: false, code }), code]),
+      [() => { throw sentinel; }], [() => Promise.reject(sentinel)], [() => []], [() => null],
+      [() => ({ current: false, code: 'other' })], [() => ({ ...withdrawn, extra: true })],
+      [answer => ({ ...answer, extra: true })], [() => ({ current: 1 })], [() => ({})],
+    ]) {
+      b.control.change = null;
+      const { call } = begin ? { call: () => runSteps(b, b.purchase(), 'agreementBeginAccept') } : await bootstrapCall(b);
+      const writes = b.control.passed;
+      let result;
+      b.control.change = (method, id, answer) => {
+        if (method !== (begin ? 'readBeginState' : 'read')) return answer;
+        try { return result = change(answer); } catch (error) { result = error; throw error; }
+      };
+      const error = await refusal(call(), code, 'reader result');
+      if (code === unreadable && result?.code !== unreadable) assert.equal(error.cause, result);
+      assert.equal(error.details, undefined);
+      assert.equal(b.control.passed, writes);
+    }
+  }
+
+  const comparisons = await delegatedBuyerWorld(t);
+  const scope = 'approval_scope_changed', deadline = 'approval_deadline_changed', expired = 'session_key_expired';
+  for (const [patch, code] of [
+    [() => ({ buyer: 'other' }), scope], [() => ({ purchaseId: 'other' }), scope], [a => ({ binding: { ...a.binding } }), scope],
+    [() => ({ approvedAt: 1 }), unreadable], [() => ({ approvedAmountOs: '1' }), unreadable],
+    [() => ({ approvedAmountOs: '01', approvedAt: 1 }), unreadable], [() => ({ approvedAmountOs: '0', approvedAt: 1 }), scope],
+    [a => ({ originalDeadline: a.originalDeadline + 1 }), deadline], [a => ({ currentDeadline: a.currentDeadline + 1 }), deadline],
+    [a => ({ signedDelegation: { ...a.signedDelegation, extra: 0 } }), unreadable], [() => ({ rev: 'bad' }), unreadable],
+    [() => ({ terminal: true }), unreadable], [() => ({ withdrawn: true }), unreadable], [() => ({ currentDeadline: 1.1 }), unreadable],
+    [() => ({ originalDeadline: comparisons.now() }), expired], [a => ({ ...changedPair(a), currentDeadline: comparisons.now() }), expired],
+    [a => ({ ...changedPair(a), originalDeadline: a.originalDeadline + 1 }), 'approval_revision_changed'],
+    [a => ({ currentDeadline: a.currentDeadline + 1, buyer: 'other' }), deadline],
+  ]) {
+    const b = comparisons;
+    b.control.change = null;
+    const { call } = await bootstrapCall(b), writes = b.control.passed;
+    b.control.change = (method, id, a) => ({ ...a, ...patch(a) });
+    await refusal(call(), code, String(patch));
+    assert.equal(b.control.passed, writes);
+  }
+  const b = await delegatedBuyerWorld(t), endpoint = b.host.native.listing.seller.publicEndpoint;
+  const { p, call } = await bootstrapCall(b), original = protocolOf(b, p);
+  const approved = firstPair(b, p);
+  b.control.change = (method, id, a) => ({ ...a, ...approved });
+  b.failWrites(({ event }) => event === 'protocol_seller_approval_saved');
+  const sent = frontCounts(b);
+  const failed = await refusal(call(), unreadable, 'approval save');
+  assert.match(failed.cause.message, /process stops/);
+  assert.equal(snapshotOf(b, p).approved, null);
+  assert.deepEqual(frontCounts(b), sent);
+  b.failWrites(null);
+  await call();
+  const finished = protocolOf(b, p), records = b.records(p.id), after = frontCounts(b);
+  assert.deepEqual(snapshotOf(b, p).approved, approved);
+  const restore = { ...original, identity: undefined, challenge: undefined, sessionBegin: finished.sessionBegin,
+    sessionDelegation: finished.sessionDelegation, sellerRequests: finished.sellerRequests };
+  for (const closed of [true, false]) {
+    b.seedProtocol(p.id, restore);
+    const count = b.control.calls.length;
+    b.control.change = (method, id, a) => closed ? withdrawn : { ...a, ...approved };
+    if (closed) await assert.rejects(call(), { code: withdrawn.code });
+    else await call();
+    assert.deepEqual([b.control.calls.length - count, frontCounts(b), b.records(p.id)], [1, after, records]);
+  }
+
+  b.control.change = null;
+  const { p: q } = await identified(b), held = b.holdNext(CONTEXT), start = b.commandSends().length;
+  let selections = 0, decoys = 0;
+  b.setEndpoint(() => ({ endpoint, approval: ++selections === 1 ? { ...b.reader, read() { decoys++; throw sentinel; } } : b.reader }));
+  const pending = q.call('agreementContextAccept');
+  await held.reached;
+  b.control.change = () => withdrawn;
+  held.release();
+  await refusal(pending, withdrawn.code, 'late close');
+  const record = b.records(q.id).at(-1)[1];
+  assert.deepEqual([decoys, b.commandSends().length - start, record.lastClass, record.answer, entryOf(b, q, 'contextAcceptance').answer],
+    [0, 1, UNKNOWN, undefined, undefined]);
+  const recorder = b.requestRecords(q.id), body = bodyOf(commandsTo(b, CONTEXT).at(-1));
+  assert.throws(() => recorder.start(COMMANDS, { ...body, bodyHash: '0'.repeat(64) }), { code: 'stored_request_mismatch' });
+  const first = recorder.start(COMMANDS, body), winner = recorder.start(COMMANDS, body);
+  const latest = b.records(q.id);
+  first.finish(NOT_SENT);
+  assert.deepEqual(b.records(q.id), latest);
+  winner.finish(NOT_SENT);
+  assert.equal(b.records(q.id).at(-1)[1].clearAttempts, record.clearAttempts + 1);
+  b.setEndpoint(() => ({ endpoint, approval: b.reader }));
+  b.control.change = null;
+
+  for (const equal of [true, false]) {
+    const { p: rival, call: bootstrap } = await bootstrapCall(b), pair = firstPair(b, rival);
+    const before = b.sent(BOOTSTRAP).length;
+    b.control.change = (method, id, a) => {
+      const sessionBegin = protocolOf(b, rival).sessionBegin;
+      if (!sessionBegin.approvalSnapshot.approved) b.seedProtocol(id, { sessionBegin: { ...sessionBegin,
+        approvalSnapshot: { ...sessionBegin.approvalSnapshot, approved: pair } } });
+      return { ...a, ...pair, approvedAt: pair.approvedAt + Number(!equal) };
+    };
+    if (equal) await bootstrap();
+    else await assert.rejects(bootstrap(), { code: scope });
+    assert.deepEqual([snapshotOf(b, rival).approved, b.sent(BOOTSTRAP).length - before], [pair, Number(equal)]);
+    b.control.change = null;
+  }
+
+  const paid = await delegatedBuyerWorld(t, { paid: true }), { p: payment } = await paidPurchase(paid);
+  let route, checked = false;
+  paid.control.beforeTransmit = next => { route = next; };
+  paid.control.change = (method, id, answer) => {
+    if (route === PAYMENTS) checked = true;
+    return { ...answer, approvedAt: null, approvedAmountOs: null };
+  };
+  await reportPayment(paid, payment);
+  assert.ok(checked);
+  assert.equal(paid.commandSends(PAYMENTS).length, 0);
+});
+
+test('reopening a purchase keeps the original approval comparisons', async t => {
+  let b, count = 0;
+  const scope = 'approval_scope_changed', deadline = 'approval_deadline_changed', revision = 'approval_revision_changed';
+  for (const [field, code] of [
+    ['unchanged'], ['purchaseId', scope], ['buyer', scope], ['binding', scope], ['approvedAt', scope], ['approvedAmountOs', scope],
+    ['lost', scope], ['originalDeadline', deadline], ['currentDeadline', deadline], ['expiresAt', deadline],
+    ['bindingDigest', scope], ['signed', revision], ['both', revision], ['missing', 'approval_missing'], ['invalid', 'approval_unreadable'],
+  ]) {
+    if (count++ % 3 === 0) b = await delegatedBuyerWorld(t);
+    b.control.change = null;
+    const { p, call } = await bootstrapCall(b), pair = firstPair(b, p);
+    b.control.change = (method, id, a) => ({ ...a, ...pair });
+    const { message } = await call(), saved = snapshotOf(b, p), reader = b.reader;
+    assert.deepEqual(saved.approved, pair);
+    b.restart();
+    assert.notEqual(b.reader, reader);
+    assert.deepEqual(snapshotOf(b, p), saved);
+    const { sessionBegin, sessionDelegation } = protocolOf(b, p);
+    if (field === 'both') b.seedProtocol(p.id, { sessionDelegation: { ...sessionDelegation, signature: 'different' } });
+    if (field === 'expiresAt') b.seedProtocol(p.id, { sessionBegin: { ...sessionBegin, scope: { ...sessionBegin.scope, expiresAt: saved.expiresAt + 1 } } });
+    if (['bindingDigest', 'missing', 'invalid'].includes(field)) {
+      const altered = { bindingDigest: { ...saved, bindingDigest: '0'.repeat(64) }, invalid: { ...saved, signedRev: 3 } };
+      b.seedProtocol(p.id, { sessionBegin: { ...sessionBegin, approvalSnapshot: altered[field] } });
+    }
+    b.control.change = (method, id, a) => {
+      const answer = { ...a, ...pair };
+      if (field === 'signed') return changedPair(answer);
+      if (field === 'lost') return a;
+      if (field === 'binding') return { ...answer, binding: { ...a.binding } };
+      if (field in answer) answer[field] += 1;
+      return answer;
+    };
+    const before = b.sent(IDENTITY).length, run = p.call('agreementIdentityAccept', { presentationSignature: b.walletSign(message) });
+    if (code) await refusal(run, code, field);
+    else await run;
+    assert.equal(b.sent(IDENTITY).length - before, Number(!code));
+    if (!['bindingDigest', 'missing', 'invalid'].includes(field)) assert.deepEqual(snapshotOf(b, p), saved);
+  }
+  b.control.change = null;
+  await checkApprovalSpace(await delegatedBuyerWorld(t));
+});
+
+async function checkApprovalSpace(b) {
+  const unit = 1024 * 1024, request = 65536, response = 524288, extension = 256;
+  const sample = b.purchase(), initial = b.stored(sample.id).state;
+  await runSteps(b, sample, 'agreementBeginRequest');
+  const state = b.stored(sample.id).state, { sessionBegin, challengeScope } = state.protocol;
+  const size = value => Buffer.byteLength(JSON.stringify(value));
+  const reserve = response + 2 * request + extension;
+  await runSteps(b, sample, 'agreementBeginAccept');
+  const { body } = protocolOf(b, sample).sessionBegin;
+  const filled = { sessionBegin: { ...sessionBegin, body, padding: '' }, challengeScope };
+  const room = unit - size(filled) - (reserve - request);
+  const before = frontCounts(b);
+  for (const suffix of ['', 'x', 'é', '"']) {
+    const p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest');
+    const begin = protocolOf(b, p).sessionBegin;
+    b.seedProtocol(p.id, { sessionBegin: { ...begin, padding: 'x'.repeat(room - Number(suffix === 'é' || suffix === '"')) + suffix } });
+    const prior = rowBytes(b, p);
+    b.control.change = () => withdrawn;
+    await refusal(p.call('agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, out)), suffix ? 'seller_request_limit' : withdrawn.code, 'signed begin');
+    if (suffix) assert.equal(rowBytes(b, p), prior);
+    else {
+      const bytes = JSON.stringify(b.stored(p.id).state);
+      b.restart();
+      assert.equal(JSON.stringify(b.stored(p.id).state), bytes);
+    }
+  }
+  b.control.change = null;
+
+  // Fill answers before later requests, then handoff bodies beside one pending response.
+  const sellerRequests = {}, delegatedCommandHandoffs = {};
+  for (let i = 0; i < 32; i++) sellerRequests[`session:answer-${i}`] = { bodyB64: 'AAAA', answer: { headers: {}, bodyB64: 'A'.repeat(response - 4) } };
+  for (let i = 0; i < 256; i++) sellerRequests[`session:request-${i}`] = { bodyB64: 'A'.repeat(request - (i ? 0 : 128)) };
+  for (let i = 0; i < 128; i++) delegatedCommandHandoffs[i] = { bodyB64: 'A'.repeat(request), answer: 'A'.repeat(response - request - 2) };
+  delegatedCommandHandoffs[0] = { bodyB64: '' };
+  const patch = { sellerRequests, delegatedCommandHandoffs, padding: '' };
+  const remaining = 128 * unit - size({ ...state, protocol: { ...state.protocol, ...patch } }) - reserve - response - 4096;
+  assert.ok(remaining > 0 && size(state) > size(initial));
+  for (const suffix of ['', 'x', 'é', '"']) {
+    const p = b.purchase();
+    b.seedProtocol(p.id, { ...patch, padding: 'x'.repeat(remaining - Number(suffix === 'é' || suffix === '"')) + suffix });
+    const digest = () => sha256Hex(JSON.stringify(b.stored(p.id).state));
+    const prior = digest(), call = p.call('agreementBeginRequest', { address: b.address });
+    if (suffix) {
+      await refusal(call, 'seller_request_limit', 'whole state');
+      assert.equal(digest(), prior);
+    } else {
+      await call;
+      const saved = digest();
+      assert.notEqual(saved, prior);
+      b.restart();
+      assert.equal(digest(), saved);
+    }
+  }
+  assert.deepEqual(frontCounts(b), before);
+}

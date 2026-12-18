@@ -1,3 +1,4 @@
+import { fixtureApproval } from './approval-reader.mjs';
 import { channel } from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
@@ -150,11 +151,12 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
     anchor: { kind: 'storage-program', locator: listing.listingId } }) };
   const admission = { binding, currentLocal: () => events.changed ? { ...TEST_CONNECTION, connectionId: 'new' } : { ...TEST_CONNECTION } };
   const rpcUrl = source.pins.endpoint;
+  const approval = fixtureApproval({ db, binding });
   const sellerTransport = api.createSourceDemoSellerTransport({ authority, binding, effectBoundary: readOnlyBoundary,
     sessionPolicyFor: () => ({ expiresAt: now() + 1800000 }), endpointProofFor: refuse,
     delegatedCommandsFor: ({ terms }) => {
       if (terms.seller.claim !== listing.seller || terms.protocol.sellerAgent !== sellerOrigin) throw failure('seller_agent_changed');
-      return Object.freeze({ endpoint: sellerOrigin });
+      return Object.freeze({ endpoint: sellerOrigin, approval });
     } });
   seller.commitmentOptions = { authority: 'TEST-RUN-completed-purchase', binding };
   events.commitmentArgumentKeys = Object.keys(seller.commitmentOptions);

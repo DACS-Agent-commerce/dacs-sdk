@@ -49,7 +49,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const sessionDelegation = { payload, signature: w.buyer.sign(await wire.sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   const anchorAddress = fixedPriceAgreementLogicalAddress(JOB);
-  const p = await purchase(t, w, { paid: true, signedListing: made.listing, delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }), configureTerms(terms) {
+  const p = await purchase(t, w, { paid: true, signedListing: made.listing, delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }), configureTerms(terms) {
     terms.listing = { listingId: made.pin.listingId, version: made.pin.version, contentHash: made.pin.contentHash };
     terms.price = { amount: demText(priceOs), currency: 'DEM', amountOs: osText(priceOs) };
     terms.seller.payee = agreementTerms(made.agreement).payee;

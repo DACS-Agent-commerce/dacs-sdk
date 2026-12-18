@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
+const { begin, bootstrap, identity } = DACS_SELLER_SESSION_PATHS;
+const protocol = (b, p) => b.stored(p.id).state.protocol;
+const selected = b => ({ endpoint: b.host.native.listing.seller.publicEndpoint, approval: b.reader });
+
+async function prepared(b) {
+  const p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const { message } = await p.call('agreementBeginRequest', { address: b.address });
+  const args = { buyerProofSignature: b.walletSign(message) };
+  return { p, accept: () => p.call('agreementBeginAccept', args) };
+}
+async function laterSteps(b) {
+  const { p, accept } = await prepared(b);
+  await accept();
+  const { delegation } = await p.call('agreementIdentity', { address: b.address });
+  const delegate = () => p.call('agreementDelegation', { delegationSignature: b.walletSign(delegation.message) });
+  const identify = message => p.call('agreementIdentityAccept', { presentationSignature: b.walletSign(message) });
+  return { p, delegate, identify, command: () => p.call('agreementContextAccept') };
+}
+
+test('a delegated begin reads the approval once per stop check', async t => {
+  const b = await delegatedBuyerWorld(t), { p, accept } = await prepared(b);
+  let selections = 0, wrong = 0;
+  const decoy = () => { wrong++; throw new Error('probe'); };
+  b.setEndpoint(() => ++selections === 2 ? selected(b) : { ...selected(b), approval: { readBeginState: decoy, read: decoy } });
+  const observed = [];
+  b.control.change = (method, id, answer) => {
+    observed.push([method, id, b.records(id).length, b.sent(begin).length, b.control.passed]);
+    return answer;
+  };
+  await accept();
+  assert.deepEqual(observed, [[0, 0, 0], [1, 0, 0], [1, 1, 1]].map(counts => ['readBeginState', p.id, ...counts]));
+  assert.deepEqual([wrong, selections, b.control.entered, b.sent(begin).length], [0, 2, 1, 1]);
+  assert.ok(protocol(b, p).sessionBegin.claim);
+  assert.ok(b.events(p.id).some(event => event.type === 'protocol_seller_session_begun'));
+});
+
+test('an expired, withdrawn or terminal approval stops begin before the first byte', async t => {
+  let unsafe = false;
+  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 10000, makeService(options, factory) {
+    return factory({ ...options, now() {
+      if (!unsafe) return options.now();
+      unsafe = false;
+      return NaN;
+    } });
+  } });
+  for (const reason of ['expiry', 'withdrawn', 'terminal', 'clock', 'unsafe expiry']) {
+    b.control.change = null;
+    const { p, accept } = await prepared(b), saved = protocol(b, p).sessionBegin;
+    const start = b.control.calls.length;
+    if (reason === 'expiry') b.advanceBoth(saved.scope.expiresAt - b.now());
+    if (reason === 'withdrawn') b.writeStore('INSERT INTO approval_withdrawals VALUES (?,?)', p.id, new Date(b.now()).toISOString());
+    if (reason === 'terminal') b.seedProtocol(p.id, { sellerSessionFinalAt: b.now() });
+    if (reason === 'clock') b.control.change = (method, id, answer) => { unsafe = true; return answer; };
+    if (reason === 'unsafe expiry') {
+      b.seedProtocol(p.id, { sessionBegin: { ...saved, scope: { ...saved.scope, expiresAt: 1.5 } } });
+    }
+    const code = { expiry: 'session_key_expired', withdrawn: 'approval_withdrawn', terminal: 'approval_terminal' }[reason] ?? 'approval_unreadable';
+    await assert.rejects(accept(), { code }, reason);
+    assert.deepEqual(b.control.calls.slice(start), [{ method: 'readBeginState', id: p.id }]);
+    assert.deepEqual([protocol(b, p).sessionBegin.requestId, b.records(p.id).length, b.sent(begin).length], [saved.requestId, 0, 0]);
+  }
+});
+
+test('a changed signed delegation stops the request before its first byte', async t => {
+  const b = await delegatedBuyerWorld(t);
+  for (const step of ['bootstrap', 'command', 'digest']) {
+    b.control.change = null;
+    const { p, delegate, identify, command } = await laterSteps(b);
+    if (step === 'command') await identify((await delegate()).message);
+    const before = b.control.passed, revision = protocol(b, p).sessionBegin.approvalSnapshot?.signedRev;
+    b.control.change = (method, id, answer) => {
+      const signedDelegation = { ...answer.signedDelegation, signature: 'different' };
+      const rev = sha256Hex(canonicalize(signedDelegation));
+      return step === 'digest' ? { ...answer, rev } : { ...answer, signedDelegation, rev };
+    };
+    await assert.rejects(step === 'command' ? command() : delegate(), { code: step === 'digest' ? 'approval_unreadable' : 'approval_revision_changed' });
+    assert.equal(b.control.passed, before);
+    if (revision) assert.equal(protocol(b, p).sessionBegin.approvalSnapshot.signedRev, revision);
+  }
+});
+
+test('later delegated requests read the approval with read', async t => {
+  const b = await delegatedBuyerWorld(t);
+  for (const close of [1, 2, 0]) {
+    b.control.change = null;
+    const { p, delegate, identify, command } = await laterSteps(b);
+    const offset = b.control.calls.length, writes = b.sent(bootstrap).length;
+    let reads = 0;
+    b.control.change = (method, id, answer) => ++reads === close ? { current: false, code: 'approval_withdrawn' } : answer;
+    if (close) {
+      await assert.rejects(delegate(), { code: 'approval_withdrawn' });
+      const record = b.records(p.id).at(-1)[1];
+      assert.deepEqual([record.lastClass, record.answer, b.sent(bootstrap).length - writes],
+        [close === 1 ? SELLER_ANSWER_CLASS.NOT_SENT : SELLER_ANSWER_CLASS.UNKNOWN, undefined, close - 1]);
+    } else {
+      const { message } = await delegate();
+      assert.equal(reads, 2);
+      await identify(message);
+      assert.equal(b.sent(identity).length, 1);
+      const before = b.commandSends().length;
+      await command();
+      assert.ok(b.commandSends().length > before);
+      assert.equal(reads, 4 + 2 * b.commandSends().length);
+    }
+    assert.deepEqual(b.control.calls.slice(offset), Array.from({ length: reads }, () => ({ method: 'read', id: p.id })));
+  }
+});
+
+test('a delegated client without both reader methods is not built', async t => {
+  for (const branch of ['begin', 'command']) {
+    for (const missing of ['both', 'begin', 'read', 'bad read', 'bad begin', 'origin']) {
+      const b = await delegatedBuyerWorld(t);
+      const approval = { begin: { read: b.reader.read }, read: { readBeginState: b.reader.readBeginState },
+        'bad read': { ...b.reader, read: true }, 'bad begin': { ...b.reader, readBeginState: true }, origin: b.reader }[missing];
+      const { p, accept, delegate, identify, command } = branch === 'begin' ? await prepared(b) : await laterSteps(b);
+      if (command) await identify((await delegate()).message);
+      const before = [b.records(p.id), b.control.entered, b.deadlines(begin).length, b.commandSends().length];
+      const changed = approval === b.reader;
+      b.setEndpoint(() => ({ endpoint: changed ? 'https://other.invalid' : selected(b).endpoint, approval }));
+      await assert.rejects((command ?? accept)(), { code: changed ? 'seller_agent_changed' : 'seller_agent_unavailable' });
+      assert.deepEqual([b.records(p.id), b.control.entered, b.deadlines(begin).length, b.commandSends().length], before);
+    }
+  }
+});

@@ -1,3 +1,4 @@
+import { fixtureApproval } from '../../packages/dacs-client/test/helpers/approval-reader.mjs';
 import { register } from 'node:module';
 import { installFactoryStandIns } from '../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs';
 
@@ -29,14 +30,21 @@ export async function installPaidWorldSeams({ mock }) {
     } };
   } } });
 
+  const readers = new WeakMap();
   const transport = client('source-demo-seller-transport');
   const seller = await import(transport);
   mock.module(transport, { namedExports: { ...seller, createSourceDemoSellerTransport(options) {
     seams.endpointProofs.length = 0;
-    return seller.createSourceDemoSellerTransport({ ...options, endpointProofFor(claim) {
+    const slot = {};
+    const selected = seller.createSourceDemoSellerTransport({ ...options, delegatedCommandsFor(operation) {
+      const route = options.delegatedCommandsFor(operation);
+      return route && slot.reader ? { ...route, approval: slot.reader } : route;
+    }, endpointProofFor(claim) {
       seams.endpointProofs.push(claim);
       return options.endpointProofFor(claim);
     } });
+    readers.set(selected, slot);
+    return selected;
   } } });
 
   const protocol = client('protocol-purchases');
@@ -48,6 +56,8 @@ export async function installPaidWorldSeams({ mock }) {
       else delete options.dacsProtocol.sellerTransport;
       seams.omitProtocolOption = null;
     }
+    const slot = readers.get(options.dacsProtocol?.sellerTransport);
+    if (slot && !seams.endpointOnly) slot.reader = fixtureApproval({ db: options.db, binding: options.admission.binding });
     seams.protocolOptions.push(options);
     return purchases.createProtocolPurchases(options);
   } } });

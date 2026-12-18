@@ -1,3 +1,4 @@
+import { fixtureApproval } from '../../packages/dacs-client/test/helpers/approval-reader.mjs';
 // The client's public purchase entries (createProtocolPurchases, createPurchaseService) composed over a kit host, in two worlds.
 // The stand-in world (`purchaseWorld`) keeps stand-ins for what the client takes as inputs: Listing verifier, chain reads, native
 // source, the seller transport's resolvers, the payment evidence source and the operator context resolver; its resolver posts the
@@ -130,8 +131,9 @@ export async function purchaseWorld(t, { host, listing }) {
   // stops before any payment evidence read, so the evidence source never runs.
   const unused = (what) => () => { throw new Error(`TEST ${what} not in scope`); };
   const proof = await kitEndpointProof({ binding, local: currentLocal(), listingPin: host.listingPin, now: NOW });
+  const approval = fixtureApproval({ db, binding });
   const sellerTransport = createSourceDemoSellerTransport({ authority: COMMITMENT_AUTHORITY,
-    delegatedCommandsFor: () => ({ endpoint: listing.seller.publicEndpoint }),
+    delegatedCommandsFor: () => ({ endpoint: listing.seller.publicEndpoint, approval }),
     sessionPolicyFor: () => ({ expiresAt: NOW + 1_800_000 }), endpointProofFor: () => proof, effectBoundary: requestBoundary(t, { binding, currentLocal }).boundary });
   // The service's own seller requests, answered by the host.
   const reachHost = async (url, init) => {
@@ -624,7 +626,8 @@ export async function openCompletedBuyerWorld(options) {
     if (node && proof === null) throw new TypeError(NO_SELLER_SIGNER);
     const endpointProofCalls = { count: 0 };
     // The seller derives signed requests from the purchase's delegated commands.
-    const seller = { delegatedCommandsFor: () => ({ endpoint: fixture.sellerPublicEndpoint }),
+    const approval = fixtureApproval({ db, binding });
+    const seller = { delegatedCommandsFor: () => ({ endpoint: fixture.sellerPublicEndpoint, approval }),
       sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
       endpointProofFor: (operation) => {
         endpointProofCalls.count++;

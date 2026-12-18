@@ -986,3 +986,27 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.deepEqual([resumeEntries(w, p).length, w.commandSends(PAYMENTS).length, suspensionOf(w, p).id, deliverablesOn(w).length], [0, sends, id, 0]);
   });
 });
+
+test('a refused payment resume keeps the suspension and sends no payment', async t => {
+  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+  const { p } = await withheldPurchase(w), suspension = suspensionOf(w, p);
+  const effects = () => [w.commandSends(PAYMENTS).length, w.approval.prepared.length, w.signatures(), deliverablesOn(w).length];
+  const before = effects(), routes = [];
+  let checked = false;
+  w.control.beforeTransmit = route => {
+    routes.push(route);
+    if (route === PAYMENTS) w.control.change = (method, id, answer) => {
+      checked = true;
+      return { ...answer, approvedAt: null, approvedAmountOs: null };
+    };
+  };
+  await act(p, suspension.id);
+  assert.deepEqual(routes, [STATE, PAYMENTS]);
+  assert.ok(checked);
+  assert.deepEqual(suspensionOf(w, p), suspension);
+  assert.deepEqual(effects(), before);
+  w.control.change = w.control.beforeTransmit = null;
+  await p.call('protocolRecheck');
+  assert.deepEqual(effects(), before);
+  assert.deepEqual(suspensionOf(w, p), suspension);
+});
