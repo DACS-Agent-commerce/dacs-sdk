@@ -57,6 +57,14 @@ async function replay(t) {
       res.writeHead(200, { 'content-type': 'application/json' }).end(enrollment(call.data));
       return;
     }
+    // A JS undefined header can reach a node as the literal string "undefined".
+    // The observer and wallet preparation calls are all unauthenticated.
+    if (['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'].includes(call.message) &&
+        ['identity', 'signature', 'timestamp'].some(name => Object.hasOwn(req.headers, name))) {
+      misses.push('unexpected authentication headers');
+      res.writeHead(400).end();
+      return;
+    }
     calls.push(call.message);
     // The test-only wallet owns a different address from the captured zero-nonce account.
     const data = walletAddress && isDeepStrictEqual(call.data, { address: walletAddress }) ? { address } : call.data;
