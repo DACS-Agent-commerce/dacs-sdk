@@ -91,6 +91,10 @@ const SOURCE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const IDENTITY_MAX_AGE_MS = 60000;
 // The node calls a source read may make: preparation and inclusion reads, and the storage-proof and finalized-head reads of the
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
+function checkedRead(body, answer) {
+  return activeRig() && body?.method === 'nodeCall' ? rigReadReply(body.params?.[0]?.message, answer) : answer;
+}
+
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
   'searchStoragePrograms', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
 // What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
@@ -345,7 +349,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
   const post = async (body, headers = {}, { signal } = {}) => {
     const answer = await fetchBoundedJson(endpoint, { method:'POST', body, headers, fetchImpl:(...args) => owner.fetchImpl(...args),
       timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(endpoint).origin });
-    return rigReadReply(body?.params?.[0]?.message, answer);
+    return checkedRead(body, answer);
   };
   const reviewedReads = {};
   const bind = ({ signal } = {}) => createDemosNetworkBinder({ expected, fallback, stabilisedGenesis, now, timeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS,
@@ -421,7 +425,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const raw = async (body, headers = {}, { signal } = {}) => {
     signal?.throwIfAborted();
     await context();
-    return rigReadReply(body?.params?.[0]?.message, await post(body, headers, signal));
+    return checkedRead(body, await post(body, headers, signal));
   };
   // The one request of an effectful call (confirmation, broadcast, recovery's confirmation and resend).
   // Every await, the transport context included, finishes first. Then `final` (the effect boundary's last
@@ -454,7 +458,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
       if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message) && !(activeRig() && body?.params?.[0]?.message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
       const answer = await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
-      return rigReadReply(body?.params?.[0]?.message, answer);
+      return checkedRead(body, answer);
     });
   };
   const node = async (message, data, options) => {

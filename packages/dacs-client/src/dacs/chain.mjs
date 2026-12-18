@@ -1,4 +1,4 @@
-import { rigReadReply } from '../util/node-read-envelope.mjs';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // Read-only Demos chain access. No keys, no writes, no broadcasts.
 //
 // Provenance: the RPC surface follows Community dacs-directory@074f040
@@ -138,8 +138,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return response;
   };
 
-  async function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
-    const answer = await fetchBoundedJson(base, {
+  function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
       method: 'POST',
@@ -148,13 +148,18 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       maxBytes,
       expectedOrigin: origin,
     });
-    return rigReadReply(message, answer);
   }
 
   async function nodeCall(message, data, { signal } = {}) {
     const payload = await nodePayload(message, data, observingFetch, signal);
     if (!payload || payload.result !== 200 || !Object.hasOwn(payload, 'response')) {
       throw new OutboundError('unavailable', `Demos RPC ${message} returned a non-200 result`);
+    }
+    // Standalone readers also accept a two-field SDK reply. The rig transport
+    // verifies the complete node envelope before passing it to this reader.
+    if (['getAddressInfo', 'getAddressNonce', 'getNetworkParameters'].includes(message)
+        && Object.hasOwn(payload, 'extra') && !emptyOrNull(payload.extra)) {
+      throw new OutboundError('invalid', 'Unexpected metadata on a Demos account or fee read');
     }
     return payload.response;
   }

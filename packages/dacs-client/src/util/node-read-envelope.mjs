@@ -1,5 +1,4 @@
 import { OutboundError } from './http.mjs';
-import { activeRig } from './network-selection.mjs';
 
 export function rpcEnvelope(answer, result, extra) {
   return answer !== null && typeof answer === 'object' && !Array.isArray(answer)
@@ -16,7 +15,7 @@ export const emptyOrNull = extra => extra === '' || extra === null;
 // Validate captured rig successes before a reader unwraps or relays them. Leave errors,
 // writes and other messages to their own decoders (some carry structured metadata).
 export function rigReadReply(message, answer) {
-  if (activeRig() && answer?.result === 200) {
+  if (answer?.result === 200) {
     const expected = nullable.includes(message) ? emptyOrNull
       : message === 'getChainIdentity' || message === 'getBlockByNumber' ? '' : undefined;
     if (expected !== undefined && !rpcEnvelope(answer, 200, expected)) {
