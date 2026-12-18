@@ -4,8 +4,9 @@
 // substitute is never shipped. Register it with the connector URL:
 // `register('./testnet-buy-https-loader.mjs', import.meta.url, { data: { url: CONNECTOR_URL } })`, and set
 // `globalThis.__dacsTestnetBuyFetchImpl` to the same fetch the command is given before the purchase starts.
-const ADAPTER_SOURCE = `
+const adapterSource = replayTimeoutMs => `
 const DEFAULT_DEADLINE_MS = 10_000;
+const REPLAY_TIMEOUT_MS = ${JSON.stringify(replayTimeoutMs)};
 
 /** The substitute connector error, kept name-compatible with the client's own class. */
 export class SellerHttpsConnectorError extends Error {
@@ -26,7 +27,7 @@ export function createSellerHttpsConnector() {
       const fetchImpl = globalThis.__dacsTestnetBuyFetchImpl;
       if (typeof fetchImpl !== 'function') throw new SellerHttpsConnectorError('admit', 'other', 'no test fetch is installed');
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+      const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), REPLAY_TIMEOUT_MS ?? options.deadlineMs ?? DEFAULT_DEADLINE_MS);
       try {
         const answer = await fetchImpl(new URL(options.path, options.origin).href, { method: options.method ?? 'GET',
           headers: options.headers, body: options.body, signal: controller.signal, redirect: 'error' });
@@ -39,15 +40,16 @@ export function createSellerHttpsConnector() {
 }
 `;
 
-let connectorUrl;
+let connectorUrl, source;
 
 /** Receives the URL of the one connector module this hook serves. */
-export async function initialize({ url }) {
+export async function initialize({ url, replayTimeoutMs }) {
   connectorUrl = url;
+  source = adapterSource(replayTimeoutMs);
 }
 
 /** Serves the fetch-backed substitute for the connector module; every other module loads unchanged. */
 export async function load(url, context, nextLoad) {
   if (url !== connectorUrl) return nextLoad(url, context);
-  return { format: 'module', shortCircuit: true, source: ADAPTER_SOURCE };
+  return { format: 'module', shortCircuit: true, source };
 }

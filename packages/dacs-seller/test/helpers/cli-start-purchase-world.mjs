@@ -3,9 +3,7 @@
 // drives jobs over loopback HTTP to a host startSellerHost runs with the real createSellerCapabilityFactory.
 //
 // Each stand-in is here because the real piece cannot run against the scripted node:
-// - The Listing carries its deliverable's size and is signed for the scripted node's clock (T0). `listing publish` signs neither:
-//   its terms have no expectedSizeBytes, which the seller agent requires before it answers a proposal, and its clock is the wall
-//   clock, while the scripted node's blocks are at T0. So stage 5 is adopted from a CREATE this world signs with the fixture key.
+// - Most tests adopt a Listing made at the scripted node's clock (T0). The rig replay runs listing publish at T0 instead.
 // - The buyer's Agreement CREATE is signed here with the buyer's key and served by the fixture node; `node.serve` signs with the
 //   seller's key, and the seller's Agreement reader requires the buyer as writer.
 // - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
@@ -116,14 +114,13 @@ function purchaseListing(config, signer, produce) {
 
 // Puts `listing`'s CREATE, signed by `signer` and recording `binding`, on `node` as a TP-1 node holds it once confirmed in block 1.
 // Returns the live count `{ reads }` of the node's answers to the Listing program's read.
-function publishListing(node, listing, signer, binding, replay) {
+function publishListing(node, listing, signer, binding) {
   const logicalAddress = listingAddress(signer.claim, listing.listingId, listing.listingVersion), programName = logicalToStorageProgramName(logicalAddress);
   const storageAddress = deriveStorageAddress(signer.address, programName, 1);
   const tx = buildStorageProgramCreatePayload({ from: signer.address, storageAddress, programName, logicalAddress, signedListing: listing, nonce: 1, timestamp: T0 });
   Object.assign(tx.content, { from_ed25519_address: signer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
   tx.content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)), networkBinding: structuredClone(binding) };
-  if (replay) replay.signListing(signer, tx);
-  else signHash(signer, tx);
+  signHash(signer, tx);
   node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
   serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(listing),
     metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
@@ -311,11 +308,18 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
-  const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
-  const listingProgram = publishListing(node, listing, signer, replay?.binding ?? listingBinding, replay);
-  replay?.install(node);
-  const stage5 = reopened === null ? await publishListingStage(dataDirectory, listing.listingId, 5, await adoptedStageFields(node, listing, replay?.binding.endpoint))
-    : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
+  let stage5, listingProgram;
+  if (replay) {
+    replay.install(node);
+    await replay.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch });
+    stage5 = (await readListingPublication(dataDirectory, config.listing.listingId)).at(-1);
+  } else {
+    const signed = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
+    listingProgram = publishListing(node, signed, signer, listingBinding);
+    stage5 = reopened === null ? await publishListingStage(dataDirectory, signed.listingId, 5, await adoptedStageFields(node, signed))
+      : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
+  }
+  const listing = stage5.listing;
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
     manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };

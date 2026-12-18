@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { register } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { withRigProfile } from '@kynesyslabs/dacs/rig';
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { fakeNode } from '../rig/fake-node.mjs';
 import replies from '../rig/node-replies-b4f11ef.json' with { type: 'json' };
 import { installFactoryStandIns } from '../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs';
@@ -15,11 +15,15 @@ import capture from '../rig/live-d-reads.json' with { type: 'json' };
 installFactoryStandIns();
 register('./testnet-buy-https-loader.mjs', import.meta.url, { data: {
   url: new URL('../../packages/dacs-client/src/dacs/seller-https-connector.mjs', import.meta.url).href,
+  // This in-process fixture persists both sides on the same filesystem under load.
+  replayTimeoutMs: 300_000,
 } });
 const { openBuyerReadback } = await import('../../scripts/testnet-buy/buyer.mjs');
 const { readbackPurchase } = await import('../../scripts/testnet-buy/steps.mjs');
 const { createPaidWorld, assertPaymentOnly } = await import('./paid-world.mjs');
 const { newDataDirectory } = await import('../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs');
+const { runListingPublish } = await import('../../packages/dacs-seller/src/cli/listing-publish.mjs');
+const { loadServiceProducer } = await import('../../packages/dacs-seller/src/cli/service-producer.mjs');
 const { createTestnetAdmission } = await import('../../packages/dacs-seller/src/cli/testnet-admission.mjs');
 const { createPassiveListingReader } = await import('../../packages/dacs-seller/src/devnet-demo/passive-listing-reader.mjs');
 const { T0 } = await import('../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs');
@@ -67,18 +71,27 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
       },
       config: { listing: { listingId: published.listingId, displayName: published.seller.displayName, title, description, category, tags,
         priceDem: published.pricing.price.amount, deadlineSecAfterCommit: published.terms.deadlineSecAfterCommit },
+        service: { kind: 'fixed-text', text: 'DACS rig delivery received.' },
         rpcUrl: endpoint, publicOrigin: rig.sellerOrigins[0], directoryOrigin: rig.directoryOrigins[0],
         networkProfile: { kind: 'rig', file: options.out }, receiptFeeCeilings: { payFeeCeilingOs: '18000000000', anchorFeeCeilingOs: '18000000000' } },
-      signListing(signer, tx) {
-        Object.assign(tx.content, { chainIdentity, reference_block: height });
-        tx.hash = sha256Hex(JSON.stringify(tx.content));
-        tx.signature = { type: 'ed25519', data: '0x' + signer.signBytes(Buffer.from('demos-tx:v1:' + rig.signatureChainId + ':' + tx.hash)).toString('hex') };
+      async publish(options) {
+        const offline = t.mock.method(globalThis, 'fetch', async () => Response.json({}));
+        try {
+          await runListingPublish({ ...options, ...replay.evidence, stdout: { write() {} },
+            historyScanner: async () => ({ status: 'ok', anchors: [] }), authorize: async () => true });
+        } finally { offline.mock.restore(); }
       },
       install(node) {
         const previous = node.fetch;
         node.fetch = async (url, init) => {
           const call = init.body && JSON.parse(init.body).params[0];
-          if (!call) return previous(url, init);
+          if (!call) {
+            const response = await previous(url, init);
+            if (!response.ok || !new URL(url).pathname.startsWith('/storage-program/')) return response;
+            const program = await response.json();
+            const created = [...node.applied.values()].find(tx => tx.content.to === program.storageAddress && tx.content.type === 'storageProgram');
+            return Response.json(created ? { ...program, createdByTx: created.hash, interactionTxs: [created.hash] } : program);
+          }
           const { message, data } = call;
           if (message === 'getParticipantEnrollmentProof') {
             const { version, ...request } = data;
@@ -109,6 +122,14 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
       },
     };
     const world = await createPaidWorld(t, { seams: {}, replay });
+    const { listing } = world;
+    assert.equal(world.stage5.origin, 'local-stages');
+    assert.equal(world.node.broadcasts.length, 1);
+    const produce = await loadServiceProducer(world.config.service, world.signer.claim);
+    const listingRef = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+    const report = produce({ listing, agreement: { jobId: '0'.repeat(26), listingRef }, settlementId: `demos:${'0'.repeat(64)}` });
+    assert.equal(listing.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(report)));
+    t.diagnostic(`published ${listing.listingId} expectedSizeBytes=${listing.offering.deliverable.expectedSizeBytes}`);
     const { buyer, record } = await world.run();
     assert.equal(record.success, true, JSON.stringify(record.steps));
     assert.ok(admitted.length);
