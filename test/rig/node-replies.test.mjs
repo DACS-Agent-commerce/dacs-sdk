@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { bindTp1Profile, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { createAuthorityReader } from '@kynesyslabs/dacs-client';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
@@ -18,7 +18,8 @@ import { rigReadReply } from '../../packages/dacs-client/src/util/node-read-enve
 import { sourceBlockReader } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
 import { createNodeObserver } from '../../packages/dacs-client/src/wallet/node-observer.mjs';
 import { openDoctorNode } from '../../packages/dacs-seller/src/devnet-demo/doctor-node.mjs';
-import { readPackagedListingEvidence } from '../../packages/dacs-seller/src/cli/seller-composition.mjs';
+import { readListingCreateHistory, readPackagedListingEvidence } from '../../packages/dacs-seller/src/cli/seller-composition.mjs';
+import { retainedCreateAction } from '../../packages/dacs-seller/src/cli/listing-create-history.mjs';
 import { readQualificationObservation } from '../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 import replies from './node-replies-b4f11ef.json' with { type: 'json' };
@@ -26,11 +27,35 @@ import replies from './node-replies-b4f11ef.json' with { type: 'json' };
 const address = replies.find(row => row.message === 'getAddressInfo').data.address;
 const quiet = { write() {} };
 
-async function replay(t) {
+const head = JSON.parse(replies.find(row => row.message === 'getLastBlockNumber').raw).response;
+const laterHead = head + 10000;
+
+// b4f11efe manageExecution -> endpointValidation -> confirmTransaction.
+// Neither the legacy Transaction.confirmTx helper nor its signature is on this path.
+function listingAnswer(tx, key, scenario) {
+  const reference = tx.content.reference_block;
+  const missing = !Number.isSafeInteger(reference) || reference < 0;
+  const busy = scenario === 'busy';
+  // Exercise an exact head and a far-expired one, without guessing the window boundary.
+  const current = scenario === 'expired' ? laterHead : head;
+  const valid = !busy && !missing && reference === current;
+  const reason = missing ? 'is missing or not a block height' : `${reference} is outside the allowed window at block ${current}`;
+  const message = busy ? 'This node is busy validating transactions; retry shortly'
+    : valid ? '[Tx Validation] Transaction signature verified\n'
+    : `[Tx Validation] [REFERENCE BLOCK ERROR] content.reference_block ${reason}; sign the transaction again\n`;
+  const data = { valid, reference_block: busy ? null : valid ? reference : current, message, gas_operation: null, transaction: busy ? null : tx };
+  if (scenario === 'mismatched') data.reference_block++;
+  const digest = Buffer.from(sha256Hex(JSON.stringify(data)));
+  const signature = { type: 'ed25519', data: '0x' + sign(null, digest, key.privateKey).toString('hex') };
+  const rpc_public_key = busy ? null : { type: 'ed25519', data: '0x' + Buffer.from(key.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex') };
+  return { result: 200, response: { data, signature, rpc_public_key }, require_reply: false, extra: scenario === 'empty' ? '' : null };
+}
+
+async function replay(t, scenario) {
   const dir = await mkdtemp(join(tmpdir(), 'rig-replay-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const misses = [];
-  const confirmations = [], broadcasts = [], calls = [];
+  const confirmations = [], broadcasts = [], calls = [], answers = [], relayed = [];
   const attestation = generateKeyPairSync('ed25519');
   let override, walletAddress, enrollment;
   const server = createServer(async (req, res) => {
@@ -43,12 +68,18 @@ async function replay(t) {
       // and reject every broadcast locally. No node receives these requests.
       if (call.extra === 'confirmTx') {
         confirmations.push(call.data);
+        if (call.data.content.data[1]?.metadata?.artifactKind === 'Listing') {
+          const answer = listingAnswer(call.data, attestation, scenario);
+          answers.push(answer);
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+          return;
+        }
         const response = { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: call.data },
           signature: { type: 'ed25519', data: '0x' + '5'.repeat(128) }, rpc_public_key: { type: 'ed25519', data: '0x' + '6'.repeat(64) } };
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));
         return;
       }
-      if (call.extra === 'broadcastTx') broadcasts.push(call.data.response.data.transaction);
+      if (call.extra === 'broadcastTx') { broadcasts.push(call.data.response.data.transaction); relayed.push(call.data); }
       else misses.push(call.extra);
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: 400, response: 'TEST refusal', require_reply: false, extra: null }));
       return;
@@ -59,7 +90,7 @@ async function replay(t) {
     }
     // A JS undefined header can reach a node as the literal string "undefined".
     // The observer and wallet preparation calls are all unauthenticated.
-    if (['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'].includes(call.message) &&
+    if (['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce', 'getLastBlockNumber'].includes(call.message) &&
         ['identity', 'signature', 'timestamp'].some(name => Object.hasOwn(req.headers, name))) {
       misses.push('unexpected authentication headers');
       res.writeHead(400).end();
@@ -98,7 +129,7 @@ async function replay(t) {
     if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
     else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
   });
-  return { dir, options, hash, confirmations, broadcasts, calls, attestation, answerEnrollment(answer) { enrollment = answer; }, bindAddress(value) { walletAddress = value; }, endpoint: rpc + '/', change(message, mutate) {
+  return { dir, options, hash, confirmations, broadcasts, calls, answers, relayed, attestation, answerEnrollment(answer) { enrollment = answer; }, bindAddress(value) { walletAddress = value; }, endpoint: rpc + '/', change(message, mutate) {
     override = row => {
       if (row.message !== message) return;
       const reply = JSON.parse(row.raw);
@@ -246,12 +277,15 @@ test('the strict recovery reader checks rig build metadata and the numeric genes
   }, quiet);
 });
 
-for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepare and approve a ${kind} CREATE through the Node wallet`, async t => {
-  const { dir, options, endpoint, bindAddress, confirmations, broadcasts, calls, change } = await replay(t);
+for (const scenario of ['valid', 'empty', 'expired', 'busy', 'mismatched', 'SettlementEvidence']) test(scenario === 'SettlementEvidence'
+  ? 'rig seller can prepare and approve a SettlementEvidence CREATE through the Node wallet'
+  : `rig Listing publish with b4f11efe confirm (${scenario})`, async t => {
+  const { dir, options, endpoint, bindAddress, confirmations, broadcasts, calls, change, answers, relayed } = await replay(t, scenario);
   const { createSellerNodeWallet, walletOptions, sellerApproval, inWalletPass, api, evidenceInput } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
   const { acquireSellerStateLock } = await import('../../packages/dacs-seller/src/devnet-demo/seller-state-lock.mjs');
   const { mnemonicSigner } = await import('../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs');
   const { listingCreateRequest } = await import('../../packages/dacs-seller/test/helpers/listing-create-fixture.mjs');
+  const { createExactOperatorApproval, signedContentDebitOs } = await import('../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs');
   const signer = await mnemonicSigner();
   await withRigProfile(options.out, async rig => {
     const node = openDoctorNode({ rpcUrl: endpoint, sellerClaim: signer.claim });
@@ -259,7 +293,9 @@ for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepa
     const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: owner.currentLocal(), readAuthority: node.readAuthority });
     const stateLock = await acquireSellerStateLock(dir);
     const prompts = [];
-    const approve = Object.assign(async prompt => { prompts.push(prompt); return true; }, sellerApproval());
+    const manual = createExactOperatorApproval({ maxTotalOs: '50000000000', evidencePath: join(dir, 'seller-approvals.jsonl'),
+      sellerApproval: { mode: 'manual' }, authorize: async ({ request }) => { prompts.push(request); return true; } });
+    const approve = Object.assign(manual, sellerApproval());
     const connection = { owner, admission: { binding, currentLocal: owner.currentLocal } };
     const { readDeploymentEvidence } = await readPackagedListingEvidence();
     const wallet = await createSellerNodeWallet(await walletOptions({ connection, directory: dir, stateLock,
@@ -267,7 +303,7 @@ for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepa
     try {
       const account = wallet.address;
       bindAddress(account);
-      if (kind === 'SettlementEvidence') {
+      if (scenario === 'SettlementEvidence') {
         const input = evidenceInput({ wallet });
         const adapter = wallet.paymentEvidenceAdapter;
         const { approval } = await adapter.approveAhead(input);
@@ -285,18 +321,30 @@ for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepa
       const profile = view.getWriteProfile();
       assert.equal(profile.nativeOnly, false);
       assert.ok(profile.demoArtifactPublication.artifactKinds.includes('Listing'));
-      change('getNetworkInfo', reply => { reply.response.forks.signatureDomain.activated = false; });
-      await assert.rejects(view.approveAhead(request), { code: 'profile_not_admitted' });
-      assert.equal(prompts.length, 0);
-      assert.equal(confirmations.length, 0);
-      change();
-      const ahead = await view.approveAhead(request);
-      assert.ok(ahead.approval, ahead.answer?.error?.code);
-      assert.equal(confirmations.length, 0);
-      const result = await inWalletPass({ owner, wallet }, () => view.request(request, { approval: ahead.approval }),
-        { deadline: Date.now() + 10000, context: api.passContext({ operationClass: 'job-create', currentAuthorization: () => true }) });
-      assert.equal(prompts.length, 1, result.error?.code);
-      assert.equal(result.success, false);
+      const { createDevnetDemoArtifactAnchor } = await import('../../packages/dacs-seller/src/devnet-demo/artifact-anchor.mjs');
+      const { logicalAddress, transaction } = request.params[0];
+      const context = { operationClass: 'job-create', currentAuthorization: () => true };
+      const anchor = createDevnetDemoArtifactAnchor({ ...wallet, journal: wallet.artifactJournal, network: wallet.sourceCapability.pins.network,
+        signer, binding, observeIdentity: node.readAuthority, stopped: () => false,
+        runCreate: (_, work) => inWalletPass({ owner, wallet }, work, { deadline: Date.now() + 10000, context: api.passContext(context) }) });
+      const publish = () => anchor.publish({ ...context, logicalAddress, artifact: transaction.content.data[1].data, artifactKind: 'Listing' });
+      if (scenario === 'valid') {
+        const missing = await view.approveAhead(request);
+        assert.equal(missing.answer?.error?.code, 'invalid_params');
+        transaction.content.reference_block = head;
+        change('getNetworkInfo', reply => { reply.response.forks.signatureDomain.activated = false; });
+        await assert.rejects(view.approveAhead(request), { code: 'profile_not_admitted' });
+        for (const height of [-1, 1.5, '646', null, Number.MAX_SAFE_INTEGER + 1]) {
+          change('getLastBlockNumber', reply => { reply.response = height; });
+          await assert.rejects(publish(), { code: 'indeterminate' });
+        }
+        assert.equal(prompts.length, 0);
+        assert.equal(confirmations.length, 0);
+        change();
+      }
+      const result = await publish();
+      assert.equal(prompts.length, 1, result.reason);
+      assert.equal(result.noResend, true);
       const { content } = prompts[0];
       assert.equal(content.artifactKind, 'Listing');
       assert.ok(content.evidence.includes(`demos-tx:v1:${rig.signatureChainId}`));
@@ -309,13 +357,53 @@ for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepa
       assert.equal(content.networkBinding.endpoint, endpoint);
       assert.equal(content.networkBinding.bindingId, profile.transportBinding.bindingId);
       assert.ok(calls.includes('getNetworkParameters') && calls.includes('getAddressNonce'));
-      assert.equal(confirmations.length, 1, result.error?.code);
+      assert.equal(confirmations.length, 1, result.reason);
+      assert.ok(calls.includes('getLastBlockNumber'));
+      assert.equal(content.referenceBlock, head);
+      assert.equal(confirmations[0].content.reference_block, head);
+      assert.equal(sha256Hex(JSON.stringify(confirmations[0].content)), confirmations[0].hash);
       assert.equal(confirmations[0].content.chainIdentity, rig.chain.genesisHash);
       assert.equal(JSON.stringify(confirmations[0].content.data[1]), content.exactCreate);
       verifyRigSignature(confirmations[0], rig);
-      assert.equal(broadcasts.length, 1, result.error?.code);
+      const history = await readListingCreateHistory({ transport: wallet.sourceCapability, address: account, logicalAddress });
+      const { data, signature, rpc_public_key } = answers[0].response;
+      const ledger = await manual.approvedCreateRequests({ seller: signer.claim, address: account, sourceBinding: profile.transportBinding });
+      assert.deepEqual(ledger.map(entry => entry.request), prompts);
+      assert.equal(typeof signedContentDebitOs(confirmations[0].content, prompts[0]), 'bigint');
+      assert.equal(signedContentDebitOs({ ...confirmations[0].content, reference_block: head + 1 }, prompts[0]), null);
+      if (rpc_public_key) assert.ok(verifyDemosSignature({ address: rpc_public_key.data, message: sha256Hex(JSON.stringify(data)), signature: signature.data }));
+      if (['busy', 'expired', 'mismatched'].includes(scenario)) {
+        assert.equal(data.valid, scenario === 'mismatched');
+        assert.match(result.reason, scenario === 'mismatched' ? /^upstream_unavailable/ : /^confirm_rejected/);
+        assert.equal(broadcasts.length, 0);
+        assert.deepEqual(history.records.map(record => record.state), ['signed', 'confirm-started', 'confirm-unknown']);
+        assert.equal(history.records.at(-1).cause.code, 'stage_answer_not_accepted');
+        assert.deepEqual(retainedCreateAction(history), { code: 'listing_publication_unresolved', detail: 'confirmation-not-usable' });
+        if (scenario === 'expired') {
+          // A new Listing has its own intent. The unbroadcast reference
+          // refusal did not consume this test account's next nonce.
+          const { fixtureListing } = await import('../../packages/dacs-seller/test/fixtures/listings.mjs');
+          const artifact = fixtureListing(signer, { listingId: 'replacement', publicEndpoint: rig.sellerOrigins[0] });
+          const replacement = listingAddress(signer.claim, artifact.listingId, artifact.listingVersion);
+          change('getLastBlockNumber', reply => { reply.response = laterHead; });
+          const next = await anchor.publish({ ...context, logicalAddress: replacement, artifact, artifactKind: 'Listing' });
+          assert.equal(prompts.length, 2, next.reason);
+          assert.equal(confirmations.length, 2);
+          assert.equal(confirmations[1].content.nonce, 1);
+          assert.notEqual(confirmations[1].content.to, confirmations[0].content.to);
+          assert.equal(confirmations[1].content.reference_block, laterHead);
+          assert.match(next.reason, /^broadcast_rejected/);
+          assert.deepEqual(broadcasts, [confirmations[1]]);
+        }
+        return;
+      }
+      assert.equal(data.valid, true);
+      assert.equal(history.records[2].state, 'confirm-acknowledged');
+      assert.deepEqual(relayed, answers);
+      assert.match(result.reason, /^broadcast_rejected/);
+      assert.equal(broadcasts.length, 1, result.reason);
       assert.ok(JSON.stringify(broadcasts[0]) === JSON.stringify(confirmations[0]));
-    } finally { await wallet.close(); stateLock.release(); await node.close(); }
+    } finally { await wallet.close(); await manual.stop(); stateLock.release(); await node.close(); }
   }, quiet);
 });
 
