@@ -8,7 +8,7 @@ import type { DemosWriteJournal } from "./demosWriteJournal.js";
 /** Expected network: the genesis hash, with an optional genesis-declared id. */
 export interface ExpectedDemosChainIdentity {
   genesisHash: string;
-  chainId?: string | null;
+  chainId?: string | number | null;
 }
 
 /** Configuration for the optional Demos-backed adapter. */

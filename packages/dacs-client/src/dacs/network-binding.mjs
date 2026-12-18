@@ -176,11 +176,17 @@ function genesisProjection(value) {
   return genesis;
 }
 
+// Keep text distinct from numbers even when their decimal spelling matches.
+function validChainId(value) {
+  return value === null || (typeof value === 'string' && value.trim().length > 0) ||
+    (Number.isSafeInteger(value) && value >= 0);
+}
+
 // The node's `getChainIdentity` answer: `{ chainId, genesisHash, genesisDataHash }` in the exact RPC envelope.
 function chainIdentityAnswer(value) {
   const answer = exactRpcResponse(value);
   exactKeys(answer, ['chainId', 'genesisHash', 'genesisDataHash'], 'malformed_observation');
-  if (answer.chainId !== null && typeof answer.chainId !== 'string') fail('malformed_observation', 'The chain id must be text or null');
+  if (!validChainId(answer.chainId)) fail('malformed_observation', 'The chain id must be non-empty text, a non-negative safe integer or null');
   bareHash(answer.genesisHash);
   bareHash(answer.genesisDataHash);
   return answer;
@@ -211,8 +217,8 @@ function stabilisedGenesisPolicy(value, expected) {
   if (typeof policy.documentation !== 'string' || !policy.documentation.trim() || policy.documentation.length > 512) {
     fail('invalid_policy', 'A stabilised genesis requires a reviewed reference');
   }
-  if (policy.chainId !== null && (typeof policy.chainId !== 'string' || !policy.chainId.trim() || policy.chainId.length > 160)) {
-    fail('invalid_policy', 'The reviewed chain id must be bounded text or null');
+  if (!validChainId(policy.chainId) || (typeof policy.chainId === 'string' && policy.chainId.length > 160)) {
+    fail('invalid_policy', 'The reviewed chain id must be bounded text, a non-negative safe integer or null');
   }
   for (const key of ['genesisHash', 'genesisDataHash', 'blockOneHash']) policy[key] = identity(policy[key], 'invalid_policy');
   if (policy.genesisHash !== expected.chainIdentity) fail('invalid_policy', 'The reviewed genesis hash must be the pinned chain identity');
@@ -232,7 +238,7 @@ function stabilisedGenesisPolicy(value, expected) {
  * observation; it is never read as the literal-error marker.
  *
  * `stabilisedGenesis` must be exactly { representation: 'stabilised-genesis',
- * documentation, chainId (text or null), genesisHash (the pinned chain identity),
+ * documentation, chainId (text, non-negative safe integer or null), genesisHash (the pinned chain identity),
  * genesisDataHash, blockOneHash }. The reader must also have
  * `getChainIdentity(policy)`. Every bind reads numeric 0 (a confirmed block, never
  * the literal error), the chain identity and numeric 1. The three reads must agree
