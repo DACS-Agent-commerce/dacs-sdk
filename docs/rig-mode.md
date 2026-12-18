@@ -177,7 +177,9 @@ After building, run these from the SDK root with the development dependencies in
 
 ```sh
 node --test test/rig/node-replies.test.mjs
-node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.mjs
+node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.test.mjs
 ```
+
+The Node 22 CI job also runs all eight replay scenarios through `npm run kit-client:test`.
 
 The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. The slow run holds each proposal and commitment call open for at least 21 seconds. Other runs lose the proposal, commitment or payment answer, interrupt confirmation, or stop after transfer and before reporting. The confirmation cases check exact reuse, an expired reference and a consumed nonce. They restart both parties, check the original job and count the writes. Later restarts advance the clock by 70 seconds and the chain by seven blocks. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.
