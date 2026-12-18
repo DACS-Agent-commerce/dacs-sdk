@@ -11,6 +11,7 @@ import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PA
 // Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { refuseResumedPayment } = await import('./helpers/approval-reader.mjs');
 const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
 const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
 const { createSellerHttpsConnector, SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
@@ -988,25 +989,19 @@ test('a saved suspended handoff requires its matching buyer act across crash and
 });
 
 test('a refused payment resume keeps the suspension and sends no payment', async t => {
-  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
-  const { p } = await withheldPurchase(w), suspension = suspensionOf(w, p);
-  const effects = () => [w.commandSends(PAYMENTS).length, w.approval.prepared.length, w.signatures(), deliverablesOn(w).length];
-  const before = effects(), routes = [];
-  let checked = false;
-  w.control.beforeTransmit = route => {
-    routes.push(route);
-    if (route === PAYMENTS) w.control.change = (method, id, answer) => {
-      checked = true;
-      return { ...answer, approvedAt: null, approvedAmountOs: null };
-    };
-  };
-  await act(p, suspension.id);
-  assert.deepEqual(routes, [STATE, PAYMENTS]);
-  assert.ok(checked);
-  assert.deepEqual(suspensionOf(w, p), suspension);
-  assert.deepEqual(effects(), before);
-  w.control.change = w.control.beforeTransmit = null;
-  await p.call('protocolRecheck');
-  assert.deepEqual(effects(), before);
-  assert.deepEqual(suspensionOf(w, p), suspension);
+  for (const closed of [false, true]) await t.test(closed ? 'withdrawn approval' : 'missing pair', async t => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+    const { p } = await withheldPurchase(w), suspension = suspensionOf(w, p);
+    const effects = () => [w.commandSends(PAYMENTS).length, w.approval.prepared.length, w.signatures(), deliverablesOn(w).length];
+    const before = effects(), seen = refuseResumedPayment(w, closed);
+    await act(p, suspension.id);
+    assert.deepEqual(seen, { routes: [STATE, PAYMENTS], checks: 1 });
+    assert.equal(heldEvent(w, p).data.code, closed ? 'approval_withdrawn' : 'approval_scope_changed');
+    assert.deepEqual(suspensionOf(w, p), suspension);
+    assert.deepEqual(effects(), before);
+    w.control.change = w.control.beforeTransmit = null;
+    await p.call('protocolRecheck');
+    assert.deepEqual(effects(), before);
+    assert.deepEqual(suspensionOf(w, p), suspension);
+  });
 });

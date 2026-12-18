@@ -1,4 +1,5 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { claimForAddress } from '../../src/signatures.mjs';
 
 const digest = value => sha256Hex(canonicalize(value));
@@ -33,14 +34,49 @@ export function fixtureApproval({ db, binding, control = { calls: [] }, approved
   return { readBeginState: read('readBeginState'), read: read('read') };
 }
 
+export const offlineBinding = {
+  profile: { chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion },
+  recordDigest: digest(TP1_APPROVED_IDENTITY_RECORD),
+  local: { endpoint: 'https://node.invalid', transportAuthority: 'offline' },
+};
+
 /** Seeds the comparison values of a fixture that starts after the wallet step. */
 export function seedApproval(db, operation, binding, approvedAt = null) {
   const { protocol } = operation.state, { sessionBegin, sessionDelegation } = protocol;
   if (!sessionBegin) return;
   const { buyer, expiresAt } = sessionBegin.scope;
-  sessionBegin.approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: digest(binding), expiresAt,
+  const { profile, local: { endpoint, transportAuthority } } = binding;
+  const pins = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion, endpoint, transportAuthority };
+  sessionBegin.approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: digest({ profile, pins }), expiresAt,
     originalDeadline: Date.parse(operation.terms.approvalExpiresAt), currentDeadline: Date.parse(operation.expiresAt),
     signedRev: sessionDelegation?.signature ? digest({ payload: sessionDelegation.payload, signature: sessionDelegation.signature }) : null,
     approved: approvedAt === null ? null : { approvedAt, approvedAmountOs: operation.terms.price.amountOs } };
   db.prepare('UPDATE operations SET state=? WHERE id=?').run(JSON.stringify(operation.state), operation.id);
+}
+
+// Only the second selection, used to construct the client, has the real reader.
+export function alternateBeginReader(world) {
+  const calls = { selections: 0, wrong: 0 };
+  const decoy = () => { calls.wrong++; throw new Error('probe'); };
+  world.setEndpoint(() => ({ endpoint: world.host.native.listing.seller.publicEndpoint,
+    approval: ++calls.selections === 2 ? world.reader : { readBeginState: decoy, read: decoy } }));
+  return calls;
+}
+
+export function incompleteReader(reader, missing) {
+  return { begin: { read: reader.read }, read: { readBeginState: reader.readBeginState },
+    'bad read': { ...reader, read: true }, 'bad begin': { ...reader, readBeginState: true } }[missing];
+}
+
+// Let the state query finish before refusing the payment at the write boundary.
+export function refuseResumedPayment(world, closed) {
+  const seen = { routes: [], checks: 0 };
+  world.control.beforeTransmit = route => {
+    seen.routes.push(route);
+    if (route === DACS_SELLER_HTTP_PATHS.payments) world.control.change = (method, id, answer) => {
+      seen.checks++;
+      return closed ? { current: false, code: 'approval_withdrawn' } : { ...answer, approvedAt: null, approvedAmountOs: null };
+    };
+  };
+  return seen;
 }

@@ -5,11 +5,11 @@ import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { alternateBeginReader, incompleteReader } = await import('./helpers/approval-reader.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { begin, bootstrap, identity } = DACS_SELLER_SESSION_PATHS;
 const protocol = (b, p) => b.stored(p.id).state.protocol;
-const selected = b => ({ endpoint: b.host.native.listing.seller.publicEndpoint, approval: b.reader });
 
 async function prepared(b) {
   const p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
@@ -28,9 +28,7 @@ async function laterSteps(b) {
 
 test('a delegated begin reads the approval once per stop check', async t => {
   const b = await delegatedBuyerWorld(t), { p, accept } = await prepared(b);
-  let selections = 0, wrong = 0;
-  const decoy = () => { wrong++; throw new Error('probe'); };
-  b.setEndpoint(() => ++selections === 2 ? selected(b) : { ...selected(b), approval: { readBeginState: decoy, read: decoy } });
+  const calls = alternateBeginReader(b);
   const observed = [];
   b.control.change = (method, id, answer) => {
     observed.push([method, id, b.records(id).length, b.sent(begin).length, b.control.passed]);
@@ -38,7 +36,7 @@ test('a delegated begin reads the approval once per stop check', async t => {
   };
   await accept();
   assert.deepEqual(observed, [[0, 0, 0], [1, 0, 0], [1, 1, 1]].map(counts => ['readBeginState', p.id, ...counts]));
-  assert.deepEqual([wrong, selections, b.control.entered, b.sent(begin).length], [0, 2, 1, 1]);
+  assert.deepEqual([calls.wrong, calls.selections, b.control.entered, b.sent(begin).length], [0, 2, 1, 1]);
   assert.ok(protocol(b, p).sessionBegin.claim);
   assert.ok(b.events(p.id).some(event => event.type === 'protocol_seller_session_begun'));
 });
@@ -119,13 +117,12 @@ test('a delegated client without both reader methods is not built', async t => {
   for (const branch of ['begin', 'command']) {
     for (const missing of ['both', 'begin', 'read', 'bad read', 'bad begin', 'origin']) {
       const b = await delegatedBuyerWorld(t);
-      const approval = { begin: { read: b.reader.read }, read: { readBeginState: b.reader.readBeginState },
-        'bad read': { ...b.reader, read: true }, 'bad begin': { ...b.reader, readBeginState: true }, origin: b.reader }[missing];
+      const approval = missing === 'origin' ? b.reader : incompleteReader(b.reader, missing);
       const { p, accept, delegate, identify, command } = branch === 'begin' ? await prepared(b) : await laterSteps(b);
       if (command) await identify((await delegate()).message);
       const before = [b.records(p.id), b.control.entered, b.deadlines(begin).length, b.commandSends().length];
       const changed = approval === b.reader;
-      b.setEndpoint(() => ({ endpoint: changed ? 'https://other.invalid' : selected(b).endpoint, approval }));
+      b.setEndpoint(() => ({ endpoint: changed ? 'https://other.invalid' : b.host.native.listing.seller.publicEndpoint, approval }));
       await assert.rejects((command ?? accept)(), { code: changed ? 'seller_agent_changed' : 'seller_agent_unavailable' });
       assert.deepEqual([b.records(p.id), b.control.entered, b.deadlines(begin).length, b.commandSends().length], before);
     }

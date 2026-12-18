@@ -1,4 +1,4 @@
-import { fixtureApproval, seedApproval } from './helpers/approval-reader.mjs';
+import { fixtureApproval, offlineBinding, seedApproval } from './helpers/approval-reader.mjs';
 // Isolate the retained readers and coordinator from transport and handshake.
 // Fakes provide data at those boundaries; all decisions and durable writes are real.
 import assert from 'node:assert/strict';
@@ -93,7 +93,7 @@ function coordinator(t, { status='settled_verified', stage='delivered', retained
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
  const ops=createOperationStore({db,handoffSecret:'TEST-only-d15-review-secret-000000000'});
  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer','TEST','TEST-buyer',new Date().toISOString());
- const admission = { binding: {}, currentLocal: () => ({}) }, approvedAt = Date.now();
+ const admission = { binding: offlineBinding, currentLocal: () => ({}) }, approvedAt = Date.now();
  const approval = fixtureApproval({ db, binding: admission.binding, approvedAt });
  const sellerTransport=createSourceDemoSellerTransport({authority:'TEST-review',delegatedCommandsFor:()=>({endpoint:'https://seller.invalid',approval}),sessionPolicyFor:()=>({}),endpointProofFor:()=>({}),effectBoundary:readOnlyBoundary});
  const terms={approvalExpiresAt:new Date(approvedAt+3600000).toISOString(),buyer:{wallet:BUYER},seller:{payee:SELLER,claim:SELLER},price:{amountOs:'2500000000'},listing:pin,network:'testnet',rail:'demos-native:DEM',domain:{mode:'public-chain-read',chainIdentity:CHAIN},protocol:{transportBinding:sourceCapability.transportBinding,jobId:JOB,profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',sellerAgent:'https://seller.invalid',sellerCommitment:DEVNET_NATIVE_COMMITMENT_MARKER,sellerAgreementProjection:'public-signed-create',nativePayment:NATIVE_AGREEMENT_PAYMENT,nativePaymentEvidence:NATIVE_PAYMENT_EVIDENCE,sellerTransport:sellerTransport.declaration}};

@@ -1,4 +1,4 @@
-import { fixtureApproval, seedApproval } from './helpers/approval-reader.mjs';
+import { fixtureApproval, offlineBinding, seedApproval } from './helpers/approval-reader.mjs';
 // The public purchase wallet bridge over the real storage-anchor bridge, the real Node wallet session, the durable
 // wallet journal and a scripted node; the purchase service test replaces only its seller exchange and readers.
 import assert from 'node:assert/strict';
@@ -286,7 +286,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const authority = 'TEST-RUN-bridge00000';
   const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
   // The seller session delegation this admission would scope is never reached: the exchange above stands in for the seller.
-  const admission = { binding: {}, currentLocal: () => ({}) };
+  const admission = { binding: offlineBinding, currentLocal: () => ({}) };
   const approval = fixtureApproval({ db, binding: admission.binding, approvedAt: T0 });
   // The exchange above also stands in for the Listing reads: none is made.
   const listingVerifier = { verify: () => assert.fail('no Listing read') };
@@ -317,7 +317,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
     state: { protocol }, expiresAt: new Date(T0 + 3600000).toISOString() }).operation;
-  seedApproval(db, op, {}, T0);
+  seedApproval(db, op, offlineBinding, T0);
   return { db, ops, op };
 }
 

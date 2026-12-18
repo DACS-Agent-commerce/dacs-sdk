@@ -24,6 +24,7 @@ const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { alternateBeginReader, incompleteReader, refuseResumedPayment } = await import('./helpers/approval-reader.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
@@ -2071,7 +2072,95 @@ const changedPair = answer => {
   return { ...answer, signedDelegation, rev: sha256Hex(canonicalize(signedDelegation)) };
 };
 
+for (const gate of ['write', 'return']) {
+  test(`bootstrap checks a concurrent approval before ${gate}`, async t => {
+    const b = await delegatedBuyerWorld(t), { p, call } = await bootstrapCall(b);
+    const pair = firstPair(b, p), endpoint = b.host.native.listing.seller.publicEndpoint;
+    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    if (gate === 'write') b.beforeConnect(() => { reached.resolve(); return release.promise; });
+    const pause = gate === 'write' ? { reached: reached.promise, release: release.resolve } : b.holdNext(BOOTSTRAP);
+    const waiting = call();
+    await pause.reached;
+    b.setEndpoint(() => ({ endpoint, approval: { ...b.reader, read: id => ({ ...b.reader.read(id), ...pair }) } }));
+    const held = b.holdNext(BOOTSTRAP), winner = call();
+    await held.reached;
+    pause.release();
+    try {
+      await assert.rejects(waiting, { code: 'approval_scope_changed' });
+      assert.equal(b.sent(BOOTSTRAP).length, gate === 'write' ? 1 : 2);
+      assert.equal(protocolOf(b, p).identity, undefined);
+      assert.deepEqual(snapshotOf(b, p).approved, pair);
+    } finally {
+      held.release();
+      await winner;
+    }
+  });
+}
+
+test('bootstrap saves the signature and revision with its selected reader', async t => {
+  const b = await delegatedBuyerWorld(t), { p, call } = await bootstrapCall(b);
+  let selections = 0;
+  b.setEndpoint(() => ++selections <= 2 ? { endpoint: b.host.native.listing.seller.publicEndpoint, approval: b.reader } : undefined);
+  const { message } = await call();
+  const { payload, signature } = protocolOf(b, p).sessionDelegation;
+  assert.equal(snapshotOf(b, p).signedRev, sha256Hex(canonicalize({ payload, signature })));
+  assert.equal(selections, 2);
+  b.restart();
+  b.setEndpoint(() => ({ endpoint: b.host.native.listing.seller.publicEndpoint, approval: b.reader }));
+  assert.equal((await call()).message, message);
+  assert.equal(b.sent(BOOTSTRAP).length, 1);
+});
+
 test('delegated requests check the selected approval before writing and returning', async t => {
+  await t.test('begin selects the reader and bootstrap requires both methods', async t => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase();
+    const { out } = await runSteps(b, p, 'agreementBeginRequest');
+    const calls = alternateBeginReader(b);
+    await p.call('agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, out));
+    assert.deepEqual(calls, { selections: 2, wrong: 0 });
+    const endpoint = b.host.native.listing.seller.publicEndpoint;
+    b.setEndpoint(() => ({ endpoint, approval: b.reader }));
+    out.agreementIdentity = await p.call('agreementIdentity', { address: b.address });
+    const args = STEP_ARGS.agreementDelegation(b, out);
+    for (const missing of ['begin', 'read']) {
+      b.setEndpoint(() => ({ endpoint, approval: incompleteReader(b.reader, missing) }));
+      await assert.rejects(p.call('agreementDelegation', args), { code: 'seller_agent_unavailable' });
+    }
+    assert.equal(b.sent(BOOTSTRAP).length, 0);
+    assert.equal(snapshotOf(b, p).signedRev, null);
+  });
+
+  await t.test('identity checks the retained signature independently of the reader revision', async t => {
+    const b = await delegatedBuyerWorld(t), { p, call } = await bootstrapCall(b);
+    const { message } = await call(), answer = b.reader.read(p.id);
+    const { sessionDelegation } = protocolOf(b, p);
+    b.seedProtocol(p.id, { sessionDelegation: { ...sessionDelegation, signature: 'different' } });
+    b.control.change = () => answer;
+    await assert.rejects(p.call('agreementIdentityAccept', { presentationSignature: b.walletSign(message) }), { code: 'approval_revision_changed' });
+    assert.equal(b.sent(IDENTITY).length, 0);
+  });
+
+  await t.test('bootstrap stops at exact scope expiry while both approval deadlines are live', async t => {
+    const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 360_000 }), { p, call } = await bootstrapCall(b);
+    const { expiresAt, originalDeadline, currentDeadline } = snapshotOf(b, p);
+    assert.ok(expiresAt < Math.min(originalDeadline, currentDeadline));
+    b.beforeConnect(() => b.advanceBoth(expiresAt - b.now()));
+    await assert.rejects(call(), { code: 'session_key_expired' });
+    assert.equal(b.sent(BOOTSTRAP).length, 0);
+  });
+
+  await t.test('withdrawal after state read stops an explicit payment resume', async t => {
+    const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await paidPurchase(b);
+    b.approval.script.push('refuse');
+    await reportPayment(b, p);
+    const { sellerSuspension } = protocolOf(b, p), sent = b.commandSends(PAYMENTS).length;
+    const seen = refuseResumedPayment(b, true);
+    await p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id });
+    assert.deepEqual(seen, { routes: [STATE, PAYMENTS], checks: 1 });
+    assert.equal(lastEvent(b, p, 'native-evidence').code, 'approval_withdrawn');
+    assert.deepEqual(protocolOf(b, p).sellerSuspension, sellerSuspension);
+    assert.equal(b.commandSends(PAYMENTS).length, sent);
+  });
 
   const sentinel = new Error('read failed'), unreadable = 'approval_unreadable';
   for (const begin of [true, false]) {
