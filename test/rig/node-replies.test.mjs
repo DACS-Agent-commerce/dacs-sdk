@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -7,11 +7,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
-import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { bindTp1Profile, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { createAuthorityReader } from '@kynesyslabs/dacs-client';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { createKeylessSignedRelayTransport, createNodeAuthorityCapability, createNodeTransportOwner, createQualificationObserverSource, readNodeAddressBalance } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosChainReader } from '../../packages/dacs-client/src/dacs/chain.mjs';
+import { verifyDemosSignature } from '../../packages/dacs-client/src/signatures.mjs';
 import { rigReadReply } from '../../packages/dacs-client/src/util/node-read-envelope.mjs';
 import { sourceBlockReader } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
 import { createNodeObserver } from '../../packages/dacs-client/src/wallet/node-observer.mjs';
@@ -28,14 +30,38 @@ async function replay(t) {
   const dir = await mkdtemp(join(tmpdir(), 'rig-replay-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const misses = [];
-  let override;
+  const confirmations = [], broadcasts = [], calls = [];
+  const attestation = generateKeyPairSync('ed25519');
+  let override, walletAddress, enrollment;
   const server = createServer(async (req, res) => {
     let json = '';
     for await (const chunk of req) json += chunk;
     const { method, params } = JSON.parse(json);
     const call = params?.[0];
+    if (method === 'execute') {
+      // No writes were captured. Echo a synthetic confirmation for the exact bytes
+      // and reject every broadcast locally. No node receives these requests.
+      if (call.extra === 'confirmTx') {
+        confirmations.push(call.data);
+        const response = { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: call.data },
+          signature: { type: 'ed25519', data: '0x' + '5'.repeat(128) }, rpc_public_key: { type: 'ed25519', data: '0x' + '6'.repeat(64) } };
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));
+        return;
+      }
+      if (call.extra === 'broadcastTx') broadcasts.push(call.data.response.data.transaction);
+      else misses.push(call.extra);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: 400, response: 'TEST refusal', require_reply: false, extra: null }));
+      return;
+    }
+    if (method === 'nodeCall' && call.message === 'getParticipantEnrollmentProof' && enrollment) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(enrollment(call.data));
+      return;
+    }
+    calls.push(call.message);
+    // The test-only wallet owns a different address from the captured zero-nonce account.
+    const data = walletAddress && isDeepStrictEqual(call.data, { address: walletAddress }) ? { address } : call.data;
     const hit = req.method === 'POST' && req.url === '/' && method === 'nodeCall' && params.length === 1 &&
-      replies.find(row => isDeepStrictEqual(call, { message: row.message, data: row.data }));
+      replies.find(row => isDeepStrictEqual({ ...call, data }, { message: row.message, data: row.data }));
     if (!hit) {
       misses.push(call?.message);
       res.writeHead(404).end();
@@ -56,7 +82,7 @@ async function replay(t) {
     enrollment: join(dir, 'stamp'), artifact: join(dir, 'artifact') };
   await mkdir(options.keys, { mode: 0o700 });
   await writeFile(options.artifact, 'test executable');
-  await writeFile(options.enrollment, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x);
+  await writeFile(options.enrollment, attestation.publicKey.export({ format: 'jwk' }).x);
   const hash = await makeProfile(options);
   const previous = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
   process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = await readFile(join(options.keys, 'operator.pub'), 'utf8');
@@ -64,7 +90,7 @@ async function replay(t) {
     if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
     else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
   });
-  return { dir, options, hash, endpoint: rpc + '/', change(message, mutate) {
+  return { dir, options, hash, confirmations, broadcasts, calls, attestation, answerEnrollment(answer) { enrollment = answer; }, bindAddress(value) { walletAddress = value; }, endpoint: rpc + '/', change(message, mutate) {
     override = row => {
       if (row.message !== message) return;
       const reply = JSON.parse(row.raw);
@@ -210,4 +236,208 @@ test('the strict recovery reader checks rig build metadata and the numeric genes
     assert.equal(rigReadReply('getLastBlockNumber', last).response, 646);
     for (const extra of [{}, 'x']) assert.throws(() => rigReadReply('getLastBlockNumber', { ...last, extra }));
   }, quiet);
+});
+
+for (const kind of ['Listing', 'SettlementEvidence']) test(`rig seller can prepare and approve a ${kind} CREATE through the Node wallet`, async t => {
+  const { dir, options, endpoint, bindAddress, confirmations, broadcasts, calls, change } = await replay(t);
+  const { createSellerNodeWallet, walletOptions, sellerApproval, inWalletPass, api, evidenceInput } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
+  const { acquireSellerStateLock } = await import('../../packages/dacs-seller/src/devnet-demo/seller-state-lock.mjs');
+  const { mnemonicSigner } = await import('../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs');
+  const { listingCreateRequest } = await import('../../packages/dacs-seller/test/helpers/listing-create-fixture.mjs');
+  const signer = await mnemonicSigner();
+  await withRigProfile(options.out, async rig => {
+    const node = openDoctorNode({ rpcUrl: endpoint, sellerClaim: signer.claim });
+    const owner = node.owner;
+    const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: owner.currentLocal(), readAuthority: node.readAuthority });
+    const stateLock = await acquireSellerStateLock(dir);
+    const prompts = [];
+    const approve = Object.assign(async prompt => { prompts.push(prompt); return true; }, sellerApproval());
+    const connection = { owner, admission: { binding, currentLocal: owner.currentLocal } };
+    const { readDeploymentEvidence } = await readPackagedListingEvidence();
+    const wallet = await createSellerNodeWallet(await walletOptions({ connection, directory: dir, stateLock,
+      readDeploymentEvidence, approve, approvalMode: 'manual', clock: { now: Date.now } }));
+    try {
+      const account = wallet.address;
+      bindAddress(account);
+      if (kind === 'SettlementEvidence') {
+        const input = evidenceInput({ wallet });
+        const adapter = wallet.paymentEvidenceAdapter;
+        const { approval } = await adapter.approveAhead(input);
+        const signed = await inWalletPass({ owner, wallet }, () => adapter.signCreate(input, { approval }), { deadline: Date.now() + 10000 });
+        const tx = JSON.parse(signed.signedTransaction);
+        assert.equal(tx.content.chainIdentity, rig.chain.genesisHash);
+        verifyRigSignature(tx, rig);
+        const retained = await adapter.approveAhead(input);
+        assert.equal(retained.answer.txHash, signed.txHash);
+        assert.equal(confirmations.length, 0);
+        return;
+      }
+      const view = wallet.walletFactory({ anchorJournal: wallet.artifactJournal });
+      const request = listingCreateRequest({ transport: wallet.sourceCapability, address: account, signer, nonce: 1, publicEndpoint: rig.sellerOrigins[0] });
+      const profile = view.getWriteProfile();
+      assert.equal(profile.nativeOnly, false);
+      assert.ok(profile.demoArtifactPublication.artifactKinds.includes('Listing'));
+      change('getNetworkInfo', reply => { reply.response.forks.signatureDomain.activated = false; });
+      await assert.rejects(view.approveAhead(request), { code: 'profile_not_admitted' });
+      assert.equal(prompts.length, 0);
+      assert.equal(confirmations.length, 0);
+      change();
+      const ahead = await view.approveAhead(request);
+      assert.ok(ahead.approval, ahead.answer?.error?.code);
+      assert.equal(confirmations.length, 0);
+      const result = await inWalletPass({ owner, wallet }, () => view.request(request, { approval: ahead.approval }),
+        { deadline: Date.now() + 10000, context: api.passContext({ operationClass: 'job-create', currentAuthorization: () => true }) });
+      assert.equal(prompts.length, 1, result.error?.code);
+      assert.equal(result.success, false);
+      const { content } = prompts[0];
+      assert.equal(content.artifactKind, 'Listing');
+      assert.ok(content.evidence.includes(`demos-tx:v1:${rig.signatureChainId}`));
+      assert.equal(content.debit.networkFeeDem, '1');
+      assert.equal(content.debit.rpcFeeDem, '1');
+      assert.equal(content.debit.sdkGasDem, '1');
+      assert.equal(content.nonce, 1);
+      assert.equal(content.chainIdentity, rig.chain.genesisHash);
+      assert.equal(content.networkBinding.pinVersion, rig.record.pinVersion);
+      assert.equal(content.networkBinding.endpoint, endpoint);
+      assert.equal(content.networkBinding.bindingId, profile.transportBinding.bindingId);
+      assert.ok(calls.includes('getNetworkParameters') && calls.includes('getAddressNonce'));
+      assert.equal(confirmations.length, 1, result.error?.code);
+      assert.equal(confirmations[0].content.chainIdentity, rig.chain.genesisHash);
+      assert.equal(JSON.stringify(confirmations[0].content.data[1]), content.exactCreate);
+      verifyRigSignature(confirmations[0], rig);
+      assert.equal(broadcasts.length, 1, result.error?.code);
+      assert.ok(JSON.stringify(broadcasts[0]) === JSON.stringify(confirmations[0]));
+    } finally { await wallet.close(); stateLock.release(); await node.close(); }
+  }, quiet);
+});
+
+function verifyRigSignature(tx, rig) {
+  const projection = { address: tx.content.from, signature: tx.signature.data };
+  assert.ok(verifyDemosSignature({ ...projection, message: `demos-tx:v1:${rig.signatureChainId}:${tx.hash}` }));
+  assert.ok(!verifyDemosSignature({ ...projection, message: tx.hash }));
+}
+
+for (const kind of ['transfer', 'Agreement']) test(`rig keystore previews and signs the approved ${kind} through the paid driver`, async t => {
+  const { dir, options, endpoint, bindAddress, confirmations, broadcasts } = await replay(t);
+  const { addressOfFixture, keystoreDir, PASSPHRASE } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
+  const { agreementRequest } = await import('../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs');
+  const { openKeystoreWalletSession, DEVNET_SETTLEMENT_POLICY, DEVNET_DELIVERY_POLICY } = await import('@kynesyslabs/dacs-client/node-wallet');
+  const { approvedSourcePolicy } = await import('../../packages/dacs-client/src/wallet/approved-record-pins.mjs');
+  const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
+  const { createPaidApprovedWalletFactory } = await import('../../scripts/testnet-buy/approval.mjs');
+  const { validatePurchasePolicy, openPurchasePolicy } = await import('../../scripts/testnet-buy/limits.mjs');
+  const expectedAddress = await addressOfFixture(t), keystorePath = keystoreDir(t).file();
+  bindAddress(expectedAddress);
+  await withRigProfile(options.out, async rig => {
+    const policy = validatePurchasePolicy({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300000,
+      handoffTtlMs: 900000, origin: options.policyOrigins[0] });
+    await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
+    await openPurchasePolicy({ stateDir: dir, mode: 'readback', policy });
+    const owner = createNodeTransportOwner({ endpoint, transportAuthority: 'buyer' });
+    const journal = openDurableWalletJournal({ path: join(dir, 'buyer.sqlite'), mode: 'create' });
+    const feeCeilingOs = '50000000000', prompts = [];
+    const approval = { stopped: () => false, promptExact: async text => { prompts.push(JSON.parse(text)); return true; } };
+    const session = await openKeystoreWalletSession({ owner, journal, keystorePath, passphrase: PASSPHRASE, expectedAddress,
+      deliverySource: { ...approvedSourcePolicy(),
+        settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM' },
+        deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3 } },
+      identityRecord: networkIdentityRecord(), listings: { isRegistered: () => false }, purchases: { findByJobId: () => null },
+      participantImplementations: { entriesFor: () => [] }, stopped: approval.stopped, approve: async r => r.method === 'sign', feeCeilingOs });
+    try {
+      const profile = session.wallet.getWriteProfile();
+      assert.ok(profile.deliveryPublication && profile.settlementPublication && !profile.demoArtifactPublication);
+      const agreement = await agreementRequest({ session, node: { nonce: 0 } });
+      const preview = await session.preparePaidWrite(agreement, { feeCeilingOs });
+      assert.equal(preview.content.content.chainIdentity, rig.chain.genesisHash);
+      assert.equal(preview.content.content.networkBinding.bindingId, profile.transportBinding.bindingId);
+      const wallet = createPaidApprovedWalletFactory({ session, binding: session.binding, owner, approval, ceilingOs: feeCeilingOs, now: Date.now })();
+      const amountOs = '2500000000';
+      const transfer = buildNativeTransferPayload({ from: expectedAddress, to: '0x' + '2'.repeat(64), amountOs, nonce: 1, timestamp: Date.now(), encoding: 'os-string' });
+      const result = kind === 'Agreement' ? await wallet.request(agreement)
+        : await wallet.request({ method: 'sendTransaction', params: [transfer] }, { agreedAmountOs: amountOs });
+      assert.equal(prompts.length, 1, result.error?.code);
+      assert.equal(prompts[0].content.networkBinding.chainIdentity, rig.chain.genesisHash);
+      if (kind === 'transfer') assert.equal(prompts[0].content.debit.totalOs, '5500000000');
+      else assert.equal(prompts[0].content.exactCreate, preview.content.content.exactCreate);
+      assert.equal(prompts[0].content.nonce, 1);
+      assert.ok(prompts[0].content.evidence.includes(`demos-tx:v1:${rig.signatureChainId}`));
+      assert.equal(prompts[0].content.networkBinding.pinVersion, rig.record.pinVersion);
+      assert.equal(confirmations.length, 1, result.error?.code);
+      assert.equal(result.success, false);
+      verifyRigSignature(confirmations[0], rig);
+      assert.equal(broadcasts.length, 1, result.error?.code);
+      assert.ok(JSON.stringify(broadcasts[0]) === JSON.stringify(confirmations[0]));
+      if (kind === 'Agreement') {
+        const { owner: writer, logicalAddress, transaction } = agreement.params[0];
+        const client = await import('../../packages/dacs-client/src/dacs/commit-on-signature.mjs');
+        const seller = await import('../../packages/dacs-seller/src/dacs/commit-on-signature.mjs');
+        for (const { verifyAgreementCreateAuthorization } of [client, seller]) {
+          verifyAgreementCreateAuthorization(confirmations[0], transaction.content.data[1].data, logicalAddress, writer);
+        }
+      }
+    } finally { await session.close(); journal.close(); owner.close(); }
+  }, quiet);
+});
+
+test('rig enrollment sends the versioned request and verifies a synthetic signed answer against the captured block', async t => {
+  const { dir, options, endpoint, attestation, answerEnrollment } = await replay(t);
+  const { openBuyerEnrollment } = await import('@kynesyslabs/dacs-client');
+  const { BUYER_HOST_TRANSPORT_AUTHORITY } = await import('../../packages/dacs-client/src/host/buyer-host-inputs.mjs');
+  const { makeEnrollment } = await import('../../scripts/rig/make-enrollment.mjs');
+  const { readSellerEnrollment } = await import('../../scripts/testnet-buy/buyer.mjs');
+  const claim = 'did:demos:agent:' + '1'.repeat(64), participantClaim = 'did:demos:agent:' + '2'.repeat(64);
+  const file = join(dir, 'seller-enrollment.json');
+  await makeEnrollment({ file: options.out, claim, out: file }, quiet);
+  await withRigProfile(options.out, async rig => {
+    const listingPin = { listingId: 'rig-listing', version: 1, contentHash: 'a'.repeat(64) };
+    const trustedNode = { chainIdentity: rig.chain.genesisHash, publicKey: rig.enrollmentAttestationKey };
+    const input = { endpoint, transportAuthority: BUYER_HOST_TRANSPORT_AUTHORITY, claim, listingPin, trustedNode };
+    await assert.rejects(openBuyerEnrollment({ ...input, endpoint: endpoint + 'elsewhere' }), { code: 'transport_mismatch' });
+    const reader = await openBuyerEnrollment(input);
+    t.after(() => reader.close());
+    const rejected = replies.find(row => row.message === 'getParticipantEnrollmentProof');
+    assert.deepEqual(rejected.data, {});
+    assert.equal(JSON.parse(rejected.raw).response.error, 'invalid_enrollment_request');
+    const seller = await readSellerEnrollment({ file });
+    const entry = { ...seller.entriesFor(claim)[0], claim: participantClaim, modules: TESTNET_PROFILE_TP1.tuple };
+    const block = replies.find(row => row.message === 'getBlockByNumber' && row.data.blockNumber === 2);
+    const blockHash = JSON.parse(block.raw).response.hash;
+    let sent;
+    answerEnrollment(data => {
+      sent = data;
+      const { version, ...request } = data;
+      const signed = { version, request, chainIdentity: rig.chain.genesisHash, height: 2, blockHash, complete: true, entries: [entry] };
+      const signature = sign(null, Buffer.from('dacs-enrollment-answer/v1\n' + canonicalize(signed)), attestation.privateKey).toString('base64url');
+      return JSON.stringify({ result: 200, response: { ...signed, signature }, extra: null, require_reply: false });
+    });
+    const entries = await reader.entriesFor(participantClaim);
+    assert.deepEqual(sent, { version: 1, sellerClaim: claim, participantClaim, listingPin, nonce: sent.nonce });
+    assert.match(sent.nonce, /^[0-9a-f]{64}$/);
+    assert.equal(entries[0].profile.pinVersion, rig.record.pinVersion);
+    answerEnrollment(() => rejected.raw);
+    await assert.rejects(reader.entriesFor(participantClaim), { code: 'enrollment_unavailable' });
+  }, quiet);
+});
+
+test('rig signature checks refuse a bare hash, another domain and string-only IDs at signing and receipt verification', async t => {
+  const { options } = await replay(t);
+  const { readTransactionSignaturePrefix, signsTransactionHash } = await import('../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs');
+  const { signatureDomainFromNetworkInfo, transactionSignatureMessage } = await import('../../packages/dacs-seller/src/dacs/signature-domain.mjs');
+  const info = JSON.parse(replies.find(row => row.message === 'getNetworkInfo').raw).response;
+  const hash = 'a'.repeat(64);
+  assert.ok(signsTransactionHash(Buffer.from(hash), hash));
+  await withRigProfile(options.out, async rig => {
+    const prefix = `demos-tx:v1:${rig.signatureChainId}:`;
+    assert.ok(signsTransactionHash(Buffer.from(prefix + hash), hash));
+    assert.ok(!signsTransactionHash(Buffer.from(hash), hash));
+    assert.ok(!signsTransactionHash(Buffer.from(`demos-tx:v1:${rig.signatureChainId + 1}:${hash}`), hash));
+    assert.equal(await readTransactionSignaturePrefix(async () => info, 2), prefix);
+    assert.equal(transactionSignatureMessage(signatureDomainFromNetworkInfo(info), hash, 2), prefix + hash);
+    for (const other of [{ ...info, chainId: String(info.chainId) }, { ...info, chainId: info.chainId + 1 },
+      { ...info, forks: { ...info.forks, signatureDomain: { activated: false } } }]) {
+      assert.equal(await readTransactionSignaturePrefix(async () => other, 2), null);
+      assert.throws(() => signatureDomainFromNetworkInfo(other), { code: 'signature_domain_unreadable' });
+    }
+  }, quiet);
+  assert.ok(signsTransactionHash(Buffer.from(hash), hash));
 });

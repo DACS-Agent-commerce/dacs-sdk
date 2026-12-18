@@ -62,5 +62,11 @@
     },
     "status": 200,
     "raw": "{\"result\":200,\"response\":0,\"require_reply\":false,\"extra\":null}"
+  },
+  {
+    "message": "getParticipantEnrollmentProof",
+    "data": {},
+    "status": 200,
+    "raw": "{\"result\":400,\"response\":{\"error\":\"invalid_enrollment_request\"},\"extra\":{\"reason\":\"invalid_enrollment_request\"},\"require_reply\":false}"
   }
 ]
