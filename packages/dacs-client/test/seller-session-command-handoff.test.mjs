@@ -784,7 +784,9 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     await runSteps(b, first, 'agreementBeginAccept');
     const claimed = protocolOf(b, first).sessionBegin, firstRow = rowBytes(b, first), rival = b.purchase(), requestId = 'TEST-rival-begin';
     const proofPayload = { ...claimed.proofPayload, requestId }, buyerProofMessage = `dacs-session-begin:v1:${canonicalize(proofPayload)}`;
-    b.seedProtocol(rival.id, { sessionBegin: { requestId, scope: claimed.scope, challengeScope: claimed.challengeScope, proofPayload, buyerProofMessage } });
+    await runSteps(b, rival, 'agreementBeginRequest');
+    const { approvalSnapshot } = protocolOf(b, rival).sessionBegin;
+    b.seedProtocol(rival.id, { sessionBegin: { requestId, scope: claimed.scope, challengeScope: claimed.challengeScope, proofPayload, buyerProofMessage, approvalSnapshot } });
     await refusal(rival.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(buyerProofMessage) }), 'seller_session_answer_invalid', 'the rival');
     const kept = protocolOf(b, rival).sessionBegin;
     assert.deepEqual([kept.claim, kept.refusal, b.records(rival.id).map(([, record]) => record.answer)], [undefined, undefined, [undefined]], 'the rival keeps no answer');
