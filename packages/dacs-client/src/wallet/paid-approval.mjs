@@ -125,7 +125,9 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
     const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
-    const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, scopedPaidWrite: true });
+    // The SDK reads the head again at signing. A changed height invalidates this exact approval.
+    const referenceBlock = await nodeValue(transport, 'getLastBlockNumber', {}, value => Number.isSafeInteger(value) && value >= 0);
+    const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(withCeiling(projection.callback, feeCeilingOs));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});

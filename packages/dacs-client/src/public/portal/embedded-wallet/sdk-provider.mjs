@@ -343,7 +343,13 @@ function closedEnvelope(error) {
 }
 
 // An EmbeddedWalletError raised inside sign (a content refusal) passes unchanged; anything else is an SDK failure.
-const signFailure = (error, message) => (error instanceof EmbeddedWalletError ? error : new EmbeddedWalletError('sdk_error', message, { cause: error }));
+function signFailure(error, message) {
+  if (error instanceof EmbeddedWalletError) return error;
+  if (error?.name === 'NetworkInfoUnavailableError') {
+    return new EmbeddedWalletError('payload_mismatch', 'the SDK could not verify the approved network and denomination; nothing was signed', { cause: error });
+  }
+  return new EmbeddedWalletError('sdk_error', message, { cause: error });
+}
 
 const canonicalDebit = (totalOs, feeOs) => ({ totalDebitOs: totalOs.toString(), feeDebitOs: feeOs.toString() });
 
@@ -840,7 +846,8 @@ function anchorEditsMatch(edits, plan, address, postFork, txHash = '') {
 }
 
 function anchorContentMatches(c, plan, debit, address, postFork, txHash = '') {
-  if (!hasKeys(c, [...ANCHOR_CONTENT_FIELDS, 'from_ed25519_address', 'gcr_edits'])) return false;
+  if (!hasKeys(c, [...ANCHOR_CONTENT_FIELDS, 'from_ed25519_address', 'gcr_edits', 'reference_block'])
+    || !Number.isSafeInteger(c.reference_block) || c.reference_block < 0) return false;
   const initial = plan.transaction.content;
   return c.type === 'storageProgram' && c.from === address && c.from_ed25519_address === address && c.to === plan.storageAddress
     && anchorInteger(c.nonce, plan.nonce, Boolean(txHash)) && anchorInteger(c.timestamp, initial.timestamp, Boolean(txHash)) && anchorOs(c.amount, postFork, Boolean(txHash)) === 0n && JSON.stringify(c.data) === plan.data
@@ -870,12 +877,12 @@ function sourceBindingMatches(binding, transport) {
     && (!declared || (binding.chainIdentity === declared.chainIdentity && binding.bindingId === declared.bindingId));
 }
 
-// demosdk 4.0.17 serializerGate: an amount on the signed wire, a decimal OS string after the denomination fork and a whole-DEM number before
+// demosdk 4.0.34 serializerGate: an amount on the signed wire, a decimal OS string after the denomination fork and a whole-DEM number before
 // it (a number passes unchanged).
 const signedWireAmount = (value, postFork) => (postFork ? wireToOs(value).toString() : typeof value === 'number' ? value : Number(wireToOs(value) / OS_PER_DEM));
 const withHexPrefix = (value) => (value.startsWith('0x') ? value : `0x${value}`);
 
-// demosdk 4.0.17 Demos.sign's finalized content of `tx` signed by `address`: the sender fields, the GCR edits (the operation's own, then the
+// demosdk 4.0.34 Demos.sign's finalized content of `tx` signed by `address`: the sender fields, the GCR edits (the operation's own, then the
 // 1 DEM gas debit and the nonce increment, each carrying the transaction's own hash field), the node's fees with no additional fee, and the
 // denomination's wire amounts. `operationEdits(sender, edit)` returns the operation's own edits.
 function signedContentOf(tx, address, fee, postFork, operationEdits) {
@@ -929,11 +936,11 @@ async function createProjection({ transaction, address, binding, fee, chainNonce
  * whether its denomination fork is active, the wallet's next nonce on the chain, and the wallet's transport descriptor and relay origin. A CREATE is
  * planned by the transport's anchor planner, which checks its envelope, signed-scope and derived-address hashes and its relay origin.
  * `scopedPaidWrite` is the keystore buyer's paid write: it requires a positive safe-integer timestamp, adds `nonceSource` and `observedNonce` to the
- * callback content, and projects `signedContent` (demosdk 4.0.17's finalized `transaction.content`); otherwise `signedContent` is null, since Demos
+ * callback content, and projects `signedContent` (demosdk 4.0.34's finalized `transaction.content`); otherwise `signedContent` is null, since Demos
  * stamps a missing time when it signs. Rejects with EmbeddedWalletError(not_configured | invalid_params | wrong_wallet | unsupported | stale_plan |
  * network_binding_unavailable | network_binding_required).
  */
-export async function projectPaidWrite({ request, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, scopedPaidWrite = false }) {
+export async function projectPaidWrite({ request, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite = false }) {
   const transport = readTransport(transactionTransport, relayOrigin);
   if (!transport || transport.held) throw new EmbeddedWalletError('not_configured', 'paid writes need a configured write transport');
   if (request?.method !== 'sendTransaction' || !Array.isArray(request.params) || request.params.length !== 1 || request.params[0] !== transaction) throw new EmbeddedWalletError('invalid_params', 'sendTransaction expects params: [transaction]');
@@ -941,7 +948,7 @@ export async function projectPaidWrite({ request, transaction, address, binding,
   const { tx, nonceSource, operationEdits, purpose, content } = await (create ? createProjection : nativeProjection)({ transaction, address, binding, fee, chainNonce, transport, relayOrigin });
   if (scopedPaidWrite && !(Number.isSafeInteger(tx.content.timestamp) && tx.content.timestamp > 0)) throw new EmbeddedWalletError('invalid_params', 'a paid write needs its own positive timestamp, so its signed bytes are fixed before approval');
   return { callback: { method: 'sendTransaction', address, purpose, content: { ...content, ...(scopedPaidWrite ? { nonceSource, observedNonce: chainNonce } : {}) } },
-    signedContent: scopedPaidWrite ? signedContentOf(tx, address, fee, postFork, operationEdits) : null, nonceSource, observedNonce: chainNonce };
+    signedContent: scopedPaidWrite ? { ...signedContentOf(tx, address, fee, postFork, operationEdits), reference_block: referenceBlock } : null, nonceSource, observedNonce: chainNonce };
 }
 
 // Proof URL checks as SDK 4.0.16 applies them (formats.web2 prefixes; the
@@ -1049,9 +1056,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     if (typeof IdentitiesCtor !== 'function') throw new EmbeddedWalletError('not_configured', 'Demos Identities is not available in this runtime');
     if (Array.isArray(params) && params.length) throw new EmbeddedWalletError('invalid_params', 'getWeb2IdentityProofPayload takes no parameters');
     const { address } = live;
-    await approved({ method: 'getWeb2IdentityProofPayload', address, purpose: 'Create the Demos web2 identity proof text (a local signature over "dw2p") for you to publish yourself. Nothing is sent.' });
-    // SDK 4.0.16 Identities.createWeb2ProofPayload signs locally; no RPC.
-    const proof = await new IdentitiesCtor().createWeb2ProofPayload(live.demos);
+    await approved({ method: 'getWeb2IdentityProofPayload', address, purpose: 'Create a legacy Demos proof over "dw2p". It is not bound to a handle and cannot be used on networks requiring bound proofs. Nothing is sent.' });
+    // This parameterless local operation explicitly requests the legacy proof shown above.
+    const proof = await new IdentitiesCtor().createWeb2ProofPayload(live.demos, undefined, { legacy: true });
     if (typeof proof !== 'string' || !proof.startsWith('demos:dw2p:ed25519:')) {
       throw new EmbeddedWalletError('sdk_error', 'Demos SDK produced an unexpected proof format');
     }

@@ -1457,7 +1457,10 @@ export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
-  if(!exact(c,CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
+  // Retained CREATEs signed before 4.0.34 have no reference block.
+  const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
+  if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
+  if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity
     ||!Array.isArray(c.data)||c.data.length!==2||c.data[0]!=='storageProgram'||JSON.stringify(c.data[1])!==r.exactCreate
     ||!feesMatch(c.transaction_fee,['network_fee','rpc_fee','additional_fee','rpc_address'])||c.transaction_fee.rpc_address!==null)return null;

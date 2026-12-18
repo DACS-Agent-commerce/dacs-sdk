@@ -47,7 +47,7 @@
 //    is active (for a transaction included before the fork's activationHeight, the
 //    hash). Its amount is 0,
 //    its ACL public and its storage on-chain; its node fee and execution edits
-//    are exactly those demosdk 4.0.18 sign writes (`transaction_fee`: network
+//    are exactly those demosdk 4.0.34 sign writes (`transaction_fee`: network
 //    and rpc fee, no additional fee or rpc address; `gcr_edits`: the storage fee
 //    burn, the storage program, the gas burn and the nonce increment by 1), as
 //    DEM numbers before the node's denomination fork and OS strings after it
@@ -162,7 +162,7 @@ const TX_HASH = /^[0-9a-f]{64}$/;
 // demosdk 4.0.18 (demosclass.js sign): Ed25519 is 0x and lower-case hex.
 const SIGNATURE = /^0x[0-9a-f]{128}$/;
 // The members the signer may leave on a storage CREATE: the SDK's own, and the source binding the SR-2 readback asks for.
-const CONTENT_MEMBERS = new Set(['type', 'from', 'from_ed25519_address', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'gcr_edits', 'network', 'chainIdentity']);
+const CONTENT_MEMBERS = new Set(['type', 'from', 'from_ed25519_address', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'gcr_edits', 'reference_block', 'network', 'chainIdentity']);
 const OPERATION_MEMBERS = new Set(['operation', 'storageAddress', 'programName', 'encoding', 'data', 'metadata', 'acl', 'salt', 'storageLocation']);
 const METADATA_MEMBERS = new Set(['logicalAddress', 'artifactKind', 'contentHash', 'envelopeHash', 'networkBinding', 'deliveryBinding']);
 // One table per kind of journal; a file made for the other kind is refused.
@@ -248,7 +248,7 @@ function heldDebitOs(row) {
 // (demos-sr2-adapter.mjs authenticate) reads back as this evidence: kept
 // otherwise, they could never land, and while their nonce is not overtaken
 // they would never be superseded.
-// Why the node fee and execution edits are not exactly those demosdk 4.0.18 sign writes for this CREATE, or null: the
+// Why the node fee and execution edits are not exactly those demosdk 4.0.34 sign writes for this CREATE, or null: the
 // node's (or the SDK's own) network and rpc fee with no additional fee or rpc address, and the edits GCRGeneration makes,
 // which the node regenerates and compares: storage fee burn, storage program, gas burn, nonce increment by 1. The whole
 // debit (fee plus the storage and gas burns) is compared only with the per-write ceiling: a fee that cannot be summed
@@ -309,6 +309,7 @@ function signedCreateProblem(answer, input, signatureDomain, ceilingCleared = fa
       || !SIGNATURE.test(signed.signature.data) || (signatureDomain !== null && !verifyTransactionSignature({ address: from, hash: answer.txHash, signature: signed.signature.data, domain: signatureDomain }))) return 'is not signed by the writer';
   const storageAddress = deriveStorageAddress(from, programName, answer.nonce, '');
   if (content.to !== storageAddress || op.storageAddress !== storageAddress) return `is not at the storage address its writer, name and nonce derive (${storageAddress})`;
+  if (Object.hasOwn(content, 'reference_block') && (!Number.isSafeInteger(content.reference_block) || content.reference_block < 0)) return 'has an invalid reference block';
   if (nonceOf(content.timestamp, 0) === null) return 'has no valid timestamp';
   // The pre-signing builder bounds the artifact and checks the signed members.
   buildStorageProgramCreatePayload({ from, storageAddress, programName, logicalAddress: input.logicalAddress,

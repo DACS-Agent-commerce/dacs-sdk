@@ -7,7 +7,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { openKeylessInnerTransport } from './keyless-inner-transport.mjs';
 import { relayPassContext } from './pass-context.mjs';
 
-const RELAY_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'];
+const RELAY_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce', 'getLastBlockNumber'];
 const RELAY_EXECUTE_STAGES = ['confirmTx', 'broadcastTx'];
 // The exact members of each wallet phase the relay forwards; a signature request may also name its transfer.
 const WALLET_PHASE_KEYS = Object.freeze({ bind: ['phase', 'address'], signature: ['phase', 'address', 'binding'], broadcast: ['phase', 'address', 'leaseId', 'hash'],
@@ -57,7 +57,7 @@ function assertNotStopped(stopped) {
  *
  * `walletBinding(request, headers)` takes the wallet phases `bind`, `signature` (with an optional `transfer`), `broadcast`, `release` and
  * `readback`, each with exactly its own members; `binding(request)` takes only a `readback`, which also runs while purchase actions are held.
- * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters` or `getAddressNonce` node call, and `rpc(body, headers,
+ * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters`, `getLastBlockNumber` or `getAddressNonce` node call, and `rpc(body, headers,
  * {currentAuthorization})` one `confirmTx` or `broadcastTx`; the transport sends it only when `stopped()` answers `false` and
  * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation may have reached the node unanswered
  * reject `eb_readback_required`, also after a restart: read them back and sign new ones. `close()` drains calls in flight; later calls reject

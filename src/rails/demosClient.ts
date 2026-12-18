@@ -67,7 +67,15 @@ function redirectsFollowed(axiosError: unknown): unknown {
 function provesNotSent(error: unknown): boolean {
   if (field(error, "attempts") !== 1) return false;
   const axiosError = field(error, "cause");
-  if (redirectsFollowed(axiosError) !== 0) return false;
+  const redirects = redirectsFollowed(axiosError);
+  // Broadcast uses axios's native Node transport with redirects disabled.
+  // It has no follow-redirects counter, unlike confirmation and other posts.
+  const directBroadcast = redirects === undefined &&
+    field(error, "name") === "TransportError" &&
+    field(axiosError, "isAxiosError") === true &&
+    field(field(axiosError, "config"), "maxRedirects") === 0 &&
+    typeof field(field(axiosError, "request"), "getHeader") === "function";
+  if (redirects !== 0 && !directBroadcast) return false;
   if (field(axiosError, "response") !== undefined) return false;
   return NOT_CONNECTED_CODES.has(field(axiosError, "code"));
 }

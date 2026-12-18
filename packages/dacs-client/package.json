@@ -80,7 +80,7 @@
   },
   "dependencies": {
     "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
-    "@kynesyslabs/demosdk": "^4.0.16",
+    "@kynesyslabs/demosdk": "4.0.34",
     "@scure/bip39": "2.2.0"
   },
   "peerDependencies": {

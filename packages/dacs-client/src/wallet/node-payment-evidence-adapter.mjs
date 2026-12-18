@@ -79,7 +79,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const FINISHED_LANE_STAGES = ['observed', 'failed'];
 const INPUT_FIELDS = ['logicalAddress', 'artifact', 'writer', 'artifactKind', 'jobId', 'receiptContentHash'];
 const BUILT_CONTENT_MEMBERS = ['type', 'from', 'to', 'data', 'nonce', 'timestamp', 'network', 'chainIdentity'];
-const FINAL_CONTENT_KEYS = [...BUILT_CONTENT_MEMBERS, 'amount', 'from_ed25519_address', 'transaction_fee', 'gcr_edits'].sort().join();
+const FINAL_CONTENT_KEYS = [...BUILT_CONTENT_MEMBERS, 'amount', 'from_ed25519_address', 'transaction_fee', 'gcr_edits', 'reference_block'].sort().join();
 
 const refuse = (code, cause) => new OperationError(code, code, undefined, cause === undefined ? undefined : { cause });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -149,6 +149,7 @@ function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem
   function finalContent(content) {
     assertUnlocked();
     const unchanged = isObject(content) && Object.keys(content).sort().join() === FINAL_CONTENT_KEYS
+      && Number.isSafeInteger(content.reference_block) && content.reference_block >= 0
       && BUILT_CONTENT_MEMBERS.every(name => sameJson(content[name], built[name])) && content.from_ed25519_address === signer
       && content.amount === amountOf(0n) && sameJson(content.transaction_fee, fee) && sameJson(content.gcr_edits, edits);
     if (!unchanged) throw new EmbeddedWalletError('payload_mismatch', 'the finalized CREATE differs from the approved content, fee or edits; nothing was signed');

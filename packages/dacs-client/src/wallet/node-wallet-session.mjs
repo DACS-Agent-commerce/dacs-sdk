@@ -73,6 +73,13 @@ const qualificationSources = new WeakMap();
 // The publications a qualification source declares, as a registered demo transport declares them.
 const QUALIFICATION_PUBLICATIONS = Object.freeze(['settlementPublication', 'deliveryPublication', 'demoArtifactPublication']);
 
+/** Load and verify the wallet SDK before another component imports the shared websdk.
+ * Resolves without exposing the SDK or a wallet. Rejects an unreviewed or preloaded build.
+ */
+export async function prepareNodeWalletSdk() {
+  await loadNodeDemos();
+}
+
 /**
  * Makes the context of a job pass for `effectPass({..., context})`; the seller composition takes no other pass. The host that owns the job
  * gives its class (`'job-create'`, `'payment-evidence'` or `'job-resume'`), optionally the job's operation id, and `currentAuthorization`,
@@ -462,7 +469,7 @@ function assertCryptoGuarded(demos, allowNone = false) {
   }
 }
 
-// demosdk 4.0.23's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
+// demosdk 4.0.34's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
 // crypto shadows the class accessor. The value moves back behind the accessor, which keeps it off the instance's own keys; any other shape
 // is refused by assertCryptoGuarded.
 function routeCryptoThroughAccessor(demos) {
@@ -504,7 +511,15 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       // One lane per signature: Ed25519 signs the same message to the same bytes, and the history keys a record by its lane and bytes.
       const operationId = `wallet-message:${randomUUID()}`;
       const operation = { operationId, lane: operationId, kind: 'signature', paidWrite: false, pinVersion };
-      await boundary.signerFor(operation, { sign: async () => { answer = await super.signMessage(message, options); return answer.data; } }).sign(Buffer.from(message));
+      // A DACS proof is signed byte for byte. Set raw only inside the effect boundary,
+      // never at the provider call site where it would take the RPC authentication path.
+      const protocol = typeof message === 'string' && (/^dacs-(?:bundle-presentation|payee-bound-agreement|listing|evidence|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
+      || message.startsWith('dacs-seller-http:v1:delegation:{')
+      || message.startsWith('dacs-session-begin:v1:{'));
+      await boundary.signerFor(operation, { sign: async () => {
+        answer = await super.signMessage(message, protocol ? { ...options, raw: true } : options);
+        return answer.data;
+      } }).sign(Buffer.from(message));
       return answer;
     }
 

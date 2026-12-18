@@ -19,10 +19,11 @@ const REVIEWED_LINES = {
   '4.0.16': { 'GCRGeneration.js': [173, 246, 249, 250], 'demosclass.js': [719, 1547] },
   '4.0.17': { 'GCRGeneration.js': [178, 302, 305, 306], 'demosclass.js': [738, 1767, 1773] },
   '4.0.18': { 'GCRGeneration.js': [178, 302, 305, 306], 'demosclass.js': [738, 1775, 1781] },
+  '4.0.34': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [907, 2393, 2399, 2460, 2461, 2462] },
   '4.0.23': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [788, 2054, 2060] },
 };
 // 4.0.16's websdk has an extensionless directory import that plain Node refuses; 4.0.17, 4.0.18 and 4.0.23 have none.
-const PLAIN_IMPORT_NEEDS_LOADER = { '4.0.16': true, '4.0.17': false, '4.0.18': false, '4.0.23': false };
+const PLAIN_IMPORT_NEEDS_LOADER = { '4.0.16': true, '4.0.17': false, '4.0.18': false, '4.0.23': false, '4.0.34': false };
 
 const noEgress = installNoEgress();
 test.after(() => noEgress.restore());
@@ -134,6 +135,7 @@ class OfflineDemos extends Demos {
   async _doPost(url, request) {
     const message = request.params[0].message;
     posts.push(message);
+    if (message === 'getLastBlockNumber') return { data: { response: 1 } };
     if (message === 'getNetworkParameters') return { data: { response: scenario === 'fee-fallback' ? null : { networkFee: 1, rpcFee: 0 } } };
     if (message === 'getNetworkInfo') return { data: { response: scenario === 'fork-failure' ? null : { forks: { osDenomination: { activated: true } } } } };
     throw new Error('TEST-unscripted post ' + message);
@@ -222,7 +224,15 @@ test("each target's source digest and listed statements match a reviewed entry, 
     const changed = original.flatMap((line, index) => (line === output[index] ? [] : [index + 1]));
     assert.deepEqual(changed, lines, `${name} changes only the reviewed lines`);
     for (const line of changed) {
-      assert.match(original[line - 1], /^\s*console\.(?:log|warn)\(.*\);\s*$/, `${name}:${line} is a diagnostic statement`);
+      if (installedVersion === '4.0.34' && name === 'demosclass.js' && line >= 2460 && line <= 2462) {
+        const warning = [
+          'console.warn(`[demos] signing for the chain the node reports (${describeNonceReply(reportedChainId)}): ` +',
+          '"no expectedChainId was pinned at connect, so the node decides which chain this signature is valid on. " +',
+          '"Pass connect(rpc, { expectedChainId }) for any wallet that holds funds.");',
+        ];
+        assert.equal(original[line - 1].trim(), warning[line - 2460]);
+        assert.match(warning.join(' '), /^console\.warn\(.*\);$/);
+      } else assert.match(original[line - 1], /^\s*console\.(?:log|warn)\(.*\);\s*$/, `${name}:${line} is a diagnostic statement`);
       assert.equal(output[line - 1], ';', `${name}:${line} becomes an empty statement`);
     }
   }
@@ -345,8 +355,8 @@ test('the README and module comments list the resolver, the transform\'s reviewe
     assert.match(text, /before any other import of `?@kynesyslabs\/demosdk\/websdk`?/, `${name} states the host build-order rule`);
   }
   for (const [name, text] of [['README', readme], ['hooks module', hooks]]) {
-    assert.match(text, /GCRGeneration\.js[^\n]*173[^\n]*246[^\n]*249[^\n]*250/, `${name} lists the GCRGeneration statements`);
-    assert.match(text, /demosclass\.js[^\n]*719[^\n]*1547/, `${name} lists the demosclass statements`);
+    assert.match(text, /GCRGeneration\.js[^\n]*254[^\n]*378[^\n]*381[^\n]*382/, `${name} lists the GCRGeneration statements`);
+    assert.match(text, /demosclass\.js[^\n]*907[^\n]*2393[^\n]*2399[^\n]*2460-2462/, `${name} lists the demosclass statements`);
   }
   assert.match(loading, new RegExp(PRELOADED));
   assert.match(hooks, new RegExp(UNREVIEWED));

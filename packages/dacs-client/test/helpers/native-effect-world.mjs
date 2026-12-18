@@ -38,6 +38,7 @@ function testNode() {
       if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: node.genesisHash, content: {} }
         : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [...node.applied.keys()] } });
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
+      else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') {
         node.networkInfoReads++;
         const info = typeof node.networkInfo === 'function' ? node.networkInfo() : node.networkInfo;

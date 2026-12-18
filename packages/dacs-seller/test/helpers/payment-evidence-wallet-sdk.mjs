@@ -1,14 +1,15 @@
-// The pinned demosdk (4.0.18) signing the payment-evidence storage CREATE, for
+// The pinned demosdk (4.0.34) signing the payment-evidence storage CREATE, for
 // the wallet journal tests: Demos.sign of the CREATE
 // buildStorageProgramCreatePayload prepares, with the evidence metadata. Offline:
-// the two node answers sign asks for (getNetworkInfo's denomination fork and
-// getNetworkParameters' fee) are supplied in place of an RPC, so each fork's
+// the three node answers sign asks for (getNetworkInfo's denomination fork and
+// getLastBlockNumber and getNetworkParameters' fee) are supplied in place of an RPC, so each fork's
 // shape, with the node's fee or the SDK's own, is the SDK's real output.
-import { register } from 'node:module';
+import { prepareNodeWalletSdk } from '@kynesyslabs/dacs-client/node-wallet';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 
-register(new URL('./demosdk-operations-resolve.mjs', import.meta.url));
+// Both workspaces now share a single SDK, so register the wallet hooks before the first import.
+await prepareNodeWalletSdk();
 const { Demos, GCRGeneration } = await import('@kynesyslabs/demosdk/websdk');
 // Not a package export (the root barrel does not load in plain Node): the SDK's mirror of the node's content serializer.
 const { serializeTransactionContent } = await import(new URL('../denomination/serializerGate.js', import.meta.resolve('@kynesyslabs/demosdk/websdk')).href);
@@ -23,6 +24,7 @@ function sdkWallet(postFork, nodeFee) {
       const demos = new Demos();
       await demos.connectWallet(TEST_MASTER_SEED, { algorithm: 'ed25519' });
       demos.rpc_url = 'http://TEST.invalid';
+      demos.getLastBlockNumber = async () => 1;
       demos.nodeCall = async (message) => (message === 'getNetworkInfo' ? { forks: { osDenomination: { activated: postFork } } }
         : message === 'getNetworkParameters' ? nodeFee : null);
       return demos;

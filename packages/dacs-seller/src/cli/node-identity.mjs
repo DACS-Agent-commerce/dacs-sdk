@@ -1,7 +1,6 @@
 // The wallet identity seam `init` takes, backed by demosdk's own wallet in plain Node: it generates a 256-bit BIP-39
 // mnemonic and derives the address and claim from one. It signs nothing, opens no network connection and loads no SQLite.
-// demosdk loads on first use, so `--help` and usage errors do not pay for it; its one extensionless directory import
-// needs `@kynesyslabs/dacs-node/demos-loader` registered before it loads.
+// Load on first use. The CLI and wallet share one websdk module and must use the same reviewed loader.
 import { validateMnemonic as isBip39Mnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
@@ -12,7 +11,8 @@ const ED25519 = Object.freeze({ algorithm: 'ed25519' });
 let loading = null;
 
 async function loadDemos() {
-  await import('@kynesyslabs/dacs-node/demos-loader');
+  const { prepareNodeWalletSdk } = await import('@kynesyslabs/dacs-client/node-wallet');
+  await prepareNodeWalletSdk();
   return (await import('@kynesyslabs/demosdk/websdk')).Demos;
 }
 
