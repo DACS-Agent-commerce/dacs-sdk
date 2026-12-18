@@ -671,3 +671,31 @@ The writer list is exactly `watch.observe`: host bookkeeping that cannot establi
 ### Validation
 
 Run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK.
+
+## Completing a public purchase
+
+Use `driveCompletedPublicPurchase` with the purchase service, protocol, wallet and chain from one testnet host.
+Pass the seller’s canonical public HTTPS origin and a verified Listing with a positive integer version.
+The service verifies the Listing again before creating a purchase.
+The protocol needs a seller-held session, an Agreement context and native payment and delivery readers.
+Supply the local account ID, the operations store’s token function and an authorizer bound to this wallet and fee ceiling.
+The Agreement bridge needs its own paid write callback.
+
+```js
+const { jobId, transcript } = await driveCompletedPublicPurchase({
+  sellerOrigin, purchaseService, protocolPurchases, wallet, chain,
+  listing: { listingId, version, seller, contentHash, endpoint, provenance },
+  accountId, handoffTokenFor, authorizePaidSend
+});
+const { challenge, buyerVetRef, sellerVetRef, agreementCreateTxHash,
+  paymentTxHash, deliverable, jobId: recordedJob } = transcript;
+```
+
+The buyer signs the begin proof, delegation, identity presentation, Agreement and purchase approval.
+The seller keeps the session key. Each payment needs a permit for that request.
+A declined permit raises paid_send_not_authorized and leaves the handoff pending.
+Repeating the call for the same account, wallet and Listing authenticates the saved operation and resumes
+from saved signatures and answers. Once a payment has been offered, repeats use readback only.
+An unknown payment raises payment_unresolved. The driver checks the verified payment against a fresh
+chain observation and requires verified delivery. A mismatch raises payment_unverified and a missing
+Deliverable raises deliverable_unverified. A later call can check again without another payment.
