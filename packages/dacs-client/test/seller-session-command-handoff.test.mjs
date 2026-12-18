@@ -1349,6 +1349,43 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     assert.ok(b.deadlines(STATE).length && b.deadlines(STATE).every(ms => ms === 15_000));
   });
 
+  await t.test('state-only resume rejects another signature and mismatched or absent signed state without publishing again', async t => {
+    let options;
+    const b = await delegatedBuyerWorld(t, { configure(config) {
+      options = { ...config, proposalBlockTimeMs: 60_000 };
+      return options;
+    } });
+    const { p, signature } = await planned(b);
+    const front = b.holdNext(PROPOSALS), call = p.call('agreementSubmit', signature);
+    await front.reached;
+    const lost = b.host.holdAfterCompletion();
+    front.release();
+    await lost.reached;
+    lost.release(new Error('TEST lost proposal answer'));
+    await call;
+    await b.host.restart();
+    assert.deepEqual(b.deadlines(PROPOSALS), [240_000], 'even a slow network has a finite cap');
+    options.resumeAgreementFromState = true;
+    b.restart();
+    const before = b.sent(COMMANDS).length, signs = b.signatures();
+    await refusal(p.call('agreementSubmit', signature), 'agreement_resume_refused', 'duplicate signature');
+    assert.equal(b.sent(COMMANDS).length, before);
+    for (const replace of [() => ({ proposal: null, contribution: null }),
+      answer => ({ ...answer, proposal: { ...answer.proposal, proposalHash: '0'.repeat(64) } })]) {
+      b.changeNext(STATE, resignedAnswer(b, replace));
+      await p.call('agreementSubmit');
+      assert.equal(b.stored(p.id).status, 'agreement_pending');
+      assert.equal(protocolOf(b, p).agreementBinding, undefined);
+      assert.equal(protocolOf(b, p).walletAnchor, undefined);
+      assert.equal(b.signatures(), signs);
+    }
+    await p.call('agreementSubmit');
+    assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+    assert.ok(commandLog(b, before).every(([route]) => route === STATE));
+    assert.equal(routeIds(b, PROPOSALS).length, 1);
+    assert.equal(handoffsOn(b, p, PROPOSALS)[0][1].stage, 'pending', 'the lost answer was never fabricated');
+  });
+
   await t.test('a delegated proposal whose answer was lost is recovered under a new request ID that carries the Agreement hash', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), { counts } = b.host;
     const c0 = { log: b.sent(COMMANDS).length, runs: counts.baseCalls.receiveProposal, signatures: sellerSignatures(b) };

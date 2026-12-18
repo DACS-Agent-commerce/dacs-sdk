@@ -777,6 +777,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   const walletConfig = dacsProtocol?.walletAgreement;
   const sellerConnector = createSellerHttpsConnector();
+  // The driver opens a fresh composition for an existing, already signed purchase.
+  // Normal SDK rechecks retain their original idempotent command replay semantics.
+  const resumeFromState = dacsProtocol?.resumeAgreementFromState === true;
   const proposalTimeoutMs = proposalDeadlineMs(dacsProtocol?.proposalBlockTimeMs);
   const sellerRequestTimeoutMs = dacsProtocol?.sellerRequestTimeoutMs ?? AUTHENTICATED_SELLER_TIMEOUT_MS;
   if (!Number.isSafeInteger(sellerRequestTimeoutMs) || sellerRequestTimeoutMs < 1000 || sellerRequestTimeoutMs > 300000) throw new TypeError('sellerRequestTimeoutMs must be an integer from 1000 through 300000');
@@ -867,8 +870,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
       reaskContext: (prior) => contextCommand(pipe, DACS_SELLER_HTTP_PATHS.context, prior),
-      propose: (body) => proposalCommand(pipe, body),
+      propose: (body) => {
+        if (resumeFromState) throw resumeRefused();
+        return proposalCommand(pipe, body);
+      },
       agreementState: async (transportIdentity, { resumeSuspensionId, room } = {}) => {
+        if (resumeFromState && !resumeSuspensionId) return readBoundProposal(pipe, transportIdentity);
         await settleProposal(pipe);
         return resumeSuspensionId ? resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room)
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
@@ -883,6 +890,27 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       recordFailure: (error) => requestRecords.failure(error),
       get failureCause() { return pipe.failures.cause; },
       get failureDispatched() { return pipe.failures.dispatched; } };
+  }
+  const resumeRefused = () => new OperationError('agreement_resume_refused', 'cannot continue the signed Agreement from seller state without repeating an effect');
+  // A completed proposal binds the seller capability. Ask for that bound hash directly,
+  // even when its answer was lost. An absent, unbound or different proposal never
+  // authorizes publication. Keep the original pending handoff as the dispatch record.
+  async function readBoundProposal(pipe, transportIdentity) {
+    const { holder } = pipe, row = holder.get(), p = row.state.protocol;
+    const agreementHash = p.planned.plan.agreementHash;
+    const [[id, entry]] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals);
+    const command = savedCommandBody(entry);
+    const stateId = admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }, { agreementHash });
+    const answer = await runCommand(pipe, stateId);
+    if (!answer?.proposal || !answer.contribution) throw resumeRefused();
+    const expected = delegatedCommandBody(p, id, entry.route, {
+      proposal: answer.proposal, transportIdentity, buyerIdentityBundle: p.buyerBundle,
+    }, command.scope.agreementHash);
+    if (canonicalize(expected) !== canonicalize(command) || canonicalize(command) !== canonicalize(JSON.parse(storedProposalTextOf(row)))) throw resumeRefused();
+    const read = holder.get().state.protocol.delegatedCommandHandoffs[stateId];
+    if (!p.agreementBinding) holder.set(save(holder.get(), { agreementBinding: { agreementHash, generation: read.request.generation } },
+      { event: 'protocol_seller_agreement_bound', data: { agreementHash, stateRequestId: stateId } }));
+    return answer;
   }
   // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
   // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
@@ -1000,6 +1028,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
     if (entry.answer) return savedAnswer(entry);
+    if (resumeFromState && entry.route === DACS_SELLER_HTTP_PATHS.proposals) throw resumeRefused();
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     if (entry.route === DACS_SELLER_HTTP_PATHS.proposals) timeoutMs = proposalTimeoutMs;
@@ -1940,6 +1969,21 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function submitAgreementCore(operation, { agreementSignature, anchorSignature } = {}) {
     if (!available) throw unavailable();
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (resumeFromState) {
+      const p = operation.state.protocol;
+      if (agreementSignature || anchorSignature || !isOfflineWalletAgreement(operation) || !isDelegated(operation)
+        || !p.signatures?.agreement || !p.agreementTransportIdentity || !p.sessionBegin?.scope || !p.planned?.plan
+        || p.sellerRequests?.[DACS_SELLER_HTTP_PATHS.proposals] || !storedProposalTextOf(operation)) throw resumeRefused();
+      const [proposal, other] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals);
+      if (!proposal || other || !(proposal[1].stage === 'pending' || (proposal[1].stage === 'answered'
+        && !proposal[1].refusal && savedAnswer(proposal[1]).disposition === 'complete'))) throw resumeRefused();
+      // An existing CREATE intent goes only through the wallet bridge's readback.
+      // Never re-send a commitment or enter payment with a prior payment command.
+      if (routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).length ||
+        [DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].some(route =>
+          routeEntries(p, route).some(([, entry]) => !entry.answer))) throw resumeRefused();
+      requireDelegationMargin(operation, 'the resumed Agreement exchange');
+    }
     // Until a CREATE intent is retained this submission can issue the buyer's Agreement CREATE, a paid write whose network
     // fee must fit the host's ceiling. A retained intent is only read back through the bridge's resume.
     if (!operation.state.protocol.walletAnchor) await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
@@ -1995,6 +2039,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (!answer && isDelegated(row)) {
           const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals);
           if (latest?.[1].stage === 'answered' && !latest[1].refusal) answer = savedAnswer(latest[1]);
+          // The authenticated bound state supplied both the exact stored proposal
+          // and its contribution. Verify the canonical complete result and both
+          // signatures against the plan and anchor input through the usual gate.
+          if (resumeFromState && latest?.[1].stage === 'pending' && stateContribution) {
+            answer = { disposition: 'complete', contribution: stateContribution };
+          }
         }
         return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput });
       },
