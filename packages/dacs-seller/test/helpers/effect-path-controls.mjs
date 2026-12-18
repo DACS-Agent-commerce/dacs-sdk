@@ -17,7 +17,7 @@ const { createStopCheck } = await import('../../src/kill-switch.mjs');
 const { orchestratorFixture } = await import('./vet-orchestrator-fixture.mjs');
 const { productionFixture } = await import('./vet-production-fixture.mjs');
 const { JOB: protocolJob, seller: protocolSeller } = await import('./protocol-fixture.mjs');
-const { composedVetHost, composedVetHostProcess, vetRecordAnchor } = await import('./composed-vet-host.mjs');
+const { composedVetHost, composedVetHostProcess, pauseGate, vetRecordAnchor } = await import('./composed-vet-host.mjs');
 const { default: Database } = await import('better-sqlite3');
 const { authorityReader, TEST_CONNECTION } = await import('./wire-authority-fixture.mjs');
 const { provingNoIntent } = await import('./host-context-client.mjs');
@@ -129,18 +129,15 @@ async function pausablePass(t, stopSeam = 'the stop flag') {
   if (killed !== null) t.after(() => rmSync(killed, { recursive: true, force: true }));
   const killCheck = killed === null ? () => false : createStopCheck(killed);
   const reader = authorityReader();
-  const gate = { calls: { authority: 0, stop: 0 }, at: null, held: null, closed: false, stop: false,
-    pause(kind, at) { this.calls = { authority: 0, stop: 0 }; this.at = { kind, at }; },
-    stopNow() { if (killed === null) this.stop = true; else writeFileSync(join(killed, 'KILL'), ''); },
-    resume() { const held = this.held; this.held = null; held?.(); } };
-  const hold = async (kind) => { gate.calls[kind] += 1; if (gate.at?.kind === kind && gate.at.at === gate.calls[kind]) await new Promise((resume) => { gate.held = resume; }); };
+  const gate = pauseGate();
+  gate.stopNow = () => { if (killed === null) gate.stop = true; else writeFileSync(join(killed, 'KILL'), ''); };
   const readAuthority = async (scope) => {
-    await hold('authority');
+    await gate.hold('authority');
     if (gate.closed) throw new WireError('tp1_participant_refused', 503, undefined, new Error('TEST authority closed'));
     return reader(scope);
   };
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority });
-  const stopped = async () => { await hold('stop'); return gate.stop || killCheck(); };
+  const stopped = async () => { await gate.hold('stop'); return gate.stop || killCheck(); };
   const { effectBoundary } = testEffectBoundary({ binding, stopped });
   return { gate, binding, effectBoundary, runCreate: testRunCreate({ effectBoundary }).runCreate };
 }
@@ -187,13 +184,15 @@ const moveContextRow = (directory, change, jobId = HOST_JOB) => {
     db.prepare('UPDATE kit_context_admissions SET state = ?, rev = ?, record = ? WHERE jobId = ?').run(next.state, next.rev, JSON.stringify(next), jobId);
   } finally { db.close(); }
 };
-// Resolves once `gate` holds a call, and fails when the request ends first.
-const heldBefore = async (gate, request, name) => {
-  let ended = false;
-  void request.then(() => { ended = true; }, () => { ended = true; });
-  while (gate.held === null && !ended) await new Promise((resolve) => setImmediate(resolve));
-  assert.notEqual(gate.held, null, `${name}: paused at its final await`);
-};
+
+/** Wait for the selected check to pause. Fail if the attempt finishes first. */
+export async function heldBefore(gate, request, message) {
+  if (gate.held === null) {
+    const paused = new Promise((resolve) => { gate.onHeld = resolve; });
+    await Promise.race([paused, request]);
+  }
+  assert.notEqual(gate.held, null, message);
+}
 
 // The final pause-and-resume subcases. `stopSeam` is how a stop turns true: 'the stop flag' (the gates' in-process flag) or 'a KILL file'
 // (a KILL entry in the data directory the kit's stop check reads, the seam the host itself uses); with a KILL file only the stop awaits run.
@@ -223,7 +222,7 @@ export async function finalPauseSubcases(t, stopSeam) {
       const w = await composedVetHost(t), { buyer } = await w.start();
       w.gate.pause(kind, finals.vet[kind]);
       const request = buyer.requestContext();
-      await heldBefore(w.gate, request, name);
+      await heldBefore(w.gate, request, `${name}: paused at its final await`);
       change?.(w);
       w.gate.resume();
       const answer = await request;
@@ -272,7 +271,7 @@ export async function finalPauseSubcases(t, stopSeam) {
     const w = await composedVetHost(t), { buyer } = await w.start();
     w.gate.pause('authority', finals.answer.authority);
     const request = buyer.requestContext();
-    await heldBefore(w.gate, request, name);
+    await heldBefore(w.gate, request, `${name}: paused at its final await`);
     const effectBefore = w.effectSigns();
     w.gate.closed = closed;
     w.gate.resume();
@@ -306,8 +305,7 @@ export async function finalPauseSubcases(t, stopSeam) {
         if (typeof change === 'string' && target[change] === undefined) continue;
         pass.gate.pause(kind, finals[kind]);
         const outcome = target.attempt();
-        for (let turn = 0; turn < 500 && pass.gate.held === null; turn++) await new Promise((resolve) => setImmediate(resolve));
-        assert.notEqual(pass.gate.held, null, `${label}, ${kind}, ${subcase}: paused at the final ${kind} await`);
+        await heldBefore(pass.gate, outcome, `${label}, ${kind}, ${subcase}: paused at the final ${kind} await`);
         const name = `${label}, final ${kind} await, ${subcase}`;
         if (subcase === 'restart') {
           // The paused process dies there; a new process over the same durable state signs the same signature at most once.
