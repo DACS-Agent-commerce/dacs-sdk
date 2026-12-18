@@ -143,10 +143,9 @@ function readCanonicalRoot(endpoint, chainIdentity) {
  * Returns the owner of the one connection to `endpoint`: `{local, currentLocal(), getContext(), acquireConnectionFence(claim), fetchImpl, close()}`.
  * Fences are granted one at a time in request order; `release` frees a fence once. Inside `runInEffectPass`, an acquisition shares the pass's own fence
  * and is granted at once; its `release` frees nothing. `fetchImpl` reaches only the endpoint origin and refuses redirects.
- * `chainIdentity` is the chain identity the caller pins for this connection, if any. Throws OperationError(transport_mismatch) for an endpoint
- * `selectedNodeEndpoint` refuses under it (a canonical root over https, or over plain http only when it is the approved TP-1 chain identity)
- * or an authority that is not a plain token. An owner over plain http serves reads only (the observer and the authority capability):
- * the sessions below refuse it with transport_mismatch before any key or signature. After `close()`,
+ * Throws OperationError(transport_mismatch) for an endpoint outside the selected network or an invalid authority token.
+ * The public testnet permits plain HTTP for reads only. A selected private rig permits only its exact RPC roots.
+ * After `close()`,
  * `currentLocal`, `getContext`, `fetchImpl` and `acquireConnectionFence` throw transport_closed and queued waiters are rejected.
  */
 export function createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl = globalThis.fetch, chainIdentity } = {}) {

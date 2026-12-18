@@ -11,7 +11,9 @@ import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 const configured = new WeakSet();
 const operator = generateKeyPairSync('ed25519');
 export const operatorPin = operator.publicKey.export({ format: 'jwk' }).x;
-export function signProfile({ signature, ...profile }) {
+export function signProfile(file) {
+  const profile = { ...file };
+  delete profile.signature;
   const input = Buffer.from('dacs-rig-profile:v3\n' + canonicalize(profile));
   const value = sign(null, input, operator.privateKey).toString('base64url');
   return Buffer.from(canonicalize({ ...profile, signature: { algorithm: 'ed25519', value } }));
