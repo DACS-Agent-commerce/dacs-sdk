@@ -54,6 +54,10 @@ function validate(file: RigFile, now: number): void {
   assertPrivateChain(genesisHash, chainId);
   check(!TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(genesisHash));
   check(Number.isSafeInteger(signatureChainId) && signatureChainId >= 0);
+  // Legacy named chains have a separate signature domain. Numeric text
+  // must already be the exact decimal spelling, never a coerced alias.
+  if (typeof chainId === "number") check(chainId === signatureChainId);
+  if (typeof chainId === "string" && !Number.isNaN(Number(chainId))) check(chainId === String(signatureChainId));
   for (const origins of [rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins]) {
     check(Array.isArray(origins) && origins.length > 0 && origins.length <= 16 &&
       new Set(origins).size === origins.length && origins.every(privateRpcOrigin));

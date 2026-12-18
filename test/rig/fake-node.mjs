@@ -9,7 +9,7 @@ import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 
 export async function fakeNode(t, origins = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
-  const chain = { chainId: 'private-test', genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
+  const chain = { chainId: 7, genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
   const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
   const info = { chainId: 7, nodeVersion, forks: { signatureDomain: { activated: true } } };
   const block = (number, previousHash) => ({ number, id: number + 1, status: 'confirmed', hash: sha256Hex('block ' + number), proposer: null, next_proposer: null,

@@ -7,7 +7,7 @@ import { readFile, stat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD as tp1, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { activeRig, loadRigProfile, networkIdentityRecord, parseRigProfile, privateRpcOrigin, withRigProfile } from '@kynesyslabs/dacs/rig';
+import { activeRig, assertPrivateChain, loadRigProfile, networkIdentityRecord, parseRigProfile, privateRpcOrigin, withRigProfile } from '@kynesyslabs/dacs/rig';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 import { fakeNode } from './fake-node.mjs';
 
@@ -102,4 +102,27 @@ test('profile CLI accepts repeated role flags and rejects a missing or non-priva
   assert.deepEqual(profile.sellerOrigins, [...options.sellerOrigins, 'https://10.1.2.3']);
   assert.deepEqual(profile.directoryOrigins, options.directoryOrigins);
   assert.deepEqual(profile.policyOrigins, options.policyOrigins);
+});
+
+test('identity triples round-trip and numeric ids must agree with the signature domain', async t => {
+  const { chain, info, options } = await fakeNode(t);
+  let index = 0;
+  for (const chainId of [null, 'private-test', '7', 7, 0, 1337, Number.MAX_SAFE_INTEGER]) {
+    chain.chainId = chainId;
+    info.chainId = typeof chainId === 'number' ? chainId : 7;
+    const out = options.out + ++index;
+    await makeProfile({ ...options, out });
+    const profile = loadRigProfile(out);
+    assert.deepEqual(profile.chain, chain);
+    assert.equal(profile.signatureChainId, info.chainId);
+  }
+  info.chainId = 7;
+  for (const bad of ['', ' ', -1, 0.1, 2 ** 53, true, false, {}, [], 'production', 'main-net', tp1.chainIdentity]) {
+    assert.throws(() => assertPrivateChain(chain.genesisHash, bad), /rig_chain_refused/);
+  }
+  assert.throws(() => assertPrivateChain(tp1.chainIdentity, 7), /rig_chain_refused/);
+  for (const id of [8, '8', '07', '7.0', '7e0', '0x7', -1, 1.5, 2 ** 53, false, {}, []]) {
+    chain.chainId = id;
+    await assert.rejects(makeProfile({ ...options, out: options.out + ++index }), /rig_(chain_refused|profile_invalid)/);
+  }
 });

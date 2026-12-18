@@ -8,7 +8,7 @@ interface Build {
 }
 export interface RigFile {
   kind: "rig"; version: 2;
-  chain: { genesisHash: string; chainId: string | null; genesisDataHash: string };
+  chain: { genesisHash: string; chainId: string | number | null; genesisDataHash: string };
   blockTwoHash: string;
   signatureChainId: number;
   rpcOrigins: string[];

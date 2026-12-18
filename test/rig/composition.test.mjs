@@ -67,6 +67,7 @@ test('fresh reads refuse TP-1, mainnet, identity drift, chain continuation drift
       const observe = () => node.observer.observe();
       await observe();
       for (const [object, key, value] of [[chain, 'genesisHash', tp1.chainIdentity], [chain, 'chainId', 'mainnet'],
+        ...['7', '07', -1, 7.1, 2 ** 53, true, {}, []].map(id => [chain, 'chainId', id]),
         [chain, 'genesisDataHash', '0'.repeat(64)], [info, 'chainId', 999], [info.nodeVersion, 'commit', 'a'.repeat(40)], [second, 'hash', 'c'.repeat(64)]]) {
         const original = object[key];
         object[key] = value;
