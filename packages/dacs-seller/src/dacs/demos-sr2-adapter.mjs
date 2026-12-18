@@ -1,4 +1,4 @@
-import { networkIdentityDigests } from '@kynesyslabs/dacs/rig';
+import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 // Offline SR-2 fixture readback authenticates exact CREATE authorization,
 // confirmed inclusion and native contents. Literal marked loopback replies
 // establish simulated-fixture evidence only, never real consensus or finality:
@@ -249,7 +249,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return answer.response;
   }
   async function signatureDomain() {
-    const info = await nodeCall('getNetworkInfo');
+    const info = await nodeCall('getNetworkInfo', activeRig() ? {} : undefined);
     try { return signatureDomainFromNetworkInfo(info); }
     catch (cause) { reject('indeterminate', cause.message, { cause }); }
   }

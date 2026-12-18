@@ -1199,7 +1199,7 @@ const PAYMENT_EVIDENCE_CREATE_KIND='payment-evidence-storage-create';
 const isPaymentEvidence=(request)=>{
   const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
-    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS)&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
+    &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
@@ -1262,18 +1262,18 @@ function admittedJson(text){
 // The request as the packaged wallet shows it, before any member is used:
 // exact members, this seller's wallet and network, and well-typed coordinates.
 // purpose, evidence, sending and debit.note are display text.
-// Older approvals stay readable. Only a selected rig Listing can add the
+// Older approvals stay readable. Only a selected rig CREATE can add the
 // signed reference, which must then match the approval exactly.
-function hasListingReference(c){
-  return c?.artifactKind==='Listing' && Number.isSafeInteger(c.referenceBlock) && c.referenceBlock>=0
+function hasRigReference(c){
+  return Number.isSafeInteger(c?.referenceBlock) && c.referenceBlock>=0
     && typeof c.chainIdentity==='string' && activeRig()?.chain.genesisHash===c.chainIdentity;
 }
 // With {listing:true} the request is a Listing's, which belongs to no job and names `listing:<listingId>` instead.
 function requestShapeValid(request,policy,{listing=false}={}){
   const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
-  const extra=hasListingReference(c)?['referenceBlock']:c?.artifactKind==='Deliverable'?['deliveryBinding']:[];
+  const extra=[...(hasRigReference(c)?['referenceBlock']:[]),...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])];
   return exact(request,REQUEST_KEYS)&&request.method==='sendTransaction'&&request.address===policy.address&&typeof request.purpose==='string'
-    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:[...REQUEST_CONTENT_KEYS,...extra])&&c.action===CREATE_ACTION
+    &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...extra])&&c.action===CREATE_ACTION
     &&(listing?c.artifactKind==='Listing'&&typeof c.jobId==='string'&&c.jobId.startsWith('listing:'):KINDS.has(c.artifactKind)&&isCanonicalJobId(c.jobId))&&c.owner===policy.seller&&c.wallet===policy.address
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
     &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
@@ -1465,7 +1465,7 @@ export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
-  const reference=hasListingReference(r);
+  const reference=hasRigReference(r);
   if(Object.hasOwn(r,'referenceBlock')!==reference || !exact(c,reference?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)
     ||(reference&&c.reference_block!==r.referenceBlock)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity

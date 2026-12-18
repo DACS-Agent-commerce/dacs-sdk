@@ -792,11 +792,11 @@ async function devnetAgreementAnchorPlan(request, address, transport, relayOrigi
   const generic=transport.devnetDemo && (DEVNET_DEMO_ARTIFACT_TYPES.includes(r.artifactKind)
     || (r.artifactKind==='SettlementEvidence' && r.kind===DEVNET_DEMO_STORAGE_KIND && transport.demoArtifactPublication.artifactKinds.includes('SettlementEvidence')));
   const expectedKind=generic ? DEVNET_DEMO_STORAGE_KIND : r.artifactKind==='SettlementEvidence' ? DEVNET_SETTLEMENT_STORAGE_KIND : r.artifactKind==='Deliverable' ? DEVNET_DELIVERY_STORAGE_KIND : DEVNET_AGREEMENT_STORAGE_KIND;
-  const rigListing = transport.signatureChainId !== undefined && r.artifactKind === 'Listing';
+  const rigCreate = transport.signatureChainId !== undefined;
   if (!hasKeys(r, ANCHOR_FIELDS) || r.kind !== expectedKind || (r.artifactKind==='SettlementEvidence' && !transport.devnetSettlement) || r.profile !== DEVNET_AGREEMENT_TRANSPORT_PROFILE || r.network !== transport.network
     || !hasKeys(tx, ['content', 'signature', 'hash', 'status', 'blockNumber']) || tx.signature !== null || tx.hash !== '' || tx.status !== '' || tx.blockNumber !== null
-    || !hasKeys(c, rigListing ? [...contentKeys, 'reference_block'] : contentKeys) || c.type !== 'storageProgram' || !Array.isArray(c.data) || c.data.length !== 2 || c.data[0] !== 'storageProgram'
-    || (rigListing && (!Number.isSafeInteger(c.reference_block) || c.reference_block < 0))
+    || !hasKeys(c, rigCreate ? [...contentKeys, 'reference_block'] : contentKeys) || c.type !== 'storageProgram' || !Array.isArray(c.data) || c.data.length !== 2 || c.data[0] !== 'storageProgram'
+    || (rigCreate && (!Number.isSafeInteger(c.reference_block) || c.reference_block < 0))
     || !hasKeys(op, STORAGE_CREATE_FIELDS) || op.operation !== 'CREATE_STORAGE_PROGRAM' || op.encoding !== 'json' || op.salt !== '' || op.storageLocation !== 'onchain'
     || !hasKeys(op.acl, ['mode']) || op.acl.mode !== 'public' || !hasKeys(op.metadata, ['logicalAddress', 'contentHash', 'envelopeHash', 'artifactKind','networkBinding',...(generic?['artifactBinding',...(r.artifactKind==='Deliverable'?['deliveryBinding']:[])]:r.artifactKind==='Deliverable'?['deliveryBinding']:[])])
     || !boundedLabel(r.logicalAddress, 256) || !boundedLabel(r.artifactKind, 80) || !boundedLabel(r.jobId, 256) || !isPlainObject(op.data)
@@ -917,6 +917,9 @@ function rigEvidence(transport) {
 
 function nativeProjection({ transaction, address, binding, fee, chainNonce, transport }) {
   const plan = nativeSendPlan(transaction, address);
+  if (transport.signatureChainId !== undefined && (!Number.isSafeInteger(transaction.content.reference_block) || transaction.content.reference_block < 0)) {
+    throw new EmbeddedWalletError('invalid_params', 'the rig transfer requires a reference block');
+  }
   if (chainNonce !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the actual native wallet nonce differs; nothing was signed');
   const debit = nativeDebit(plan, fee);
   if (!debit) throw new EmbeddedWalletError('unsupported', 'the node reported fees this wallet cannot show exactly before signing; nothing was signed');
@@ -925,6 +928,7 @@ function nativeProjection({ transaction, address, binding, fee, chainNonce, tran
   return { tx: transaction, nonceSource: 'prepared-native-plus-chain', operationEdits: (sender, edit) => [edit('balance', 'remove', sender, amount), edit('balance', 'add', to, amount)],
     purpose: `Send ${formatDem(plan.amountOs)} DEM from this embedded wallet to ${plan.to}. Total debit ${formatDem(debit.totalOs)} DEM: the amount, the SDK's ${formatDem(SDK_GAS_OS)} DEM gas and the node fees (${transport.devnetNative ? 'explicit independently supplied transport pin; single node, not finality' : 'SIMULATED loopback fixture'}).`,
     content: { action: 'native DEM transfer', from: address, to: plan.to, amountOs: plan.amountOs.toString(), amountDem: formatDem(plan.amountOs), nonce: plan.nonce, debit: debitView(debit), network: transport.network,
+      ...(transport.signatureChainId !== undefined ? { referenceBlock: transaction.content.reference_block } : {}),
       evidence: rigEvidence(transport) ?? (transport.devnetNative ? 'Explicit source-supplied network pin; native signature is NOT chain/purchase-bound; single-node readback is not finality.' : EVIDENCE_LABEL),
       ...(transport.devnetNative ? { networkBinding: Object.fromEntries(['network', 'chainIdentity', 'pinVersion', 'endpoint', 'transportAuthority', 'connectionId'].map((k) => [k, binding[k]])) } : {}),
       sending: SENDING_NOTE } };
@@ -1255,7 +1259,8 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     stillCurrent(started);
     const c = signed?.content;
     const postFork = approvedPostFork ?? typeof c?.amount === 'string';
-    if (!nativeFinalDebit(c, plan, debit, address, approvedPostFork)
+    if ((transport.signatureChainId !== undefined && c?.reference_block !== tx.content.reference_block)
+      || !nativeFinalDebit(c, plan, debit, address, approvedPostFork)
       || typeof signed.hash !== 'string' || !HASH.test(signed.hash) || signed.signature?.type !== 'ed25519') {
       throw new EmbeddedWalletError('payload_mismatch', 'the signed transaction differs from what was approved; nothing was sent');
     }

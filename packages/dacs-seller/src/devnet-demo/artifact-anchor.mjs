@@ -266,13 +266,13 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
   // rc.33 signs the reference in content. Freeze the observed height in the
   // intent before approval so the pass cannot silently move it to a new head.
-  async function listingReferenceBlock() {
+  async function createReferenceBlock() {
     const body={method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]};
     let answer;
     try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',body,limits),NONCE_READ_LIMITS); }
-    catch(cause) { throw Object.assign(new Error('seller Listing reference block read failed',{cause}),{code:'indeterminate'}); }
+    catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
     if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0)
-      fail('indeterminate','seller Listing reference block is unavailable');
+      fail('indeterminate','seller CREATE reference block is unavailable');
     return answer.response;
   }
   async function liveSourceRows() {
@@ -561,7 +561,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
       transaction.content.chainIdentity=sourceCapability.pins.chainIdentity;
-      if(artifactKind==='Listing' && activeRig()) transaction.content.reference_block=await listingReferenceBlock();
+      if(activeRig()) transaction.content.reference_block=await createReferenceBlock();
       const metadata=transaction.content.data[1].metadata;
       metadata.contentHash=receiptContentHash;
       metadata.envelopeHash=exactHash(value);

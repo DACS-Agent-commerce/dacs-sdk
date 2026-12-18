@@ -975,7 +975,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const acceptsConfirmation = (answer, tx) => {
     if (answer?.result !== 200 || answer.response?.data?.valid !== true) return false;
     if (JSON.stringify(answer.response.data.transaction) !== JSON.stringify(tx)) fail('signed_bytes_changed','the new native transport requires byte-identical signed confirmation');
-    if (activeRig() && tx.content.data?.[1]?.metadata?.artifactKind === 'Listing') {
+    if (activeRig()) {
       const height = tx.content.reference_block;
       if (!Number.isSafeInteger(height) || height < 0 || answer.response.data.reference_block !== height) return false;
     }
@@ -1824,7 +1824,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         }
         // Only buyer verification may inspect a failed execution's included slot;
         // it carries the source verdict so a later body read cannot outrank it.
-        return {...reader,observeTransfer:(hash,options)=>observeTransfer(hash,false,options),observePurchaseTransfer:(hash,options)=>observeTransfer(hash,true,options),observePassiveTransfer};
+        return {...reader,...(activeRig() ? { evidenceMode:'rig-chain-read' } : {}),observeTransfer:(hash,options)=>observeTransfer(hash,false,options),observePurchaseTransfer:(hash,options)=>observeTransfer(hash,true,options),observePassiveTransfer};
       }}:{}),
     onPurchaseStep(listener) { if(typeof listener!=='function')throw new TypeError('timeline listener required');stepListeners.add(listener);return()=>stepListeners.delete(listener); },
     profile:implementation.profile,

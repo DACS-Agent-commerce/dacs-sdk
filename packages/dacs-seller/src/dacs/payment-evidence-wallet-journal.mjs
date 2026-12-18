@@ -149,6 +149,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -315,7 +316,10 @@ function signedCreateProblem(answer, input, signatureDomain, ceilingCleared = fa
   buildStorageProgramCreatePayload({ from, storageAddress, programName, logicalAddress: input.logicalAddress,
     signedListing: input.artifact, nonce: answer.nonce, timestamp: content.timestamp });
   // Around the node fee and the execution edits the signer adds (demosdk sign): the zero-value public on-chain CREATE.
-  if (!Object.keys(content).every((key) => CONTENT_MEMBERS.has(key)) || !Object.keys(op).every((key) => OPERATION_MEMBERS.has(key))
+  const rig = activeRig();
+  if (rig && (content.chainIdentity !== rig.chain.genesisHash || !Number.isSafeInteger(content.reference_block)
+      || content.reference_block < 0)) return 'does not bind a rig reference block';
+  if (!Object.keys(content).every((key) => CONTENT_MEMBERS.has(key) || (rig && key === 'reference_block')) || !Object.keys(op).every((key) => OPERATION_MEMBERS.has(key))
       || !Object.keys(metadata).every((key) => METADATA_MEMBERS.has(key))) return 'carries a member a storage CREATE does not';
   if (!ZERO_AMOUNTS.includes(content.amount) || !object(op.acl) || Object.keys(op.acl).join() !== 'mode' || op.acl.mode !== 'public' || op.storageLocation !== 'onchain') return 'is not the public zero-value on-chain CREATE';
   return feeAndEditsProblem(content, from, op, ceilingCleared);

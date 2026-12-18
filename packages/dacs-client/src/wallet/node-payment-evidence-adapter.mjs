@@ -1,4 +1,4 @@
-import { selectedTransactionMessage, matchesRigDomain } from '../util/network-selection.mjs';
+import { activeRig, selectedTransactionMessage, matchesRigDomain } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // The seller composition's payment-evidence CREATE adapter. `signCreate` signs one storage CREATE on the signer reservation
 // (`signer-reservation.mjs`) and sends nothing. `broadcast` confirms and dispatches the stored bytes, and `readTransactionState`
@@ -81,7 +81,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const FINISHED_LANE_STAGES = ['observed', 'failed'];
 const INPUT_FIELDS = ['logicalAddress', 'artifact', 'writer', 'artifactKind', 'jobId', 'receiptContentHash'];
 const BUILT_CONTENT_MEMBERS = ['type', 'from', 'to', 'data', 'nonce', 'timestamp', 'network', 'chainIdentity'];
-const FINAL_CONTENT_KEYS = [...BUILT_CONTENT_MEMBERS, 'amount', 'from_ed25519_address', 'transaction_fee', 'gcr_edits'].sort().join();
+const FINAL_CONTENT_KEYS = [...BUILT_CONTENT_MEMBERS, 'amount', 'from_ed25519_address', 'transaction_fee', 'gcr_edits'];
 
 const refuse = (code, cause) => new OperationError(code, code, undefined, cause === undefined ? undefined : { cause });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -121,11 +121,12 @@ function debitOf(operation, networkFeeDem, rpcFeeDem) {
 // The CREATE as the journal checks it, its approval request, and the closure that compares the SDK's finalized content with both.
 // Like the SR-2 adapter's source writes, the CREATE names the pinned network and chain in its content and the source's transport
 // binding in its metadata, which the seller host's readback requires.
-function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked }) {
+function planCreate(request, { signer, nonce, timestamp, referenceBlock, postFork, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked }) {
   const storageAddress = deriveStorageAddress(signer, request.programName, nonce, '');
   const transaction = buildStorageProgramCreatePayload({ from: signer, storageAddress, programName: request.programName,
     logicalAddress: request.logicalAddress, signedListing: request.artifact, nonce, timestamp });
   Object.assign(transaction.content, { network: pins.network, chainIdentity: pins.chainIdentity });
+  if (referenceBlock !== undefined) transaction.content.reference_block = referenceBlock;
   const operation = transaction.content.data[1], envelopeHash = sha256Hex(canonicalize(request.artifact));
   operation.metadata = { logicalAddress: request.logicalAddress, artifactKind: request.artifactKind, contentHash: request.receiptContentHash, envelopeHash, networkBinding };
   const amountOf = dem => (postFork ? String(dem * OS_PER_DEM) : Number(dem));
@@ -145,12 +146,14 @@ function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem
     content: { kind: 'payment-evidence-storage-create', action: 'immutable DACS storage anchor CREATE', artifactKind: request.artifactKind,
       jobId: request.jobId, owner: request.writer, wallet: signer, logicalAddress: request.logicalAddress, storageAddress,
       programName: request.programName, contentHash: request.receiptContentHash, envelopeHash, exactCreate: JSON.stringify(operation),
-      nonce, timestamp, network: pins.network, chainIdentity: pins.chainIdentity, debit } };
+      ...(referenceBlock === undefined ? {} : { referenceBlock }), nonce, timestamp, network: pins.network, chainIdentity: pins.chainIdentity, debit } };
   const built = transaction.content;
+  const finalKeys = [...FINAL_CONTENT_KEYS, ...(referenceBlock === undefined ? [] : ['reference_block'])].sort().join();
   // Runs at the inner signature, after the SDK's own awaits: a wallet locked by then signs nothing.
   function finalContent(content) {
     assertUnlocked();
-    const unchanged = isObject(content) && Object.keys(content).sort().join() === FINAL_CONTENT_KEYS
+    const unchanged = isObject(content) && Object.keys(content).sort().join() === finalKeys
+      && content.reference_block === referenceBlock
       && BUILT_CONTENT_MEMBERS.every(name => sameJson(content[name], built[name])) && content.from_ed25519_address === signer
       && content.amount === amountOf(0n) && sameJson(content.transaction_fee, fee) && sameJson(content.gcr_edits, edits);
     if (!unchanged) throw new EmbeddedWalletError('payload_mismatch', 'the finalized CREATE differs from the approved content, fee or edits; nothing was signed');
@@ -262,7 +265,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Reads the fees, plans the CREATE at `nonce` and stores its exact approval request on the reservation.
   async function planFresh(request, reservation, nonce, signal) {
     const debitInputs = await readDebitInputs(signal);
-    const plan = planCreate(request, { signer, nonce, timestamp: clock.now(), pins, networkBinding: JSON.parse(bindingText), assertUnlocked, ...debitInputs });
+    const referenceBlock = activeRig() ? await nodeRead('getLastBlockNumber', {}, signal) : undefined;
+    if (activeRig() && (!Number.isSafeInteger(referenceBlock) || referenceBlock < 0)) throw refuse('node_reply_invalid');
+    const plan = planCreate(request, { signer, nonce, referenceBlock, timestamp: clock.now(), pins, networkBinding: JSON.parse(bindingText), assertUnlocked, ...debitInputs });
     const requestText = JSON.stringify(plan.approvalRequest);
     signal.throwIfAborted();
     return { held: await reservations.bindApprovalIntent(reservation, requestText), plan, requestText, debitInputs };
@@ -385,7 +390,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // The approved request must describe these very bytes.
   function assertApprovalCovers(requestText, content) {
     const asked = JSON.parse(requestText).content;
-    if (asked?.exactCreate !== JSON.stringify(content.data[1]) || asked.wallet !== signer || asked.nonce !== content.nonce || asked.timestamp !== content.timestamp) {
+    if ((activeRig() && asked?.referenceBlock !== content.reference_block) || asked?.exactCreate !== JSON.stringify(content.data[1]) || asked.wallet !== signer || asked.nonce !== content.nonce || asked.timestamp !== content.timestamp) {
       throw refuse('approval_required', refuse('approval_mismatch'));
     }
   }
@@ -419,7 +424,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // answer is checked as if it were valid, so a refusal is told apart from a malformed answer.
   function paymentEvidenceConfirmationMatches(answer, signedTransaction) {
     const data = answer?.response?.data;
-    return rpcEnvelope(answer, 200, null) && typeof data?.valid === 'boolean' && storageWriteConfirmationMatches({ ...answer.response, data: { ...data, valid: true } })
+    return rpcEnvelope(answer, 200, activeRig() ? emptyOrNull : null) && typeof data?.valid === 'boolean'
+      && (!activeRig() || !data.valid || data.reference_block === data.transaction?.content?.reference_block) && storageWriteConfirmationMatches({ ...answer.response, data: { ...data, valid: true } })
       && hasKeys(data.transaction, ['hash', 'content', 'signature']) && hasKeys(data.transaction.signature, ['type', 'data']) && JSON.stringify(data.transaction) === signedTransaction;
   }
   async function confirmRetained(tx, retained, signal) {

@@ -4,6 +4,7 @@
 // only on the complete content the keystore wallet previews, and spends that approval once inside an effect pass.
 import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { canonicalize } from '@kynesyslabs/dacs-client';
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
@@ -194,13 +195,18 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     const amountRefused = amountRefusal(request, agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
-    const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs: ceilingOs }));
-    if (preview.refused) return preview.refused;
-    const { content, prepared } = preview.value;
-    if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
-    const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
-    if (authorized.refused) return authorized.refused;
-    return sendInPass(view, request, authorized.value);
+    // A slow approval can outlive rc.33's ten-block window. Only retry
+    // a retired preview, never a signature, dispatch or unknown outcome.
+    for (;;) {
+      const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs: ceilingOs }));
+      if (preview.refused) return preview.refused;
+      const { content, prepared } = preview.value;
+      if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
+      const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
+      if (authorized.refused?.error.code === 'reference_block_expired' && activeRig() && !approval.stopped()) continue;
+      if (authorized.refused) return authorized.refused;
+      return sendInPass(view, request, authorized.value);
+    }
   }
 
   return ({ anchorJournal } = {}) => {

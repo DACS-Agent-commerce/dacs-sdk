@@ -2,11 +2,13 @@
 // approval content and the content Demos will sign. The host approves those exact bytes and authorizes them into a one-use permit, which one
 // `wallet.request` inside the pass spends: the wallet's approval callback and its final signature check compare against the prepared copies.
 // A keystore send without a valid permit is refused before anything is signed or sent. Internal: `node-wallet-session.mjs` binds it.
+import { activeRig } from '../util/network-selection.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 
+const RIG_REFERENCE_WINDOW = 10;
 const PAID_JSON_MAX_DEPTH = 64;
 const PAID_JSON_MAX_BYTES = 256 * 1024;
 const RETAINED_NATIVE_STAGES = ['observed', 'failed'];
@@ -114,9 +116,11 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   // A record moves prepared → authorized → inFlight → consumed, and never back; `permits` maps each minted permit to its record.
   const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
+  const head = () => nodeValue(transport, 'getLastBlockNumber', {}, height => Number.isSafeInteger(height) && height >= 0);
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
-    const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
+    const rig = activeRig();
+    const requestCanonical = strictPaidJson(request), copy = rig ? JSON.parse(requestCanonical) : frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
     const address = session.getPublicAccount()?.address, transaction = copy.params[0];
     if (!address) fail('locked', 'the wallet is locked');
@@ -125,11 +129,22 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
     const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
+    // Keep the caller's payload unchanged. The one-use permit binds both the
+    // original request and the exact head-qualified bytes shown to the user.
+    let referenceBlock;
+    if (rig) {
+      const content = (transaction?.transaction ?? transaction)?.content;
+      if (!content || typeof content !== 'object' || Array.isArray(content) || Object.hasOwn(content, 'reference_block')) fail('invalid_params', 'the wallet supplies the rig reference block');
+      referenceBlock = await head();
+      content.reference_block = referenceBlock;
+    }
     const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, scopedPaidWrite: true });
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(withCeiling(projection.callback, feeCeilingOs));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, state: 'prepared' });
+    const sendCanonical = rig ? strictPaidJson(copy) : requestCanonical;
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, sendCanonical, referenceBlock,
+      callbackCanonical, signedCanonical, feeCeilingOs, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -137,6 +152,13 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (record?.viewToken !== viewToken) throw refusePaid('paid_approval_mismatch');
     if (record.state !== 'prepared') throw refusePaid('paid_approval_used');
     if (canonicalOrNull(approvedContent) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
+    if (record.referenceBlock !== undefined) {
+      // Retire before awaiting so a concurrent authorize cannot mint another permit.
+      record.state = 'consumed';
+      const current = await head();
+      if (current < record.referenceBlock) fail('stale_plan', 'rig head moved backwards');
+      if (current - record.referenceBlock >= RIG_REFERENCE_WINDOW) fail('reference_block_expired', 'review a new rig reference block');
+    }
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
@@ -162,7 +184,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     try { record = admitEntry(viewToken, request, options); } catch (error) { return refusalEnvelope(error); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
-    try { return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical))); } finally { record.state = 'consumed'; }
+    try { return await requestScope.run(record, () => send(JSON.parse(record.sendCanonical))); } finally { record.state = 'consumed'; }
   }
   return Object.freeze({
     viewFor(anchorJournal, send) {
