@@ -91,6 +91,8 @@ export async function readbackPurchase({ service, accountId, operationId, token,
   }
 }
 
+const REFUSED_STAGES = ['agreement-rejected', 'claim-rejected', 'evidence-rejected', 'delivery-rejected', 'bundle-rejected'];
+
 // Wildcard match for one table cell: `*` alone, an exact value, or a list of exact values.
 const cellMatches = (value, cell) => cell === '*' ? typeof value === 'string' && value.length > 0
   : (Array.isArray(cell) ? cell.includes(value) : cell === value);
@@ -99,7 +101,7 @@ const cellMatches = (value, cell) => cell === '*' ? typeof value === 'string' &&
  * PURCHASE_STEPS is the runner's closed routing table for one TP-1 purchase, keyed by the operation's `status`, its
  * protocol `stage` and the last completed local step. `next` names the one next call, or a stop: `poll` re-observes the
  * reported payment, `success` is the verified Deliverable, `agreementCommitPending` stops refused, `bootstrapFailed`
- * stops refused, and `approval` and `paymentHandoff` drive the payment. A pair no row names stops the run.
+ * and `refused` stop on definite refusals, and `approval` and `paymentHandoff` drive the payment. A pair no row names stops the run.
  */
 export const PURCHASE_STEPS = Object.freeze([
   Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'prepare', next: 'agreementBeginRequest' }),
@@ -119,6 +121,10 @@ export const PURCHASE_STEPS = Object.freeze([
     completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
   Object.freeze({ status: '*', stage: 'bootstrap-failed', completed: '*', next: 'bootstrapFailed' }),
+  Object.freeze({ status: ['agreement_rejected', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded'],
+    completed: '*', next: 'refused' }),
+  Object.freeze({ status: '*', stage: REFUSED_STAGES,
+    completed: '*', next: 'refused' }),
 ]);
 
 // The record step name for a completed local step, so a stop names a value the result writer admits.
@@ -135,8 +141,26 @@ const RECORD_STEP_OF = Object.freeze({
  */
 export function resolveNextStep(operation, completedStep) {
   const status = operation?.status, stage = operation?.state?.protocol?.stage;
-  return PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && cellMatches(stage, row.stage)
+  return PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && (row.stage === undefined || cellMatches(stage, row.stage))
     && cellMatches(completedStep, row.completed))?.next ?? null;
+}
+
+// Keep result records code-only. Older proposal answers retained only a stage-prefixed reason.
+function refusalCode(operation, next) {
+  const protocol = operation.state?.protocol;
+  const last = Array.isArray(protocol?.attempts) ? protocol.attempts.at(-1) : null;
+  const rejection = last?.outcome === 'rejected' ? last : null;
+  for (const code of [protocol?.bootstrapEnd?.code, rejection?.code, rejection?.causeCode, operation.reasonCode]) {
+    if (typeof code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(code)) return code;
+  }
+  if (typeof rejection?.reason === 'string') {
+    const reason = rejection.reason.replace(/^proposal-publication: /, '');
+    if (reason.startsWith('unsupported Listing: inline storage delivery requires expectedSizeBytes ')) return 'unsupported_inline_delivery';
+    const match = /^([a-z][a-z0-9_-]{0,63})(?:: |$)/.exec(reason);
+    if (match) return match[1];
+  }
+  if (next === 'bootstrapFailed') return 'bootstrap_failed';
+  return REFUSED_STAGES.includes(protocol?.stage) ? protocol.stage.replaceAll('-', '_') : operation.status;
 }
 
 const refusalError = (code, message, options) => Object.assign(new Error(message, options), { code });
@@ -385,9 +409,10 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           if (latch.stopped()) break;
           // A pair outside the poll rows: route once more without polling.
           continue;
-        } else if (next === 'bootstrapFailed') {
-          record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', 'bootstrap_failed');
-          latch.stop('refused');
+        } else if (next === 'bootstrapFailed' || next === 'refused') {
+          const code = refusalCode(operation, next);
+          record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', code);
+          stopWith({ code });
           break;
         } else {
           record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'unknown', 'unexpected_purchase_state');

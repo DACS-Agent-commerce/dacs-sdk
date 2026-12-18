@@ -288,7 +288,7 @@ test('the closed step table names one next call for every status, stage and comp
     }
   }
   assert.equal(resolveNextStep(operation('settled_verified', 'unexpected-stage'), 'reportWalletResult'), null);
-  assert.equal(resolveNextStep(operation('cancelled', 'identity'), 'prepare'), null);
+  assert.equal(resolveNextStep(operation('cancelled', 'identity'), 'prepare'), 'refused');
 });
 
 test('an anchored but uncommitted Agreement stops refused with agreement_commit_pending and starts no payment', async () => {
@@ -394,6 +394,35 @@ test('a bootstrap-failed purchase stops refused without a new Agreement call', a
   assert.equal(buyer.count('agreementDelegation'), 0);
   assert.equal(buyer.count('agreementPlan'), 0);
   assert.equal(record.steps.find((row) => row.step === 'agreement-identity' && row.outcome === 'refused').code, 'bootstrap_failed');
+});
+
+test('a definite Agreement refusal preserves the seller code and never prompts for payment', async () => {
+  for (const [detail, code] of [
+    [{ attempts: [{ outcome: 'rejected', reason: 'proposal-publication: unsupported Listing: inline storage delivery requires expectedSizeBytes equal to 209 or between 214 and 16384' }] }, 'unsupported_inline_delivery'],
+    [{ attempts: [{ outcome: 'rejected', reason: 'proposal-publication: seller_declined: private detail' }] }, 'seller_declined'],
+    [{ bootstrapEnd: { code: 'party_vet_non_pass' } }, 'party_vet_non_pass'],
+    [{ attempts: [{ outcome: 'rejected', causeCode: 'seller_stopped' }] }, 'seller_stopped'],
+    [{ attempts: [{ outcome: 'rejected', reason: 'unstructured private detail' }] }, 'agreement_rejected'],
+  ]) {
+    const buyer = happyBuyer();
+    buyer.on('agreementSubmit', () => ({ operation: operation('agreement_rejected', 'agreement-rejected',
+      { state: { protocol: { stage: 'agreement-rejected', ...detail } } }) }));
+    const { record } = await drive({ buyer });
+    assert.deepEqual(record.stop, { reason: 'refused', code });
+    assert.deepEqual(record.steps.find(row => row.outcome === 'refused'), { step: 'agreement-submit', outcome: 'refused', code });
+    assert.equal(buyer.count('issueApprovalChallenge'), 0);
+    assert.equal(buyer.requestCount('sendTransaction'), 0);
+  }
+});
+
+test('terminal refusals stop while uncertain or unfamiliar progress stays unknown', () => {
+  for (const status of ['payment_failed', 'payment_mismatch', 'cancelled', 'expired', 'terms_changed', 'superseded', 'agreement_rejected']) {
+    assert.equal(resolveNextStep({ status }, 'prepare'), 'refused');
+  }
+  for (const stage of ['claim-rejected', 'evidence-rejected', 'delivery-rejected', 'bundle-rejected']) {
+    assert.equal(resolveNextStep(operation('settled_verified', stage), 'verify-deal-poll'), 'refused');
+  }
+  for (const status of ['payment_uncertain', 'unrecognized']) assert.equal(resolveNextStep(operation(status, 'identity'), 'prepare'), null);
 });
 
 test('a selection missing any authenticated field is refused before any purchase call', async () => {
