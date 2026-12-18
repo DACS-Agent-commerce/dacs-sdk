@@ -28,6 +28,7 @@ import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreat
 import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES, assertStorageJsonDepth } from './wallet-transactions.mjs';
 import { join } from 'node:path';
 import { bindWhenNoSigningGate } from './signing-gate-bind.mjs';
@@ -298,13 +299,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // This native profile has no extended-pointer publisher. A signed exact
   // size is its pre-payment capacity bound, including for default Listings.
   // General DACS Listings may omit it; this inline-only profile cannot.
-  const inlineSize = listing?.offering?.deliverable?.expectedSizeBytes;
-  const minimumReportSize = Buffer.byteLength(canonicalize({ jobId: '0'.repeat(26), agreementHash: '0'.repeat(64), settlementId: `demos:${'0'.repeat(64)}` }));
-  // An extra JSON member costs at least five bytes (,"":0); the four
-  // lengths immediately above the binding-only object cannot be produced.
-  const inlineSizeProblem = nativeProfile && (!Number.isSafeInteger(inlineSize) || inlineSize < minimumReportSize || inlineSize > MAX_STORAGE_ARTIFACT_BYTES ||
-    (inlineSize > minimumReportSize && inlineSize < minimumReportSize + 5))
-    ? `unsupported Listing: inline storage delivery requires expectedSizeBytes equal to ${minimumReportSize} or between ${minimumReportSize + 5} and ${MAX_STORAGE_ARTIFACT_BYTES}` : null;
+  const inlineSizeProblem = nativeProfile ? inlineDeliverySizeProblem(listing) : null;
   const rail = railAuthorityConfig(railAuthority);
   if (rail && !nativeProfile) throw new TypeError('the simulated fixture profile takes no railAuthority; it uses only the simulated fixture rail');
   if (nativeProfile && !rail) throw new TypeError(`the native seller profile needs railAuthority: it selects ${DEM_RAIL.railId} only from its steward-signed definition`);

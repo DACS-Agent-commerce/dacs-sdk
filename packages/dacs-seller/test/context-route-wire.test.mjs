@@ -375,6 +375,15 @@ const refusedWith = async (w, options, expected) => {
   return { request, answer };
 };
 
+test('an unsupported inline size refuses before either party Vet, reservation or fee hold', async t => {
+  for (const expectedSizeBytes of [null, 210, 16385]) {
+    const w = await contextWireWorld(t, { expectedSizeBytes });
+    const { request } = await refusedWith(w, {}, [409, 'unsupported_inline_delivery']);
+    assertConsumedNothing(w, request.nonce);
+    assert.equal(w.counts.resolves, 0);
+  }
+});
+
 test('one first admission makes exactly one validation, one hold, one counted start, two Vet writes and one completed outcome, and leaves no open hold', async (t) => {
   const w = await contextWireWorld(t), request = await w.startContext();
   const answer = await w.post(request);

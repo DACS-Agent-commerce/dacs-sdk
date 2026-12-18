@@ -30,7 +30,7 @@ import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteRpcSigner } from '../devn
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
-import { SellerConfigError, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { capabilityUnavailable, createSellerApprovers } from './seller-approvers.mjs';
 import { loadServiceProducer } from './service-producer.mjs';
@@ -429,8 +429,9 @@ const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listi
 export function assertConfigMatchesListing(config, listing) {
   let fromListing;
   try { fromListing = listingTermsFromListing(listing); } catch (cause) { throw new SellerConfigError('seller_config_listing_mismatch', '$', cause); }
-  const fromConfig = listingTermsFromConfig(config, fromListing.seller);
-  const differing = Object.keys(fromListing).filter((term) => canonicalize(fromListing[term]) !== canonicalize(fromConfig[term]));
+  const fromConfig = listingTermsFromConfig(config, fromListing.seller, listing.listingVersion);
+  const differing = differingListingTerms(fromListing, fromConfig);
+  if (differing[0] === 'expectedSizeBytes') throw listingRefusal('listing_expected_size_mismatch');
   if (differing.length > 0) throw new SellerConfigError('seller_config_listing_mismatch', differing.map(termField).join(','));
 }
 

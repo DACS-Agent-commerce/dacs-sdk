@@ -582,7 +582,7 @@ test('one valid chain-confirmed TP-1 Listing with configured fixed text and sign
     assert.deepEqual(await runVariant(t, { listing: { alter } }), ['FAIL listing_terms_differ{listing_terms_unrecognized}', 'PASS', 'FAIL listing_publication_unconfirmed'], name);
   }
   const unsupported = {
-    'configured text-module with a path': { config: { service: { kind: 'text-module', modulePath: '/opt/TEST/service.mjs' } } },
+    'configured text-module with a path': { config: { service: { kind: 'text-module', modulePath: '/opt/TEST/service.mjs', expectedSizeBytes: 1024 } } },
     'a future window': { listing: { notBefore: RUNNER_NOW_MS + 3_600_000, notAfter: RUNNER_NOW_MS + 7 * DAY_MS } },
     'an expired window': { listing: { notBefore: RUNNER_NOW_MS - 7 * DAY_MS, notAfter: RUNNER_NOW_MS - 60_000 } },
   };

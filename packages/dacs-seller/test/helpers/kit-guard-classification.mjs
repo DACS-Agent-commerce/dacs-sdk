@@ -4,7 +4,7 @@
 // rebroadcasts nothing itself. A new export fails the sweep until it is added
 // here. src/index.mjs only re-exports functions classified below.
 export const EXPORT_CLASSIFICATION = Object.freeze({
-  'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
+  'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'differingListingTerms', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
     'readBoundSellerConfig', 'sellerApprovalFromConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   // The session key command writes one local key file and signs and sends nothing.
@@ -100,6 +100,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/host-start-options.mjs': { effect: {}, pure: ['admitCapabilityNames', 'admitFinalizedCapabilities', 'admitStartOptions', 'connectionIdentityObserver', 'productionPaymentPairOptionError'] },
   'src/dacs/host-stages.mjs': { effect: {}, pure: ['openSellerStages'] },
   'src/dacs/kit-data-format.mjs': { effect: {  }, pure: ['assertKitDataFormat', 'kitFormatRefusal'] },
+  'src/dacs/inline-delivery.mjs': { effect: {}, pure: ['inlineDeliverySizeProblem'] },
   'src/dacs/listing.mjs': { effect: {  }, pure: ['attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle', 'canonicalize', 'contentHash', 'isReportableTitle', 'listingSigningMessage', 'logicalListingAddress', 'normalizeDemAmount', 'purchaseSupport', 'utf8', 'validateListing', 'verifyComponent'] },
   'src/dacs/native-dem-delivery-consumer.mjs': { effect: { submitNativeDemDelivery: ['submitNativeDemDelivery'], createNativeDemDeliveryCapability: ['createNativeDemDeliveryCapability'] }, pure: ['deadRefusedCreate', 'hasGuardedNativeDemDelivery', 'isDeadRefusedCreate', 'isProvenUnsignedAbsence', 'mayPublishAgain', 'nativeDemDeliveryConfig', 'nativeDemDeliverySubmitsOf', 'provenUnsignedAbsence', 'readNativeDemDelivery', 'reconcileNativeDemDelivery', 'verifyNativeDemDeliveryReceipt'] },
   'src/dacs/native-observation-evidence.mjs': { effect: {  }, pure: ['reportNativeRefusal', 'withNativeObservationEvidence'] },
@@ -172,7 +173,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The operation scope only carries the caller's checks; running them signs and sends nothing.
   'src/devnet-demo/create-operation.mjs': { effect: {}, pure: ['currentCreateOperation', 'runAheadApproval', 'runAheadOperation', 'runCreateOperation'] },
   'src/devnet-demo/create-pass.mjs': { effect: { createSellerCreatePass: ['effectBoundary'], lateSellerCreatePass: ['effectBoundary'] }, pure: ['currentAuthorizationFor', 'isSellerCreatePass'] },
-  'src/devnet-demo/deliverable.mjs': { effect: {  }, pure: ['createDevnetPurchasedReportProducer', 'isDevnetPurchasedReport'] },
+  'src/devnet-demo/deliverable.mjs': { effect: {  }, pure: ['createDevnetPurchasedReportProducer', 'isDevnetPurchasedReport', 'purchasedReportSize'] },
   // Node qualification reads the host's deployment evidence, the packaged signed record and the node; it signs and sends nothing.
   'src/devnet-demo/deployment-qualification.mjs': { effect: {  }, pure: ['assertQualifiedDeployment', 'assertReleaseQualification', 'createVerifiedDeploymentEvidenceReader',
     'readPackagedDeploymentRecord', 'readQualificationObservation'] },

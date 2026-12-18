@@ -30,7 +30,7 @@ const DIAGNOSTIC_CODES = new Set([
   'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
-  'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid', 'listing_expected_size_mismatch',
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',

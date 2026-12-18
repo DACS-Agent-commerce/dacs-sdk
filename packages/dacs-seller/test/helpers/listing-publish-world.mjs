@@ -70,10 +70,11 @@ export function signedListing(config, { version = 1, signer = seller, presentedA
   const presentationSignature = signer.signBytes(Buffer.from(unsigned.message)).toString('base64url');
   const identityBundle = attachIdentityPresentation(unsigned, presentationSignature);
   const terms = { ...config.listing, ...changes };
-  const draft = buildListingDraft({ ...terms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
+  const publishedTerms = listingTermsFromConfig({ ...config, listing: terms }, signer.claim, version);
+  const draft = buildListingDraft({ ...publishedTerms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
   alter(draft);
   const listing = attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
-  const intent = { listingVersion: version, terms: listingTermsFromConfig({ ...config, listing: terms }, signer.claim),
+  const intent = { listingVersion: version, terms: publishedTerms,
     presentedAt, notBefore, notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash, message: unsigned.message };
   return { intent, presentationSignature, draft, signature: listing.signature, listing };
 }

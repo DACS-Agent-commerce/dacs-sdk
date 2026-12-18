@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { buildListingDraft } from '../src/dacs/listing.mjs';
 import { SELLER_POLICY_DEFAULTS } from '../src/devnet-demo/operator-approval.mjs';
 
@@ -116,7 +116,43 @@ test("Listing terms outside the TP-1 limits are refused: price, tags, text sizes
   for (const replacement of [1, 0.000000001, '0.000000001']) assert.doesNotThrow(() => parseSellerConfig(bytes(set(config(), 'listing.priceDem', replacement))));
   const boundary = config(); Object.assign(boundary.listing, { displayName: 'a'.repeat(200), title: 'a'.repeat(200), description: 'a'.repeat(2000), tags: Array(16).fill('a'.repeat(32)) });
   boundary.service.text = 'é'.repeat(8192);
-  assert.doesNotThrow(() => parseSellerConfig(bytes(boundary)));
+  assert.throws(() => parseSellerConfig(bytes(boundary)), fieldError('service.text'));
+});
+
+test('fixed text sizes the actual canonical report, including escapes, UTF-8 and version width', async () => {
+  const { parseSellerConfig, listingTermsFromConfig } = await load();
+  const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+  const seller = 'did:demos:agent:' + '12'.repeat(32);
+  const value = config();
+  value.listing.title = 'Café "雪"';
+  value.service.text = 'é😀"\\\n';
+  const parsed = parseSellerConfig(bytes(value));
+  const identityBundle = { bundleVersion: '1', presentedBy: seller, presentedAt: 1000, claims: [{ ref: seller }], presentation: { kind: 'per-claim', signatures: [{ ref: seller, signature: 'TEST-signature' }] } };
+  const produce = await loadServiceProducer(parsed.service, seller);
+  for (const version of [1, 10]) {
+    const terms = listingTermsFromConfig(parsed, seller, version);
+    const listing = buildListingDraft({ ...terms, identityBundle, listingVersion: version, notBefore: 1000 });
+    const listingRef = { listingId: terms.listingId, version, contentHash: contentHash(listing) };
+    const report = produce({ listing, agreement: { jobId: '0'.repeat(26), listingRef }, settlementId: `demos:${'0'.repeat(64)}` });
+    assert.equal(listing.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(report)));
+  }
+  value.service.text = 'x';
+  value.service.text += 'x'.repeat(16384 - listingTermsFromConfig(value, seller).expectedSizeBytes);
+  assert.equal(listingTermsFromConfig(parseSellerConfig(bytes(value)), seller).expectedSizeBytes, 16384);
+  value.service.text += 'x';
+  assert.throws(() => parseSellerConfig(bytes(value)), fieldError('service.text'));
+});
+
+test('a module declares the exact whole report size, bounded by the envelope and one CREATE', async () => {
+  const { parseSellerConfig, listingTermsFromConfig } = await load();
+  const value = config();
+  value.service = { kind: 'text-module', modulePath: '/TEST/service.mjs' };
+  for (const expectedSizeBytes of [undefined, 209, 250, 1024.5, 16385]) {
+    value.service.expectedSizeBytes = expectedSizeBytes;
+    assert.throws(() => parseSellerConfig(bytes(value)), fieldError('service.expectedSizeBytes'));
+  }
+  value.service.expectedSizeBytes = 1024;
+  assert.equal(listingTermsFromConfig(parseSellerConfig(bytes(value)), 'TEST').expectedSizeBytes, 1024);
 });
 
 test('sellerApproval.maxWriteTotalOs above the kit default is refused; equal and lower values are accepted', async () => {
@@ -157,7 +193,7 @@ test('the terms projection is equal for a draft built from the config, differs w
   const { listingTermsFromConfig, listingTermsFromListing } = await load();
   const value = config(), seller = 'did:demos:agent:' + '12'.repeat(32);
   const identityBundle = { bundleVersion: '1', presentedBy: seller, presentedAt: 1000, claims: [{ ref: seller }], presentation: { kind: 'per-claim', signatures: [{ ref: seller, signature: 'TEST-signature' }] } };
-  const draft = buildListingDraft({ ...value.listing, identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, notAfter: 2000 });
+  const draft = buildListingDraft({ ...listingTermsFromConfig(value, seller), identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, notAfter: 2000 });
   const expected = listingTermsFromConfig(value, seller);
   assert.equal(canonicalize(listingTermsFromListing(draft)), canonicalize(expected));
   const changes = { 'seller.identity.presentedBy': 'did:demos:agent:' + '34'.repeat(32), listingId: 'TEST-another',
@@ -177,7 +213,7 @@ test('the terms projection is equal for a draft built from the config, differs w
     assert.throws(() => listingTermsFromListing(set(structuredClone(draft), field, replacement)), error => error.code === 'listing_terms_unrecognized', field);
   }
   const sized = buildListingDraft({ ...value.listing, identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, expectedSizeBytes: 12 });
-  assert.deepEqual(listingTermsFromListing(sized), expected);
+  assert.deepEqual(listingTermsFromListing(sized), { ...expected, expectedSizeBytes: 12 });
 });
 
 test('seller.json validates RPC URLs, listeners and capacity defaults', async () => {
@@ -200,7 +236,7 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
     assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
   }
   const tls = config(); tls.listener = { mode: 'tls', host: '::', port: 443, certificatePath: '/TEST-cert', privateKeyPath: '/TEST-key' };
-  tls.service = { kind: 'text-module', modulePath: '/TEST-service.mjs' };
+  tls.service = { kind: 'text-module', modulePath: '/TEST-service.mjs', expectedSizeBytes: 1024 };
   assert.doesNotThrow(() => parseSellerConfig(bytes(tls)));
   assert.doesNotThrow(() => parseSellerConfig(bytes(set(config(), 'listener.host', '::1'))));
 });

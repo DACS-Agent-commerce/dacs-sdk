@@ -55,7 +55,7 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
 
 // True when `listing` has the seller `claim` and the terms the config gives; a Listing the kit would not build differs.
 function sameTerms(listing, config, claim) {
-  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim)); } catch (error) {
+  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion)); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
@@ -93,7 +93,7 @@ async function adoptOrPublishListing(run) {
     await assertPinCapacity(dataDirectory);
     // The evidence is loaded before the intent, so a refused load leaves no attempt behind.
     const evidence = await publicationEvidence(run);
-    await publishIntent(run, listingTermsFromConfig(config, claim), size + 1);
+    await publishIntent(run, listingTermsFromConfig(config, claim, size + 1), size + 1);
     return resumePublication(run, size + 1, evidence);
   }
   const { listing, logicalAddress } = highest;
@@ -109,7 +109,7 @@ async function adoptOrPublishListing(run) {
 // another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
 function assertSameAttempt([intent], config, claim) {
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
-  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim))) throw listingRefusal('listing_terms_differ_from_attempt');
+  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion))) throw listingRefusal('listing_terms_differ_from_attempt');
 }
 
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the

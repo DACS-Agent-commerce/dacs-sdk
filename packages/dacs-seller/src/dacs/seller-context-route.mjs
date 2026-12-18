@@ -9,6 +9,7 @@ import { readStopPredicate } from '../kill-switch.mjs';
 import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from './agreement-context-consumer.mjs';
 import { DEM_RAIL, canonicalize, purchaseSupport, verifyComponent } from './listing.mjs';
+import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { deepFreeze } from './seller-challenge-ledger.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
@@ -263,6 +264,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   const failedProviders = new WeakSet();
   const { db, keepPurchaseProfileWithin } = sellerStoreInternals(store);
   admissionTransaction.addAcceptanceHook(({ jobId, purchaseProfile }) => keepPurchaseProfileWithin(jobId, purchaseProfile));
+  const sizeProblem = inlineDeliverySizeProblem(listing);
   const records = createSellerContextRecords({ listing, admission: admissionTransaction.admissionRecord, contextOutcome: completedContextOutcome(wire.journal, seller), acceptedPresentation: (nonce) => ledger.retained(nonce)?.accepted ?? null });
   const revalidateStored = createContextOutcomeRevalidation({ provider, retainedBody: records.retainedBody });
   const { sellerBundlePresentedBy } = provider.bindRetainedScope(records.completedScope);
@@ -303,7 +305,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   // The nonce attempt: this caller owns the challenge until it accepts or fails it, or the presentation was already accepted
   // and the answer carries its retained `accepted` record, to continue from.
   function attemptChallenge(request, body) {
-    const input = challengeAttemptInput(request, body), result = ledger.attempt(input);
+    const input = challengeAttemptInput(request, body);
+    if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery');
+    const result = ledger.attempt(input);
     if (result.kind === 'refused') throw new SellerTransportError(result.code, result.status, { cause: result.cause });
     if (result.kind === 'continuation') return { accepted: result.accepted };
     return { owner: result.owner, nonce: input.nonce };
@@ -394,6 +398,12 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       const admitted = await openRequest(input, (payload) => { request = payload; });
       const { body } = admitted;
       const challenge = attemptChallenge(request, body);
+      if (challenge.accepted !== undefined) {
+        const settledOutcome = await continueAccepted(request, admitted, challenge);
+        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
+      }
+      // Completed answers may replay. New and recovered attempts can publish both Vet CREATEs before a proposal.
+      if (sizeProblem) refuse('unsupported_inline_delivery');
       if (challenge.accepted === undefined) {
         try { await admitFirstContact(request, admitted, challenge); } catch (error) {
           const { code, status } = refusalOf(error);
@@ -401,9 +411,6 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
           try { ledger.recordFailed(challenge.owner, challenge.nonce, code, status); } catch { /* the owner's record is retried at startup */ }
           throw error;
         }
-      } else {
-        const settledOutcome = await continueAccepted(request, admitted, challenge);
-        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
       }
       let capability;
       try {
