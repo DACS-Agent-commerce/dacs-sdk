@@ -1,3 +1,4 @@
+import { confirmationTransaction } from './payload-helpers.mjs';
 import { activeRig, selectedTransactionMessage, matchesRigDomain } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // The seller composition's payment-evidence CREATE adapter. `signCreate` signs one storage CREATE on the signer reservation
@@ -424,9 +425,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // answer is checked as if it were valid, so a refusal is told apart from a malformed answer.
   function paymentEvidenceConfirmationMatches(answer, signedTransaction) {
     const data = answer?.response?.data;
+    const tx = data?.valid ? confirmationTransaction(data, activeRig()) : data?.transaction;
     return rpcEnvelope(answer, 200, activeRig() ? emptyOrNull : null) && typeof data?.valid === 'boolean'
-      && (!activeRig() || !data.valid || data.reference_block === data.transaction?.content?.reference_block) && storageWriteConfirmationMatches({ ...answer.response, data: { ...data, valid: true } })
-      && hasKeys(data.transaction, ['hash', 'content', 'signature']) && hasKeys(data.transaction.signature, ['type', 'data']) && JSON.stringify(data.transaction) === signedTransaction;
+      && storageWriteConfirmationMatches({ ...answer.response, data: { ...data, valid: true } })
+      && hasKeys(tx, ['hash', 'content', 'signature']) && hasKeys(tx.signature, ['type', 'data']) && JSON.stringify(tx) === signedTransaction;
   }
   async function confirmRetained(tx, retained, signal) {
     let validity;

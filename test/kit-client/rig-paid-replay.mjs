@@ -120,6 +120,9 @@ for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', nul
           if (call.extra === 'confirmTx') {
             assert.equal(data.content.reference_block, head);
             value.response.data.reference_block = head;
+            if (data.content.type === 'native') {
+              value.response.data.transaction.attrs = { reference_block: head, total_fee: '2000000000' };
+            }
           }
           if (message === 'getTxByHash' && value.result === 200) value.response.blockNumber = blockOf(data.hash);
           if (message === 'getTransactionStatus' && value.response?.state === 'included') value.response.blockNumber = blockOf(data.hash);

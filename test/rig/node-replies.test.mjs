@@ -45,6 +45,14 @@ function listingAnswer(tx, key, scenario) {
     : `[Tx Validation] [REFERENCE BLOCK ERROR] content.reference_block ${reason}; sign the transaction again\n`;
   const data = { valid, reference_block: busy ? null : valid ? reference : current, message, gas_operation: null, transaction: busy ? null : tx };
   if (scenario === 'mismatched') data.reference_block++;
+  if (valid && (tx.content.type === 'native' || scenario === 'create-attrs')) {
+    const attrs = { reference_block: reference, total_fee: '2000000000' };
+    data.transaction = { ...tx, attrs };
+    if (scenario === 'wrong-block') attrs.reference_block++;
+    if (scenario === 'high-fee') attrs.total_fee = '5500000001';
+    if (scenario === 'extra-attr') attrs.other = 0;
+    if (scenario === 'changed-bytes') data.transaction.status = 'other';
+  }
   const digest = Buffer.from(sha256Hex(JSON.stringify(data)));
   const signature = { type: 'ed25519', data: '0x' + sign(null, digest, key.privateKey).toString('hex') };
   const rpc_public_key = busy ? null : { type: 'ed25519', data: '0x' + Buffer.from(key.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex') };
@@ -378,7 +386,7 @@ for (const scenario of ['valid', 'empty', 'expired', 'busy', 'mismatched', 'Sett
         assert.match(result.reason, scenario === 'mismatched' ? /^upstream_unavailable/ : /^confirm_rejected/);
         assert.equal(broadcasts.length, 0);
         assert.deepEqual(history.records.map(record => record.state), ['signed', 'confirm-started', 'confirm-unknown']);
-        assert.equal(history.records.at(-1).cause.code, 'stage_answer_not_accepted');
+        assert.equal(history.records.at(-1).cause.code, scenario === 'mismatched' ? 'signed_bytes_changed' : 'stage_answer_not_accepted');
         assert.deepEqual(retainedCreateAction(history), { code: 'listing_publication_unresolved', detail: 'confirmation-not-usable' });
         if (scenario === 'expired') {
           // A new Listing has its own intent. The unbroadcast reference
@@ -414,8 +422,12 @@ function verifyRigSignature(tx, rig) {
   assert.ok(!verifyDemosSignature({ ...projection, message: tx.hash }));
 }
 
-for (const [kind, slow] of [['transfer'], ['Agreement'], ['transfer', true], ['Agreement', true]]) test(`rig paid driver signs the approved ${kind}${slow ? ' after re-prompting on head expiry' : ''}`, async t => {
-  const { dir, options, endpoint, bindAddress, confirmations, broadcasts, change } = await replay(t, slow ? 'slow' : 'valid');
+for (const [kind, scenario] of [
+  ['transfer', 'valid'], ['Agreement', 'valid'], ['transfer', 'slow'], ['Agreement', 'slow'], ['Agreement', 'create-attrs'],
+  ...['wrong-block', 'high-fee', 'extra-attr', 'changed-bytes'].map(reason => ['transfer', reason]),
+]) test(`rig paid driver signs the approved ${kind} (${scenario})`, async t => {
+  const slow = scenario === 'slow';
+  const { dir, options, endpoint, bindAddress, confirmations, broadcasts, change, answers, relayed } = await replay(t, scenario);
   const { addressOfFixture, keystoreDir, PASSPHRASE } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
   const { agreementRequest } = await import('../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs');
   const { openKeystoreWalletSession, DEVNET_SETTLEMENT_POLICY, DEVNET_DELIVERY_POLICY } = await import('@kynesyslabs/dacs-client/node-wallet');
@@ -470,8 +482,18 @@ for (const [kind, slow] of [['transfer'], ['Agreement'], ['transfer', true], ['A
       assert.equal(prompts[0].content.referenceBlock, head);
       assert.equal(prompts.at(-1).content.referenceBlock, slow ? laterHead : head);
       assert.equal(confirmations[0].content.reference_block, prompts.at(-1).content.referenceBlock);
+      if (['wrong-block', 'high-fee', 'extra-attr', 'changed-bytes'].includes(scenario)) {
+        assert.equal(result.error.code, 'upstream_unavailable');
+        assert.equal(broadcasts.length, 0);
+        const unknown = (await journal.entries()).map(([, row]) => row).find(row => row.state === 'confirm-unknown');
+        assert.equal(unknown?.cause.code, 'signed_bytes_changed');
+        return;
+      }
       assert.equal(broadcasts.length, 1, result.error?.code);
-      assert.ok(JSON.stringify(broadcasts[0]) === JSON.stringify(confirmations[0]));
+      assert.deepEqual(relayed, answers);
+      const { attrs, ...signed } = broadcasts[0];
+      if (kind === 'transfer' || scenario === 'create-attrs') assert.deepEqual(attrs, { reference_block: signed.content.reference_block, total_fee: '2000000000' });
+      assert.equal(JSON.stringify(signed), JSON.stringify(confirmations[0]));
       if (kind === 'Agreement') {
         const { owner: writer, logicalAddress, transaction } = agreement.params[0];
         const client = await import('../../packages/dacs-client/src/dacs/commit-on-signature.mjs');

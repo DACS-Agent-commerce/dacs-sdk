@@ -7,7 +7,7 @@ import { activeRig, matchesRigDomain } from '../util/network-selection.mjs';
 // authority; that is not provided live authority or independent validation.
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
-import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
+import { confirmationTransaction, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
@@ -924,7 +924,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (!verifyDemosSignature({ address:tx.content.from, message, signature:tx.signature.data })) fail('native_only',ONLY_ORIGINAL_SENDS);
   };
   function signedTransaction(body, headers) {
-    const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : call.data?.response?.data?.transaction;
+    const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : confirmationTransaction(call.data?.response?.data, activeRig());
+    if (tx && Object.hasOwn(tx, 'attrs')) fail('signed_bytes_changed','node attributes cannot be part of the signed transaction');
     const c=tx?.content;
     const native=c?.type === 'native' && c.data?.[0] === 'native' && c.data?.[1]?.nativeOperation === 'send' && Array.isArray(c.data[1].args) && c.data[1].args.length === 2 && c.data[1].args[0] === c.to;
     const op=c?.data?.[1];
@@ -974,11 +975,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // is not one; a changed byte throws. The seller policy is asked after the answer is retained.
   const acceptsConfirmation = (answer, tx) => {
     if (answer?.result !== 200 || answer.response?.data?.valid !== true) return false;
-    if (JSON.stringify(answer.response.data.transaction) !== JSON.stringify(tx)) fail('signed_bytes_changed','the new native transport requires byte-identical signed confirmation');
-    if (activeRig()) {
-      const height = tx.content.reference_block;
-      if (!Number.isSafeInteger(height) || height < 0 || answer.response.data.reference_block !== height) return false;
-    }
+    const signed = confirmationTransaction(answer.response.data, activeRig());
+    if (!signed || JSON.stringify(signed) !== JSON.stringify(tx)) fail('signed_bytes_changed','the confirmation must preserve the signed transaction and approved fees');
     return true;
   };
   // Throws `approval_required` unless the seller policy, if any, approves this confirmation.
@@ -1334,9 +1332,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           signedTransaction(confirmBody,auth);
           await verifyTransactionSignature(tx);
           const confirms=(answer) => rpcEnvelope(answer,200,null) && storageWriteConfirmationMatches(answer.response)
-            && answer.response.data.valid===true
-            && storageConfirmationShapeMatches(answer.response.data)
-            && JSON.stringify(answer.response.data.transaction)===JSON.stringify(tx)
+            && acceptsConfirmation(answer, tx)
+            && storageConfirmationShapeMatches(answer.response.data, tx)
             && canonicalize(answer.response.data.gas_operation ?? null)===canonicalize(r.storageWriteGas);
           const confirmation=await boundary.dispatchPass(signed,(bytes,final) => transmit(confirmBody,auth,{ final,pass }),{ explicit:true,stage:'recovery-confirm',material:(answer) => confirms(answer) ? {} : undefined });
           if(!confirms(confirmation)) return pending;
@@ -1493,6 +1490,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           return found?.operationId === l.operationId ? found : undefined;
         };
         const answerRetained=async(found) => {
+          if (!acceptsConfirmation(found.confirmation, tx)) fail('native_confirmation_required','the retained confirmation is invalid');
           await approveConfirmation(found.confirmation);
           l.confirmed=clone(tx);
           return found.confirmation;

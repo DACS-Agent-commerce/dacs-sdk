@@ -584,9 +584,30 @@ export async function nativePayloadDigest(content) {
 
 const hasKeys = (value, keys) => isPlainObject(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 
+// rc.33 signs the confirmation including attrs. Keep it intact for broadcast.
+// Only the comparison with the wallet's original bytes uses this projection.
+export function confirmationTransaction(data, rig) {
+  const tx = data?.transaction;
+  if (!isPlainObject(tx)) return null;
+  if (!rig) return Object.hasOwn(tx, 'attrs') ? null : tx;
+  const reference = tx.content?.reference_block;
+  if (!Number.isSafeInteger(reference) || reference < 0 || data.reference_block !== reference) return null;
+  // Storage CREATEs can still have an exact echo. Native confirms carry both attributes.
+  if (!Object.hasOwn(tx, 'attrs')) return tx.content.type === 'storageProgram' ? tx : null;
+  const { attrs, ...signed } = tx;
+  if (!hasKeys(attrs, ['reference_block', 'total_fee']) || attrs.reference_block !== reference
+    || typeof attrs.total_fee !== 'string' || !OS_STRING.test(attrs.total_fee)) return null;
+  // The amount (or storage charge) and SDK gas are separate signed debits.
+  // Only the three approved transaction fees remain available for total_fee.
+  const fees = tx.content.transaction_fee;
+  const approved = ['network_fee', 'rpc_fee', 'additional_fee'].map(key => osOf(fees?.[key], true));
+  if (approved.includes(null) || BigInt(attrs.total_fee) > approved.reduce((a, b) => a + b)) return null;
+  return signed;
+}
+
 // Shared by the original wallet approval and server-side identical recovery.
-export function storageConfirmationShapeMatches(data) {
-  return hasKeys(data?.transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
+export function storageConfirmationShapeMatches(data, transaction = data?.transaction) {
+  return hasKeys(transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
     && Object.keys(data).every((k) => ['valid', 'reference_block', 'message', 'gas_operation', 'transaction', 'custom_charges'].includes(k))
     && data.custom_charges == null
     && (data.gas_operation == null || (hasKeys(data.gas_operation, ['fees'])
@@ -1271,7 +1292,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     if (!confirmationMatches(validity, plan, debit, address, postFork)) throw unmatchedConfirmation('the confirmation differs from the approved send');
     stillCurrent(started);
     if(transport.devnetNative) {
-      if(demos.rpc_url !== transport.rpcUrl || JSON.stringify(validity.response.data.transaction) !== originalSignedBytes) throw unmatchedConfirmation('the confirmed bytes differ from the original signed bytes');
+      if(demos.rpc_url !== transport.rpcUrl || JSON.stringify(confirmationTransaction(validity.response.data, transport.signatureChainId !== undefined)) !== originalSignedBytes) throw unmatchedConfirmation('the confirmed bytes differ from the original signed bytes');
       const fresh=await bindingCall({ phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash });
       for(const k of ['network','chainIdentity','bindingId','endpoint','transportAuthority','connectionId']) if(fresh.binding?.[k] !== lease.binding?.[k]) throw new EmbeddedWalletError('network_binding_unavailable','the fenced transport changed before native broadcast');
     }
@@ -1324,11 +1345,13 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
       if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address, transport)) {
         throw new EmbeddedWalletError('payload_mismatch', 'the signed anchor differs from the approved scope, CREATE, network or debit; nothing was sent');
       }
+      const originalSignedBytes = JSON.stringify(signed);
       const validity = await confirmed(() => demos.confirm(signed), started);
       const data = validity.response.data;
+      const transaction = confirmationTransaction(data, transport.signatureChainId !== undefined);
       const c = data.transaction.content;
       const gas = data.gas_operation?.fees;
-      if (demos.rpc_url !== transport.rpcUrl || !storageConfirmationShapeMatches(data) || data.transaction.status !== signed.status || data.transaction.blockNumber !== signed.blockNumber
+      if (demos.rpc_url !== transport.rpcUrl || !storageConfirmationShapeMatches(data, transaction) || data.transaction.status !== signed.status || data.transaction.blockNumber !== signed.blockNumber
         || data.transaction.hash !== signed.hash || JSON.stringify(data.transaction.signature) !== JSON.stringify(signed.signature)
         || (Object.hasOwn(signed.content, 'reference_block') && data.reference_block !== signed.content.reference_block)
         || !anchorContentMatches(c, plan, debit, address, postFork, signed.hash)
@@ -1340,7 +1363,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
       if ((!transport.devnetAgreement && (confirmedNetwork.simulated !== true || confirmedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY)) || confirmedNetwork.forks?.osDenomination?.activated !== postFork) {
         throw unmatchedConfirmation('the network or denomination changed during confirmation');
       }
-      if(transport.devnetAgreement){if(JSON.stringify(data.transaction)!==JSON.stringify(signed))throw unmatchedConfirmation('the confirmed CREATE bytes differ from the original signed bytes');await sourcePhase({phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash});}
+      if(transport.devnetAgreement){if(JSON.stringify(transaction)!==originalSignedBytes)throw unmatchedConfirmation('the confirmed CREATE bytes differ from the original signed bytes');await sourcePhase({phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash});}
       stillCurrent(started);
       // A stop seen during confirmation refuses here, before the issued marker, so the nonce lane stays usable.
       assertProviderStopOpen();

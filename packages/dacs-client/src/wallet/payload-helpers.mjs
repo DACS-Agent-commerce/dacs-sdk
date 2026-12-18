@@ -48,8 +48,36 @@ export async function nativePayloadDigest(content) {
 
 export const hasKeys = (value, keys) => isPlainObject(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 
-export function storageConfirmationShapeMatches(data) {
-  return hasKeys(data?.transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
+export const OS_STRING = /^(0|[1-9][0-9]*)$/;
+
+export const OS_PER_DEM = 1_000_000_000n;
+
+export function osOf(value, postFork) {
+  if (postFork) return typeof value === 'string' && OS_STRING.test(value) ? BigInt(value) : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) * OS_PER_DEM : null;
+}
+
+export function confirmationTransaction(data, rig) {
+  const tx = data?.transaction;
+  if (!isPlainObject(tx)) return null;
+  if (!rig) return Object.hasOwn(tx, 'attrs') ? null : tx;
+  const reference = tx.content?.reference_block;
+  if (!Number.isSafeInteger(reference) || reference < 0 || data.reference_block !== reference) return null;
+  // Storage CREATEs can still have an exact echo. Native confirms carry both attributes.
+  if (!Object.hasOwn(tx, 'attrs')) return tx.content.type === 'storageProgram' ? tx : null;
+  const { attrs, ...signed } = tx;
+  if (!hasKeys(attrs, ['reference_block', 'total_fee']) || attrs.reference_block !== reference
+    || typeof attrs.total_fee !== 'string' || !OS_STRING.test(attrs.total_fee)) return null;
+  // The amount (or storage charge) and SDK gas are separate signed debits.
+  // Only the three approved transaction fees remain available for total_fee.
+  const fees = tx.content.transaction_fee;
+  const approved = ['network_fee', 'rpc_fee', 'additional_fee'].map(key => osOf(fees?.[key], true));
+  if (approved.includes(null) || BigInt(attrs.total_fee) > approved.reduce((a, b) => a + b)) return null;
+  return signed;
+}
+
+export function storageConfirmationShapeMatches(data, transaction = data?.transaction) {
+  return hasKeys(transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
     && Object.keys(data).every((k) => ['valid', 'reference_block', 'message', 'gas_operation', 'transaction', 'custom_charges'].includes(k))
     && data.custom_charges == null
     && (data.gas_operation == null || (hasKeys(data.gas_operation, ['fees'])

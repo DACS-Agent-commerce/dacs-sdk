@@ -77,6 +77,7 @@ const QUALIFICATION_PUBLICATIONS = Object.freeze(['settlementPublication', 'deli
  * gives its class (`'job-create'`, `'payment-evidence'` or `'job-resume'`), optionally the job's operation id, and `currentAuthorization`,
  * a synchronous function that returns `true` while the job's authority is current and throws its cause otherwise. Throws `TypeError` for any other class.
  */
+export { confirmationTransaction } from './payload-helpers.mjs';
 export { passContext } from './pass-context.mjs';
 
 /** The key-free Agreement relay view and the pure public Agreement profile; see `keyless-agreement-transport.mjs`. */
