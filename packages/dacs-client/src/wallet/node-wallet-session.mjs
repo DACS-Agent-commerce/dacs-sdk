@@ -22,6 +22,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
+import { hasTransactionHashShape, isDacsProof, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
@@ -50,10 +51,6 @@ const OS_AMOUNT = /^(?:0|[1-9][0-9]*)$/;
 const GATED_EXECUTE_STAGES = ['confirmTx', 'broadcastTx'];
 const TP1_LABEL_PREFIX = 'TP1-';
 const TP1_LABEL_DIGEST_LENGTH = 32;
-const SIGNATURE_DOMAIN = Buffer.from('demos-tx:v1:');
-const CHAIN_ID_FIELD = /^[0-9]+:$/;
-const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
-
 // The error each failed request's closed envelope was made from, keyed by that envelope object.
 const causes = new WeakMap();
 const recordCause = (envelope, error) => { causes.set(envelope, error); };
@@ -72,13 +69,6 @@ const transportOwners = new WeakSet();
 const qualificationSources = new WeakMap();
 // The publications a qualification source declares, as a registered demo transport declares them.
 const QUALIFICATION_PUBLICATIONS = Object.freeze(['settlementPublication', 'deliveryPublication', 'demoArtifactPublication']);
-
-/** Load and verify the wallet SDK before another component imports the shared websdk.
- * Resolves without exposing the SDK or a wallet. Rejects an unreviewed or preloaded build.
- */
-export async function prepareNodeWalletSdk() {
-  await loadNodeDemos();
-}
 
 /**
  * Makes the context of a job pass for `effectPass({..., context})`; the seller composition takes no other pass. The host that owns the job
@@ -306,22 +296,6 @@ class NodeRpcFailure extends Error {
   }
 }
 
-// Whether `message` is what demosdk signs for a transaction with this hash: the bare hash, or, once the
-// node's signatureDomain fork is active, `demos-tx:v1:<decimal chain id>:<hash>`.
-function signsTransactionHash(message, hash) {
-  const signed = Buffer.from(message), hashBytes = Buffer.from(hash, 'utf8');
-  if (signed.equals(hashBytes)) return true;
-  const hashStart = signed.length - hashBytes.length;
-  return hashStart > SIGNATURE_DOMAIN.length && signed.subarray(0, SIGNATURE_DOMAIN.length).equals(SIGNATURE_DOMAIN)
-    && signed.subarray(hashStart).equals(hashBytes) && CHAIN_ID_FIELD.test(signed.subarray(SIGNATURE_DOMAIN.length, hashStart).toString('latin1'));
-}
-
-// Whether `message` has the shape of a transaction signature's input: a bare SHA-256 hex hash, or that hash after the signatureDomain prefix.
-// A transaction signature is the same Ed25519 signature over those bytes, so a general request to sign them would hand out a spendable signature.
-function hasTransactionHashShape(message) {
-  return TRANSACTION_HASH_SHAPE.test(Buffer.from(message).toString('latin1'));
-}
-
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
 
 // Runs synchronously, so nothing can change the transaction between these checks and the inner signature. Returns the approved debit.
@@ -513,11 +487,8 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       const operation = { operationId, lane: operationId, kind: 'signature', paidWrite: false, pinVersion };
       // A DACS proof is signed byte for byte. Set raw only inside the effect boundary,
       // never at the provider call site where it would take the RPC authentication path.
-      const protocol = typeof message === 'string' && (/^dacs-(?:bundle-presentation|payee-bound-agreement|listing|evidence|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
-      || message.startsWith('dacs-seller-http:v1:delegation:{')
-      || message.startsWith('dacs-session-begin:v1:{'));
       await boundary.signerFor(operation, { sign: async () => {
-        answer = await super.signMessage(message, protocol ? { ...options, raw: true } : options);
+        answer = await super.signMessage(message, isDacsProof(message) ? { ...options, raw: true } : options);
         return answer.data;
       } }).sign(Buffer.from(message));
       return answer;
@@ -605,6 +576,11 @@ function createBindingRelay(transport) {
 export function createNodeWalletSession(options = {}) {
   return buildNodeComposition(options, false);
 }
+
+// Allow identity setup to prime the reviewed loader without opening a session or exposing a signer.
+Object.defineProperty(createNodeWalletSession, 'prepareSdk', {
+  value: async () => { await loadNodeDemos(); },
+});
 
 /** A Listing CREATE is the seller's own public offer; the confirmed-write policy decides only its other writes. */
 function isListingCreate({ content }) {

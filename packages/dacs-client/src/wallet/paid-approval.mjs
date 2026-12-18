@@ -14,6 +14,7 @@ const RETAINED_CREATE_STAGE = 'broadcast-accepted';
 const REFUSALS = Object.freeze({
   paid_approval_required: 'a keystore paid write needs a one-use approval of its prepared content; nothing was signed or sent',
   paid_approval_used: 'this paid-write approval was already used; nothing was signed or sent',
+  paid_approval_stale: 'the chain height changed during approval, prepare and approve a new preview',
   paid_approval_mismatch: 'the paid write differs from the content approved for this wallet view; nothing was signed or sent',
 });
 
@@ -78,7 +79,8 @@ async function refuseUncertainLanes({ transport, anchorJournal, address, create 
 }
 
 // The approval request a host approves: the planner's callback with the intended pass ceiling added to its content.
-const withCeiling = (callback, feeCeilingOs) => ({ ...callback, content: { ...callback.content, feeCeilingOs } });
+const readHead = transport => nodeValue(transport, 'getLastBlockNumber', {}, value => Number.isSafeInteger(value) && value >= 0);
+const approvalContent = (callback, feeCeilingOs, referenceBlock) => ({ ...callback, content: { ...callback.content, feeCeilingOs, referenceBlock } });
 // Canonical text, or null for a value that is not bounded plain JSON: such a value never equals an approved copy.
 const canonicalOrNull = value => { try { return strictPaidJson(value); } catch { return null; } };
 const refusalEnvelope = error => ({ success: false, data: null, error: { code: error.code, message: error.message } });
@@ -91,13 +93,13 @@ const refusalEnvelope = error => ({ success: false, data: null, error: { code: e
  *
  * `viewFor(anchorJournal, send)` returns one wallet view's `{preparePaidWrite, authorizePaidWrite, request}`, where `send(request)` is the view's own
  * provider request. `preparePaidWrite(request, {feeCeilingOs})` resolves `{content, signedContent, prepared}`: the deeply frozen approval request
- * `{method, address, purpose, content}` (the planner's content plus `feeCeilingOs`) and Demos-finalized `transaction.content`, and an opaque frozen
+ * `{method, address, purpose, content}` (the planner's content plus `feeCeilingOs` and `referenceBlock`) and Demos-finalized `transaction.content`, and an opaque frozen
  * handle. It rejects, before any node read: invalid_params (options, a request that is not bounded plain JSON, a method other than `sendTransaction`),
  * fee_ceiling_above_session, locked; then outcome_unknown for an unfinished retained native or anchor lane, the transport's or journal's own refusal,
  * upstream_unavailable, and the planner's refusals. It never signs, authenticates, confirms, broadcasts or writes a journal record.
  * `authorizePaidWrite(prepared, approvedContent)` resolves an opaque frozen one-use permit when `prepared` is this view's handle and `approvedContent`
  * is its complete `content`; it rejects EmbeddedWalletError(paid_approval_mismatch) for another view's or session's handle or other content, and
- * (paid_approval_used) once the handle has authorized a permit. `request(request, {paidApproval: permit})` sends a `sendTransaction` only with this
+ * (paid_approval_used) once a height recheck has started. A changed height refuses with paid_approval_stale. `request(request, {paidApproval: permit})` sends a `sendTransaction` only with this
  * view's authorized permit for exactly the prepared request, and answers the closed envelope otherwise, before the provider is entered:
  * paid_approval_required (no permit or an unknown one), paid_approval_used, paid_approval_mismatch (another view, another request), invalid_params
  * (another option member, a request that is not bounded plain JSON). An entered request spends the permit, whatever its outcome. Other methods pass to `send`.
@@ -126,12 +128,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
     const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
     // The SDK reads the head again at signing. A changed height invalidates this exact approval.
-    const referenceBlock = await nodeValue(transport, 'getLastBlockNumber', {}, value => Number.isSafeInteger(value) && value >= 0);
+    const referenceBlock = await readHead(transport);
     const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
-    const callbackCanonical = strictPaidJson(withCeiling(projection.callback, feeCeilingOs));
+    const callbackCanonical = strictPaidJson(approvalContent(projection.callback, feeCeilingOs, referenceBlock));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, state: 'prepared' });
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, referenceBlock, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -139,6 +141,9 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (record?.viewToken !== viewToken) throw refusePaid('paid_approval_mismatch');
     if (record.state !== 'prepared') throw refusePaid('paid_approval_used');
     if (canonicalOrNull(approvedContent) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
+    // Retire the handle before yielding. Concurrent approvals cannot mint a second permit.
+    record.state = 'consumed';
+    if (await readHead(transport) !== record.referenceBlock) throw refusePaid('paid_approval_stale');
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
@@ -182,7 +187,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
         return undefined;
       }
       if (record.state !== 'inFlight') throw refusePaid('paid_approval_used');
-      if (canonicalOrNull(withCeiling(callback, record.feeCeilingOs)) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
+      if (canonicalOrNull(approvalContent(callback, record.feeCeilingOs, record.referenceBlock)) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
       record.state = 'consumed';
       return true;
     },

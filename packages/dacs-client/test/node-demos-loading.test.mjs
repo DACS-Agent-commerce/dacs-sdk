@@ -129,8 +129,12 @@ else { await import(urls.loader); ({ Demos } = await import(urls.websdk)); }
 const { DemosTransactions, GCRGeneration } = await import(urls.websdk);
 const { StorageProgram } = await import(urls.storage);
 Date.now = () => ${PINNED_TIME_MS};
-const posts = [];
+const posts = [], hashes = [];
 class OfflineDemos extends Demos {
+  async sign(tx, options) {
+    try { return await super.sign(tx, options); }
+    finally { if (tx.hash) hashes.push(tx.hash); }
+  }
   async connect(url) { this.rpc_url = url; this.connected = true; return true; }
   async _doPost(url, request) {
     const message = request.params[0].message;
@@ -148,18 +152,21 @@ let feeFallbacks = 0;
 if (scenario === 'fee-fallback') demos._calculateAndApplyGasFee = () => { feeFallbacks++; throw new Error('TEST-fee derivation failure'); };
 if (scenario === 'gas-edit') GCRGeneration.createGasEdit = async () => { throw new Error('TEST-gas edit failure'); };
 const result = {};
+let signatures = 0;
+const sign = demos.crypto.sign.bind(demos.crypto);
+demos.crypto.sign = (...args) => { signatures++; return sign(...args); };
 try {
   const send = await DemosTransactions.pay('0x' + '2'.repeat(64), 1, demos, { nonce: 1 });
   result.send = { hash: send.hash, signature: send.signature.data };
-} catch (error) { result.sendError = error.message; }
+} catch (error) { result.sendError = error.message; result.sendErrorName = error.name; }
 try {
   const tx = DemosTransactions.empty();
   const payload = StorageProgram.createStorageProgram(String(demos.getAddress()), 'TEST-program', { note: 'TEST-data' }, 'json', undefined, { nonce: 2 });
   Object.assign(tx.content, { type: 'storageProgram', to: payload.storageAddress, amount: 0, data: ['storageProgram', payload], timestamp: ${PINNED_TIME_MS}, nonce: 2 });
   const signed = await demos.sign(tx, { nonce: 2 });
   result.create = { hash: signed.hash, signature: signed.signature.data };
-} catch (error) { result.createError = error.message; }
-report({ ...result, egress, feeFallbacks, networkInfoPosts: posts.filter(message => message === 'getNetworkInfo').length });
+} catch (error) { result.createError = error.message; result.createErrorName = error.name; }
+report({ ...result, signatures, hashes, egress, feeFallbacks, networkInfoPosts: posts.filter(message => message === 'getNetworkInfo').length });
 `;
 
 test('an offline native send and storage CREATE signed through the loaded SDK carry the same hash and signature as through the untransformed SDK, and write nothing to stdout or stderr', t => {
@@ -170,6 +177,8 @@ test('an offline native send and storage CREATE signed through the loaded SDK ca
   assert.match(plain.stdout, /nativePayload/, 'the untransformed SDK prints the native payload');
   assert.equal(quiet.stdout, '');
   assert.equal(quiet.stderr, '');
+  assert.equal(quiet.result.signatures, 2);
+  assert.deepEqual(quiet.result.hashes, [quiet.result.send.hash, quiet.result.create.hash]);
   for (const kind of ['send', 'create']) {
     assert.match(quiet.result[kind].hash, /^[0-9a-f]{64}$/, kind);
     assert.deepEqual(quiet.result[kind], plain.result[kind], kind);
@@ -189,7 +198,17 @@ test('a failed fork read, a fee fallback and a gas-edit error during signing wri
     assert.equal(quiet.stderr, '', scenario);
   }
   const forkFailure = child(t, SIGNING_CHILD, {}, ['quiet', 'fork-failure']).result;
-  assert.ok(forkFailure.networkInfoPosts >= 1 && forkFailure.send.hash, 'the fork read failed and signing still completed');
+  // demosdk 4.0.34 websdk/demosclass.js:2438-2442 refuses an unavailable fork before signing.
+  assert.ok(forkFailure.networkInfoPosts >= 1);
+  assert.equal(forkFailure.signatures, 0);
+  assert.deepEqual(forkFailure.hashes, []);
+  assert.equal(forkFailure.egress, 0);
+  for (const kind of ['send', 'create']) {
+    assert.equal(forkFailure[kind + 'ErrorName'], 'NetworkInfoUnavailableError');
+    assert.match(forkFailure[kind + 'Error'], /getNetworkInfo.*Nothing was signed/);
+    assert.equal(forkFailure[kind], undefined, kind + ': no transaction returned');
+    assert.equal(forkFailure[kind]?.hash, undefined, kind + ': no hash returned');
+  }
   const feeFallback = child(t, SIGNING_CHILD, {}, ['quiet', 'fee-fallback']).result;
   assert.ok(feeFallback.feeFallbacks >= 1 && feeFallback.send.hash, 'the fee fallback ran and signing still completed');
   const gasEdit = child(t, SIGNING_CHILD, {}, ['quiet', 'gas-edit']).result;

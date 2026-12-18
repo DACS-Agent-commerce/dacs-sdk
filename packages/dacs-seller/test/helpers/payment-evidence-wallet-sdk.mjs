@@ -4,12 +4,12 @@
 // the three node answers sign asks for (getNetworkInfo's denomination fork and
 // getLastBlockNumber and getNetworkParameters' fee) are supplied in place of an RPC, so each fork's
 // shape, with the node's fee or the SDK's own, is the SDK's real output.
-import { prepareNodeWalletSdk } from '@kynesyslabs/dacs-client/node-wallet';
+import { createNodeWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 
 // Both workspaces now share a single SDK, so register the wallet hooks before the first import.
-await prepareNodeWalletSdk();
+await createNodeWalletSession.prepareSdk();
 const { Demos, GCRGeneration } = await import('@kynesyslabs/demosdk/websdk');
 // Not a package export (the root barrel does not load in plain Node): the SDK's mirror of the node's content serializer.
 const { serializeTransactionContent } = await import(new URL('../denomination/serializerGate.js', import.meta.resolve('@kynesyslabs/demosdk/websdk')).href);

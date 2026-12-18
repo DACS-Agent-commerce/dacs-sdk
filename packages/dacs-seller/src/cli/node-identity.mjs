@@ -11,8 +11,8 @@ const ED25519 = Object.freeze({ algorithm: 'ed25519' });
 let loading = null;
 
 async function loadDemos() {
-  const { prepareNodeWalletSdk } = await import('@kynesyslabs/dacs-client/node-wallet');
-  await prepareNodeWalletSdk();
+  const { createNodeWalletSession } = await import('@kynesyslabs/dacs-client/node-wallet');
+  await createNodeWalletSession.prepareSdk();
   return (await import('@kynesyslabs/demosdk/websdk')).Demos;
 }
 
