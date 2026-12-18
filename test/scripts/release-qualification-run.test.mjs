@@ -10,8 +10,8 @@ import { promisify } from "node:util";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { nodeEvidenceFs, PLUGIN_NAMES, QualificationEvidenceError } from "../../scripts/produce-qualification-manifest.mjs";
-import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
-import { qualificationGraphIdentities } from "../../scripts/qualification-producer.mjs";
+import { dependencyGraphIdentity, QUALIFICATION_GRAPH_NAMES, REQUIRED_QUALIFICATION_RESULTS, validateQualificationManifest } from "../../scripts/qualification-manifest.mjs";
+import { produceQualificationManifestForTests, qualificationGraphIdentities, readFrozenIdentities, recordBindings } from "../../scripts/qualification-producer.mjs";
 import {
   main, parseQualificationOptions, PLUGIN_LOCK_MAX_BYTES, PLUGIN_PACKAGE_MAX_BYTES, QUALIFICATION_COMMANDS,
 } from "../../scripts/run-qualification.mjs";
@@ -1086,4 +1086,293 @@ test("the Node 20 child started on a real Node 20.19.0 binary imports a valid co
   assert.equal(node20.nodeVersion, "20.19.0");
   assert.deepEqual(node20.entries, expectedEntries);
   assert.equal(node20.outputSha256, sha256Hex(results[0].stdout));
+});
+
+const packedImportOutput = JSON.stringify({ nodeVersion: "20.19.0", entries: [] }) + "\n";
+const installKind = "empty-directory-install", runKind = "two-process-run";
+const buyerConfig = { buyerPassphraseFd: "7", listingId: "listing", publicOrigin: "https://buyer.test" };
+const clientUnavailable = { code: "two_process_client_unavailable" };
+
+async function twoProcessSetup(t) {
+  const { twoProcessCommand } = await import("../../scripts/qualification-two-process.mjs");
+  const { input: { sourceRoot, provenance, releaseSetDirectory }, ports: archivePorts, directory } = await frozenInput(t);
+  const model = createEvidenceFsModel(), set = await frozenSet({ model });
+  // Make both consumer locks and both plugin locks refer to the archives actually packed.
+  set.writeFile(PROVENANCE, Buffer.from(JSON.stringify(provenance)));
+  for (const root of [...phases.map(phase => join(RECEIPTS, phase)), ...PLUGIN_NAMES.map(graphDirectory)]) {
+    const path = join(root, "package-lock.json"), lock = JSON.parse(model.read(path));
+    for (const [name, entry] of Object.entries(provenance.packages)) lock.packages["node_modules/" + name].integrity = entry.integrity;
+    set.writeFile(path, canonicalBytes(lock));
+  }
+  const identities = await readFrozenIdentities(set, model.fs);
+  const graphs = await qualificationGraphIdentities({ ...set, provenance }, model.fs);
+  const bindings = recordBindings(identities, graphs);
+  for (const record of Object.values(set.records)) set.writeResult({ ...record, bindings });
+  const { record } = identities.nodeRecord, proof = record.liveProof;
+  const build = { commit: proof.commit, artifactSha256: record.reviewedRebuildSha256, reportedVersion: record.version,
+    qualifiedOperations: proof.qualifiedOperations, chainIdentity: record.chainIdentity, dirty: false };
+  const observation = { ...build, authorityClass: "live", observedAt: proof.observedAt, evidence: { digest: proof.evidenceDigest } };
+  const nodePorts = createNodePorts({ builds: [build], readQualificationObservation: async () => observation }).ports;
+  const options = { evidence: join(directory, "evidence"), provenance: PROVENANCE, "node-record": set.nodeRecordPath,
+    "release-set": releaseSetDirectory, receipts: RECEIPTS, node20: "/bin/node20", "scratch-parent": directory,
+    "client-config": join(directory, "buyer.json"), "seller-data-dir": join(directory, "seller"),
+    "plugin-revision": Object.entries(set.pluginRevisions).map(pair => pair.join("=")) };
+  await writeFile(options["client-config"], canonicalBytes(buyerConfig));
+  const calls = [], closed = [], opened = [], disposed = [], afterStep = {};
+  const track = (name, call) => async (...args) => {
+    calls.push({ name, args });
+    const result = await call(...args);
+    return afterStep[name]?.(result) ?? result;
+  };
+  const { loadFrozenArtifacts, installCandidateConsumers } = await candidateModule();
+  const { runEmptyDirectoryImports } = await importsModule(), { assertQualifiedNode } = await nodeModule();
+  async function consume(artifacts, scratch, log, { outputDirectory }) {
+    for (const phase of phases) {
+      await mkdir(join(scratch, "consumer-" + phase));
+      await mkdir(join(outputDirectory, phase), { recursive: true });
+      await writeFile(join(outputDirectory, phase, "package-lock.json"), model.read(join(RECEIPTS, phase, "package-lock.json")));
+    }
+  }
+  const imports = { ...createRunCommandRecorder([{ stdout: packedImportOutput }]), consumeImports: async () => {} };
+  const ports = {
+    nodeVersion: "22.22.2", sourceRoot, randomHex: size => "ab".repeat(size),
+    fstat: () => ({ isFile: () => true, size: 1 }), close: fd => closed.push(fd),
+    openHostApprovalChannel(input) {
+      opened.push(input);
+      assert.equal(input.stopped(), false);
+      return { close() { assert.equal(input.stopped(), true); closed.push("channel"); } };
+    },
+    readFrozenIdentities: async () => identities, qualificationGraphIdentities: async () => graphs,
+    loadFrozenArtifacts: track("load", args => loadFrozenArtifacts(args, archivePorts)),
+    installCandidateConsumers: track("install", async args => {
+      const installed = await installCandidateConsumers(args, { consume });
+      return { ...installed, dispose() { disposed.push(installed.scratch); return installed.dispose(); } };
+    }),
+    runEmptyDirectoryImports: track("imports", (args, version) => runEmptyDirectoryImports(args, { ...imports, ...version })),
+    assertQualifiedNode: track("node", args => assertQualifiedNode(args, nodePorts)),
+  };
+  const context = { ...cleanContext, env: nodeEnv, fs: nodeEvidenceFs, ...fixedClock(0), ports };
+  const runs = join(options.evidence, "runs"), runDirectory = join(runs, "run-19700101T000000Z-abababab");
+  const read = kind => JSON.parse(readFileSync(join(runDirectory, kind + ".json")));
+  const produce = record => {
+    if (record) set.writeResult(record);
+    model.operations.length = 0;
+    return produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "check", recheckTestRun: async () => {} });
+  };
+  return { options, context, ports, calls, afterStep, opened, closed, disposed, observation, imports, graphs, identities, model,
+    runs, runDirectory, read, produce, run: () => twoProcessCommand.run(options, context) };
+}
+
+async function checkRecordRoundTrip(setup, record, required) {
+  const { manifestPath } = await setup.produce();
+  const manifest = JSON.parse(setup.model.read(manifestPath));
+  assert.equal(manifest.results.length, REQUIRED_QUALIFICATION_RESULTS.length);
+  const entry = manifest.results.find(item => item.record.kind === record.kind);
+  const validate = value => {
+    Object.assign(entry, { record: value, contentSha256: sha256Hex(canonicalize(value)) });
+    return validateQualificationManifest(canonicalBytes(manifest));
+  };
+  validate(record);
+  for (const key of required) {
+    const copy = { ...record };
+    delete copy[key];
+    assert.throws(() => validate(copy), key);
+  }
+}
+
+test("a node record whose commit or qualified operations differ from the fresh observation stops the run before any purchase starts", async t => {
+  for (const change of [{ commit: "a".repeat(40) }, { qualifiedOperations: [] }]) {
+    const setup = await twoProcessSetup(t);
+    Object.assign(setup.observation, change);
+    await assert.rejects(setup.run(), { code: "node_observation_mismatch" });
+    assert.deepEqual(setup.calls.map(call => call.name), ["load", "install", "imports", "node"]);
+    const [load, install, imports, node] = setup.calls.map(call => call.args);
+    assert.equal(load[0].provenance, setup.identities.provenance);
+    assert.equal(install[0].authority, "production");
+    assert.equal("execute" in install[0] || "log" in install[0], false);
+    assert.deepEqual(imports[1], { nodeVersion: "22.22.2" });
+    assert.deepEqual(node, [{ node: setup.identities.node, nodeRecord: setup.identities.nodeRecord, env: nodeEnv, clock: node[0].clock }]);
+    assert.equal(node[0].clock.now(), 0);
+    await assert.rejects(stat(setup.runs), { code: "ENOENT" });
+  }
+});
+
+test("the two-process command publishes an empty-directory-install record only from a passing imports result, with both Node versions sorted, and the shared record validator accepts it and refuses it without them", async t => {
+  const setup = await twoProcessSetup(t);
+  await assert.rejects(setup.run(), clientUnavailable);
+  const record = setup.read(installKind);
+  assert.deepEqual(record.nodeVersions, ["v20.19.0", "v22.22.2"]);
+  assert.deepEqual(record.evidence, [{ name: "node20-output", sha256: sha256Hex(packedImportOutput) }]);
+  assert.deepEqual(record.bindings.graphs, setup.graphs);
+  assert.deepEqual(Object.keys(record.bindings.graphs).sort(), [...QUALIFICATION_GRAPH_NAMES].sort());
+  await checkRecordRoundTrip(setup, record, ["nodeVersions"]);
+  const failed = await twoProcessSetup(t);
+  failed.imports.consumeImports = () => { throw new Error("import refused"); };
+  await assert.rejects(failed.run(), { code: "imports_failed" });
+  assert.deepEqual(failed.calls.map(call => call.name), ["load", "install", "imports"]);
+  await assert.rejects(stat(failed.runs), { code: "ENOENT" });
+});
+
+test("an empty-directory-install record published by its command is accepted by the producer with the other required records and a manifest is created", async t => {
+  const setup = await twoProcessSetup(t);
+  await assert.rejects(setup.run(), clientUnavailable);
+  const record = setup.read(installKind);
+  const { outcome, manifestPath, manifestSha256 } = await setup.produce(record);
+  assert.equal(outcome, "created");
+  assert.equal(dirname(manifestPath), join(EVIDENCE, "manifests"));
+  const bytes = setup.model.read(manifestPath);
+  assert.equal(sha256Hex(bytes), manifestSha256);
+  const manifest = validateQualificationManifest(bytes);
+  assert.deepEqual(manifest.results.find(item => item.record.kind === installKind).record, record);
+});
+
+test("an empty-directory-install record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", async t => {
+  const setup = await twoProcessSetup(t);
+  await assert.rejects(setup.run(), clientUnavailable);
+  const record = setup.read(installKind);
+  async function refuseGraphs(graphs) {
+    await assert.rejects(setup.produce({ ...record, bindings: { ...record.bindings, graphs } }), { code: "result_graph_incomplete" });
+    assert.deepEqual(writesOf(setup.model), []);
+  }
+  for (const name of QUALIFICATION_GRAPH_NAMES) {
+    const graphs = { ...record.bindings.graphs };
+    delete graphs[name];
+    await refuseGraphs(graphs);
+    await refuseGraphs({ ...graphs, [name]: sha256Hex("changed") });
+  }
+  await refuseGraphs({ ...record.bindings.graphs, extra: sha256Hex("extra") });
+  assert.equal((await setup.produce(record)).outcome, "created");
+});
+
+test("a run that cannot start the client step after the install keeps the install record, publishes one failed run record that names the client step as not available, and closes the approval channel and the passphrase descriptor once and removes the install scratch", async t => {
+  const setup = await twoProcessSetup(t), { QualificationRunError } = await modeGuard();
+  await assert.rejects(setup.run(), error => error instanceof QualificationRunError && error.code === clientUnavailable.code);
+  assert.deepEqual(await readdir(setup.runs), ["run-19700101T000000Z-abababab"]);
+  assert.deepEqual((await readdir(setup.runDirectory)).sort(), [installKind + ".json", runKind + ".json"]);
+  const install = setup.read(installKind), failed = setup.read(runKind);
+  assert.equal(install.status, "passed");
+  assert.deepEqual([failed.status, failed.authority, failed.scope, failed.skipped], ["failed", "production", "full", 0]);
+  assert.ok(failed.cause.startsWith(clientUnavailable.code) && failed.cause.length <= 512);
+  assert.deepEqual(failed.bindings, install.bindings);
+  assert.equal(failed.bindings.nodeRecordSha256, setup.identities.node.recordSha256);
+  assert.deepEqual(failed.evidence, [{ name: "node-observed-evidence", sha256: setup.observation.evidence.digest },
+    { name: "node-record-raw", sha256: setup.identities.nodeRecord.sha256 }]);
+  await checkRecordRoundTrip(setup, failed, ["scope", "skipped", "bindings"]);
+  assert.deepEqual(setup.opened.map(Object.keys), [["stopped"]]);
+  assert.equal(setup.opened[0].stopped(), true);
+  assert.deepEqual(setup.closed, ["channel", 7]);
+  assert.equal(setup.disposed.length, 1);
+  await assert.rejects(stat(setup.disposed[0]), { code: "ENOENT" });
+});
+
+test("a missing, closed or non-file passphrase descriptor, or a malformed configured descriptor number, stops the run before the install, the seller or any child starts", async t => {
+  const { options, ports, calls, opened, closed, run } = await twoProcessSetup(t);
+  const check = async (value, code = "client_config_invalid") => {
+    await writeFile(options["client-config"], typeof value === "string" ? value : JSON.stringify(value));
+    await assert.rejects(run(), { code });
+  };
+  const valid = JSON.stringify(buyerConfig);
+  for (const value of [valid.padEnd(65537), "{", '{"listingId":"other",' + valid.slice(1), "[]", "null"]) await check(value);
+  for (const listingId of [undefined, 1, "", "x".repeat(257)]) await check({ ...buyerConfig, listingId });
+  for (const publicOrigin of [undefined, 1, "bad", "http://buyer.test", "https://buyer.test/"]) await check({ ...buyerConfig, publicOrigin });
+  for (const buyerPassphraseFd of [undefined, 4, "+4", "-4", "04", "4.0", " 4", "2", "1024", ""]) {
+    await check({ ...buyerConfig, buyerPassphraseFd }, "passphrase_fd_invalid");
+  }
+  for (const [type, size] of [["closed"], ["pipe", 1], ["directory", 1], ["file", 0], ["file", 1025]]) {
+    ports.fstat = () => { if (type === "closed") throw new Error("closed"); return { isFile: () => type === "file", size }; };
+    await check(buyerConfig, "passphrase_fd_invalid");
+  }
+  assert.deepEqual([calls, opened, closed], [[], [], []]);
+});
+
+test("the two-process command refuses any Node version other than the qualified one before it installs anything, and the passing cases run on any CI leg through the injected version", async t => {
+  const { ports, calls, opened, run } = await twoProcessSetup(t);
+  ports.nodeVersion = "24.15.0";
+  await assert.rejects(run(), { code: "two_process_node_unsupported" });
+  assert.deepEqual([calls, opened], [[], []]);
+});
+
+test("a host approval channel that cannot be opened stops the run before the install, the seller or any child starts, and the passphrase descriptor is still closed once", async t => {
+  const { ports, calls, closed, run } = await twoProcessSetup(t), { QualificationRunError } = await modeGuard();
+  const failure = new QualificationRunError("channel_refused", "channel refused");
+  ports.openHostApprovalChannel = () => { throw failure; };
+  await assert.rejects(run(), error => error === failure);
+  assert.deepEqual([calls, closed], [[], [7]]);
+});
+
+test("the two-process module statically imports only Node builtins and the three light scripts, so the dispatcher loads without built output", async () => {
+  const source = await readFile(join(REPOSITORY, "scripts/qualification-two-process.mjs"), "utf8");
+  const imports = [...source.matchAll(/^\s*import\s*(?:[^;'"(]*?from\s*)?["']([^"']+)["']/gm)].map(match => match[1]);
+  const allowed = ["./release-command.mjs", "./produce-qualification-manifest.mjs", "./qualification-mode-guard.mjs"];
+  for (const specifier of imports) assert.ok(specifier.startsWith("node:") || allowed.includes(specifier), specifier);
+});
+
+test("the dispatcher selects the registered two-process entry, returns its own coded refusal, and refuses a missing or unknown option with usage before reading a file", async () => {
+  const model = createEvidenceFsModel(), calls = [], ports = { nodeVersion: "24.15.0", installCandidateConsumers: () => calls.push("install") };
+  const dispatch = args => runCommand(["two-process", ...args], { fs: model.fs, ports });
+  const args = [...MANIFEST_OPTIONS, "--node20", "/bin/node20", "--scratch-parent", "/scratch", "--release-set", "/release",
+    "--seller-data-dir", "/seller", "--client-config", "/buyer.json"];
+  assert.equal(refusalOf(await dispatch(args)).code, "two_process_node_unsupported");
+  for (const invalid of [withoutOption(args, "--client-config"), [...args, "--unknown-option", "value"]]) {
+    assertUsageRefusal(await dispatch(invalid), "two-process", "invalid options");
+  }
+  assert.deepEqual([model.operations, calls], [[], []]);
+});
+
+test("relative paths and malformed plugin revisions are refused before reading the client config", async t => {
+  const { options, context, run } = await twoProcessSetup(t), model = createEvidenceFsModel();
+  context.fs = model.fs;
+  for (const revisions of [[], ["stdio=a"], ["stdio=a", "stdio=b"], ["stdio=a", "http-mcp"], ["=a", "stdio=b"], ["http-mcp=", "stdio=b"]]) {
+    options["plugin-revision"] = revisions;
+    await assert.rejects(run(), { code: "two_process_option_invalid" });
+  }
+  Object.assign(options, { "plugin-revision": ["http-mcp=a", "stdio=b"], node20: "relative" });
+  await assert.rejects(run(), { code: "two_process_option_invalid" });
+  assert.deepEqual(model.operations, []);
+});
+
+test("a changed installed graph, archive or node digest stops publication", async t => {
+  for (const mismatch of ["graph", "archives", "node"]) {
+    const { afterStep, identities, run, runs } = await twoProcessSetup(t);
+    if (mismatch === "graph") afterStep.install = result => ({ ...result, graphs: { ...result.graphs, "consume:with-native": sha256Hex("changed") } });
+    if (mismatch === "archives") identities.archives.pop();
+    if (mismatch === "node") afterStep.node = result => ({ ...result, nodeRecordSha256: sha256Hex("changed") });
+    await assert.rejects(run(), { code: "two_process_binding_mismatch" });
+    await assert.rejects(stat(runs), { code: "ENOENT" });
+  }
+});
+
+for (const step of ["node observation", "binding checks"]) {
+  test(`a timeout during ${step} stops install publication`, async t => {
+    const { TWO_PROCESS_RUN_TIMEOUT_MS } = await import("../../scripts/qualification-two-process.mjs");
+    const { context, afterStep, run, runs, closed, disposed } = await twoProcessSetup(t);
+    let checkedDigest = false;
+    afterStep.node = node => {
+      if (step === "node observation") context.now = () => TWO_PROCESS_RUN_TIMEOUT_MS + 1000;
+      return {
+        ...node,
+        get nodeRecordSha256() {
+          checkedDigest = true;
+          if (step === "binding checks") context.now = () => TWO_PROCESS_RUN_TIMEOUT_MS - 999;
+          return node.nodeRecordSha256;
+        },
+      };
+    };
+    await assert.rejects(run(), { code: "two_process_timeout" });
+    assert.equal(checkedDigest, step === "binding checks");
+    await assert.rejects(stat(runs), { code: "ENOENT" });
+    assert.deepEqual([closed, disposed.length], [["channel", 7], 1]);
+  });
+}
+
+test("less than a second left stops imports or node observation and cleanup preserves the timeout", async t => {
+  for (const step of ["install", "imports"]) {
+    const { context, ports, afterStep, calls, run, closed, disposed, runs } = await twoProcessSetup(t);
+    afterStep[step] = () => { context.now = () => 1800000 - 999; };
+    ports.close = fd => { closed.push(fd); throw new Error("close failed"); };
+    await assert.rejects(run(), { code: "two_process_timeout" });
+    assert.equal(calls.at(-1).name, step);
+    assert.deepEqual([closed, disposed.length], [["channel", 7], 1]);
+    await assert.rejects(stat(runs), { code: "ENOENT" });
+  }
 });
