@@ -22,8 +22,6 @@ const REVIEWED_LINES = {
   '4.0.34': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [907, 2393, 2399, 2460, 2461, 2462] },
   '4.0.23': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [788, 2054, 2060] },
 };
-// 4.0.16's websdk has an extensionless directory import that plain Node refuses; 4.0.17, 4.0.18 and 4.0.23 have none.
-const PLAIN_IMPORT_NEEDS_LOADER = { '4.0.16': true, '4.0.17': false, '4.0.18': false, '4.0.23': false, '4.0.34': false };
 
 const noEgress = installNoEgress();
 test.after(() => noEgress.restore());
@@ -72,14 +70,6 @@ test('loads Node demosdk websdk after the dacs-node demos loader; globalThis win
   assert.equal(loaded.status, 0, failure(loaded));
   const untouched = [['undefined', false], ['undefined', false], ['undefined', false]];
   assert.deepEqual(loaded.result, { before: untouched, after: untouched, demos: 'function', validator: 'function' });
-  const unloaded = child(t, REPORT + `
-    try { await import(urls.websdk); report({ imported: true }); } catch (error) { report({ imported: false, ...caught(error) }); }
-  `);
-  assert.equal(unloaded.status, 0, failure(unloaded));
-  const needsLoader = PLAIN_IMPORT_NEEDS_LOADER[installedVersion];
-  assert.equal(typeof needsLoader, 'boolean', `demosdk ${installedVersion} needs a plain-import expectation in this test`);
-  assert.equal(unloaded.result.imported, !needsLoader, `plain Node ${needsLoader ? 'cannot' : 'can'} import the websdk without the demos loader under ${installedVersion}`);
-  if (needsLoader) assert.equal(unloaded.result.code, 'ERR_UNSUPPORTED_DIR_IMPORT');
 });
 
 test('the installed Demos class exposes connectWallet, getAddress, signMessage, sign, confirm, broadcast, disconnect and the post seam the session overrides', t => {
@@ -323,14 +313,14 @@ function copyDemosdkTree(t) {
   return root;
 }
 
-test("with demosdk's websdk imported before the loading module, loadNodeDemos refuses node_wallet_sdk_preloaded", t => {
+test('plain Node imports websdk without a resolver and the wallet refuses the preloaded SDK', t => {
   const run = child(t, REPORT + `
-    await import(urls.loader);
-    await import(urls.websdk);
+    const { Demos } = await import(urls.websdk);
     const { loadNodeDemos } = await import(urls.entry);
-    report({ first: await loadNodeDemos().then(() => null, caught), second: await loadNodeDemos().then(() => null, caught) });
+    report({ demos: typeof Demos, first: await loadNodeDemos().then(() => null, caught), second: await loadNodeDemos().then(() => null, caught) });
   `);
   assert.equal(run.status, 0, failure(run));
+  assert.equal(run.result.demos, 'function');
   for (const attempt of [run.result.first, run.result.second]) {
     assert.equal(attempt?.name, 'OperationError');
     assert.equal(attempt?.code, PRELOADED);
