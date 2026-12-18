@@ -16,6 +16,8 @@ installFactoryStandIns();
 register('./testnet-buy-https-loader.mjs', import.meta.url, { data: {
   url: new URL('../../packages/dacs-client/src/dacs/seller-https-connector.mjs', import.meta.url).href,
 } });
+const { openBuyerReadback } = await import('../../scripts/testnet-buy/buyer.mjs');
+const { readbackPurchase } = await import('../../scripts/testnet-buy/steps.mjs');
 const { createPaidWorld, assertPaymentOnly } = await import('./paid-world.mjs');
 const { newDataDirectory } = await import('../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs');
 const { createTestnetAdmission } = await import('../../packages/dacs-seller/src/cli/testnet-admission.mjs');
@@ -47,6 +49,8 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
     const height = JSON.parse(answer('getLastBlockNumber', {}).raw).response;
     const enrolled = [], admitted = [];
     const published = source.data;
+    const search = JSON.parse(capture.nodeReplies.find(row => row.message === 'searchStoragePrograms').raw);
+    const nonce = JSON.parse(capture.nodeReplies.find(row => row.message === 'getAddressNonce').raw);
     const { title, description, category, tags } = published.offering;
     const replay = {
       initialize, binding, entry, evidence: await readPackagedListingEvidence(), policyOrigin: rig.policyOrigins[0],
@@ -87,6 +91,13 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
           const response = await previous(url, init);
           if (response.status !== 200) return response;
           const value = await response.json();
+          // Use the captured envelopes and name-index row shape with this
+          // run's addresses, programs and per-wallet nonce.
+          if (message === 'getAddressNonce') return Response.json({ ...nonce, response: value.response });
+          if (message === 'searchStoragePrograms') {
+            return Response.json({ ...search, response: value.response.map(({ programName, storageAddress }) =>
+              ({ ...search.response[0], programName, storageAddress })) });
+          }
           if (call.extra === 'confirmTx') {
             assert.equal(data.content.reference_block, height);
             value.response.data.reference_block = height;
@@ -109,7 +120,14 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
     assert.equal(payments[0].content.amountOs, '1000000000');
     assert.equal(world.active.at(-1).operation.status, 'settled_verified');
     assertPaymentOnly(record.readback);
-    assertPaymentOnly(await world.readback(buyer));
+    await buyer.close();
+    const writes = world.node.broadcasts.length;
+    const { purchasePolicy, clock } = world.options;
+    const reopened = await openBuyerReadback({ ...world.options, validatedPolicy: purchasePolicy });
+    try {
+      assertPaymentOnly(await readbackPurchase({ ...reopened, clock }));
+      assert.equal(world.node.broadcasts.length, writes);
+    } finally { await reopened.close(); }
     assert.deepEqual(world.manual.asked.map(ask => ask.request.content.artifactKind), []);
     t.diagnostic('listing-verify=ok price-check=ok discovery-verify=ok enrollment=ok manual-asks=0');
     t.diagnostic(record.steps.map(row => row.step + '=' + row.outcome).join(' '));
