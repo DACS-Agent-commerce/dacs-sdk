@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { register } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { withRigProfile } from '@kynesyslabs/dacs/rig';
 import { canonicalize, contentHash } from '@kynesyslabs/dacs';
@@ -9,6 +12,16 @@ import { fakeNode } from '../rig/fake-node.mjs';
 import replies from '../rig/node-replies-b4f11ef.json' with { type: 'json' };
 import { installFactoryStandIns } from '../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs';
 import capture from '../rig/live-d-reads.json' with { type: 'json' };
+
+// Seller startup fsyncs the journal's ancestors. A TMPDIR under HOME would
+// still require opening HOME. Keep this test process and its children outside it.
+const home = homedir(), temp = tmpdir();
+const parent = temp === home || temp.startsWith(home + sep)
+  ? (existsSync('/tmp') ? '/tmp' : '/var/tmp') : temp;
+const scratch = mkdtempSync(join(parent, 'dacs-rig-replay-'));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+process.env.HOME = scratch;
+process.env.TMPDIR = scratch;
 
 // Keep the real purchase reader and the seller's signed CREATE pointers. Only
 // route the advertised seller origin to the in-process listener.
