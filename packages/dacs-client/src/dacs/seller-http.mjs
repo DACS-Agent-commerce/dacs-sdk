@@ -106,6 +106,26 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(n
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
 ].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])),
 Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).map((path) => [path, SESSION_REQUEST_ROW]))));
+// Maximum sequential seller inclusions in each handler. Context can also
+// need interactive approval. A fixture payment additionally anchors delivery
+// evidence, which the native fixed-price seller defers.
+const writes = Object.freeze({
+  [DACS_SELLER_HTTP_PATHS.context]: 2,
+  [DACS_SELLER_HTTP_PATHS.proposals]: 2,
+  [DACS_SELLER_HTTP_PATHS.commitments]: 1,
+  [DACS_SELLER_HTTP_PATHS.commitmentSignature]: 1,
+  [DACS_SELLER_HTTP_PATHS.payments]: 3,
+  [DACS_SELLER_HTTP_PATHS.bundleCountersignature]: 1,
+});
+export const DEMOS_BLOCK_TIME_MS = 10_000;
+// Allow one block each for inclusion, confirmation and scheduling slack.
+// The network interval comes only from the local composition.
+export function sellerCommandDeadlineMs(path, blockTimeMs = DEMOS_BLOCK_TIME_MS, nativePayment = false) {
+  if (!Number.isSafeInteger(blockTimeMs) || blockTimeMs < 1) throw new TypeError('sellerBlockTimeMs must be a positive integer');
+  const count = nativePayment && path === DACS_SELLER_HTTP_PATHS.payments ? 2 : writes[path] ?? 0;
+  const base = SELLER_REQUEST_POLICY[path]?.timeoutMs ?? 15_000;
+  return Math.min(240_000, Math.max(base, 15_000 + count * 3 * blockTimeMs));
+}
 const SELLER_MAX_TIMEOUT_MS = 300000;
 const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
@@ -215,7 +235,7 @@ export function createSellerHttpsClient(options) {
 
   const routeDeadlineMs = (path) => {
     const policy = SELLER_REQUEST_POLICY[path];
-    return Math.min(SELLER_MAX_TIMEOUT_MS, Math.max(policy?.timeoutMs === 240000 ? policy.timeoutMs : 0, timeoutMs ?? policy?.timeoutMs ?? 15000));
+    return Math.min(SELLER_MAX_TIMEOUT_MS, Math.max(policy?.timeoutMs === 240000 ? policy.timeoutMs : 0, timeoutMs ?? sellerCommandDeadlineMs(path)));
   };
 
   // One send per call, under one absolute deadline that includes storage, authority reads, signing and transport.

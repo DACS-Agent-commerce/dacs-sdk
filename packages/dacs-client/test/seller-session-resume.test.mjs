@@ -30,7 +30,7 @@ const SUSPENDED_FINISH_REFUSED = 'the suspended finish needs the signed explicit
 // The seller's expiry of a command it derives the request of, from its own clock.
 const COMMAND_LIFETIME_MS = 30_000;
 // A resume's deadline: the command's lifetime and five seconds, so a seller still waiting on its send approval answers on the call.
-const RESUME_DEADLINE_MS = 35_000;
+const RESUME_DEADLINE_MS = 75_000;
 const HEADER_MAX = 4096;
 
 const scopeText = (scope) => Buffer.from(canonicalize(scope), 'utf8').toString('base64url');
@@ -808,7 +808,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.equal(deliverablesOn(w).length, 1);
   });
 
-  await t.test('a resume still waiting for its send approval ends at the 35-second deadline as unknown; its resend gets the seller\'s refusal and the next act is paid', async (t) => {
+  await t.test('a resume still waiting for its send approval ends at the 75-second deadline as unknown; its resend gets the seller\'s refusal and the next act is paid', async (t) => {
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     let sentAt;
     const hold = holdApproval(w);
@@ -818,8 +818,8 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     await hold.reached;
     await acting;
     const elapsed = Date.now() - sentAt, [[a, head]] = resumeEntries(w, p);
-    assert.ok(elapsed >= 35_000 && elapsed < 45_000, `the resume call ended after ${elapsed} ms`);
-    assert.deepEqual([head.stage, head.unresolved, suspensionOf(w, p).id, w.deadlines(PAYMENTS).at(-1)], ['pending', true, id, 35_000]);
+    assert.ok(elapsed >= RESUME_DEADLINE_MS && elapsed < RESUME_DEADLINE_MS + 10_000, `the resume call ended after ${elapsed} ms`);
+    assert.deepEqual([head.stage, head.unresolved, suspensionOf(w, p).id, w.deadlines(PAYMENTS).at(-1)], ['pending', true, id, RESUME_DEADLINE_MS]);
     // A saved scope that differs from the one the seller is resuming is refused unsigned and resolves nothing.
     const wrong = { ...head.explicitResumeScope, operationId: `${head.explicitResumeScope.operationId}-TEST` };
     w.seedProtocol(p.id, { delegatedCommandHandoffs: { ...w.stored(p.id).state.protocol.delegatedCommandHandoffs, [a]: { ...head, explicitResumeScope: wrong } } });
@@ -844,7 +844,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     const hold = holdApproval(w), acting = act(p, id);
     await hold.reached;
-    // The host's clock passes the resume command's expiry while its send approval is pending; the buyer keeps its real 35-second deadline.
+    // The host's clock passes the resume command's expiry while its send approval is pending; the buyer keeps its real 75-second deadline.
     w.advanceBoth(COMMAND_LIFETIME_MS + 1);
     hold.release();
     await acting;

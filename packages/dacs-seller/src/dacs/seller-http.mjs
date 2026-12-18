@@ -637,7 +637,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
-      if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope);
+      if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope, req.headers['x-dacs-replay-only'] !== undefined);
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
       // A request refused before its route ran was never opened: its refusal goes out unsigned.

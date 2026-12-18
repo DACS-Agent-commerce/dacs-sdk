@@ -101,8 +101,11 @@ class Attempt {
 }
 
 // The scope header is admitted only on the commands path and only within the seller's header limit.
-const headerAllowed = (key, value, path) => (key === EXPLICIT_RESUME_SCOPE_HEADER
-  ? path === DACS_SELLER_SESSION_PATHS.commands && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength : ALLOWED_REQUEST_HEADERS.has(key));
+function headerAllowed(key, value, path) {
+  if (key === 'x-dacs-replay-only') return path === DACS_SELLER_SESSION_PATHS.commands && value === '1';
+  if (key === EXPLICIT_RESUME_SCOPE_HEADER) return path === DACS_SELLER_SESSION_PATHS.commands && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength;
+  return ALLOWED_REQUEST_HEADERS.has(key);
+}
 
 function requestHeaders(headers, path) {
   if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) throw invalidRequest('request headers must be an object');
