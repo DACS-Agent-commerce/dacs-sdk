@@ -1,3 +1,4 @@
+import { rigReadReply } from '../util/node-read-envelope.mjs';
 // Read-only Demos chain access. No keys, no writes, no broadcasts.
 //
 // Provenance: the RPC surface follows Community dacs-directory@074f040
@@ -137,8 +138,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return response;
   };
 
-  function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
-    return fetchBoundedJson(base, {
+  async function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    const answer = await fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
       method: 'POST',
@@ -147,6 +148,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       maxBytes,
       expectedOrigin: origin,
     });
+    return rigReadReply(message, answer);
   }
 
   async function nodeCall(message, data, { signal } = {}) {

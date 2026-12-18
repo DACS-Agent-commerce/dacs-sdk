@@ -155,6 +155,14 @@ function genesisProjection(value) {
   return genesis;
 }
 
+// Only a selected rig may use rc.33's exact projection for numeric zero.
+// A full block still needs a confirmed status and the ordinary height checks.
+export function rigGenesisProjection(height, value) {
+  if (height === 0 && activeRig() && value?.result === 200 && value.response?.status === undefined) {
+    return genesisProjection(value);
+  }
+}
+
 // Keep text distinct from numbers even when their decimal spelling matches.
 function validChainId(value) {
   return value === null || (typeof value === 'string' && value.trim().length > 0) ||
@@ -324,7 +332,8 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
 
   async function read(height, connection, deadline) {
     const { value, observedAt } = await receiptOf(policy => reader.getBlockByNumber(height, policy), connection, deadline);
-    return { value: height === '0' ? genesisProjection(value) : sdkValue(value), observedAt };
+    const projection = height === '0' ? genesisProjection(value) : rigGenesisProjection(height, value);
+    return { value: projection ?? sdkValue(value), observedAt, projected: projection !== undefined };
   }
 
   async function readChainIdentity(connection, deadline) {
@@ -364,7 +373,7 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
   async function observeLiteralPolicy(connection, deadline) {
     const zero = await read(0, connection, deadline);
     if (zero.value !== 'error') {
-      exactHeight(zero.value, 0);
+      if (!zero.projected) exactHeight(zero.value, 0);
       const blockZeroHash = identity(zero.value.hash);
       exactAliases(zero.value, blockZeroHash);
       return { observedIdentity: blockZeroHash, observedAt: zero.observedAt, source: { kind: 'block-zero-hash', blockNumber: 0, blockHash: blockZeroHash, fallbackDocumentation: null } };

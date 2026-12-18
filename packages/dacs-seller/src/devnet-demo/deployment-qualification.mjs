@@ -45,6 +45,8 @@ const RELEASE_OBSERVATION_MAX_AGE_MS = 10_000;
 const EVIDENCE_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 13, maxDepth: 3, maxListEntries: 4 });
 const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 256, maxDepth: 8, maxListEntries: 64 });
 const MAX_VERSION_LENGTH = 64;
+// rc.33 has 62 fork entries and 262 values in getNetworkInfo, including the build.
+const RIG_NODE_INFO_LIMITS = Object.freeze({ ...NODE_INFO_LIMITS, maxValues: 320 });
 const BUILD_IDENTITY = Object.freeze(['chainIdentity', 'commit', 'artifactSha256', 'reportedVersion', 'dirty']);
 const PUBLICATIONS = Object.freeze(['settlementPublication', 'deliveryPublication', 'demoArtifactPublication']);
 // Every observation readQualificationObservation made and no release check has compared yet.
@@ -137,7 +139,7 @@ function reviewedBuildOf(evidence, binding, clock) {
 async function readServingBuild(observer, binding, signal) {
   const observed = await boundedRead(() => observer.observe({ signal }), signal, null, 'node connection');
   if (observed?.local?.endpoint !== binding.local.endpoint || observed.chainIdentity !== binding.profile.chainIdentity) unverified('the observed connection is not the bound endpoint and chain');
-  const { nodeVersion } = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, NODE_INFO_LIMITS, 'node build') ?? {};
+  const { nodeVersion } = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, activeRig() ? RIG_NODE_INFO_LIMITS : NODE_INFO_LIMITS, 'node build') ?? {};
   const version = nodeVersion?.version;
   if (Array.isArray(nodeVersion) || typeof version !== 'string' || version.length < 1 || version.length > MAX_VERSION_LENGTH) unverified('the node build answer has no version');
   const pin = activeRig()?.deployment.payload;

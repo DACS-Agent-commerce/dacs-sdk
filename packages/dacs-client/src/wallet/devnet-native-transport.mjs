@@ -1,3 +1,4 @@
+import { emptyOrNull, rigReadReply } from '../util/node-read-envelope.mjs';
 import { activeRig } from '../util/network-selection.mjs';
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
@@ -9,7 +10,7 @@ import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccount
 import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createDemosNetworkBinder } from '../dacs/network-binding.mjs';
+import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
@@ -295,9 +296,9 @@ export function sourceBlockReader({ chainIdentity, reviewedReads, fallback, bloc
       if (height === 0 && blockZeroErrorEnvelope !== null && (answer === 'error' || answer?.response === 'error') && !reviewedShape) fail('malformed_observation','the reviewed Node2 block-zero error envelope differs');
       const node2LiteralBlockZeroError = height === 0 && fallback !== null && reviewedShape;
       if(strictEnvelope && !rpcEnvelope(answer,200,'') && !(node2LiteralBlockZeroError && observedFourField)) fail('malformed_observation','storage recovery requires an exact identity RPC envelope');
-      // String zero is the two-field genesis projection, which the binder validates field by field;
-      // every numeric height keeps the full block schema.
-      if(strictEnvelope && height !== '0' && !node2LiteralBlockZeroError && !storageWriteIdentityMatches(answer.response)) fail('malformed_observation','storage recovery requires an exact identity block shape');
+      // The binder validates the two-field genesis projection, including numeric zero on the rig.
+      if(strictEnvelope && height !== '0' && !node2LiteralBlockZeroError
+          && !storageWriteIdentityMatches(answer.response) && !rigGenesisProjection(height, answer)) fail('malformed_observation','storage recovery requires an exact identity block shape');
       let value = node2LiteralBlockZeroError ? 'error' : answer;
       if (height === 1 && blockOneLayout === DEVNET_NODE2_BLOCK_LAYOUT) {
         const first = reviewedNode2Block(answer);
@@ -341,8 +342,11 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
   const { endpoint, transportAuthority } = owner.currentLocal();
   const expected = { network:record.network, chainIdentity:canonicalChainIdentity(record.chainIdentity), pinVersion:record.pinVersion, endpoint, transportAuthority };
   const fallback = stabilisedGenesis === null ? { blockZeroUnavailable:'literal-error', documentation:record.provenance.documentation } : null;
-  const post = (body, headers = {}, { signal } = {}) => fetchBoundedJson(endpoint, { method:'POST', body, headers, fetchImpl:(...args) => owner.fetchImpl(...args),
-    timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(endpoint).origin });
+  const post = async (body, headers = {}, { signal } = {}) => {
+    const answer = await fetchBoundedJson(endpoint, { method:'POST', body, headers, fetchImpl:(...args) => owner.fetchImpl(...args),
+      timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(endpoint).origin });
+    return rigReadReply(body?.params?.[0]?.message, answer);
+  };
   const reviewedReads = {};
   const bind = ({ signal } = {}) => createDemosNetworkBinder({ expected, fallback, stabilisedGenesis, now, timeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS,
     reader:sourceBlockReader({ chainIdentity:expected.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope:false, signal, context:async () => owner.getContext(), post, now }) }).bind();
@@ -417,7 +421,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const raw = async (body, headers = {}, { signal } = {}) => {
     signal?.throwIfAborted();
     await context();
-    return post(body, headers, signal);
+    return rigReadReply(body?.params?.[0]?.message, await post(body, headers, signal));
   };
   // The one request of an effectful call (confirmation, broadcast, recovery's confirmation and resend).
   // Every await, the transport context included, finishes first. Then `final` (the effect boundary's last
@@ -449,7 +453,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       await makeBinder(false,signal).bind();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
       if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message) && !(activeRig() && body?.params?.[0]?.message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
-      return fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
+      const answer = await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
+      return rigReadReply(body?.params?.[0]?.message, answer);
     });
   };
   const node = async (message, data, options) => {
@@ -1291,7 +1296,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const originalContext=await context();
         const readNonce=async()=>{
           const answer=await raw({method:'nodeCall',params:[{message:'getAddressNonce',data:{address}}]});
-          return rpcEnvelope(answer,200,null)?storageWriteAccountNonce(answer.response):null;
+          return rpcEnvelope(answer,200,emptyOrNull)?storageWriteAccountNonce(answer.response):null;
         };
         const absent=async()=>{
           const status=await raw({method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash}}]});

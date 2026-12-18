@@ -43,7 +43,9 @@ async function observe(endpoint, message, data = {}) {
     chunks.push(chunk);
   }
   const reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (reply.result !== 200 || reply.require_reply !== false || reply.extra !== '') refuse();
+  const validExtra = reply?.extra === '' || (message === 'getNetworkInfo' && reply?.extra === null);
+  if (!validExtra || reply.result !== 200 || reply.require_reply !== false ||
+      !Object.hasOwn(reply, 'response') || Object.keys(reply).length !== 4) refuse();
   return reply.response;
 }
 

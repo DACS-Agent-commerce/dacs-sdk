@@ -258,7 +258,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
     }
     const snapshot=nonceAnswer(response?.response);
-    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+    if(!rpcEnvelope(response,200,extra=>extra===null || extra==='') || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;

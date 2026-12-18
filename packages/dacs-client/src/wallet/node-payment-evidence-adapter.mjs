@@ -1,3 +1,4 @@
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // The seller composition's payment-evidence CREATE adapter. `signCreate` signs one storage CREATE on the signer reservation
 // (`signer-reservation.mjs`) and sends nothing. `broadcast` confirms and dispatches the stored bytes, and `readTransactionState`
 // reads the chain back for them; neither signs. The reservation keeps one live write per signer; the in-process queue only
@@ -409,7 +410,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function nodeRead(message, data, signal) {
     const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
     signal.throwIfAborted();
-    if (!rpcEnvelope(answer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
+    if (!rpcEnvelope(answer, 200, message === 'getBlockByNumber' ? '' : emptyOrNull)) throw refuse('node_reply_invalid');
     return answer.response;
   }
 
