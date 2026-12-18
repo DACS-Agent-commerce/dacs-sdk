@@ -598,12 +598,14 @@ test('a saved suspended handoff requires its matching buyer act across crash and
   await t.test('after a stop before the answer save, a recheck reads the broadcast resume back once its mark has passed', async (t) => {
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     w.failWrites((write) => write?.event === 'protocol_seller_command_answered' && write.data.route === PAYMENTS);
+    const started = w.now();
     await act(p, id);
     w.failWrites(null);
     w.restart();
     const [[resumeId, head]] = resumeEntries(w, p);
     assert.deepEqual([head.stage, typeof head.inFlight.until, suspensionOf(w, p), deliverablesOn(w).length], ['pending', 'number', undefined, 1], 'the stopped act left its mark and no suspension');
-    w.advanceBoth(40_001);
+    assert.equal(head.inFlight.until - started, RESUME_DEADLINE_MS + 5_000);
+    w.advanceBoth(head.inFlight.until - w.now() + 1);
     const reads = txReads(w, head.explicitResumeScope.hash), sends = w.sent(COMMANDS).length;
     await p.call('protocolRecheck');
     assert.ok(reads() > 0);
@@ -714,7 +716,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     await act(p, id);
     assert.deepEqual([w.stored(p.id).state.protocol.revision, suspensionOf(w, p), reads(), w.sent(COMMANDS).length], [revision, undefined, 0, sends]);
     // Once it has passed, a recheck restores the suspension; the act then sends the one saved resume, which is paid.
-    w.advanceBoth(40_001);
+    w.advanceBoth(head.inFlight.until - w.now() + 1);
     await p.call('protocolRecheck');
     assert.deepEqual([suspensionOf(w, p).id, w.sent(COMMANDS).length], [id, sends]);
     await act(p, id);
@@ -741,7 +743,11 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     });
 
     await t.test('after the mark passed and a readback restored the suspension', async (t) => {
-      const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+      // A fast chain hits the 35 s approval floor, so a response signed
+      // after 20 s can still be live when the in-flight mark expires.
+      const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true,
+        configure: config => ({ ...config, sellerBlockTimeMs: 1_000 }) });
+      const { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
       let arrived, releaseAnswer;
       const answerArrived = new Promise((resolve) => { arrived = resolve; }), answerHeld = new Promise((resolve) => { releaseAnswer = resolve; });
       w.changeNext(PAYMENTS, async (answer) => { arrived(answer); await answerHeld; return answer; });
@@ -751,7 +757,8 @@ test('a saved suspended handoff requires its matching buyer act across crash and
       w.advanceBoth(20_000);
       hold.release();
       const answer = await answerArrived;
-      w.advanceBoth(20_001);
+      assert.equal(w.deadlines(PAYMENTS).at(-1), 35_000);
+      w.advanceBoth(until - w.now() + 1);
       assert.ok(w.now() > until);
       const sends = w.sent(COMMANDS).length;
       await p.call('protocolRecheck');
@@ -957,7 +964,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     w.failWrites(null);
     w.restart();
     const [[, head]] = resumeEntries(w, p);
-    w.advanceBoth(40_001);
+    w.advanceBoth(head.inFlight.until - w.now() + 1);
     const sends = w.sent(COMMANDS).length, missed = () => w.events(p.id).filter(({ type }) => type === 'protocol_check_not_saved').length, before = missed();
     // Another call restores the suspension while the automatic recheck's chain read is out: the row it read is no longer the stored one.
     let moved = false;
