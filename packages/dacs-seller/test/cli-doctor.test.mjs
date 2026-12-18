@@ -1081,16 +1081,16 @@ test('check 11 fails, never reporting a confirmed Listing, when stage 5 and the 
   assert.equal(await listingShown(await runnerWorld(t)), 'PASS', 'the valid control passes');
 });
 
-test("doctor's Listing check reads seller.json's node at its https root, and an http root that seller.json pins to the approved chain fails listing_publication_unconfirmed before any Listing read", async (t) => {
-  const secure = await runnerWorld(t);
-  const urls = [], answer = secure.listingNode.fetch;
-  secure.listingNode.fetch = (url, init) => { urls.push(String(url)); return answer(url, init); };
-  assert.equal(await listingShown(secure), 'PASS');
-  assert.ok(urls.length > 0 && urls.every((url) => url.startsWith(RPC_URL)), 'every Listing read goes to the https root');
+test('doctor reads the published Listing from the configured HTTPS root or an HTTP root pinned to the approved chain', async (t) => {
+  for (const config of [{ rpcUrl: RPC_URL }, { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN }]) {
+    const world = await runnerWorld(t, { config });
+    const urls = [];
+    world.listingNode.answer = (_message, { url }) => { urls.push(String(url)); };
 
-  const plain = await runnerWorld(t, { config: { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN } });
-  const run = await listingRun(plain);
-  assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok');
-  assert.equal(shown(run.check('listing')), 'FAIL listing_publication_unconfirmed{node-endpoint-refused}');
-  assert.deepEqual(plain.listingNode.calls, [], 'no Listing read');
+    const run = await listingRun(world);
+    assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok', config.rpcUrl);
+    assert.equal(shown(run.check('listing')), 'PASS', config.rpcUrl);
+    assert.ok(world.listingNode.calls.includes('getTxByHash'), `the CREATE is read from ${config.rpcUrl}`);
+    assert.ok(urls.length > 0 && urls.every((url) => url.startsWith(config.rpcUrl)), `every Listing read goes to ${config.rpcUrl}`);
+  }
 });
