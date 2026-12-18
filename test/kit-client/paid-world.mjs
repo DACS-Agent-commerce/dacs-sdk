@@ -70,9 +70,9 @@ function answerBuyerReads(world) {
   };
 }
 
-async function startDelegated(world) {
+async function startDelegated(world, restart = false) {
   const { config, dataDirectory } = world;
-  await runSessionKey({ dataDirectory, stdout: { write() {} } });
+  if (!restart) await runSessionKey({ dataDirectory, stdout: { write() {} } });
   const encryptionKey = await readSellerSessionKey({ dataDirectory, filePath: config.delegatedSessions.encryptionKeyPath });
   const count = sellerAgentCalls().length;
   try {
@@ -80,8 +80,8 @@ async function startDelegated(world) {
     assert.ok(started.host.sessions);
     assert.equal(sellerAgentCalls().length, count + 1);
     const builds = sessionBuilds.filter(({ args }) => args[0].lease.dataDirectory === dataDirectory);
-    assert.equal(builds.length, 1);
-    assert.equal(builds[0].args[0].walletSession, started.walletSession);
+    assert.equal(builds.length, restart ? 2 : 1);
+    assert.equal(builds.at(-1).args[0].walletSession, started.walletSession);
     return started;
   } finally { encryptionKey.fill(0); }
 }
@@ -95,7 +95,7 @@ async function chainListing(world) {
 }
 
 function transport(world) {
-  const { verification, started, node, config, directory, relay } = world;
+  const { verification, node, config, directory, relay } = world;
   const forward = fetchAsHost({ authority: new URL(config.publicOrigin).host });
   const summary = { ...summaryFor(verification.listing, verification.anchor.locator, { observedAt: T0 }),
     transactionReadiness: { disposition: 'unassessed', reason: 'not assessed' }, catalogObservedAt: T0 };
@@ -119,7 +119,7 @@ function transport(world) {
       assert.ok((call.method === 'GET' && path === '/.well-known/dacs-seller.json')
         || (call.method === 'POST' && SESSION_PATHS.has(path)));
       world.sellerCalls.push(call);
-      const response = await forward(started.host.url + path + search, init);
+      const response = await forward(world.started.host.url + path + search, init);
       call.status = response.status;
       return response;
     }
@@ -255,6 +255,22 @@ export async function createPaidWorld(t, { seams, refused = false, replay }) {
     const passiveReadback = countedPassive(world, createInRunPassiveReadback(buyer));
     const record = createRunRecord(new Date(now()).toISOString());
     await runPurchase({ buyer, passiveReadback, latch, record, selection: world.selection(buyer), clock });
+    return { buyer, record };
+  };
+  world.restartSeller = async () => {
+    await world.started.close();
+    world.started = await startDelegated(world, true);
+  };
+  world.resume = async () => {
+    const latch = createRunLatch();
+    const buyer = observeBuyer(world, await composeTestnetBuyer({ ...world.options, mode: 'resume', latch,
+      approval: createTerminalApproval({ ...terminal, latch }) }));
+    t.after(() => buyer.close());
+    const verified = await buyer.verifier.verify({ ...world.options.selection, fresh: true });
+    buyer.registerVerifiedSeller(verified, { publicOrigin: world.config.publicOrigin });
+    const record = createRunRecord(new Date(now()).toISOString());
+    await runPurchase({ buyer, passiveReadback: createInRunPassiveReadback(buyer), latch, record,
+      selection: world.selection(buyer), clock, resume: true });
     return { buyer, record };
   };
   world.readback = (buyer) => readbackPurchase({ service: buyer.openPassiveService(), clock, ...buyer.soleRetainedPurchase() });

@@ -162,7 +162,7 @@ test('resolving the same job after a restart reuses both confirmed orchestrator 
   assert.deepEqual(f.native.captured.map(request => request.logicalAddress).sort(), [address(BUYER), address(SELLER)].sort());
   const repeated = await f.run(f.fresh());
   assertPresent(repeated);
-  assert.deepEqual(repeated.input, first.input);
+  assert.deepEqual(repeated.value, first.value);
   assert.equal(f.controls.signatures.length, signatures);
   assert.equal(f.native.captured.length, 2);
 });

@@ -18,7 +18,7 @@ register('./testnet-buy-https-loader.mjs', import.meta.url, { data: {
   // This in-process fixture persists both sides on the same filesystem under load.
   replayTimeoutMs: 300_000,
 } });
-const { openBuyerReadback } = await import('../../scripts/testnet-buy/buyer.mjs');
+const { composeTestnetBuyer, openBuyerReadback } = await import('../../scripts/testnet-buy/buyer.mjs');
 const { readbackPurchase } = await import('../../scripts/testnet-buy/steps.mjs');
 const { createPaidWorld, assertPaymentOnly } = await import('./paid-world.mjs');
 const { newDataDirectory } = await import('../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs');
@@ -32,7 +32,8 @@ const { readPackagedListingEvidence, sellerPublications, sellerPublicationAuthor
 const { entryFor, signResponse, testOnlyNodeKey, successEnvelope } = await import('../../packages/dacs-seller/test/helpers/enrollment-signing.mjs');
 const answer = (message, data) => replies.find(row => row.message === message && isDeepStrictEqual(row.data, data));
 
-test('rig buy with a delegated policy seller and rc.33 reads', async t => {
+for (const lost of [true, false]) test('rig buy with a delegated policy seller and rc.33 reads, ' +
+  (lost ? 'lost proposal answer and restart' : 'slow proposal'), async t => {
   t.mock.method(Date, 'now', () => T0);
   const { options, endpoint } = await fakeNode(t, {}, { replies, enrollmentKey: testOnlyNodeKey().publicKey });
   // A blank seller.json is initialized before selecting its rig profile.
@@ -130,7 +131,55 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
     const report = produce({ listing, agreement: { jobId: '0'.repeat(26), listingRef }, settlementId: `demos:${'0'.repeat(64)}` });
     assert.equal(listing.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(report)));
     t.diagnostic(`published ${listing.listingId} expectedSizeBytes=${listing.offering.deliverable.expectedSizeBytes}`);
-    const { buyer, record } = await world.run();
+    const vetWrites = () => world.node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === 'CompositeVerificationRecord');
+    const forward = globalThis.__dacsTestnetBuyFetchImpl;
+    const commands = [], vetCounts = [];
+    globalThis.__dacsTestnetBuyFetchImpl = async (url, init) => {
+      if (!init.body) return forward(url, init);
+      const route = JSON.parse(Buffer.from(init.body)).body?.route;
+      commands.push(route);
+      if (route === '/dacs/v1/agreements/proposals') vetCounts.push(vetWrites().length);
+      const response = await forward(url, init);
+      if (route === '/dacs/v1/agreements/proposals') {
+        assert.equal(response.status, 200);
+        if (lost) {
+          await response.arrayBuffer();
+          throw Object.assign(new Error('seller https deadline expired'), { causeCode: 'timeout', dispatched: 'unknown' });
+        }
+        await new Promise(resolve => setTimeout(resolve, 21_000));
+        init.signal.throwIfAborted();
+      }
+      return response;
+    };
+    let { buyer, record } = await world.run();
+    if (lost) {
+      assert.ok(record.steps.some(row => row.code === 'agreement_commit_pending'), JSON.stringify(record.steps));
+      const { operationId } = buyer.soleRetainedPurchase();
+      const job = world.prepared[0].terms.protocol.jobId;
+      assert.equal(world.prompts.length, 4);
+      assert.equal(world.nativeSignatures.length, 0);
+      assert.equal(vetWrites().length, 2);
+      const before = commands.length;
+      await buyer.close();
+      const reopen = changes => composeTestnetBuyer({ ...world.options, mode: 'resume', ...changes });
+      await assert.rejects(reopen({ now: () => T0 + 840_000 }), { code: 'token_window_elapsed' });
+      await assert.rejects(reopen({ selection: { ...world.options.selection, version: 2 } }), { code: 'retained_purchase_mismatch' });
+      assert.equal(commands.length, before);
+      await world.restartSeller();
+      ({ buyer, record } = await world.resume());
+      assert.equal(record.purchaseId, operationId);
+      assert.equal(buyer.resume.operation.terms.protocol.jobId, job);
+      const attempt = buyer.resume.operation.state.protocol.attempts.at(-1);
+      assert.deepEqual([attempt.step, attempt.outcome, attempt.causeCode], ['agreement', 'indeterminate', 'timeout']);
+      assert.equal(world.node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === 'Agreement').length, 1);
+      assert.equal(new Set(world.prompts.map(prompt => canonicalize(prompt))).size, world.prompts.length);
+      assert.equal(world.prepared.length, 1);
+      assert.equal(commands[before], '/dacs/v1/agreements/state');
+      assert.ok(!record.steps.some(row => row.step === 'prepare' || row.step === 'agreement-plan'));
+      t.diagnostic('agreement_commit_pending -> restarted both parties -> signed state read for same job');
+    }
+    assert.deepEqual(vetCounts, [2], 'one proposal, with both Vet CREATEs already retained at dispatch');
+    assert.equal(vetWrites().length, 2);
     assert.equal(record.success, true, JSON.stringify(record.steps));
     assert.ok(admitted.length);
     assert.ok(enrolled.length);
@@ -143,6 +192,7 @@ test('rig buy with a delegated policy seller and rc.33 reads', async t => {
     assertPaymentOnly(record.readback);
     await buyer.close();
     const writes = world.node.broadcasts.length;
+    if (lost) await assert.rejects(composeTestnetBuyer({ ...world.options, mode: 'resume' }), { code: 'agreement_resume_refused' });
     const { purchasePolicy, clock } = world.options;
     const reopened = await openBuyerReadback({ ...world.options, validatedPolicy: purchasePolicy });
     try {
