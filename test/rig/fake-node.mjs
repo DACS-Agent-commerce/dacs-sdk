@@ -20,9 +20,11 @@ export async function fakeNode(t, origins = {}) {
     const parts = [];
     for await (const part of req) parts.push(part);
     const { message, data } = JSON.parse(Buffer.concat(parts)).params[0];
-    const response = { getChainIdentity: chain, getNetworkInfo: info, getBlockByNumber: data?.blockNumber === '0' ? { number: 0, hash: chain.genesisHash } : [null, first, second][data?.blockNumber] }[message];
+    const response = { getChainIdentity: chain, getNetworkInfo: info, getAddressInfo: { balance: '1000000000000' },
+      getNetworkParameters: { networkFee: 1, rpcFee: 1 }, getAddressNonce: 0,
+      getBlockByNumber: data?.blockNumber === '0' ? { number: 0, hash: chain.genesisHash } : [null, first, second][data?.blockNumber] }[message];
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(response ? { result: 200, response, require_reply: false, extra: '' }
+    res.end(JSON.stringify(response !== undefined && response !== null ? { result: 200, response, require_reply: false, extra: '' }
       : { result: 400, response: 'error', require_reply: false, extra: 'Block number not provided' }));
   });
   t.after(async () => { server.close(); server.closeAllConnections(); await rm(dir, { recursive: true, force: true }); });

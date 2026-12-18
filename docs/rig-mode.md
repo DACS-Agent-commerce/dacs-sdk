@@ -65,11 +65,12 @@ node packages/dacs-seller/bin/dacs-seller.mjs init --data-dir "$SELLER"
 node packages/dacs-seller/bin/dacs-seller.mjs session-key --data-dir "$SELLER"
 ```
 
-Edit `$SELLER/seller.json`. Merge these fields using the real absolute path and RPC port.
+Edit `$SELLER/seller.json`. Merge these fields using the real absolute paths and RPC port. The buy driver needs delegated sessions for the signed begin exchange. Set `encryptionKeyPath` to the absolute path of the file created by `session-key` in this seller’s data directory.
 
 ```json
 {
   "networkProfile": { "kind": "rig", "file": "/absolute/rig/network.json" },
+  "delegatedSessions": { "encryptionKeyPath": "/absolute/rig/seller/seller-session-key.json" },
   "rpcUrl": "http://127.0.0.1:53550/",
   "publicOrigin": "http://127.0.0.1:8787",
   "directoryOrigin": "http://127.0.0.1:8788",

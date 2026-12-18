@@ -16,8 +16,8 @@ const PAY_HASH = 'ab'.repeat(32);
 const CREATE_HASH = 'cd'.repeat(32);
 const SELECTION = Object.freeze({ accountId: ACCOUNT, listingId: 'TEST-listing', version: 3, seller: 'did:demos:agent:TEST-seller',
   publicEndpoint: 'https://seller.example.com', idempotencyKey: 'TEST-idempotency-key', walletAddress: WALLET, protocol: 'dacs-sr2-wallet-agreement' });
-const METHOD_NAMES = ['prepare', 'agreementIdentity', 'agreementDelegation', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge',
-  'approve', 'reportWalletResult', 'verifyDeal'];
+const METHOD_NAMES = ['prepare', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
+  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'reportWalletResult', 'verifyDeal'];
 
 const operation = (status, stage, patch = {}) => ({ id: RETAINED_ID, accountId: ACCOUNT, status, terms: { price: { amountOs: '2500000000' } }, state: { protocol: { stage } }, ...patch });
 
@@ -93,14 +93,32 @@ function scriptedBuyer({ retained = () => ({ accountId: ACCOUNT, operationId: RE
   return buyer;
 }
 
-// The happy path's scripted answers: one TP-1 purchase from prepare to the verified Deliverable. `prepareHook` can change
-// the clock as prepare is entered, so the 14-minute window starts at a known reading.
+// The happy path's scripted answers: one delegated TP-1 purchase from prepare to the verified Deliverable. As the client does,
+// identity refuses `invalid_state` until the begin exchange is accepted, and the plan refuses until the seller context is
+// accepted or when its signature is not the identity accept's presentation. `prepareHook` can change the clock as prepare is
+// entered, so the 14-minute window starts at a known reading.
 function happyBuyer({ prepareHook = () => {}, verifyAnswers } = {}) {
   const buyer = scriptedBuyer();
+  const invalidState = (message) => Object.assign(new Error(message), { code: 'invalid_state' });
+  const session = { begun: false, presentationSignature: null, contextAccepted: false };
   buyer.on('prepare', () => { prepareHook(); return { operation: operation('agreement_pending', 'identity'), approvalUrl: 'https://seller.example.com/buy?token=TEST-decoy' }; });
-  buyer.on('agreementIdentity', () => ({ operation: operation('agreement_pending', 'identity'), delegation: { message: 'TEST-delegation-message' } }));
+  buyer.on('agreementBeginRequest', () => ({ operation: operation('agreement_pending', 'identity'), message: 'TEST-begin-message' }));
+  buyer.on('agreementBeginAccept', () => { session.begun = true; return { operation: operation('agreement_pending', 'identity'), claim: 'did:demos:agent:TEST-session' }; });
+  buyer.on('agreementIdentity', () => {
+    if (!session.begun) throw invalidState('complete the begin exchange first');
+    return { operation: operation('agreement_pending', 'identity'), delegation: { message: 'TEST-delegation-message' } };
+  });
   buyer.on('agreementDelegation', () => ({ operation: operation('agreement_pending', 'identity'), message: 'TEST-identity-message' }));
-  buyer.on('agreementPlan', () => ({ operation: operation('agreement_pending', 'agreement-signing'), request: { agreementMessage: 'TEST-agreement-message', anchorMessage: null } }));
+  buyer.on('agreementIdentityAccept', ({ presentationSignature }) => {
+    session.presentationSignature = presentationSignature;
+    return { operation: operation('agreement_pending', 'identity') };
+  });
+  buyer.on('agreementContextAccept', () => { session.contextAccepted = true; return { operation: operation('agreement_pending', 'identity') }; });
+  buyer.on('agreementPlan', ({ signature }) => {
+    if (!session.contextAccepted) throw invalidState('accept the seller context first');
+    if (signature !== session.presentationSignature) throw invalidState('the plan presentation is not the accepted one');
+    return { operation: operation('agreement_pending', 'agreement-signing'), request: { agreementMessage: 'TEST-agreement-message', anchorMessage: null } };
+  });
   buyer.on('agreementSubmit', () => ({ operation: operation('awaiting_approval', 'seller-committed', { state: { protocol: { stage: 'seller-committed',
     agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } } } }) }));
   buyer.on('issueApprovalChallenge', () => ({ challengeId: 'TEST-challenge', message: 'TEST-approval-message' }));
@@ -124,16 +142,16 @@ test('the injected monotonic clock fixes prepareAt and the 14-minute cutoff; the
   // One tick before the window, the runner may still make a token call; it then stops and the readback makes no call.
   const inside = testClock(1_000);
   const insideBuyer = happyBuyer({ prepareHook: () => inside.setNow(1_000 + 840_000 - 1) });
-  insideBuyer.on('agreementIdentity', () => { throw Object.assign(new Error('TEST-step-refused'), { code: 'test_step_refused' }); });
+  insideBuyer.on('agreementBeginRequest', () => { throw Object.assign(new Error('TEST-step-refused'), { code: 'test_step_refused' }); });
   await drive({ buyer: insideBuyer, clock: inside });
-  assert.equal(insideBuyer.count('agreementIdentity'), 1, 'a call one tick inside the window runs');
+  assert.equal(insideBuyer.count('agreementBeginRequest'), 1, 'a call one tick inside the window runs');
   assert.equal(inside.pending(), 0, 'the readback clears its own timer');
 
   // At the exact end of the window, no token call starts and the passive readback records the deadline.
   const outside = testClock(1_000);
   const outsideBuyer = happyBuyer({ prepareHook: () => outside.setNow(1_000 + 840_000) });
   const outsideWorld = await drive({ buyer: outsideBuyer, clock: outside });
-  assert.equal(outsideBuyer.count('agreementIdentity'), 0, 'no token call starts at the window end');
+  assert.equal(outsideBuyer.count('agreementBeginRequest'), 0, 'no token call starts at the window end');
   assert.equal(outsideWorld.latch.reason(), 'unknown-outcome');
   assert.deepEqual(outsideWorld.record.readback.map((row) => row.result), ['incomplete', 'incomplete']);
   assert.ok(outsideWorld.record.readback.every((row) => row.causeCode === 'readback_deadline'));
@@ -248,9 +266,13 @@ test('after `prepare`, the runner takes the token only from `buyer.soleRetainedP
 
 test('the closed step table names one next call for every status, stage and completed-step row and no call for an unnamed pair', () => {
   const rows = [
-    ['agreement_pending', ['identity'], ['prepare'], 'agreementIdentity'],
+    ['agreement_pending', ['identity'], ['prepare'], 'agreementBeginRequest'],
+    ['agreement_pending', ['identity'], ['agreementBeginRequest'], 'agreementBeginAccept'],
+    ['agreement_pending', ['identity'], ['agreementBeginAccept'], 'agreementIdentity'],
     ['agreement_pending', ['identity'], ['agreementIdentity'], 'agreementDelegation'],
-    ['agreement_pending', ['identity'], ['agreementDelegation'], 'agreementPlan'],
+    ['agreement_pending', ['identity'], ['agreementDelegation'], 'agreementIdentityAccept'],
+    ['agreement_pending', ['identity'], ['agreementIdentityAccept'], 'agreementContextAccept'],
+    ['agreement_pending', ['identity'], ['agreementContextAccept'], 'agreementPlan'],
     ['agreement_pending', ['agreement-signing'], ['agreementPlan'], 'agreementSubmit'],
     ['agreement_pending', ['agreement-signing', 'agreement-anchored'], ['agreementSubmit'], 'agreementCommitPending'],
     ['awaiting_approval', ['seller-committed'], ['agreementSubmit'], 'approval'],
@@ -289,9 +311,50 @@ test('a delayed inclusion polls to the authenticated Deliverable with exactly on
   assert.equal(buyer.count('verifyDeal'), 2, 'the poll re-observed the same payment twice');
   assert.equal(buyer.count('agreementSubmit'), 1);
   assert.deepEqual(record.transactions.map((row) => row.hash), [CREATE_HASH, PAY_HASH]);
-  assert.deepEqual(record.steps.map((row) => row.step), ['prepare', 'agreement-identity', 'agreement-delegation', 'agreement-plan',
-    'agreement-submit', 'payment-approval', 'payment-handoff', 'payment-report', 'verify-deal-poll', 'readback']);
+  assert.deepEqual(record.steps.map((row) => row.step), ['prepare', 'agreement-begin-request', 'agreement-begin-accept', 'agreement-identity',
+    'agreement-delegation', 'agreement-identity-accept', 'agreement-context-accept', 'agreement-plan', 'agreement-submit', 'payment-approval',
+    'payment-handoff', 'payment-report', 'verify-deal-poll', 'readback']);
   assert.equal(record.stop.reason, 'none');
+});
+
+test('a delegated purchase runs the begin request and accept, identity, delegation, identity accept, context accept and plan in that order, signs each wallet message once and gives the plan the identity signature', async () => {
+  const buyer = happyBuyer();
+  const { record } = await drive({ buyer });
+  const order = buyer.calls.filter((call) => call.name !== 'wallet').map((call) => call.name);
+  assert.deepEqual(order.slice(0, 9), ['prepare', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation',
+    'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan', 'agreementSubmit']);
+  const signs = buyer.calls.filter((call) => call.name === 'wallet' && call.args.request.method === 'sign');
+  assert.deepEqual(signs.slice(0, 4).map((call) => call.args.request.params[0]),
+    ['TEST-begin-message', 'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message']);
+  const argsOf = (name) => buyer.calls.find((call) => call.name === name).args[0];
+  const signatureAfter = (message) => {
+    const at = buyer.calls.findIndex((call) => call.name === 'wallet' && call.args.request.params?.[0] === message);
+    return `TEST-signature-${at + 1}`;
+  };
+  assert.equal(argsOf('agreementBeginAccept').buyerProofSignature, signatureAfter('TEST-begin-message'));
+  assert.equal(argsOf('agreementBeginRequest').address, WALLET);
+  assert.equal(argsOf('agreementIdentityAccept').presentationSignature, signatureAfter('TEST-identity-message'));
+  assert.equal(argsOf('agreementPlan').signature, argsOf('agreementIdentityAccept').presentationSignature, 'the plan reuses the identity signature');
+  assert.deepEqual(Object.keys(argsOf('agreementContextAccept')).sort(), ['operationId', 'token']);
+  const steps = record.steps.map((row) => row.step);
+  assert.deepEqual(steps.slice(1, 7), ['agreement-begin-request', 'agreement-begin-accept', 'agreement-identity', 'agreement-delegation',
+    'agreement-identity-accept', 'agreement-context-accept']);
+  assert.ok(record.steps.slice(0, 8).every((row) => row.outcome === 'ok'));
+  assert.equal(record.success, true);
+});
+
+test('a purchase without a delegated seller channel stops at the begin request with no wallet signature', async () => {
+  const passive = passiveService();
+  const buyer = happyBuyer();
+  buyer.on('agreementBeginRequest', () => { throw Object.assign(new Error('the seller has no delegated session channel'), { code: 'seller_agent_unavailable' }); });
+  const { record, latch } = await drive({ buyer, passiveReadback: { service: passive } });
+  assert.equal(buyer.requestCount('sign'), 0);
+  assert.equal(buyer.count('agreementIdentity'), 0);
+  assert.deepEqual(record.steps.find((row) => row.step === 'agreement-begin-request'), { step: 'agreement-begin-request', outcome: 'refused', code: 'seller_agent_unavailable' });
+  assert.equal(latch.reason(), 'refused');
+  assert.equal(record.stop.reason, 'refused');
+  assert.ok(passive.calls.length > 0, 'the passive readback ran');
+  assert.equal(record.success, false);
 });
 
 test('a purchase still in progress at the token deadline records an incomplete passive readback and makes no later token call', async () => {
@@ -393,9 +456,9 @@ for (const field of ['accountId', 'walletAddress', 'protocol']) {
   });
 }
 
-for (const boundary of ['agreementIdentity', 'agreementDelegation', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve',
-  'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message', 'TEST-anchor-message', 'TEST-approval-message', 'sendTransaction', 'reportWalletResult', 'verifyDeal']) {
-  test(`a response crossing the deadline at ${boundary} starts no later signature, send or report`, async () => {
+for (const boundary of ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
+  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'TEST-begin-message', 'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message', 'TEST-anchor-message', 'TEST-approval-message', 'sendTransaction', 'reportWalletResult', 'verifyDeal']) {
+  test(`when ${boundary} crosses the token deadline the buyer starts no further signature, send or report`, async () => {
     const clock = testClock(1_000), buyer = happyBuyer();
     buyer.on('agreementPlan', () => ({ operation: operation('agreement_pending', 'agreement-signing'), request: {
       agreementMessage: 'TEST-agreement-message', anchorMessage: 'TEST-anchor-message' } }));
@@ -455,7 +518,7 @@ test('a returned earlier identity route refuses step_repeated without another si
   assert.equal(buyer.requestCount('sendTransaction'), 0);
   assert.equal(record.stop.reason, 'refused');
   assert.ok(record.steps.some((row) => row.code === 'step_repeated' && row.outcome === 'refused'));
-  assert.equal(buyer.requestCount('sign'), 2);
+  assert.equal(buyer.requestCount('sign'), 3);
 });
 
 test('a verification answer crossing its per-call deadline is incomplete even before the token window ends', async () => {
@@ -629,7 +692,7 @@ for (const source of ['reportWalletResult', 'verifyDeal']) {
       assert.ok(record.steps.some((row) => row.code === 'step_repeated' && row.outcome === 'refused'));
       for (const method of METHOD_NAMES.filter((name) => name !== 'verifyDeal')) assert.equal(buyer.count(method), 1, method);
       assert.equal(buyer.count('verifyDeal'), source === 'verifyDeal' ? 1 : 0);
-      assert.equal(buyer.requestCount('sign'), 4);
+      assert.equal(buyer.requestCount('sign'), 5);
       assert.equal(buyer.requestCount('sendTransaction'), 1);
       assert.equal(passive.calls.length, 2);
       assert.equal(record.success, false);

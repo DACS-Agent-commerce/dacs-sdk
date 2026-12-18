@@ -624,6 +624,8 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   const help = terminal();
   assert.equal(await runTestnetBuy({ argv: ['--help'], io: help.io, clock: cliClock() }), 0);
   assert.match(help.written(), /same state directory/);
+  assert.match(help.written(), /session-key/);
+  assert.match(help.written(), /"delegatedSessions".*"encryptionKeyPath".*seller-session-key\.json/);
 });
 
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
@@ -639,6 +641,23 @@ for (const origin of ['https://localhost', 'https://sub.localhost', 'https://exa
     await assert.rejects(stat(world.stateDir), { code: 'ENOENT' });
   });
 }
+
+test('an incomplete restart readback keeps the same-directory recovery action when closing the buyer fails', async (t) => {
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  cells.readback = async () => ({
+    accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 0,
+    service: passiveService(), close: async () => { throw new Error('close failed'); },
+  });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.purchaseId, RETAINED_ID);
+  assert.equal(record.steps[0].outcome, 'incomplete');
+  assert.equal(record.steps.at(-1).code, 'buyer_close_failed');
+  assert.equal(record.stop.reason, 'unknown-outcome');
+  assert.equal(record.stop.action, 'readback_same_state_dir_before_new_buy');
+});
 
 for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped', 'unenrolled', 'revoked', 'different-seller']) {
   test(`restart readback classifies ${scenario} before any disallowed chain read`, async (t) => {
@@ -718,9 +737,9 @@ test('signals after prepare retain passive readback, one seller shutdown and one
   let effects = 0, stopped = 0, written = 0;
   buyer.service.prepare = async (request) => ({ operation: { id: RETAINED_ID, accountId: request.accountId,
     status: 'agreement_pending', state: { protocol: { stage: 'identity' } } } });
-  buyer.service.agreementIdentity = async () => {
+  buyer.service.agreementBeginRequest = async () => {
     process.emit('SIGINT');
-    return { operation: { id: RETAINED_ID, status: 'agreement_pending', state: { protocol: { stage: 'identity' } } }, delegation: { message: 'TEST-delegation' } };
+    return { operation: { id: RETAINED_ID, status: 'agreement_pending', state: { protocol: { stage: 'identity' } } }, message: 'TEST-begin-message' };
   };
   buyer.wallet.request = async () => { effects += 1; throw new Error('unexpected effect'); };
   const verify = buyer.passive.verifyDeal.bind(buyer.passive);

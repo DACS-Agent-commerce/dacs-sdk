@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   createEvidencePublisher, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError, resolveQualificationContext,
 } from "./produce-qualification-manifest.mjs";
+import { assertProductionMode } from "./qualification-mode-guard.mjs";
 import { recordTestRunCommand } from "./qualification-record-test-run.mjs";
 
 export { PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES };
@@ -150,6 +151,11 @@ const writeRefusal = (context, code, message) => context.stderr.write(`${JSON.st
  * `{"code","message"}` for any other refusal or result. Never rejects.
  */
 export async function main(argv, context = {}) {
+  try { assertProductionMode({ execArgv: context.execArgv ?? process.execArgv, env: context.env ?? process.env }); }
+  catch (error) {
+    writeRefusal({ stderr: context.stderr ?? process.stderr }, error.code, error.message);
+    return 1;
+  }
   context = resolveQualificationContext(context);
   const name = argv[0];
   if (name === undefined || !Object.hasOwn(QUALIFICATION_COMMANDS, name)) {

@@ -41,6 +41,10 @@ const USAGE_LINES = [
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',
+  'Before buying, run dacs-seller session-key --data-dir <seller-data-dir> and set this member in seller.json',
+  'using the absolute path to the key in that directory.',
+  '  "delegatedSessions": { "encryptionKeyPath": "<seller-data-dir>/seller-session-key.json" }',
+  '',
   'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
   'journal and idempotency key, so it cannot protect against a second payment.',
 ].join('\n');
@@ -304,7 +308,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     const outcome = incomplete || inProgress || verified ? 'incomplete' : (rows[0]?.result ?? 'unknown');
     const code = incomplete ? rows[0]?.code : (inProgress ? 'purchase_in_progress' : (verified ? 'payment_only' : rows[0]?.code));
     record.step('readback', outcome, code, rows[0]?.causeCode);
-    record.stop = { reason: latch.reason() ?? (incomplete ? 'unknown-outcome' : 'none') };
+    // Keep an incomplete read's recovery instruction even if closing the buyer fails.
+    if (incomplete) latch.stop('unknown-outcome');
+    record.stop = { reason: latch.reason() ?? 'none' };
   } finally {
     try { await opened.close(); }
     catch (cause) { refusalRecord(record, 'readback', { code: 'buyer_close_failed', cause }, latch); }

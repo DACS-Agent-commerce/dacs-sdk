@@ -18,7 +18,7 @@ import { claimForAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, RESPONSE_BYTE_LIMIT, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
 import { createAuthorityReader } from './authority-reader.mjs';
-import { createDevnetAgreementTransport, createDevnetDemoTransport, createSourceObserver } from './devnet-native-transport.mjs';
+import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport, createSourceObserver } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
@@ -667,6 +667,9 @@ const composeBuyerWithRequiredPass = options => composeStages(options, true);
  * OperationError(runtime_unsupported) and the stop codes (writes_stopped | stop_check_failed | stop_check_invalid; `stopped()` must answer a boolean
  * synchronously); then OperationError(keystore_unreadable | keystore_unlock_failed | invalid_mnemonic), a composition stage's own error, or
  * keystore_address_mismatch after the composition is closed. It writes and caches nothing, and zero-fills every phrase copy it makes.
+ * With `deliverySource`, the wallet and the buyer share a delivery transport. Supply the approved Node2 source options
+ * and the settlementPublication and deliveryPublication policies without authority. The session admits its binding for
+ * both policies and returns that token as `deliveryAuthority`. A different source policy or invalid declaration rejects.
  * The composition and each `walletFactory` view also have `preparePaidWrite(request, {feeCeilingOs})` and `authorizePaidWrite(prepared, approvedContent)`
  * of `createPaidApproval` (`paid-approval.mjs`): a `wallet.request` for `sendTransaction` needs that view's one-use permit as `{paidApproval: permit}`
  * (otherwise `paid_approval_required`, with nothing signed or sent), and the host's `approve` is not asked for it.
@@ -726,15 +729,23 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const reopenGrants = createReopenGrants();
     const transportOptions = { expected, transportOwner: owner, journal, fetchImpl, boundary: effectBoundary, now: () => clock.now(), stamps, reopenGrants: { consume: reopenGrants.consume },
       ...approvedSourcePolicy(), authorityBinding: admission.binding };
-    transport = seller
-      ? createDevnetDemoTransport({ ...transportOptions, settlementPublication: publications?.settlementPublication, deliveryPublication: publications?.deliveryPublication,
+    let deliveryAuthority;
+    if (requirePass && options.deliverySource !== undefined) {
+      const { settlementPublication, deliveryPublication, ...source } = options.deliverySource;
+      if (canonicalize(source) !== canonicalize(approvedSourcePolicy())) fail('transport_mismatch');
+      deliveryAuthority = await admitTp1Authority(admission);
+      transport = createDevnetDeliveryTransport({ ...transportOptions,
+        settlementPublication: { ...settlementPublication, authority: deliveryAuthority },
+        deliveryPublication: { ...deliveryPublication, authority: deliveryAuthority } });
+    } else if (seller) {
+      transport = createDevnetDemoTransport({ ...transportOptions, settlementPublication: publications?.settlementPublication, deliveryPublication: publications?.deliveryPublication,
         demoArtifactPublication: publications?.demoArtifactPublication,
-        ...(approveConfirmedWrite === null ? {} : { approveConfirmedWrite: routeConfirmedWrite(approveConfirmedWrite, () => sellerAddress) }) })
-      : createDevnetAgreementTransport(transportOptions);
-    const profile = transport.profile(NODE_WALLET_RELAY_ORIGIN), relay = { relayOrigin: NODE_WALLET_RELAY_ORIGIN };
+        ...(approveConfirmedWrite === null ? {} : { approveConfirmedWrite: routeConfirmedWrite(approveConfirmedWrite, () => sellerAddress) }) });
+    } else transport = createDevnetAgreementTransport(transportOptions);
     const transactionTransport = activeRig()
-      ? await (await import('../public/portal/embedded-wallet/sdk-provider.mjs')).createRigAgreementWalletTransport(profile, relay)
-      : createDevnetAgreementWalletTransport(profile, relay);
+      ? await (await import('../public/portal/embedded-wallet/sdk-provider.mjs')).createRigAgreementWalletTransport(
+        transport.profile(NODE_WALLET_RELAY_ORIGIN), { relayOrigin: NODE_WALLET_RELAY_ORIGIN })
+      : createDevnetAgreementWalletTransport(transport.profile(NODE_WALLET_RELAY_ORIGIN), { relayOrigin: NODE_WALLET_RELAY_ORIGIN });
     const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback) } : {};
@@ -771,7 +782,8 @@ async function buildNodeComposition(options, seller, requirePass = false) {
       owner, fetchImpl, stamps, stopped, recordCause })) : null;
     const wallet = walletFactory();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,
-      transport: createHeldTransportFacade({ admission, transport }), ...(seller ? { observer, paymentEvidenceAdapter } : {}),
+      transport: createHeldTransportFacade({ admission, transport }), ...(deliveryAuthority ? { deliveryAuthority } : {}),
+      ...(seller ? { observer, paymentEvidenceAdapter } : {}),
       withheldReopen: Object.freeze({ register: scope => reopenGrants.register(scope), ...(seller ? { registerListingSignedHeld: scope => reopenGrants.registerListingSignedHeld(scope) } : {}),
         reopen: request => transport.reopenWithheldBroadcast(request),
         eligibility: scope => transport.reopenEligibility(scope) }),

@@ -18,11 +18,13 @@ test('seller and client independently bind a private node and qualify the signed
   const { dir, endpoint, options, hash } = await fakeNode(t);
   const config = { format: 'dacs-seller-config/v1', dataDirectory: dir, keyPath: join(dir, 'seller-key.json'),
     networkProfile: { kind: 'rig', file: options.out }, rpcUrl: endpoint, publicOrigin: null, listener: null, directoryOrigin: null,
+    delegatedSessions: { encryptionKeyPath: join(dir, 'seller-session-key.json') },
     listing: null, service: null, sellerApproval: null };
   await writeFile(join(dir, 'seller.json'), JSON.stringify(config));
   let seller;
   const run = async () => {
     const settings = await readBoundSellerConfig(dir);
+    assert.deepEqual(settings.delegatedSessions, config.delegatedSessions);
     assert.equal(sellerEnrollmentTrustPin(settings).chainIdentity, networkIdentityRecord().chainIdentity);
     const connection = sellerNodeConnection(settings);
     const node = openDoctorNode({ rpcUrl: connection.endpoint, sellerClaim: 'did:demos:agent:' + '1'.repeat(64) });
