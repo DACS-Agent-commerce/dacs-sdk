@@ -156,6 +156,10 @@ jobs:
         run: node scripts/run-unit-tests.mjs
 
       # The harness's installed-seller tests start the seller from this prepared consumer.
+      - name: Test offline rig profiles and node replies
+        if: matrix.suite == 'kit-client'
+        run: npm run rig:test
+
       - name: Prepare locked seller consumer for the kit-client harness
         if: matrix.suite == 'kit-client'
         env:

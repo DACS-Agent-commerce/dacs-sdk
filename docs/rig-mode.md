@@ -169,7 +169,7 @@ Rig results and local evidence carry `networkProfile` with `kind` equal to `rig`
 
 A new deployment, genesis, block two, signer, origin or regenerated file can change the digest. Resolve outstanding purchases first. Create fresh state and enrollment for a new digest. Keep prior runs with their original profiles. To return to TP-1 use the original TP-1 directory and enrollment and omit the selector on both sides.
 
-Run `node --test test/rig/*.test.mjs` after building to exercise the fake node, profile refusals, local seller and Directory transports, evidence separation and buyer and seller composition. Those tests never broadcast a funded purchase.
+Run `npm run rig:test` after building to exercise the fake node, profile refusals, local seller and Directory transports, evidence separation and buyer and seller composition. Those tests never broadcast a funded purchase.
 
 ### Offline purchase replay
 
