@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 
 const [path, input] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(path));
@@ -16,14 +17,23 @@ const payment = { event: "paid-write", kind: "payment", hash: paymentTxHash, fee
 
 async function approvals() {
   const client = await import("@kynesyslabs/dacs-client");
-  const { DatabaseSync } = await import("node:sqlite");
   const stopped = () => false, step = client.openChildApprovalStep({ fd: 4, stopped });
   const { approval } = step, feeCeilingOs = client.PAID_WRITE_FEE_CEILING_OS;
-  const db = new DatabaseSync(":memory:");
+  let db;
   try {
-    db.exec(client.PURCHASE_STATE_SCHEMA);
-    const ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(),
-      handoffSecret: randomBytes(32).toString("hex"), handoffTtlMs: 1000, now: () => 0 });
+    let ops;
+    if (isBuiltin("node:sqlite")) {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(":memory:");
+      db.exec(client.PURCHASE_STATE_SCHEMA);
+      ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(),
+        handoffSecret: randomBytes(32).toString("hex"), handoffTtlMs: 1000, now: () => 0 });
+    } else {
+      // Node 20 has no SQLite. Approval prepares purchase queries but must never read a purchase.
+      const unexpectedRead = () => assert.fail("unexpected purchase read during approval");
+      db = { prepare: () => ({ get: unexpectedRead }) };
+      ops = { get: unexpectedRead };
+    }
     const host = client.createBuyerHostInputs({ db, ops, selection: { listingId: config.listingId },
       publicOrigin: config.publicOrigin, stopped, approval, feeCeilingOs, enrollment: { entriesFor: () => [] } });
     const authorize = client.createPaidSendAuthorizer({ approval, stopped });
@@ -54,7 +64,7 @@ async function approvals() {
     else for (const request of requests) outcomes.push(await ask(request));
     writeFileSync(trace + ".answers", JSON.stringify({ outcomes, counts, bytes: requests.map(client.canonicalize) }));
     return counts.permits === 2 && outcomes.every(value => value === true || typeof value === "number");
-  } finally { step.close(); db.close(); }
+  } finally { step.close(); db?.close?.(); }
 }
 
 if (scenario?.startsWith("approval-") && !await approvals()) process.exitCode = 1;
