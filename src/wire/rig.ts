@@ -39,7 +39,7 @@ function signed(key: string, signature: Signature, text: string): void {
 }
 
 // One native DEM rail. Reconstruct the entire signed document to close every
-// object, including parameters, governance, and both signature envelopes.
+// object, including parameters, governance, and all three signature envelopes.
 export function rigRail(stewardClaim: string, acceptedAt: number) {
   return { railVersion: 1, railId: "demos-native:DEM", railType: "demos-native",
     asset: { kind: "native-dem", symbol: "DEM", decimals: 9 }, network: { kind: "demos" },
@@ -47,7 +47,10 @@ export function rigRail(stewardClaim: string, acceptedAt: number) {
     governance: { proposedBy: stewardClaim, acceptedAt, anchoring: "in-code" } };
 }
 
-function validate(file: RigFile, now: number): void {
+function validate(file: RigFile, now: number, operator: string): void {
+  const { signature: approval, ...profile } = file;
+  check(profile.kind === "rig" && profile.version === 3);
+  signed(operator, approval, "dacs-rig-profile:v3\n" + canonicalize(profile));
   const { chain, signatureChainId, blockTwoHash, rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployerPublicKey, deployment, railRecord } = file;
   const { genesisHash, chainId, genesisDataHash } = chain;
   check([genesisHash, genesisDataHash, blockTwoHash, deployerPublicKey].every(v => typeof v === "string" && HEX.test(v)));
@@ -73,12 +76,13 @@ function validate(file: RigFile, now: number): void {
   const deployer = Buffer.from(deployerPublicKey, "hex").toString("base64url");
   signed(deployer, signature, "dacs-testnet-deployment:v1\n" + canonicalize(payload));
   const { stewardPublicKey, rail } = railRecord;
-  check(new Set([deployer, stewardPublicKey, enrollmentAttestationKey]).size === 3);
+  check(new Set([operator, deployer, stewardPublicKey, enrollmentAttestationKey]).size === 4);
   const stewardClaim = "did:demos:agent:" + raw(stewardPublicKey, 32).toString("hex");
   const unsigned = rigRail(stewardClaim, Math.floor(observedAt / 1000));
   signed(stewardPublicKey, rail.signature, "dacs-rail:v1:" + contentHash(unsigned));
   check(canonicalize(file) === canonicalize({
-    kind: "rig", version: 2, chain: { genesisHash, chainId, genesisDataHash }, signatureChainId, blockTwoHash,
+    kind: "rig", version: 3, signature: { algorithm: "ed25519", value: approval.value },
+    chain: { genesisHash, chainId, genesisDataHash }, signatureChainId, blockTwoHash,
     rpcOrigins, sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployerPublicKey,
     deployment: { schema: "dacs-testnet-deployment/v1",
       payload: { chainIdentity: genesisHash, endpoint, observedAt, reportedVersion, commit, dirty, artifactSha256, qualifiedOperations: operations },
@@ -88,13 +92,16 @@ function validate(file: RigFile, now: number): void {
   }));
 }
 
-export function parseRigProfile(bytes: Uint8Array, now = Date.now()): RigProfile {
+/** Offline verification can supply the trusted key directly. Scope selection
+ * always uses the operator's environment and the current clock. */
+export function parseRigProfile(bytes: Uint8Array, now = Date.now(), operator = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY): RigProfile {
   try {
     check(bytes.byteLength <= MAX_BYTES);
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     const file = JSON.parse(text) as RigFile;
     check(canonicalize(file) === text);
-    validate(file, now);
+    check(operator);
+    validate(file, now, operator);
     const hash = sha256Hex(bytes);
     const recordId = "rig/" + hash;
     const record = { format: TP1_APPROVED_IDENTITY_RECORD.format, network: TP1_APPROVED_IDENTITY_RECORD.network,

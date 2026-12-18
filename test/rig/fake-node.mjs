@@ -1,11 +1,21 @@
-import { generateKeyPairSync } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
+
+// One trusted operator for concurrent profiles in the same test process.
+const configured = new WeakSet();
+const operator = generateKeyPairSync('ed25519');
+export const operatorPin = operator.publicKey.export({ format: 'jwk' }).x;
+export function signProfile({ signature, ...profile }) {
+  const input = Buffer.from('dacs-rig-profile:v3\n' + canonicalize(profile));
+  const value = sign(null, input, operator.privateKey).toString('base64url');
+  return Buffer.from(canonicalize({ ...profile, signature: { algorithm: 'ed25519', value } }));
+}
 
 export async function fakeNode(t, origins = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
@@ -35,6 +45,17 @@ export async function fakeNode(t, origins = {}) {
     policyOrigins: ['http://127.0.0.1:8789'], ...origins, keys: join(dir, 'keys'), out: join(dir, 'profile.json'), enrollment: join(dir, 'stamp'), artifact: join(dir, 'artifact') };
   await writeFile(options.artifact, 'test executable');
   await writeFile(options.enrollment, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x);
+  await mkdir(options.keys, { mode: 0o700 });
+  await writeFile(join(options.keys, 'operator.pem'), operator.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600, flag: 'wx' });
+  if (!configured.has(t)) {
+    configured.add(t);
+    const previous = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
+    process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = operatorPin;
+    t.after(() => {
+      if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
+      else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
+    });
+  }
   const hash = await makeProfile(options);
   return { dir, chain, info, first, second, options, hash, endpoint: rpc + '/' };
 }

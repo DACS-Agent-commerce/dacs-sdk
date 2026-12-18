@@ -73,6 +73,20 @@ export async function makeProfile({ rpc, sellerOrigins, directoryOrigins, policy
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700 || await realpath(directory) !== directory) refuse();
   const deployer = await signer(directory, 'deployment'), steward = await signer(directory, 'steward');
   const raw = key => createPublicKey(key).export({ format: 'jwk' }).x;
+  const operator = await signer(directory, 'operator');
+  const operatorPublicKey = raw(operator);
+  // Only for provisioning. Selectors never discover a key next to a profile.
+  const publicFile = join(directory, 'operator.pub');
+  try {
+    await writeFile(publicFile, operatorPublicKey, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const file = await open(publicFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size !== 43 || await file.readFile('utf8') !== operatorPublicKey) refuse();
+    } finally { await file.close(); }
+  }
   const deployerPublicKey = Buffer.from(raw(deployer), 'base64url').toString('hex');
   const stewardPublicKey = raw(steward);
   const stewardClaim = 'did:demos:agent:' + Buffer.from(stewardPublicKey, 'base64url').toString('hex');
@@ -83,11 +97,13 @@ export async function makeProfile({ rpc, sellerOrigins, directoryOrigins, policy
   const deployment = { schema: 'dacs-testnet-deployment/v1', payload, signature: signed(deployer, 'dacs-testnet-deployment:v1\n' + canonicalize(payload)) };
   const unsigned = rigRail(stewardClaim, Math.floor(observedAt / 1000));
   const rail = { ...unsigned, signature: { signer: stewardClaim, ...signed(steward, 'dacs-rail:v1:' + contentHash(unsigned)) } };
-  const document = bytes({ kind: 'rig', version: 2, chain, signatureChainId, blockTwoHash: second.hash, rpcOrigins: [rpc],
-    sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployment, deployerPublicKey, railRecord: { stewardPublicKey, stewardClaim, railRegistryVersion: 1, production: false, rail } });
-  const profile = parseRigProfile(document);
+  const profile = { kind: 'rig', version: 3, chain, signatureChainId, blockTwoHash: second.hash, rpcOrigins: [rpc],
+    sellerOrigins, directoryOrigins, policyOrigins, enrollmentAttestationKey, deployment, deployerPublicKey, railRecord: { stewardPublicKey, stewardClaim, railRegistryVersion: 1, production: false, rail } };
+  const signature = signed(operator, 'dacs-rig-profile:v3\n' + canonicalize(profile));
+  const document = bytes({ ...profile, signature });
+  const { hash: digest } = parseRigProfile(document, Date.now(), operatorPublicKey);
   await writeFile(out, document, { flag: 'wx', mode: 0o600 });
-  return profile.hash;
+  return digest;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -7,7 +7,8 @@ interface Build {
   observedAt: number; qualifiedOperations: string[]; reportedVersion: string;
 }
 export interface RigFile {
-  kind: "rig"; version: 2;
+  kind: "rig"; version: 3;
+  signature: Signature;
   chain: { genesisHash: string; chainId: string | number | null; genesisDataHash: string };
   blockTwoHash: string;
   signatureChainId: number;
