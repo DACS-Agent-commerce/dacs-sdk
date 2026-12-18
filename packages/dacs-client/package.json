@@ -53,7 +53,7 @@
     "src/seams/purchase-store-not-wired.mjs", "src/seams/seller-integration-not-wired.mjs",
     "src/seams/wallet-actions-not-wired.mjs", "src/signatures.mjs",
     "src/substrate/demos.mjs",
-    "src/util/sqlite-purchase-admission.mjs",
+    "src/util/network-selection.mjs", "src/util/sqlite-purchase-admission.mjs",
     "src/util/sqlite-statement-boundary.mjs", "src/util/sqlite-write-lease.mjs",
     "src/util/deep-freeze.mjs", "src/util/http.mjs", "src/util/ids.mjs",
     "src/util/immutable-readbacks.mjs", "src/util/purchase-readback-cache.mjs",

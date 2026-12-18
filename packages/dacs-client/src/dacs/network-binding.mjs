@@ -26,8 +26,7 @@
 // owner must hold its connection/endpoint fence through those external actions.
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig, selectedNodeEndpoint } from '../util/network-selection.mjs';
 import { NetworkBindingError } from './node-endpoint.mjs';
 export { NetworkBindingError, assertNodeRpcEndpoint } from './node-endpoint.mjs';
 

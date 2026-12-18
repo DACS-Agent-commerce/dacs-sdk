@@ -1,4 +1,4 @@
-import { networkStamp } from '@kynesyslabs/dacs/rig';
+import { networkStamp } from './network-selection.mjs';
 import { createRequire } from 'node:module';
 import { OperationError } from '../client-errors.mjs';
 import { isSqliteHandleRetired } from './sqlite-write-lease.mjs';

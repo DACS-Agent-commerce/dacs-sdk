@@ -12,7 +12,7 @@
 // `transactionReadiness` is `{disposition: "unassessed", reason}` and
 // `catalogObservedAt` is an integer. A row that does not match is refused,
 // never repaired, and no legacy field is read in its place.
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig } from '../util/network-selection.mjs';
 import { encodeAddressSegment } from '@kynesyslabs/dacs/canonical';
 import { isRevocationBinding } from '@kynesyslabs/dacs/listing/read-only';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';

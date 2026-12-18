@@ -8,7 +8,7 @@
 // exact received bytes. Only a definite refusal or failed bootstrap becomes
 // SellerRefusedError; unsigned, malformed, interrupted, ambiguous, held, suspended or
 // readback-only answers are unavailable, with their class and cause kept.
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig } from '../util/network-selection.mjs';
 import { isIP } from 'node:net';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { settleOnAbort } from '../util/http.mjs';

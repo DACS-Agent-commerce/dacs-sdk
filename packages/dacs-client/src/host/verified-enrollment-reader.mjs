@@ -1,4 +1,4 @@
-import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord } from '../util/network-selection.mjs';
 // The verified enrollment source for one seller and Listing, used by the seller and by buyers. Each call asks the operator's
 // node for a participant's signed enrollment answer (`getParticipantEnrollmentProof`, see `./enrollment-proof.mjs`) with a
 // fresh nonce, and returns only entries the pinned node key signed for that request at a block the reader itself read on

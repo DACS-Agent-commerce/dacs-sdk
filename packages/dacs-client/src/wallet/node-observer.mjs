@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig } from '../util/network-selection.mjs';
 // The read-only observer of a node transport owner's connection, and the deadline every authority or node read runs under.
 import { OperationError } from '../client-errors.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';

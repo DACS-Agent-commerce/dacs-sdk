@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig, assertRigWrite } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, assertRigWrite, selectedNodeEndpoint } from '../util/network-selection.mjs';
 // The client's Node wallet session, held while purchase actions are held: the reviewed SDK wallet
 // session on Node demosdk, whose only route to the node is the client's native transport in the
 // same process (no socket of its own, no SDK retry, one RPC-authentication stamp source). Every
@@ -9,7 +9,7 @@ import { networkIdentityRecord, activeRig, assertRigWrite } from '@kynesyslabs/d
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { assertTp1Binding, bindTp1Profile, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';

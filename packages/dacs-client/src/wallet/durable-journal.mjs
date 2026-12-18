@@ -1,4 +1,4 @@
-import { activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
+import { activeRig, networkStamp } from '../util/network-selection.mjs';
 // EXPLICIT durable public wallet journal (node:sqlite). Opt-in only: nothing in
 // application configuration constructs it. It stores public signed intents,
 // approvals and receipts; it never holds a key, mnemonic, password or vault.

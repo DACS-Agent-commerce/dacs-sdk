@@ -1,4 +1,4 @@
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig } from '../util/network-selection.mjs';
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
 // The caller supplies independently trusted pins, the actual transport owner

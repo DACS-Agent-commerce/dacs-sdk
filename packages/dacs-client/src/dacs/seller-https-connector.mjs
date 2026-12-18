@@ -7,7 +7,7 @@
 // state decides who may still act: after a deadline or any refusal it is dead, its
 // request, response and socket are destroyed, and a late DNS, TLS or callback
 // result finds it dead and does nothing.
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig } from '../util/network-selection.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';

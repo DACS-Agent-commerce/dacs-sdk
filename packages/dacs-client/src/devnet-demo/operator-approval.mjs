@@ -1,4 +1,4 @@
-import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { readEvidence, stampEvidence } from '../util/network-selection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';

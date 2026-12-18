@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig } from '../util/network-selection.mjs';
 // A node's signed answer to `getParticipantEnrollmentProof`: every enrollment entry of one participant under one seller and
 // Listing pin, from one registry snapshot at a stated chain block. The reader asks with a JSON-RPC `nodeCall` whose data is
 // `{version: 1, sellerClaim, participantClaim, listingPin, nonce}` (a fresh 64-hex nonce per call). The node answers its

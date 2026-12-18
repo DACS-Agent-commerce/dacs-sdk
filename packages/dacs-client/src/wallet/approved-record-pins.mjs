@@ -1,4 +1,4 @@
-import { networkIdentityRecord, networkIdentityDigests, activeRig } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, networkIdentityDigests, activeRig } from '../util/network-selection.mjs';
 // The pins a node wallet takes from the SDK-approved TP-1 record, and the checks that run before anything is built from them.
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';

@@ -1,4 +1,4 @@
-import { activeRig, assertPrivateChain } from '@kynesyslabs/dacs/rig';
+import { activeRig, assertPrivateChain } from '../util/network-selection.mjs';
 // The node's own chain-identity read, for the network binder's stabilised-genesis policy. It sends one
 // `getChainIdentity` call and returns the binder's read receipt. The binder checks the answer; nothing here
 // trusts it, caches it or reads another node.

@@ -33,5 +33,15 @@ export interface RigProfile extends RigFile {
   };
 }
 
-export const rigScope: AsyncLocalStorage<RigProfile> = new AsyncLocalStorage<RigProfile>();
-export const activeRig = (): RigProfile | undefined => rigScope.getStore();
+// Only the selector loads the implementation of these operations. The
+// ordinary wire entry point exposes a read-only lookup, never the scope writer.
+interface RigSelection {
+  readonly profile: RigProfile;
+  readonly assertWrite: () => void;
+  readonly assertPrivateChain: (genesisHash: string, chainId: unknown) => void;
+  readonly readEvidence: <T>(record: T) => T;
+  readonly stampEvidence: <T extends object>(record: T) => T;
+}
+export const rigScope = new AsyncLocalStorage<RigSelection>();
+export const selectedRig = (): RigSelection | undefined => rigScope.getStore();
+export const activeRig = (): RigProfile | undefined => selectedRig()?.profile;

@@ -1,4 +1,4 @@
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig } from '../util/network-selection.mjs';
 // The client's production TP-1 authority reader. It reads only: the chain through the session's authority seam, and
 // local evidence (the Listing registry, saved purchases and the enrollment source), each on every call. It takes no
 // connection fence, journal lock or signer, and it keeps no state between calls.
