@@ -12,7 +12,7 @@ import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1
 export { activeRig, assertPrivateChain };
 const MAX_BYTES = 65536;
 const HEX = /^[0-9a-f]{64}$/;
-const DAY = 86400000;
+const MAX_AGE_MS = 30 * 86400000;
 const operations = ["fee", "nonce", "broadcast", "confirmation"];
 const invalid = (): never => { throw new Error("rig_profile_invalid"); };
 function check(ok: unknown): asserts ok { if (!ok) invalid(); }
@@ -47,7 +47,7 @@ export function rigRail(stewardClaim: string, acceptedAt: number) {
     governance: { proposedBy: stewardClaim, acceptedAt, anchoring: "in-code" } };
 }
 
-function validate(file: RigFile, now: number, operator: string): void {
+function validate(file: RigFile, now: number, operator: string, readOnly: boolean): void {
   const { signature: approval, ...profile } = file;
   check(profile.kind === "rig" && profile.version === 3);
   signed(operator, approval, "dacs-rig-profile:v3\n" + canonicalize(profile));
@@ -69,7 +69,7 @@ function validate(file: RigFile, now: number, operator: string): void {
   const { payload, signature } = deployment;
   const { endpoint, observedAt, reportedVersion, commit, dirty, artifactSha256 } = payload;
   check(rpcOrigins.includes(new URL(endpoint).origin) && endpoint === new URL(endpoint).origin + "/");
-  check(Number.isSafeInteger(observedAt) && now >= observedAt && now - observedAt <= 30 * DAY);
+  check(Number.isSafeInteger(observedAt) && now >= observedAt && (readOnly || now - observedAt <= MAX_AGE_MS));
   check(typeof reportedVersion === "string" && reportedVersion.trim().length > 0 && reportedVersion.length <= 64 &&
     typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) && typeof dirty === "boolean" &&
     typeof artifactSha256 === "string" && HEX.test(artifactSha256));
@@ -95,26 +95,30 @@ function validate(file: RigFile, now: number, operator: string): void {
 /** Offline verification can supply the trusted key directly. Scope selection
  * always uses the operator's environment and the current clock. */
 export function parseRigProfile(bytes: Uint8Array, now = Date.now(), operator = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY): RigProfile {
+  return verifyProfile(bytes, now, operator, false);
+}
+
+function verifyProfile(bytes: Uint8Array, now: number, operator: string | undefined, readOnly: boolean): RigProfile {
   try {
     check(bytes.byteLength <= MAX_BYTES);
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     const file = JSON.parse(text) as RigFile;
     check(canonicalize(file) === text);
     check(operator);
-    validate(file, now, operator);
+    validate(file, now, operator, readOnly);
     const hash = sha256Hex(bytes);
     const recordId = "rig/" + hash;
     const record = { format: TP1_APPROVED_IDENTITY_RECORD.format, network: TP1_APPROVED_IDENTITY_RECORD.network,
       recordId, pinVersion: recordId, chainIdentity: file.chain.genesisHash,
       provenance: { source: "Private rig", approvedBy: "local operator", approvedAt: new Date(file.deployment.payload.observedAt).toISOString(),
         sourceKind: "confirmed-block-one-predecessor", documentation: "Private rig genesis and block two pinned by " + recordId } };
-    return deepFreeze({ ...file, hash, record, recordDigest: sha256Hex(canonicalize(record)),
+    return deepFreeze({ ...file, readOnly, hash, record, recordDigest: sha256Hex(canonicalize(record)),
       stamp: { kind: "rig" as const, hash } });
   } catch { return invalid(); }
 }
 export type { RigProfile };
 
-export function loadRigProfile(path: string): RigProfile {
+function load(path: string, readOnly: boolean): RigProfile {
   check(isAbsolute(path));
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -122,12 +126,37 @@ export function loadRigProfile(path: string): RigProfile {
     check(stat.isFile() && stat.size <= MAX_BYTES);
     const bytes = Buffer.alloc(stat.size + 1);
     check(readSync(fd, bytes) === stat.size);
-    return parseRigProfile(bytes.subarray(0, stat.size));
+    return verifyProfile(bytes.subarray(0, stat.size), Date.now(), process.env.DACS_RIG_OPERATOR_PUBLIC_KEY, readOnly);
   } finally { closeSync(fd); }
 }
 
 export function withRigProfile<T>(path: string, run: (profile: RigProfile) => T | Promise<T>, stderr = process.stderr): Promise<T> {
-  const rig = loadRigProfile(path);
+  check(!activeRig()?.readOnly);
+  return select(loadRigProfile(path), run, stderr);
+}
+
+export const loadRigProfile = (path: string): RigProfile => load(path, false);
+
+/** Recheck a local selector under the access mode of the current command. */
+export function matchesRigProfile(path: string): boolean {
+  const rig = activeRig();
+  return !!rig && load(path, rig.readOnly).hash === rig.hash;
+}
+
+/** Passive readback and offline inspection retain all checks except maximum age. */
+export function withRigRecovery<T>(path: string, run: (profile: RigProfile) => T | Promise<T>, stderr = process.stderr): Promise<T> {
+  return select(load(path, true), run, stderr);
+}
+
+/** Repeat at effect boundaries, including for a long-lived writer. */
+export function assertRigWrite(): void {
+  const rig = activeRig();
+  if (!rig) return;
+  const age = Date.now() - rig.deployment.payload.observedAt;
+  check(!rig.readOnly && age >= 0 && age <= MAX_AGE_MS);
+}
+
+function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: typeof process.stderr): Promise<T> {
   check(!activeRig() || activeRig()?.hash === rig.hash);
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
   return connectRigScope().then(() => rigScope.run(rig, run, rig));

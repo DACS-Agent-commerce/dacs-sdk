@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig, loadRigProfile } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, matchesRigProfile } from '@kynesyslabs/dacs/rig';
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
@@ -203,7 +203,7 @@ export function parseSellerConfig(bytes) {
   if (Object.hasOwn(config, 'networkProfile')) {
     const { file } = rigSelector(config.networkProfile);
     const rig = activeRig();
-    requireValue(rig && rig.hash === loadRigProfile(file).hash, 'networkProfile');
+    requireValue(rig && matchesRigProfile(file), 'networkProfile');
     if (!Object.hasOwn(config, 'rpcChainIdentity')) config.rpcChainIdentity = rig.chain.genesisHash;
     if (!Object.hasOwn(config, 'enrollmentAttestationKey')) config.enrollmentAttestationKey = rig.enrollmentAttestationKey;
     requireValue(config.enrollmentAttestationKey === rig.enrollmentAttestationKey, 'enrollmentAttestationKey');

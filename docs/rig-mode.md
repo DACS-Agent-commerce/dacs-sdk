@@ -125,6 +125,10 @@ After an interruption or unknown outcome, use the same state and profile before 
 node scripts/testnet-buy.mjs readback "${common[@]}" --result "$RUN.readback.json"
 ```
 
+Readback verifies the original signed profile with the original operator pin, checks the retained policy and network stamp, and opens both purchase and wallet databases read-only. This works after the 30-day deployment cutoff. Keep the same RPC, purchase policy, enrollment, wallet and state directory. Normal handoff, token and verification deadlines still apply. Readback cannot sign a purchase, broadcast, or start a new one.
+
+The seller can still run `status`, `backup`, `approvals list` and `doctor` with that profile. A backup writes a separate copy. Doctor may report expired deployment evidence. Starting the seller, publishing, approving, changing keys and new purchases require current qualification. Never refresh the original file in place. Use a newly qualified profile and fresh state for subsequent purchases.
+
 ## Evidence and reset
 
 Rig results and local evidence carry `networkProfile` with `kind` equal to `rig` and `hash` equal to the canonical SHA-256. Databases carry the stamp in store metadata or signed state. Wire artifacts use the profile-bound pin version so their signature schemas remain unchanged. Preserve complete databases, journals and receipts. Do not copy individual rows, strip stamps or count rig runs toward TP-1 acceptance.

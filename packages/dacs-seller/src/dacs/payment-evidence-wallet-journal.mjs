@@ -1,4 +1,4 @@
-import { networkStamp } from '@kynesyslabs/dacs/rig';
+import { assertRigWrite, networkStamp } from '@kynesyslabs/dacs/rig';
 // The seller wallet's journal for the payment-evidence anchor (DACS-4 PC-7(b),
 // write-once): the operator's wallet primitives composed so that what the
 // agent relies on from anchorEvidence, ensureEvidence and reconciliation holds
@@ -484,7 +484,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
     let invoking = false;
-    const invoke = (options) => { permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
+    const invoke = (options) => { permit(); assertRigWrite(); invoking = true; marked?.sending(); return broadcast(retained, options); };
     try {
       if (!approvesAhead) { await beforeSend?.(); return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash)); }
       const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
@@ -584,7 +584,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   function signatureFor(input, permit, ahead) {
     if (ahead?.answer !== undefined) { permit(); return ahead.answer; }
     const options = (signal) => (ahead ? { signal, approval: ahead.approval, authorize: authorizationOf(permit) } : { signal });
-    return withDeadline((signal) => { permit(); return signCreate(structuredClone(input), options(signal)); },
+    return withDeadline((signal) => { permit(); assertRigWrite(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
   async function prepareAnchor(input, observed, permit = allow, ahead = null) {

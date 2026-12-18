@@ -115,7 +115,7 @@ async function canonicalDirectory(value) {
 
 // Establish the scope before any command opens its stores. The command's
 // normal config read still validates all fields and checks the chosen digest.
-async function withSellerProfile(dataDirectory, run, stderr) {
+async function withSellerProfile(dataDirectory, run, stderr, passive) {
   const snapshot = await readBoundedFile(join(dataDirectory, 'seller.json'));
   if (snapshot.state !== 'ok') return run(); // init and doctor own missing-file diagnostics
   let config;
@@ -126,8 +126,9 @@ async function withSellerProfile(dataDirectory, run, stderr) {
   const invalid = () => new SellerConfigError('seller_config_invalid', 'networkProfile');
   if (selector?.kind !== 'rig' || typeof selector.file !== 'string' || Object.keys(selector).length !== 2 ||
       !isAbsolute(selector.file) || normalize(selector.file) !== selector.file) throw invalid();
-  const { withRigProfile } = await import('@kynesyslabs/dacs/rig');
-  try { return withRigProfile(selector.file, () => run(), stderr); }
+  const { withRigProfile, withRigRecovery } = await import('@kynesyslabs/dacs/rig');
+  const select = passive ? withRigRecovery : withRigProfile;
+  try { return select(selector.file, () => run(), stderr); }
   catch { throw invalid(); }
 }
 
@@ -225,7 +226,9 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
     const run = () => commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
       ...(parsed.running ? { running: true } : {}) });
-    const status = await withSellerProfile(dataDirectory, run, stderr);
+    const passive = ['status', 'backup', 'doctor'].includes(command) ||
+      (command === 'approvals' && operands.length === 1 && operands[0] === 'list');
+    const status = await withSellerProfile(dataDirectory, run, stderr, passive);
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

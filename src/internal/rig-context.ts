@@ -23,6 +23,7 @@ export interface RigFile {
 }
 
 export interface RigProfile extends RigFile {
+  readonly readOnly: boolean;
   hash: string;
   recordDigest: string;
   stamp: { kind: "rig"; hash: string };

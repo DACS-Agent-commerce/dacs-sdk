@@ -1,4 +1,4 @@
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig, assertRigWrite } from '@kynesyslabs/dacs/rig';
 // Node qualification. A native write is signed and sent only to a serving node whose build is a reviewed one: the host's
 // deployment evidence must name a reviewed build, the bound endpoint and chain, and be current, and the node's own version
 // answer must agree on the connection the write uses. The node's self-report alone never qualifies a build.
@@ -211,6 +211,7 @@ export async function readQualificationObservation(inputs) {
  * deployment_unqualified: node_build_unverified (not fresh, stale or future), node_build_fixture or node_build_drift (another build).
  */
 export function assertReleaseQualification(observation, pinned, { clock } = {}) {
+  assertRigWrite();
   if (typeof clock?.now !== 'function') throw new TypeError('assertReleaseQualification needs a clock');
   if (!releaseObservations.delete(observation)) unverified('the release check needs a fresh observation from readQualificationObservation');
   if (observation.authorityClass !== 'live') throw refusal('node_build_fixture', 'a fixture observation is not release evidence');

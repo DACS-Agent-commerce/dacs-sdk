@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
+import { loadRigProfile, networkIdentityRecord, withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
 import { fakeNode } from '../rig/fake-node.mjs';
 
 // Stub Listing verification before loading the buyer. Keep the real wallet and HTTP connector.
@@ -45,7 +45,7 @@ async function beginSeller(t, signer, claim) {
 
 test('a rig buyer prepares delegated native terms and accepts a signed session begin answer', async t => {
   const { addressOfFixture, keystoreDir, PASSPHRASE } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
-  const { composeTestnetBuyer } = await import('../../scripts/testnet-buy/buyer.mjs');
+  const { composeTestnetBuyer, openBuyerReadback, openBuyerState } = await import('../../scripts/testnet-buy/buyer.mjs');
   const { createRunLatch, validatePurchasePolicy, openPurchasePolicy } = await import('../../scripts/testnet-buy/limits.mjs');
   const { makeEnrollment } = await import('../../scripts/rig/make-enrollment.mjs');
   const signer = testWallet(2), seller = signer.claim, session = testWallet(3);
@@ -54,6 +54,9 @@ test('a rig buyer prepares delegated native terms and accepts a signed session b
   const sellerEnrollmentFile = join(dir, 'enrollment.json');
   await makeEnrollment({ file: options.out, claim: seller, out: sellerEnrollmentFile }, quiet);
   const keystorePath = keystoreDir(t).file(), buyerAddress = await addressOfFixture(t);
+  const expires = loadRigProfile(options.out).deployment.payload.observedAt + 30 * 86400000;
+  const now = t.mock.method(Date, 'now', () => expires - 1000);
+  let retainedId;
   await withRigProfile(options.out, async () => {
     const policy = validatePurchasePolicy({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300000,
       handoffTtlMs: 900000, origin: options.policyOrigins[0] });
@@ -77,6 +80,7 @@ test('a rig buyer prepares delegated native terms and accepts a signed session b
       assert.equal(operation.terms.domain.chainIdentity, networkIdentityRecord().chainIdentity);
       assert.equal(operation.terms.protocol.wireProfile.pinVersion, 'rig/' + hash);
       const { operationId, token } = buyer.soleRetainedPurchase();
+      retainedId = operationId;
       const begin = await buyer.service.agreementBeginRequest({ operationId, token, address: buyer.walletAddress });
       assert.equal(begin.operation.state.protocol.sessionBegin.scope.route, '/dacs/v1/sessions/begin');
       assert.equal(begin.operation.state.protocol.sessionBegin.scope.seller, seller);
@@ -85,5 +89,24 @@ test('a rig buyer prepares delegated native terms and accepts a signed session b
       const accepted = await buyer.service.agreementBeginAccept({ operationId, token, buyerProofSignature: signed.data.signature ?? signed.data });
       assert.equal(accepted.operation.state.protocol.sessionBegin.claim, session.claim);
     } finally { await buyer.close(); }
+  }, quiet);
+
+  // The original purchase and handoff are still live across the deployment cutoff.
+  now.mock.mockImplementation(() => expires + 1);
+  assert.throws(() => withRigProfile(options.out, () => {}, quiet), /rig_profile_invalid/);
+  await withRigRecovery(options.out, async rig => {
+    assert.equal(rig.hash, hash);
+    const policy = validatePurchasePolicy({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300000,
+      handoffTtlMs: 900000, origin: options.policyOrigins[0] });
+    await openPurchasePolicy({ stateDir: dir, mode: 'readback', policy });
+    await assert.rejects(openPurchasePolicy({ stateDir: dir, mode: 'buy', policy }), /rig_profile_invalid/);
+    await assert.rejects(openBuyerState({ stateDir: dir, mode: 'buy', validatedPolicy: policy }), /rig_profile_invalid/);
+    const reader = await openBuyerReadback({ stateDir: dir, validatedPolicy: policy, rpcUrl: endpoint, transportAuthority: 'buyer',
+      keystorePath, passphrase: PASSPHRASE, buyerAddress, clock: { now: Date.now }, now: Date.now, sellerEnrollmentFile });
+    try {
+      assert.equal(reader.operationId, retainedId);
+      assert.deepEqual(Object.keys(reader.service).sort(), ['status', 'verifyDeal']);
+      assert.ok(await reader.service.status(reader.accountId, retainedId, reader.token));
+    } finally { await reader.close(); }
   }, quiet);
 });

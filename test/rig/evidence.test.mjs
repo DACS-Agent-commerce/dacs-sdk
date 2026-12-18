@@ -84,7 +84,14 @@ test('both driver verbs accept a single explicit selector and reject foreign ori
       '--listing-id', 'example', '--listing-version', '1', '--seller-claim', 'did:demos:agent:' + '3'.repeat(64), '--fee-ceiling-os', '1'] : [];
     messages.length = 0;
     assert.equal(await runTestnetBuy({ argv: [command, ...flags, ...buy], io }), 2);
-    assert.deepEqual(messages, [`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`, 'rig_profile_invalid\n']);
+    const warning = `WARNING rig mode profile sha256=${hash} — not testnet evidence\n`;
+    assert.deepEqual(messages, [warning, 'rig_profile_invalid\n']);
+    const expired = Date.now() + 31 * 86400000;
+    const clock = t.mock.method(Date, 'now', () => expired);
+    messages.length = 0;
+    assert.equal(await runTestnetBuy({ argv: [command, ...flags, ...buy], io }), 2);
+    assert.deepEqual(messages, command === 'buy' ? ['rig_profile_invalid\n'] : [warning, 'rig_profile_invalid\n']);
+    clock.mock.restore();
   }
 });
 

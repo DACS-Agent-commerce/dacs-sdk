@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, assertRigWrite } from '@kynesyslabs/dacs/rig';
 // The client's Node wallet session, held while purchase actions are held: the reviewed SDK wallet
 // session on Node demosdk, whose only route to the node is the client's native transport in the
 // same process (no socket of its own, no SDK retry, one RPC-authentication stamp source). Every
@@ -407,6 +407,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     return generation;
   }
   function admitSynchronously(pass, generation, { phase, checkContent }) {
+    assertRigWrite();
     if (!purchaseActionsAdmitted()) throw notAdmittedError();
     const local = owner.currentLocal();
     if (canonicalize(local) !== canonicalize(expectedLocal) || (qualify && generation !== local.connectionId)) fail('tp1_local_binding_changed');

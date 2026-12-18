@@ -1,4 +1,4 @@
-import { networkIdentityRecord, activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, activeRig, assertRigWrite, networkStamp } from '@kynesyslabs/dacs/rig';
 // The testnet buy driver's buyer: the durable state and its handoff secret, the owner's seller enrollment file, the
 // selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
 // bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
@@ -120,6 +120,7 @@ export function soleRetainedPurchase({ db, ops }) {
  */
 export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
   if (mode !== 'buy' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy or readback');
+  if (mode === 'buy') assertRigWrite();
   const handoffSecret = mode === 'buy' ? await createHandoffSecret(fsOps, stateDir) : await readHandoffSecret(fsOps, stateDir);
   const db = openDatabase(stateDir, mode);
   try {

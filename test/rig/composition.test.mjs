@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { networkIdentityRecord, withRigProfile } from '@kynesyslabs/dacs/rig';
+import { activeRig, assertRigWrite, loadRigProfile, networkIdentityRecord, withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
 import { assertTp1Binding, bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD as tp1 } from '@kynesyslabs/dacs/wire';
 import { createAuthorityReader } from '@kynesyslabs/dacs-client';
 import { createNodeAuthorityCapability, createNodeTransportOwner, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
@@ -120,4 +120,41 @@ test('buy driver opens a keystore, native source, receipt reader and passive ser
       assert.ok(buyer.openPassiveService());
     } finally { await buyer.close(); }
   }, quiet);
+});
+
+test('expiry permits only passive seller commands and bars promotion or stale writes', async t => {
+  const { dir, options, hash } = await fakeNode(t);
+  const networkProfile = { kind: 'rig', file: options.out };
+  const config = { format: 'dacs-seller-config/v1', dataDirectory: dir, keyPath: join(dir, 'seller-key.json'),
+    networkProfile, rpcUrl: options.rpc + '/', publicOrigin: null, listener: null, directoryOrigin: null,
+    listing: null, service: null, sellerApproval: null };
+  await writeFile(join(dir, 'seller.json'), JSON.stringify(config));
+  const expires = loadRigProfile(options.out).deployment.payload.observedAt + 30 * 86400000;
+  const now = t.mock.method(Date, 'now', () => expires);
+  await withRigRecovery(options.out, () => {
+    assert.throws(assertRigWrite, /rig_profile_invalid/);
+    assert.throws(() => withRigProfile(options.out, () => {}, quiet), /rig_profile_invalid/);
+  }, quiet);
+  await withRigProfile(options.out, () => {
+    assertRigWrite();
+    now.mock.mockImplementation(() => expires + 1);
+    assert.throws(assertRigWrite, /rig_profile_invalid/);
+  }, quiet);
+  let calls = 0;
+  const run = async () => {
+    assert.equal(activeRig().hash, hash);
+    assert.equal(activeRig().readOnly, true);
+    assert.equal((await readBoundSellerConfig(dir)).rpcUrl, config.rpcUrl);
+    calls++;
+  };
+  const commands = { status: { run }, backup: { run, options: ['--output'] }, doctor: { run }, start: { run },
+    'session-key': { run }, approvals: { run, operands: true } };
+  const invoke = (...args) => sellerMain([...args, '--data-dir', dir], { commands, stderr: quiet, stdout: quiet });
+  for (const args of [['status'], ['backup', '--output', join(dir, 'copy')], ['doctor'], ['approvals', 'list']]) {
+    assert.equal(await invoke(...args), 0);
+  }
+  for (const args of [['start'], ['session-key'], ['approvals', 'approve', 'example']]) assert.equal(await invoke(...args), 1);
+  assert.equal(calls, 4);
+  now.mock.mockImplementation(() => expires - 31 * 86400000);
+  assert.throws(() => withRigRecovery(options.out, () => {}, quiet), /rig_profile_invalid/);
 });
