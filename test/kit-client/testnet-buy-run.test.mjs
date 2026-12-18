@@ -762,3 +762,35 @@ test('the routing table rejects malformed wildcard values and names every retain
     }
   }
 });
+
+test('resume starts with the stored signature, then asks only for new payment approval and payment', async () => {
+  for (const stage of ['agreement-signing', 'agreement-anchored']) {
+    const buyer = happyBuyer(), clock = testClock();
+    const retained = operation('agreement_pending', stage);
+    retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.purchaseId, RETAINED_ID);
+    assert.deepEqual(buyer.calls[0], { name: 'agreementSubmit', args: [{ operationId: RETAINED_ID, token: 'tok-retained' }] });
+    assert.equal(buyer.calls[1].name, 'issueApprovalChallenge');
+    assert.equal(buyer.requestCount('sign'), 1);
+    assert.equal(buyer.requestCount('sendTransaction'), 1);
+    assert.equal(buyer.count('prepare'), 0);
+  }
+});
+
+test('resume refuses an expired window, unsigned Agreement or purchase past approval before any active call', async () => {
+  for (const reason of ['expired', 'unsigned', 'payment']) {
+    const buyer = happyBuyer(), clock = testClock();
+    const retained = reason === 'payment' ? operation('payment_handoff', 'seller-committed') : operation('agreement_pending', 'agreement-signing');
+    if (reason !== 'unsigned') retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + (reason === 'expired' ? 0 : 100_000) };
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.success, false);
+    assert.deepEqual(buyer.calls, []);
+  }
+});

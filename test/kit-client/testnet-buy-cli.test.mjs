@@ -830,3 +830,28 @@ for (const scenario of ['seller', 'buyer', 'both', 'earlier-refusal', 'readback'
     }
   });
 }
+
+test('resume requires existing policy and state, starts and stops the seller, and creates no purchase key', async t => {
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await realLimits.openPurchasePolicy({ stateDir: world.stateDir, mode: 'buy', policy: realLimits.validatePurchasePolicy(POLICY) });
+  let stopped = 0;
+  cells.seller = async () => ({ publicOrigin: PUBLIC_ORIGIN, stop: async () => { stopped++; return { exitCode: 0 }; } });
+  cells.buyer = options => {
+    assert.equal(options.mode, 'resume');
+    return { ...fakeBuyer(), resume: { operation: { id: RETAINED_ID } } };
+  };
+  cells.runPurchase = async ({ record, selection, resume }) => {
+    assert.equal(resume, true);
+    assert.equal(record.purchaseId, RETAINED_ID);
+    assert.equal(Object.hasOwn(selection, 'idempotencyKey'), false);
+    record.stop = { reason: 'none' };
+    record.success = true;
+  };
+  const argv = buyArgv(world);
+  argv[0] = 'resume';
+  assert.equal(await runTestnetBuy({ argv, io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(stopped, 1);
+  assert.equal(policyOpens.count, 1);
+  assert.equal((await readRecord(world.resultPath)).purchaseId, RETAINED_ID);
+});

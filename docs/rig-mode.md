@@ -119,6 +119,23 @@ node scripts/testnet-buy.mjs buy "${common[@]}" --seller-data-dir "$SELLER" \
   --fee-ceiling-os "$FEE_CEILING_OS" --result "$RUN.result.json"
 ```
 
+### Continue a signed Agreement
+
+For `agreement_commit_pending`, keep the buyer state, the seller data directory (including its session key) and all original arguments. Once the seller can start again, run this immediately in the same terminal environment. Choose a fresh result path for each attempt.
+
+```bash
+node scripts/testnet-buy.mjs resume "${common[@]}" --seller-data-dir "$SELLER" \
+  --directory-origin "$DIRECTORY_ORIGIN" --listing-id "$LISTING_ID" \
+  --listing-version "$LISTING_VERSION" --seller-claim "$SELLER_CLAIM" \
+  --fee-ceiling-os "$FEE_CEILING_OS" --result "$RUN.resume.json"
+```
+
+`resume` restarts the seller and verifies the sole retained purchase, wallet, network, policy, Listing and seller endpoint. It uses the original job, handoff and signed Agreement. It asks for the bound proposal and contribution through the authenticated Agreement state route. It never submits a second proposal. The seller must have finished and retained its contribution. If state is unavailable or unbound, the purchase stays pending. A previously issued Agreement CREATE can only be read back. An unanswered commitment command that would need retransmission is refused.
+
+Review prompts for **new** actions, including the first Agreement CREATE and payment approval. Recovery stops if payment has already started or the purchase has advanced past the pending Agreement. The 14-minute driver window runs from the original prepare time. The existing delegation must also have enough time left for the next action. Restarting cannot extend either window. After expiry use passive readback and reconcile the existing job before considering a new purchase.
+
+### Passive readback
+
 After an interruption or unknown outcome, use the same state and profile before considering another purchase.
 
 ```bash
@@ -150,4 +167,4 @@ node --test test/rig/node-replies.test.mjs
 node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.mjs
 ```
 
-The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.
+The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. One run delays the proposal response by 21 seconds. Another loses the answer after both Vet writes, restarts both parties and checks for a single proposal and exactly two Vet CREATEs across the restart. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.
