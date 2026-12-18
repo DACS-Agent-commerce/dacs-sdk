@@ -1,4 +1,5 @@
 // Rehosted native recovery assertions; no portal/browser or live wallet needed.
+import replies from '../../../test/rig/node-replies-b4f11ef.json' with { type: 'json' };
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
@@ -475,4 +476,22 @@ test('native passive read and readRetained never recover a pending accepted CREA
  const active=w.open();
  for(let reads=0;reads<2;reads++)await active.readRetained(w.retainedInput,{resend:true,authorizeResend:async()=>true});
  assert.deepEqual([w.counts.recoveries,w.resends[0]],[1,w.signed.signedTransaction]);
+});
+
+test('the seller anchor accepts only empty and null nonce extras', async () => {
+  const { raw } = replies.find(row => row.message === 'getAddressNonce');
+  for (const extra of [null, '', {}, 'x']) {
+    const w = await anchorFixture();
+    const nonce = JSON.parse(raw);
+    nonce.extra = extra;
+    w.source.readRpc = async () => nonce;
+    const publish = w.publish(w.open(), JOBS[0]);
+    if (extra === null || extra === '') {
+      await publish;
+      assert.equal(w.captured[0].transaction.content.nonce, 1);
+    } else {
+      await assert.rejects(publish, /seller nonce is unavailable/);
+      assert.equal(w.captured.length, 0);
+    }
+  }
 });

@@ -3,6 +3,7 @@
 // transactionHandlers.ts there). The classifiers run directly, then through the real transport, boundary and durable
 // journal against a scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
+import replies from '../../../test/rig/node-replies-b4f11ef.json' with { type: 'json' };
 import { test } from 'node:test';
 import { classifyStorageWriteSubmission, storageWriteAbsent } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
@@ -108,4 +109,17 @@ test('a not-found lookup is no absence proof for a write whose confirmation carr
   c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: Number.MAX_SAFE_INTEGER }) : undefined);
   assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+test('recovery requires an empty or null nonce extra before a resend', async t => {
+  const { raw } = replies.find(row => row.message === 'getAddressNonce');
+  for (const extra of [null, '', {}, 'x']) {
+    const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));
+    const nonce = JSON.parse(raw);
+    nonce.extra = extra;
+    c.answer = message => message === 'getAddressNonce' ? nonce
+      : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined;
+    await c.world.recover(tx);
+    assert.equal(c.calls.broadcastTx, extra === null || extra === '' ? 2 : 1);
+  }
 });
