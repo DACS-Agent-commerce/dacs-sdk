@@ -35,6 +35,8 @@ test('closed, canonical, signed profile with a private chain and valid age', asy
   const bytes = await readFile(options.out);
   for (const mutate of [
     p => { p.extra = true; }, p => { p.chain.other = 0; }, p => { p.deployment.payload.dirty = true; },
+    p => { p.railRecord.production = true; }, p => { p.railRecord.rail.railId = 'other'; },
+    p => { p.railRecord.rail.railVersion = 2; }, p => { p.railRecord.rail.availability = 'disabled'; },
     p => { p.railRecord.rail.signature.bad = ''; }, p => { p.railRecord.rail.network.kind = 'other'; },
     p => { p.railRecord.rail.signature.value = p.deployment.signature.value; },
     p => { p.chain.chainId = 'demos-MAINNET'; }, p => { p.chain.genesisHash = tp1.chainIdentity; },
