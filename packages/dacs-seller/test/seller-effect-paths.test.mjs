@@ -560,23 +560,26 @@ test('the Listing signature and the identity presentation are retained by signPa
   assert.equal(heldListing.counts.signs, 1, 'after an explicit resume the retry reused the held signature');
 
   const late = manualClock(), timing = testEffectBoundary({ clock: late });
-  let called = false;
-  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called = true; return new Promise(() => {}); } });
+  // Journal I/O can take arbitrarily many event-loop turns. Advance the manual
+  // clock only when the signer enters, failing if publication ends first.
+  const called = Promise.withResolvers();
+  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called.resolve(true); return new Promise(() => {}); } });
   const timedOut = settled(silent.publish(silent.draft));
-  for (let turn = 0; turn < 200 && !called; turn++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(called, true, 'the signer was called');
+  assert.equal(await Promise.race([called.promise, timedOut]), true, 'the signer was called');
   late.advance(10_000);
   assert.ok((await timedOut).codes.includes('eb_sign_timeout'), `refused eb_sign_timeout: ${(await timedOut).codes}`);
   assert.deepEqual(listingLanes(timing.dataDirectory).length === 0 ? [] : await statesOf(timing.dataDirectory, listingLanes(timing.dataDirectory)[0]), [], 'nothing was retained');
 
   const between = manualClock(), window = testEffectBoundary({ clock: between });
-  let lateStart = true, answer;
+  let lateStart = true;
+  const ready = Promise.withResolvers();
   // The session pass starts 6 s into the kit pass window, so the signer is called inside the window and answers 5 s later, after it ends.
   const session = { ...TEST_PASS_SESSION, runInEffectPass: async (handle, work) => { if (lateStart) { lateStart = false; between.advance(6_000); } return TEST_PASS_SESSION.runInEffectPass(handle, work); } };
   const { runCreate: betweenRunCreate } = createSellerCreatePass({ effectBoundary: window.effectBoundary, session, stopped: () => false, feeCeilingOs: String(WRITE_FEE_CEILING_OS), clock: between });
-  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { answer = () => resolve(LISTING_WALLET.signBytes(bytes)); }) });
+  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { ready.resolve(() => resolve(LISTING_WALLET.signBytes(bytes))); }) });
   const outcome = settled(slow.publish(slow.draft));
-  for (let turn = 0; turn < 200 && answer === undefined; turn++) await new Promise((resolve) => setImmediate(resolve));
+  const answer = await Promise.race([ready.promise, outcome]);
+  assert.equal(typeof answer, 'function', 'the delayed signer was called');
   between.advance(5_000);
   answer();
   assert.ok((await outcome).codes.includes('stop_check_timeout'), `refused stop_check_timeout: ${(await outcome).codes}`);
