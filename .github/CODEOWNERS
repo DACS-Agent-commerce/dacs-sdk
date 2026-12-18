@@ -39,6 +39,10 @@
 /scripts/release-policy-rules.mjs @randomblocker
 /scripts/release-identity.mjs @randomblocker
 /scripts/qualification-manifest.mjs @randomblocker
+/scripts/qualification-mode-guard.mjs @randomblocker
+/scripts/qualification-candidate.mjs @randomblocker
+/scripts/qualification-node-identity.mjs @randomblocker
+/scripts/qualification-node20-imports.mjs @randomblocker
 /scripts/admit-qualified-release.mjs @randomblocker
 /scripts/release-dependency-audit.mjs @randomblocker
 /scripts/node-qualification-record.mjs @randomblocker
