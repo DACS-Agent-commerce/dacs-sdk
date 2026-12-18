@@ -129,6 +129,10 @@ Readback verifies the original signed profile with the original operator pin, ch
 
 The seller can still run `status`, `backup`, `approvals list` and `doctor` with that profile. A backup writes a separate copy. Doctor may report expired deployment evidence. Starting the seller, publishing, approving, changing keys and new purchases require current qualification. Never refresh the original file in place. Use a newly qualified profile and fresh state for subsequent purchases.
 
+The purchase reader resolves native DEM v1 from the selected profile's verified steward record. Listing evidence reports `chainNetwork` as `rig`, `chainMode` as `rig-chain-read` and the selected profile stamp. The underlying wire profile retains the TP-1 module tuple and a rig-specific identity pin.
+
+The Agreement CREATE and native transfer prompts include the reference block. If the head advances by ten or more blocks during review, the driver discards the old approval and shows a new request and digest. Review it again. A new approval never replays a transaction after dispatch.
+
 ## Evidence and reset
 
 Rig results and local evidence carry `networkProfile` with `kind` equal to `rig` and `hash` equal to the canonical SHA-256. Databases carry the stamp in store metadata or signed state. Wire artifacts use the profile-bound pin version so their signature schemas remain unchanged. Preserve complete databases, journals and receipts. Do not copy individual rows, strip stamps or count rig runs toward TP-1 acceptance.
@@ -136,3 +140,14 @@ Rig results and local evidence carry `networkProfile` with `kind` equal to `rig`
 A new deployment, genesis, block two, signer, origin or regenerated file can change the digest. Resolve outstanding purchases first. Create fresh state and enrollment for a new digest. Keep prior runs with their original profiles. To return to TP-1 use the original TP-1 directory and enrollment and omit the selector on both sides.
 
 Run `node --test test/rig/*.test.mjs` after building to exercise the fake node, profile refusals, local seller and Directory transports, evidence separation and buyer and seller composition. Those tests never broadcast a funded purchase.
+
+### Offline purchase replay
+
+After building, run these from the SDK root with the development dependencies installed.
+
+```sh
+node --test test/rig/node-replies.test.mjs
+node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.mjs
+```
+
+The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. It uses the captured offering and node reads with test identities and a newly signed Listing, verifies the enrollment proof, and exercises policy approval, payment, delivery and readback. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.

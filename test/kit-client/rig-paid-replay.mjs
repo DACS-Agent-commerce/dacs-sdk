@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { register } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { fakeNode } from '../rig/fake-node.mjs';
+import replies from '../rig/node-replies-b4f11ef.json' with { type: 'json' };
+import { installFactoryStandIns } from '../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs';
+import capture from '../rig/live-d-reads.json' with { type: 'json' };
+
+// Keep the real purchase reader and the seller's signed CREATE pointers. Only
+// route the advertised seller origin to the in-process listener.
+installFactoryStandIns();
+register('./testnet-buy-https-loader.mjs', import.meta.url, { data: {
+  url: new URL('../../packages/dacs-client/src/dacs/seller-https-connector.mjs', import.meta.url).href,
+} });
+const { createPaidWorld, assertPaymentOnly } = await import('./paid-world.mjs');
+const { newDataDirectory } = await import('../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs');
+const { createTestnetAdmission } = await import('../../packages/dacs-seller/src/cli/testnet-admission.mjs');
+const { createPassiveListingReader } = await import('../../packages/dacs-seller/src/devnet-demo/passive-listing-reader.mjs');
+const { T0 } = await import('../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs');
+const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { readPackagedListingEvidence, sellerPublications, sellerPublicationAuthority } = await import('../../packages/dacs-seller/src/cli/seller-composition.mjs');
+const { entryFor, signResponse, testOnlyNodeKey, successEnvelope } = await import('../../packages/dacs-seller/test/helpers/enrollment-signing.mjs');
+const answer = (message, data) => replies.find(row => row.message === message && isDeepStrictEqual(row.data, data));
+
+test('rig buy with a delegated policy seller and rc.33 reads', async t => {
+  t.mock.method(Date, 'now', () => T0);
+  const { options, endpoint } = await fakeNode(t, {}, { replies, enrollmentKey: testOnlyNodeKey().publicKey });
+  // A blank seller.json is initialized before selecting its rig profile.
+  const initialize = AsyncLocalStorage.bind(newDataDirectory);
+  await withRigProfile(options.out, async rig => {
+    const { network, chainIdentity, pinVersion } = rig.record;
+    const pins = { network, chainIdentity, pinVersion, endpoint, transportAuthority: 'dacs-seller-tp1-node' };
+    const source = JSON.parse(capture.nodeReplies.find(row => row.message === 'getStorageProgram').raw).response;
+    // Keep host3's declaration shape, rebinding a fresh test signature and
+    // policy seller to this replay's operator, origins and enrollment signer.
+    const binding = { ...source.metadata.networkBinding, ...pins, bindingId: demosNetworkBindingId(pins),
+      ...sellerPublications(sellerPublicationAuthority()) };
+    const entry = claim => {
+      const item = entryFor(claim);
+      Object.assign(item.profile, { chainIdentity, pinVersion });
+      return item;
+    };
+    const height = JSON.parse(answer('getLastBlockNumber', {}).raw).response;
+    const enrolled = [], admitted = [];
+    const published = source.data;
+    const { title, description, category, tags } = published.offering;
+    const replay = {
+      initialize, binding, entry, evidence: await readPackagedListingEvidence(), policyOrigin: rig.policyOrigins[0],
+      afterFinalize(result, stage5, node) {
+        return async hook => {
+          const members = await result.afterFinalize(hook);
+          const reader = createPassiveListingReader({ endpoint, fetchImpl: node.fetch });
+          hook.lease.register(() => reader.close());
+          const stdout = { write(line, done) { admitted.push(JSON.parse(line).testnetListingAdmission); done(); } };
+          const sessionAdmission = createTestnetAdmission({ ...stage5, sessionAdmission: members.sessionAdmission,
+            chainIdentity, observeIdentity: hook.observeIdentity, reader, endpoint, stdout, now: Date.now });
+          return { ...members, sessionAdmission };
+        };
+      },
+      config: { listing: { listingId: published.listingId, displayName: published.seller.displayName, title, description, category, tags,
+        priceDem: published.pricing.price.amount, deadlineSecAfterCommit: published.terms.deadlineSecAfterCommit },
+        rpcUrl: endpoint, publicOrigin: rig.sellerOrigins[0], directoryOrigin: rig.directoryOrigins[0],
+        networkProfile: { kind: 'rig', file: options.out }, receiptFeeCeilings: { payFeeCeilingOs: '18000000000', anchorFeeCeilingOs: '18000000000' } },
+      signListing(signer, tx) {
+        Object.assign(tx.content, { chainIdentity, reference_block: height });
+        tx.hash = sha256Hex(JSON.stringify(tx.content));
+        tx.signature = { type: 'ed25519', data: '0x' + signer.signBytes(Buffer.from('demos-tx:v1:' + rig.signatureChainId + ':' + tx.hash)).toString('hex') };
+      },
+      install(node) {
+        const previous = node.fetch;
+        node.fetch = async (url, init) => {
+          const call = init.body && JSON.parse(init.body).params[0];
+          if (!call) return previous(url, init);
+          const { message, data } = call;
+          if (message === 'getParticipantEnrollmentProof') {
+            const { version, ...request } = data;
+            enrolled.push(request);
+            const signed = signResponse({ version, request, chainIdentity, height: 2, blockHash: rig.blockTwoHash, complete: true, entries: [entry(request.participantClaim)] });
+            return Response.json(successEnvelope(signed));
+          }
+          const row = answer(message, data);
+          if (row) return Response.json(JSON.parse(row.raw));
+          const response = await previous(url, init);
+          if (response.status !== 200) return response;
+          const value = await response.json();
+          if (call.extra === 'confirmTx') {
+            assert.equal(data.content.reference_block, height);
+            value.response.data.reference_block = height;
+          }
+          if (message === 'getTxByHash' && value.result === 200) value.response.blockNumber = height;
+          if (message === 'getTransactionStatus' && value.response?.state === 'included') value.response.blockNumber = height;
+          return Response.json(value);
+        };
+      },
+    };
+    const world = await createPaidWorld(t, { seams: {}, replay });
+    const { buyer, record } = await world.run();
+    assert.equal(record.success, true, JSON.stringify(record.steps));
+    assert.ok(admitted.length);
+    assert.ok(enrolled.length);
+    assert.equal(enrolled[0].listingPin.contentHash, world.verification.contentHash);
+    const payments = world.prompts.filter(prompt => prompt.content?.action === 'native DEM transfer');
+    assert.equal(payments.length, 1);
+    assert.equal(payments[0].content.referenceBlock, height);
+    assert.equal(payments[0].content.amountOs, '1000000000');
+    assert.equal(world.active.at(-1).operation.status, 'settled_verified');
+    assertPaymentOnly(record.readback);
+    assertPaymentOnly(await world.readback(buyer));
+    assert.deepEqual(world.manual.asked.map(ask => ask.request.content.artifactKind), []);
+    t.diagnostic('listing-verify=ok price-check=ok discovery-verify=ok enrollment=ok manual-asks=0');
+    t.diagnostic(record.steps.map(row => row.step + '=' + row.outcome).join(' '));
+  }, { write() {} });
+});

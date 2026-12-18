@@ -138,8 +138,8 @@ export function scriptedNode(published) {
 }
 
 /** Stage 5's fields for `listing` adopted from `node`, read once through the production passive reader the way an adoption does. */
-export async function adoptedStageFields(node, listing) {
-  const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: node.fetch });
+export async function adoptedStageFields(node, listing, endpoint = RPC_URL) {
+  const reader = createPassiveListingReader({ endpoint, fetchImpl: node.fetch });
   try {
     const logicalAddress = listingAddress(listing.seller.identity.presentedBy, listing.listingId, listing.listingVersion);
     const { receipt } = await reader.readPublishedListing({ logicalAddress, writer: listing.seller.identity.presentedBy });
