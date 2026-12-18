@@ -36,6 +36,7 @@ export function entryPointClosure() {
   visit('src/listing/read-only-verifier.mjs');
   visit('src/wallet/keyless-effect-sources.mjs');
   visit('src/host/verified-enrollment-reader.mjs');
+  visit('src/host/buyer-protocol-inputs.mjs');
   for (const path of PACKED_UNREACHED_MODULES) files.add(path);
   return [...files].sort();
 }

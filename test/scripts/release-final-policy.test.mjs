@@ -19,12 +19,13 @@ import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 const CLIENT_EXPORTS = [
   ".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
   "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts",
-  "./listing/read-only", "./effect-sources", "./host/verified-enrollment-reader",
+  "./listing/read-only", "./effect-sources", "./host/verified-enrollment-reader", "./host/buyer-protocol-inputs",
 ];
 const CLIENT_TARGETS = {
   "./purchase/evidence-recorder": "./src/passive-evidence-recorder.mjs",
   "./effect-sources": "./src/wallet/keyless-effect-sources.mjs",
   "./host/verified-enrollment-reader": "./src/host/verified-enrollment-reader.mjs",
+  "./host/buyer-protocol-inputs": "./src/host/buyer-protocol-inputs.mjs",
 };
 const CORE_RELEASE_DOCUMENTS = ["docs/testnet-profile-tp1.md", "docs/about-the-testnet-release.md", "conformance/tp1-register.json"];
 
