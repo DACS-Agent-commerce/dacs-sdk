@@ -4,6 +4,8 @@
 import * as wire from '@kynesyslabs/dacs/wire';
 
 const selection = () => wire.selectedRig?.();
+// A signed reference is usable from its height through the next nine blocks.
+export const RIG_REFERENCE_WINDOW = 10;
 export const activeRig = () => selection()?.profile;
 export const selectedNodeEndpoint = wire.selectedNodeEndpoint ?? wire.canonicalNodeEndpoint;
 export const networkIdentityRecord = () => activeRig()?.record ?? wire.TP1_APPROVED_IDENTITY_RECORD;

@@ -1,4 +1,3 @@
-import { confirmationTransaction } from './payload-helpers.mjs';
 import { activeRig, selectedTransactionMessage, matchesRigDomain } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // The seller composition's payment-evidence CREATE adapter. `signCreate` signs one storage CREATE on the signer reservation
@@ -62,7 +61,7 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { nativeWalletLaneKey } from './devnet-native-transport.mjs';
-import { hasKeys } from './payload-helpers.mjs';
+import { confirmationTransaction, hasKeys } from './payload-helpers.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 
 const OPERATION = 'payment-evidence';

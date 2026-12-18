@@ -2,13 +2,14 @@
 // approval content and the content Demos will sign. The host approves those exact bytes and authorizes them into a one-use permit, which one
 // `wallet.request` inside the pass spends: the wallet's approval callback and its final signature check compare against the prepared copies.
 // A keystore send without a valid permit is refused before anything is signed or sent. Internal: `node-wallet-session.mjs` binds it.
-import { activeRig } from '../util/network-selection.mjs';
+import { failedRigConfirmation } from '../devnet-demo/issued-readback.mjs';
+import { assertHandoff } from '../dacs/retained-native-lane-proof.mjs';
+import { activeRig, RIG_REFERENCE_WINDOW } from '../util/network-selection.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 
-const RIG_REFERENCE_WINDOW = 10;
 const PAID_JSON_MAX_DEPTH = 64;
 const PAID_JSON_MAX_BYTES = 256 * 1024;
 const RETAINED_NATIVE_STAGES = ['observed', 'failed'];
@@ -216,4 +217,25 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
   });
+}
+
+// This entry belongs only to a rig keystore composition. Reuse its live SDK
+// instance for RPC authentication without retaining another copy of the key.
+export function createRigPaymentResume({ transport, reopenGrants, locked, address }) {
+  let rigWallet;
+  const onWallet = wallet => { rigWallet = new WeakRef(wallet); };
+  async function resumeRigPayment({ operation, coords, handoff, currentAuthorization }) {
+    if (!activeRig() || locked() || address() !== coords.from
+      || operation.status !== 'payment_handoff' || operation.state.protocol.stage !== 'seller-committed'
+      || currentAuthorization() !== true) fail('approval_required', 'the original payment authorization is required');
+    assertHandoff(operation, coords, handoff, true);
+    const scope = await failedRigConfirmation(transport, coords);
+    if (!scope) return;
+    const capability = reopenGrants.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
+    await transport.reopenWithheldBroadcast({ capability, signRpc: async hash => {
+      if (locked() || currentAuthorization() !== true) fail('approval_required', 'the original payment authorization is required');
+      return (await rigWallet.deref().signMessage(hash, { raw: true })).data;
+    } });
+  }
+  return { onWallet, resumeRigPayment };
 }

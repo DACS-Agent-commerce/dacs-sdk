@@ -33,7 +33,7 @@ const { entryFor, signResponse, testOnlyNodeKey, successEnvelope } = await impor
 const answer = (message, data) => replies.find(row => row.message === message && isDeepStrictEqual(row.data, data));
 
 const proposals = '/dacs/v1/agreements/proposals', commitments = '/dacs/v1/commitments', paymentsRoute = '/dacs/v1/payments';
-for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', null]) test('rig buy with a delegated policy seller and rc.33 reads, ' +
+for (const lost of ['payment-confirm', 'payment-expired', 'nonce-consumed', commitments, proposals, paymentsRoute, 'payment-report', null]) test('rig buy with a delegated policy seller and rc.33 reads, ' +
   (lost ? 'lost answer and restart ' + lost : 'slow proposal and commitment'), async t => {
   let wall;
   t.mock.method(Date, 'now', () => T0 + (wall?.offsetMs ?? 0));
@@ -55,6 +55,8 @@ for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', nul
     };
     const height = JSON.parse(answer('getLastBlockNumber', {}).raw).response;
     let head = height, original;
+    const confirmations = [];
+    const interrupted = ['payment-confirm', 'payment-expired', 'nonce-consumed'].includes(lost);
     const blockOf = hash => original?.has(hash) ? height : head;
     const enrolled = [], admitted = [];
     const published = source.data;
@@ -112,16 +114,29 @@ for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', nul
           const value = await response.json();
           // Use the captured envelopes and name-index row shape with this
           // run's addresses, programs and per-wallet nonce.
+          if (message === 'getAddressNonce' && original && lost === 'nonce-consumed' && data.address === confirmations[0].content.from) {
+            return Response.json({ ...nonce, response: confirmations[0].content.nonce });
+          }
           if (message === 'getAddressNonce') return Response.json({ ...nonce, response: value.response });
           if (message === 'searchStoragePrograms') {
             return Response.json({ ...search, response: value.response.map(({ programName, storageAddress }) =>
               ({ ...search.response[0], programName, storageAddress })) });
           }
           if (call.extra === 'confirmTx') {
-            assert.equal(data.content.reference_block, head);
-            value.response.data.reference_block = head;
-            if (data.content.type === 'native') {
-              value.response.data.transaction.attrs = { reference_block: head, total_fee: '2000000000' };
+            const native = data.content.type === 'native';
+            const reference = native && interrupted ? height : head;
+            assert.equal(data.content.reference_block, reference);
+            value.response.data.reference_block = reference;
+            if (native) {
+              confirmations.push(data);
+              // Leave buy-010's exact journal state (signed_bytes_changed)
+              // before restart, then return rc.33's valid confirmation.
+              const mismatch = interrupted && confirmations.length === 1;
+              value.response.data.transaction.attrs = { reference_block: mismatch ? reference + 1 : reference, total_fee: '2000000000' };
+            } else if (lost === 'payment-report') {
+              // Also exercise a decorated CREATE through each writer. The
+              // other cases keep the exact CREATE echo inferred from host3.
+              value.response.data.transaction.attrs = { reference_block: reference, total_fee: '2000000000' };
             }
           }
           if (message === 'getTxByHash' && value.result === 200) value.response.blockNumber = blockOf(data.hash);
@@ -188,7 +203,12 @@ for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', nul
     const stopBeforeReport = lost === 'payment-report';
     let { buyer, record } = await world.run({ stopBeforeReport });
     if (lost) {
-      if (lost !== paymentsRoute && !stopBeforeReport) assert.ok(record.steps.some(row => row.code === 'agreement_commit_pending'), JSON.stringify(record.steps));
+      if (interrupted) {
+        assert.ok(record.steps.some(row => row.step === 'payment-handoff' && row.code === 'upstream_unavailable'), JSON.stringify(record.steps));
+        assert.equal(confirmations.length, 1);
+        assert.equal(world.node.broadcasts.some(tx => tx.content.type === 'native'), false);
+      }
+      if (!interrupted && lost !== paymentsRoute && !stopBeforeReport) assert.ok(record.steps.some(row => row.code === 'agreement_commit_pending'), JSON.stringify(record.steps));
       if (stopBeforeReport) assert.ok(record.steps.some(row => row.step === 'payment-report'), JSON.stringify(record.steps));
       const { operationId } = buyer.soleRetainedPurchase();
       const job = world.prepared[0].terms.protocol.jobId;
@@ -209,18 +229,40 @@ for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', nul
         // in its block and include subsequent transactions seven blocks later.
         original = new Set(world.node.applied.keys());
         world.wall.offsetMs += 70_000;
-        head += 7;
+        head += lost === 'payment-expired' ? 10 : 7;
       }
       await world.restartSeller();
       ({ buyer, record } = await world.resume());
       assert.equal(record.purchaseId, operationId);
+      if (interrupted) {
+        assert.equal(world.nativeSignatures.length, 1);
+        if (lost !== 'payment-confirm') {
+          assert.equal(record.success, false);
+          const expected = lost === 'payment-expired' ? 'reference_block_expired' : 'nonce_consumed';
+          assert.ok(record.steps.some(row => row.code === expected || row.causeCode === expected), JSON.stringify(record.steps));
+          await buyer.close();
+          const again = await world.resume();
+          assert.equal(again.record.success, false);
+          assert.equal(world.nativeSignatures.length, 1);
+          assert.equal(confirmations.length, 1);
+          assert.equal(world.node.broadcasts.some(tx => tx.content.type === 'native'), false);
+          return;
+        }
+        assert.equal(confirmations.length, 2, JSON.stringify(record.steps));
+        assert.ok(JSON.stringify(confirmations[0]) === JSON.stringify(confirmations[1]));
+        const payments = world.node.broadcasts.filter(tx => tx.content.type === 'native');
+        assert.equal(payments.length, 1);
+        const { attrs, ...broadcast } = payments[0];
+        assert.deepEqual(attrs, { reference_block: height, total_fee: '2000000000' });
+        assert.ok(JSON.stringify(broadcast) === JSON.stringify(confirmations[0]));
+      }
       assert.equal(buyer.resume.operation.terms.protocol.jobId, job);
       const retained = buyer.resume.operation.state.protocol;
       if (lost === proposals) {
         const attempt = retained.attempts.at(-1);
         assert.deepEqual([attempt.step, attempt.outcome, attempt.causeCode], ['agreement', 'indeterminate', 'timeout']);
         assert.equal(commands[before], '/dacs/v1/agreements/state');
-      } else if (stopBeforeReport) {
+      } else if (stopBeforeReport || interrupted) {
         assert.equal(buyer.resume.operation.status, 'payment_handoff');
         assert.equal(commands[before], paymentsRoute);
       } else {

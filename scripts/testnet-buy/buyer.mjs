@@ -22,7 +22,7 @@ import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/dev
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { resumeStep, TOKEN_WINDOW_MS } from './steps.mjs';
-import { createPaidApprovedWalletFactory } from './approval.mjs';
+import { createPaidApprovedWalletFactory, inPaidPass } from './approval.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -505,7 +505,8 @@ export async function composeTestnetBuyer(options) {
         throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
       }
     } });
-    const paidFactory = createPaidApprovedWalletFactory({ approval, session: composition, owner, binding, ceilingOs: feeCeilingOs, now });
+    const paid = { approval, session: composition, owner, binding, ceilingOs: feeCeilingOs, now };
+    const paidFactory = createPaidApprovedWalletFactory(paid);
     const receiptFeeCeilings = Object.freeze({ payFeeCeilingOs: feeCeilingOs, anchorFeeCeilingOs: feeCeilingOs });
     const purposes = { APPROVE_PURCHASE: purchasePolicy.purpose };
     const config = { demAmountEncoding: 'os-string', publicOrigin: purchasePolicy.origin };
@@ -516,9 +517,31 @@ export async function composeTestnetBuyer(options) {
         nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
+    // Only the explicit rig resume command may complete a pre-broadcast
+    // confirmation. Rechecks and passive services never receive this entry.
+    async function resumePayment({ operationId, token }) {
+      const operation = resume.operation;
+      const coords = coordinates.get(operationId);
+      if (!coords || coords.reportedTxHash || coords.verifiedAt) return;
+      const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
+      const handoff = ops.history(operationId).findLast(event => event.type === 'payment_handoff');
+      const snapshot = canonicalize({ operation, coords });
+      const currentAuthorization = () => {
+        const approved = approvalFor.get(operationId);
+        if (closed || latch.stopped() || clock.now() >= resume.tokenWindowEnd || now() >= operation.state.protocol.sessionDelegation.payload.expiresAt
+          || operationId !== operation.id || approved?.signer_address !== walletAddress || approved.terms_hash !== operation.termsHash
+          || canonicalize({ operation: ops.getByHandoff(operationId, token), coords: coordinates.get(operationId) }) !== snapshot) {
+          throw refusal('payment_recovery_uncertain', 'the original payment authorization is no longer current');
+        }
+        return true;
+      };
+      currentAuthorization();
+      return inPaidPass(paid, () => composition.resumeRigPayment({ operation, coords, handoff, currentAuthorization }), [currentAuthorization]);
+    }
     return Object.freeze({
       service, protocol, verifier, wallet: paidFactory(), binding, accountId, walletAddress,
       ...(resume ? { resume } : {}),
+      ...(rig && resume?.operation.status === 'payment_handoff' ? { resumePayment } : {}),
       registerVerifiedSeller(verified, options) {
         if (resume && (verified.contentHash !== resume.operation.terms.listing.contentHash
           || options.publicOrigin !== resume.operation.terms.protocol.sellerAgent)) {

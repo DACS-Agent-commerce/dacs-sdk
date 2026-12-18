@@ -418,6 +418,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           stepOf('payment-approval'); completed = 'approve';
         } else if (next === 'recoverPayment') {
           currentStep = 'payment-report';
+          if (buyer.resumePayment) await activeCall(() => buyer.resumePayment({ operationId, token }));
           const recovered = await activeCall(() => buyer.service.protocolRecheck({ operationId, token }));
           operation = recovered.operation;
           if (!['broadcast_reported', 'settled_verified'].includes(operation?.status)) {

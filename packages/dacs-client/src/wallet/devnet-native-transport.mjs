@@ -1,5 +1,5 @@
 import { emptyOrNull, rigReadReply } from '../util/node-read-envelope.mjs';
-import { activeRig, matchesRigDomain } from '../util/network-selection.mjs';
+import { activeRig, matchesRigDomain, RIG_REFERENCE_WINDOW } from '../util/network-selection.mjs';
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
 // The caller supplies independently trusted pins, the actual transport owner
@@ -438,6 +438,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // check) runs its stop await, its synchronous checks and the pass's current-authorization check, and
   // calls the request in the same synchronous run, so no await separates the checks from `fetchImpl`.
   const transmit = async (body, headers, { final, pass }) => {
+    const call = body.params[0];
+    const content = call.extra === 'confirmTx' ? call.data.content : call.data.response.data.transaction.content;
+    if (reopening.getStore() && activeRig() && content.type === 'native') {
+      // A stale signature cannot be refreshed. Check before both requests, even
+      // when the reference or nonce ceased to be usable during confirmation.
+      const nonce = nonceFromNode(await node('getAddressNonce', { address: content.from }));
+      if (nonce !== content.nonce - 1) fail('nonce_consumed', 'the retained transfer no longer owns the next nonce');
+      const height = await node('getLastBlockNumber', {});
+      const reference = content.reference_block;
+      if (!Number.isSafeInteger(height) || !Number.isSafeInteger(reference) || reference < 0
+        || height < reference || height - reference >= RIG_REFERENCE_WINDOW) fail('reference_block_expired', 'the signed payment is outside its original block window');
+    }
     await context();
     return final(() => assertCurrentAuthorization(pass), () => post(body, headers));
   };

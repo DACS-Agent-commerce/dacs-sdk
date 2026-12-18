@@ -30,6 +30,30 @@ const quiet = { write() {} };
 const head = JSON.parse(replies.find(row => row.message === 'getLastBlockNumber').raw).response;
 const laterHead = head + 10000;
 
+test('only the two validated rc.33 attributes may be omitted from the signed-byte comparison', async () => {
+  const { confirmationTransaction } = await import('@kynesyslabs/dacs-client/node-wallet');
+  const reference_block = 4694;
+  const content = { type: 'native', reference_block,
+    transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0' } };
+  const signed = { content, signature: {}, hash: 'test', status: '', blockNumber: null };
+  const attrs = { reference_block, total_fee: '2000000000' };
+  const data = { reference_block, transaction: { ...signed, attrs } };
+  const bytes = JSON.stringify(data);
+  assert.equal(JSON.stringify(confirmationTransaction(data, true)), JSON.stringify(signed));
+  assert.equal(JSON.stringify(data), bytes);
+  assert.equal(confirmationTransaction(data, false), null);
+  assert.equal(confirmationTransaction({ transaction: signed }, false), signed);
+  assert.equal(confirmationTransaction({ ...data, transaction: signed }, true), null);
+  assert.equal(confirmationTransaction({ ...data, reference_block: reference_block + 1 }, true), null);
+  for (const bad of [null, [], {}, { reference_block }, { ...attrs, reference_block: '4694' },
+    ...[0, '01', '-1', '1e9', '2000000001'].map(total_fee => ({ ...attrs, total_fee }))]) {
+    assert.equal(confirmationTransaction({ ...data, transaction: { ...signed, attrs: bad } }, true), null);
+  }
+  // The comparison remains order-sensitive, including fields outside content.
+  const reordered = { ...data, transaction: { hash: signed.hash, ...signed, attrs } };
+  assert.notEqual(JSON.stringify(confirmationTransaction(reordered, true)), JSON.stringify(signed));
+});
+
 // b4f11efe manageExecution -> endpointValidation -> confirmTransaction.
 // Neither the legacy Transaction.confirmTx helper nor its signature is on this path.
 function listingAnswer(tx, key, scenario) {
