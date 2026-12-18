@@ -1,7 +1,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
-import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { sellerCauseDiagnostic, sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config-error.mjs';
 import { filesystemCause, readBoundedFile } from './report-limits.mjs';
 import { usageError } from './usage-error.mjs';
@@ -202,7 +202,8 @@ function refusalReport(error) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
   const forwarded = Object.fromEntries(FORWARDED_FIELDS.map((name) => [name, ownString(error, name)]));
-  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
+  const diagnostic = sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
+  return sellerCauseDiagnostic(error, diagnostic);
 }
 
 /**
