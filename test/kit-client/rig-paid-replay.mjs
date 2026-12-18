@@ -32,9 +32,11 @@ const { readPackagedListingEvidence, sellerPublications, sellerPublicationAuthor
 const { entryFor, signResponse, testOnlyNodeKey, successEnvelope } = await import('../../packages/dacs-seller/test/helpers/enrollment-signing.mjs');
 const answer = (message, data) => replies.find(row => row.message === message && isDeepStrictEqual(row.data, data));
 
-for (const lost of [true, false]) test('rig buy with a delegated policy seller and rc.33 reads, ' +
-  (lost ? 'lost proposal answer and restart' : 'slow proposal'), async t => {
-  t.mock.method(Date, 'now', () => T0);
+const proposals = '/dacs/v1/agreements/proposals', commitments = '/dacs/v1/commitments', paymentsRoute = '/dacs/v1/payments';
+for (const lost of [commitments, proposals, paymentsRoute, 'payment-report', null]) test('rig buy with a delegated policy seller and rc.33 reads, ' +
+  (lost ? 'lost answer and restart ' + lost : 'slow proposal and commitment'), async t => {
+  let wall;
+  t.mock.method(Date, 'now', () => T0 + (wall?.offsetMs ?? 0));
   const { options, endpoint } = await fakeNode(t, {}, { replies, enrollmentKey: testOnlyNodeKey().publicKey });
   // A blank seller.json is initialized before selecting its rig profile.
   const initialize = AsyncLocalStorage.bind(newDataDirectory);
@@ -52,6 +54,8 @@ for (const lost of [true, false]) test('rig buy with a delegated policy seller a
       return item;
     };
     const height = JSON.parse(answer('getLastBlockNumber', {}).raw).response;
+    let head = height, original;
+    const blockOf = hash => original?.has(hash) ? height : head;
     const enrolled = [], admitted = [];
     const published = source.data;
     const search = JSON.parse(capture.nodeReplies.find(row => row.message === 'searchStoragePrograms').raw);
@@ -101,6 +105,7 @@ for (const lost of [true, false]) test('rig buy with a delegated policy seller a
             return Response.json(successEnvelope(signed));
           }
           const row = answer(message, data);
+          if (message === 'getLastBlockNumber') return Response.json({ ...JSON.parse(row.raw), response: head });
           if (row) return Response.json(JSON.parse(row.raw));
           const response = await previous(url, init);
           if (response.status !== 200) return response;
@@ -113,17 +118,26 @@ for (const lost of [true, false]) test('rig buy with a delegated policy seller a
               ({ ...search.response[0], programName, storageAddress })) });
           }
           if (call.extra === 'confirmTx') {
-            assert.equal(data.content.reference_block, height);
-            value.response.data.reference_block = height;
+            assert.equal(data.content.reference_block, head);
+            value.response.data.reference_block = head;
           }
-          if (message === 'getTxByHash' && value.result === 200) value.response.blockNumber = height;
-          if (message === 'getTransactionStatus' && value.response?.state === 'included') value.response.blockNumber = height;
+          if (message === 'getTxByHash' && value.result === 200) value.response.blockNumber = blockOf(data.hash);
+          if (message === 'getTransactionStatus' && value.response?.state === 'included') value.response.blockNumber = blockOf(data.hash);
+          if (message === 'getBlockByNumber' && original) {
+            const block = value.response;
+            block.content.ordered_transactions = block.content.ordered_transactions.filter(hash => blockOf(hash) === data.blockNumber);
+            if (data.blockNumber === head) {
+              block.hash = 'c'.repeat(64);
+              block.content.timestamp = Math.floor(Date.now() / 1000);
+            }
+          }
           return Response.json(value);
         };
       },
     };
     const world = await createPaidWorld(t, { seams: {}, replay });
     const { listing } = world;
+    wall = world.wall;
     assert.equal(world.stage5.origin, 'local-stages');
     assert.equal(world.node.broadcasts.length, 1);
     const produce = await loadServiceProducer(world.config.service, world.signer.claim);
@@ -133,66 +147,115 @@ for (const lost of [true, false]) test('rig buy with a delegated policy seller a
     t.diagnostic(`published ${listing.listingId} expectedSizeBytes=${listing.offering.deliverable.expectedSizeBytes}`);
     const vetWrites = () => world.node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === 'CompositeVerificationRecord');
     const forward = globalThis.__dacsTestnetBuyFetchImpl;
-    const commands = [], vetCounts = [];
+    const commands = [], vetCounts = [], dispatched = [];
     globalThis.__dacsTestnetBuyFetchImpl = async (url, init) => {
       if (!init.body) return forward(url, init);
       const route = JSON.parse(Buffer.from(init.body)).body?.route;
       commands.push(route);
-      if (route === '/dacs/v1/agreements/proposals') vetCounts.push(vetWrites().length);
-      const response = await forward(url, init);
-      if (route === '/dacs/v1/agreements/proposals') {
+      if (commands.length > 20) {
+        world.options.clock.advance(840_000);
+        throw new Error('unexpected command loop');
+      }
+      if (route === lost) dispatched.push(Buffer.from(init.body));
+      if (route === proposals) vetCounts.push(vetWrites().length);
+      const started = performance.now();
+      // The pinned connector uses one connection per send. Mirror that
+      // here across simulated block waits and seller restarts.
+      const response = await forward(url, { ...init, headers: { ...init.headers, connection: 'close' } });
+      if (lost && route === lost && dispatched.length > 1) {
+        t.diagnostic('replay status=' + response.status + ' lookup=' + init.headers['x-dacs-replay-only']);
+        assert.equal(response.status, 200);
+        assert.equal(init.headers['x-dacs-replay-only'], '1');
+      }
+      if ((lost && route === lost && dispatched.length === 1) || (!lost && [proposals, commitments].includes(route))) {
         assert.equal(response.status, 200);
         if (lost) {
           await response.arrayBuffer();
+          if (route === paymentsRoute) world.options.latch.stop('unknown-outcome');
           throw Object.assign(new Error('seller https deadline expired'), { causeCode: 'timeout', dispatched: 'unknown' });
         }
-        await new Promise(resolve => setTimeout(resolve, 21_000));
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, 21_000 - (performance.now() - started))));
         init.signal.throwIfAborted();
+        const elapsed = Math.floor(performance.now() - started);
+        assert.ok(elapsed >= 20_000);
+        t.diagnostic(route + ' elapsed ms=' + elapsed);
       }
       return response;
     };
-    let { buyer, record } = await world.run();
+    const stopBeforeReport = lost === 'payment-report';
+    let { buyer, record } = await world.run({ stopBeforeReport });
     if (lost) {
-      assert.ok(record.steps.some(row => row.code === 'agreement_commit_pending'), JSON.stringify(record.steps));
+      if (lost !== paymentsRoute && !stopBeforeReport) assert.ok(record.steps.some(row => row.code === 'agreement_commit_pending'), JSON.stringify(record.steps));
+      if (stopBeforeReport) assert.ok(record.steps.some(row => row.step === 'payment-report'), JSON.stringify(record.steps));
       const { operationId } = buyer.soleRetainedPurchase();
       const job = world.prepared[0].terms.protocol.jobId;
-      assert.equal(world.prompts.length, 4);
-      assert.equal(world.nativeSignatures.length, 0);
+      if (lost === proposals) {
+        assert.equal(world.prompts.length, 4);
+        assert.equal(world.nativeSignatures.length, 0);
+      }
       assert.equal(vetWrites().length, 2);
+      assert.equal(record.success, false);
       const before = commands.length;
       await buyer.close();
       const reopen = changes => composeTestnetBuyer({ ...world.options, mode: 'resume', ...changes });
       await assert.rejects(reopen({ now: () => T0 + 840_000 }), { code: 'token_window_elapsed' });
       await assert.rejects(reopen({ selection: { ...world.options.selection, version: 2 } }), { code: 'retained_purchase_mismatch' });
       assert.equal(commands.length, before);
+      if (lost !== proposals) {
+        // The original wire answer has expired. Keep every original CREATE
+        // in its block and include subsequent transactions seven blocks later.
+        original = new Set(world.node.applied.keys());
+        world.wall.offsetMs += 70_000;
+        head += 7;
+      }
       await world.restartSeller();
       ({ buyer, record } = await world.resume());
       assert.equal(record.purchaseId, operationId);
       assert.equal(buyer.resume.operation.terms.protocol.jobId, job);
-      const attempt = buyer.resume.operation.state.protocol.attempts.at(-1);
-      assert.deepEqual([attempt.step, attempt.outcome, attempt.causeCode], ['agreement', 'indeterminate', 'timeout']);
+      const retained = buyer.resume.operation.state.protocol;
+      if (lost === proposals) {
+        const attempt = retained.attempts.at(-1);
+        assert.deepEqual([attempt.step, attempt.outcome, attempt.causeCode], ['agreement', 'indeterminate', 'timeout']);
+        assert.equal(commands[before], '/dacs/v1/agreements/state');
+      } else if (stopBeforeReport) {
+        assert.equal(buyer.resume.operation.status, 'payment_handoff');
+        assert.equal(commands[before], paymentsRoute);
+      } else {
+        if (lost === commitments) assert.equal(retained.stage, 'agreement-anchored');
+        assert.equal(commands[before], lost);
+        assert.equal(dispatched.length, 2);
+        assert.deepEqual(dispatched[0], dispatched[1]);
+      }
       assert.equal(world.node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === 'Agreement').length, 1);
       assert.equal(new Set(world.prompts.map(prompt => canonicalize(prompt))).size, world.prompts.length);
       assert.equal(world.prepared.length, 1);
-      assert.equal(commands[before], '/dacs/v1/agreements/state');
       assert.ok(!record.steps.some(row => row.step === 'prepare' || row.step === 'agreement-plan'));
-      t.diagnostic('agreement_commit_pending -> restarted both parties -> signed state read for same job');
+      t.diagnostic('restarted both parties at ' + retained.stage + ' for same job');
     }
     assert.deepEqual(vetCounts, [2], 'one proposal, with both Vet CREATEs already retained at dispatch');
     assert.equal(vetWrites().length, 2);
     assert.equal(record.success, true, JSON.stringify(record.steps));
+    for (const kind of ['Agreement', 'FinalityCommitmentRecord', 'SettlementEvidence', 'Deliverable']) {
+      assert.equal(world.node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === kind).length, 1, kind);
+    }
     assert.ok(admitted.length);
     assert.ok(enrolled.length);
     assert.equal(enrolled[0].listingPin.contentHash, world.verification.contentHash);
     const payments = world.prompts.filter(prompt => prompt.content?.action === 'native DEM transfer');
     assert.equal(payments.length, 1);
-    assert.equal(payments[0].content.referenceBlock, height);
+    assert.equal(payments[0].content.referenceBlock, lost === commitments ? head : height);
     assert.equal(payments[0].content.amountOs, '1000000000');
     assert.equal(world.active.at(-1).operation.status, 'settled_verified');
     assertPaymentOnly(record.readback);
     await buyer.close();
     const writes = world.node.broadcasts.length;
-    if (lost) await assert.rejects(composeTestnetBuyer({ ...world.options, mode: 'resume' }), { code: 'agreement_resume_refused' });
+    if (lost === commitments) {
+      const completed = await world.resume();
+      assert.equal(completed.record.success, true, JSON.stringify(completed.record.steps));
+      assertPaymentOnly(completed.record.readback);
+      assert.equal(world.node.broadcasts.length, writes);
+      await completed.buyer.close();
+    }
     const { purchasePolicy, clock } = world.options;
     const reopened = await openBuyerReadback({ ...world.options, validatedPolicy: purchasePolicy });
     try {

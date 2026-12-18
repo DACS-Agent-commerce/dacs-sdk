@@ -145,6 +145,21 @@ export function resolveNextStep(operation, completedStep) {
     && cellMatches(completedStep, row.completed))?.next ?? null;
 }
 
+// Resume only known pairs on this driver's signed, native purchase path.
+// A retained handoff is one-shot. Its only continuation is journal recovery.
+// Even a saved delivery must authenticate again in this run.
+export function resumeStep(operation) {
+  const p = operation?.state?.protocol;
+  if (!p?.signatures?.agreement) return null;
+  const agreement = resolveNextStep(operation, 'agreementSubmit');
+  if (agreement === 'agreementCommitPending') return 'agreementSubmit';
+  if (agreement === 'approval') return 'approval';
+  if (p.stage === 'seller-committed' && operation.status === 'approved') return 'prepareHandoff';
+  if (p.stage === 'seller-committed' && ['payment_handoff', 'payment_uncertain'].includes(operation.status)) return 'recoverPayment';
+  if (['poll', 'success'].includes(resolveNextStep(operation, 'verify-deal-poll'))) return 'poll';
+  return null;
+}
+
 // Keep result records code-only. Older proposal answers retained only a stage-prefixed reason.
 function refusalCode(operation, next) {
   const protocol = operation.state?.protocol;
@@ -199,8 +214,8 @@ const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(() => res
  * run, and the record is filled with closed step names and codes only. Resolves the same record; `record.success` is
  * true only for an authenticated Deliverable followed by a verified passive payment observation. Throws TypeError for a
  * missing buyer, service, wallet, selection field or clock.
- * A resumed run starts at agreementSubmit with the stored signature and the
- * time remaining from the original prepare. No earlier step can run.
+ * A resumed run starts at the retained step with the original signature
+ * and only the time remaining from the original prepare.
  */
 export async function runPurchase({ buyer, passiveReadback, latch, record, selection, clock, resume = false }) {
   if (resume !== !!buyer?.resume) throw refusalError('agreement_resume_refused', 'the run and buyer must use the same state mode');
@@ -279,7 +294,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   try {
     if (resume) {
       operation = buyer.resume.operation;
-      if (resolveNextStep(operation, 'agreementSubmit') !== 'agreementCommitPending' || !operation.state.protocol.signatures?.agreement) {
+      if (!resumeStep(operation)) {
         throw refusalError('agreement_resume_refused', 'the purchase has no signed Agreement to continue');
       }
     } else {
@@ -307,7 +322,8 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
         latch.stop('unknown-outcome');
         break;
       }
-      const next = completed === 'resume' ? 'agreementSubmit' : resolveNextStep(operation, completed);
+      const next = completed === 'resume' ? resumeStep(operation)
+        : completed === 'recoverPayment' ? 'poll' : resolveNextStep(operation, completed);
       if (next !== 'poll' && next !== 'success') {
         // Forward rows (including a pending Agreement commit) win. An earlier target may only refuse.
         const repeated = next === null && PURCHASE_STEPS.some((row) => attempted.has(row.next)
@@ -387,14 +403,31 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           record.step('agreement-submit', 'refused', 'agreement_commit_pending');
           latch.stop('refused');
           break;
-        } else if (next === 'approval') {
+        } else if (next === 'approval' || next === 'prepareHandoff') {
           currentStep = 'payment-approval';
-          const challenge = await activeCall(() => buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress }));
-          const signature = await sign(challenge.message);
-          const handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
+          let handoff;
+          if (next === 'prepareHandoff') {
+            handoff = await activeCall(() => buyer.service.prepareHandoff({ operationId, token }));
+          } else {
+            const challenge = await activeCall(() => buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress }));
+            const signature = await sign(challenge.message);
+            handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
+          }
           if (handoff?.payload === undefined || handoff.payload === null) throw refusalError(handoff?.refused ?? 'payment_handoff_refused', 'the purchase service returned no payment payload');
           operation = handoff.operation; handoffPayload = handoff.payload;
           stepOf('payment-approval'); completed = 'approve';
+        } else if (next === 'recoverPayment') {
+          currentStep = 'payment-report';
+          const recovered = await activeCall(() => buyer.service.protocolRecheck({ operationId, token }));
+          operation = recovered.operation;
+          if (!['broadcast_reported', 'settled_verified'].includes(operation?.status)) {
+            record.step('payment-report', 'incomplete', 'payment_recovery_uncertain');
+            latch.stop('unknown-outcome');
+            break;
+          }
+          // Recovery can also advance delivery. Still require a fresh
+          // verification result for the resumed run before declaring success.
+          stepOf('payment-report'); completed = 'recoverPayment';
         } else if (next === 'paymentHandoff') {
           currentStep = 'payment-handoff';
           assertActive();

@@ -59,7 +59,7 @@ function scriptedBuyer({ retained = () => ({ accountId: ACCOUNT, operationId: RE
   const calls = [], handlers = new Map(), tokenReads = { count: 0 };
   const record = (name, args) => calls.push({ name, args });
   const service = {};
-  for (const name of METHOD_NAMES) {
+  for (const name of [...METHOD_NAMES, 'prepareHandoff', 'protocolRecheck']) {
     service[name] = async (...args) => {
       record(name, args);
       const handler = handlers.get(name);
@@ -781,10 +781,10 @@ test('resume starts with the stored signature, then asks only for new payment ap
   }
 });
 
-test('resume refuses an expired window, unsigned Agreement or purchase past approval before any active call', async () => {
+test('resume refuses an expired window, unsigned Agreement or mismatched stage before any active call', async () => {
   for (const reason of ['expired', 'unsigned', 'payment']) {
     const buyer = happyBuyer(), clock = testClock();
-    const retained = reason === 'payment' ? operation('payment_handoff', 'seller-committed') : operation('agreement_pending', 'agreement-signing');
+    const retained = reason === 'payment' ? operation('payment_handoff', 'payment-evidenced') : operation('agreement_pending', 'agreement-signing');
     if (reason !== 'unsigned') retained.state.protocol.signatures = { agreement: 'TEST-saved' };
     buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + (reason === 'expired' ? 0 : 100_000) };
     const record = createRunRecord('2026-11-01T12:00:00.000Z');
@@ -793,4 +793,40 @@ test('resume refuses an expired window, unsigned Agreement or purchase past appr
     assert.equal(record.success, false);
     assert.deepEqual(buyer.calls, []);
   }
+});
+
+test('resume re-enters only the remaining payment and delivery steps', async () => {
+  for (const [status, stages, first, signs, sends] of [
+    ['awaiting_approval', ['seller-committed'], 'issueApprovalChallenge', 1, 1],
+    ['approved', ['seller-committed'], 'prepareHandoff', 0, 1],
+    ['payment_handoff', ['seller-committed'], 'protocolRecheck', 0, 0],
+    ['payment_uncertain', ['seller-committed'], 'protocolRecheck', 0, 0],
+    ...['broadcast_reported', 'settled_verified'].map(status => [status, ['seller-committed', 'payment-observed',
+      'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivered'], 'verifyDeal', 0, 0]),
+  ]) for (const stage of stages) {
+    const buyer = happyBuyer(), clock = testClock(), retained = operation(status, stage);
+    retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+    buyer.on('prepareHandoff', () => ({ operation: operation('payment_handoff', 'seller-committed'), payload: {} }));
+    buyer.on('protocolRecheck', () => ({ operation: operation('broadcast_reported', 'seller-committed') }));
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.success, true, JSON.stringify(record.steps));
+    assert.deepEqual([buyer.calls[0].name, buyer.count('prepare'), buyer.count('agreementSubmit'),
+      buyer.requestCount('sign'), buyer.requestCount('sendTransaction')], [first, 0, 0, signs, sends], status + ' ' + stage);
+  }
+});
+
+test('a handoff with no issued payment in the journal stays unresolved without another wallet call', async () => {
+  const buyer = happyBuyer(), clock = testClock(), retained = operation('payment_handoff', 'seller-committed');
+  retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+  buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+  buyer.on('protocolRecheck', () => ({ operation: retained, verification: { outcome: 'no_transaction_reported' } }));
+  const record = createRunRecord('2026-11-01T12:00:00.000Z');
+  await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+    passiveReadback: { service: passiveService() } });
+  assert.equal(record.success, false);
+  assert.deepEqual(buyer.calls.map(row => row.name), ['protocolRecheck']);
+  assert.equal(record.steps[0].code, 'payment_recovery_uncertain');
 });

@@ -27,8 +27,8 @@ export function createSellerHttpsConnector() {
       const fetchImpl = globalThis.__dacsTestnetBuyFetchImpl;
       if (typeof fetchImpl !== 'function') throw new SellerHttpsConnectorError('admit', 'other', 'no test fetch is installed');
       const controller = new AbortController();
-      const proposal = REPLAY_TIMEOUT_MS && options.body && JSON.parse(Buffer.from(options.body)).body?.route === '/dacs/v1/agreements/proposals';
-      const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), proposal ? options.deadlineMs : REPLAY_TIMEOUT_MS ?? options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+      const command = REPLAY_TIMEOUT_MS && options.body && JSON.parse(Buffer.from(options.body)).body?.route;
+      const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), command ? options.deadlineMs : REPLAY_TIMEOUT_MS ?? options.deadlineMs ?? DEFAULT_DEADLINE_MS);
       try {
         const answer = await fetchImpl(new URL(options.path, options.origin).href, { method: options.method ?? 'GET',
           headers: options.headers, body: options.body, signal: controller.signal, redirect: 'error' });

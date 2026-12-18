@@ -39,7 +39,7 @@ const USAGE_LINES = [
   '    --listing-version <positive integer> --seller-claim <did:demos:agent claim> --seller-enrollment-file <absolute file>',
   '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
   '  testnet-buy.mjs resume <same options as buy, existing --state-dir and a new --result file>',
-  '    Continue a signed, pending Agreement from seller state within the original authorization window.',
+  '    Continue a retained purchase with a signed Agreement within the original authorization window.',
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',

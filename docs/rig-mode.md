@@ -119,9 +119,9 @@ node scripts/testnet-buy.mjs buy "${common[@]}" --seller-data-dir "$SELLER" \
   --fee-ceiling-os "$FEE_CEILING_OS" --result "$RUN.result.json"
 ```
 
-### Continue a signed Agreement
+### Continue a purchase after signing the Agreement
 
-For `agreement_commit_pending`, keep the buyer state, the seller data directory (including its session key) and all original arguments. Once the seller can start again, run this immediately in the same terminal environment. Choose a fresh result path for each attempt.
+After `agreement_commit_pending` or an interruption at a later step, keep the buyer state, the seller data directory (including its session key) and all original arguments. Once the seller can start again, run this immediately in the same terminal environment. Choose a fresh result path for each attempt.
 
 ```bash
 node scripts/testnet-buy.mjs resume "${common[@]}" --seller-data-dir "$SELLER" \
@@ -130,9 +130,18 @@ node scripts/testnet-buy.mjs resume "${common[@]}" --seller-data-dir "$SELLER" \
   --fee-ceiling-os "$FEE_CEILING_OS" --result "$RUN.resume.json"
 ```
 
-`resume` restarts the seller and verifies the sole retained purchase, wallet, network, policy, Listing and seller endpoint. It uses the original job, handoff and signed Agreement. It asks for the bound proposal and contribution through the authenticated Agreement state route. It never submits a second proposal. The seller must have finished and retained its contribution. If state is unavailable or unbound, the purchase stays pending. A previously issued Agreement CREATE can only be read back. An unanswered commitment command that would need retransmission is refused.
+`resume` restarts the seller and verifies the sole retained purchase, wallet, network, policy, Listing and seller endpoint. It keeps the original job, handoff and signed Agreement. Use the updated SDK on both sides so the seller understands the replay-only lookup and can return a fresh HTTP proof for an older answer.
 
-Review prompts for **new** actions, including the first Agreement CREATE and payment approval. Recovery stops if payment has already started or the purchase has advanced past the pending Agreement. The 14-minute driver window runs from the original prepare time. The existing delegation must also have enough time left for the next action. Restarting cannot extend either window. After expiry use passive readback and reconcile the existing job before considering a new purchase.
+| Retained state | What happens next |
+| --- | --- |
+| Signed Agreement | The buyer can start a first proposal if none was admitted. For an existing proposal it reads the bound contribution through authenticated Agreement state. An existing wallet CREATE intent permits readback only. |
+| Anchored Agreement | The buyer checks the original Agreement on chain. It can start the first commitment request or recover the original answer using the same request ID and bytes. A signed 422 `agreement_not_anchored` proves that request had no effect and permits a delayed retry within the commitment deadline. |
+| Seller committed | The buyer verifies the commitment, signed reservation and payment terms before payment. A saved approval skips the approval signature. |
+| Payment handed off or uncertain | The buyer looks for the issued transfer in the wallet journal. An unresolved handoff stays held. Never send another transfer to fix a missing report. |
+| Payment reported, observed or evidenced | The buyer verifies the payment and continues delivery under the existing job. |
+| Delivery ready or delivered | The buyer verifies delivery again and runs passive payment readback. |
+
+A lost commitment response can be recovered only if the seller has retained an authenticated answer. Its public signed CREATE is a pointer for independent chain verification. An absent answer or an unverified commitment cannot authorize payment. Review prompts for any remaining new actions. The 14-minute driver window runs from the original prepare time. The existing delegation must also have enough time left for the next action. Restarting cannot extend either window. After expiry use passive readback and reconcile the existing job before considering a new purchase.
 
 ### Passive readback
 
@@ -167,4 +176,4 @@ node --test test/rig/node-replies.test.mjs
 node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.mjs
 ```
 
-The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. One run delays the proposal response by 21 seconds. Another loses the answer after both Vet writes, restarts both parties and checks for a single proposal and exactly two Vet CREATEs across the restart. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.
+The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. The slow run holds each proposal and commitment call open for at least 21 seconds. Other runs lose the proposal, commitment or payment answer, or stop after transfer and before reporting. They restart both parties, check the original job and count the writes. Later restarts advance the clock by 70 seconds and the chain by seven blocks. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.

@@ -21,6 +21,7 @@ import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/
 import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
+import { resumeStep, TOKEN_WINDOW_MS } from './steps.mjs';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
 
 const SECRET_FILE = 'handoff-secret';
@@ -321,9 +322,8 @@ export function verifyDiscovery({ bytes, verified, binding, local, now, readList
   return verifyEndpointProof(bytes, { listing, binding, local, now, readListingEligibility, ...(readCommitmentReceipt ? { readCommitmentReceipt } : {}) });
 }
 
-// The two independent windows of a live buy: the 14-minute token-bearing purchase window and the
-// 840-second seller delegation it renews. Both are fixed here; no option, file or environment changes them.
-const TOKEN_WINDOW_MS = 840_000;
+// The seller delegation and driver token windows both run for 14 minutes.
+// Resume uses only the remaining time on each.
 const DELEGATION_WINDOW_MS = 840_000;
 // The composer reads the held chain's fee answer within five seconds of the injected monotonic clock.
 const FEE_READ_DEADLINE_MS = 5_000;
@@ -399,12 +399,14 @@ function resumePoint({ db, ops }, selection, wallet, clock, now) {
     || terms.listing.listingId !== selection.listingId || terms.listing.version !== selection.version) {
     throw refusal('retained_purchase_mismatch', 'the retained purchase differs from the wallet or Listing');
   }
-  if (!isOfflineWalletAgreement(operation) || operation.status !== 'agreement_pending' || !p?.signatures?.agreement
-    || !['agreement-signing', 'agreement-anchored'].includes(p.stage) || p.agreementTransportIdentity?.jobId !== terms.protocol.jobId) {
-    throw refusal('agreement_resume_refused', 'resume needs a signed, pending Agreement');
+  const beforeIdentity = p?.stage === 'agreement-signing' && !p.agreementTransportIdentity && !p.walletAnchor;
+  if (!isOfflineWalletAgreement(operation) || !resumeStep(operation) || p.sessionBegin?.scope?.jobId !== terms.protocol.jobId
+    || (!beforeIdentity && p.agreementTransportIdentity?.jobId !== terms.protocol.jobId)) {
+    throw refusal('agreement_resume_refused', 'resume needs a retained purchase with a signed Agreement');
   }
-  const tokenWindowEnd = retainedWindowEnd(terms.preparedAt, now, clock);
-  if (tokenWindowEnd <= clock.now() || !(p.sessionDelegation?.payload?.expiresAt > now())) {
+  const expiresAt = p.sessionDelegation?.payload?.expiresAt;
+  const tokenWindowEnd = Math.min(retainedWindowEnd(terms.preparedAt, now, clock), clock.now() + (expiresAt - now()));
+  if (!Number.isSafeInteger(expiresAt) || tokenWindowEnd <= clock.now()) {
     throw refusal('token_window_elapsed', 'the original purchase or delegation window ended');
   }
   return { operation, tokenWindowEnd };

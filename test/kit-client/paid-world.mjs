@@ -250,8 +250,9 @@ export async function createPaidWorld(t, { seams, refused = false, replay }) {
   world.open = () => openBuyer(t, world);
   world.selection = (buyer) => ({ ...world.options.selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
     publicEndpoint: world.config.publicOrigin, idempotencyKey: 'TEST-paid-purchase', protocol: OFFLINE_AGREEMENT_MODE });
-  world.run = async () => {
+  world.run = async ({ stopBeforeReport = false } = {}) => {
     const buyer = await world.open();
+    if (stopBeforeReport) buyer.service.reportWalletResult = async () => { throw new Error('TEST stopped before report'); };
     const passiveReadback = countedPassive(world, createInRunPassiveReadback(buyer));
     const record = createRunRecord(new Date(now()).toISOString());
     await runPurchase({ buyer, passiveReadback, latch, record, selection: world.selection(buyer), clock });
