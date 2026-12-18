@@ -1,6 +1,6 @@
 import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The seller doctor's read-only node connection and balance read: no wallet, key, journal, lock, file, signature or SQLite import.
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { createNodeObserver, createNodeTransportOwner, readNodeAddressBalance } from '@kynesyslabs/dacs-client/node-wallet';
 import { SELLER_TRANSPORT_AUTHORITY, createConnectionAuthorityReader } from './connection-authority.mjs';
 
@@ -16,7 +16,7 @@ import { SELLER_TRANSPORT_AUTHORITY, createConnectionAuthorityReader } from './c
 export function openDoctorNode({ rpcUrl, sellerClaim, fetchImpl = globalThis.fetch }) {
   if (typeof sellerClaim !== 'string' || sellerClaim === '') throw new TypeError('sellerClaim must be a nonempty string');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
-  const endpoint = canonicalNodeEndpoint(rpcUrl, { chainIdentity: networkIdentityRecord().chainIdentity });
+  const endpoint = selectedNodeEndpoint(rpcUrl, { chainIdentity: networkIdentityRecord().chainIdentity });
   if (endpoint === null) throw new TypeError('rpcUrl must be a canonical node root URL: https, or http for the approved TP-1 testnet');
   const owner = createNodeTransportOwner({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl, chainIdentity: networkIdentityRecord().chainIdentity });
   try {

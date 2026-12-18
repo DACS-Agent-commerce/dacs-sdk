@@ -30,12 +30,10 @@ describe("the node endpoint leaf", () => {
     expect(fromDist.TP1_APPROVED_CHAIN_IDENTITY).toBe(approved.chainIdentity);
   });
 
-  it("loads no dependencies until the rig selector connects the scope", () => {
+  it("has no import statement in its source or its built file", () => {
     for (const file of [sourceFile, leafFile]) {
       const code = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-      const eager = code.replace('import type { RigProfile } from "../internal/rig-context.js";', "")
-        .replace('import("../internal/rig-context.js")', "");
-      expect(eager, file).not.toMatch(/\bimport\b|\brequire\s*\(|\bfrom\s+["']/);
+      expect(code, file).not.toMatch(/\bimport\b|\brequire\s*\(|\bfrom\s+["']/);
     }
   });
 

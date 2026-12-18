@@ -12,7 +12,7 @@
 // `transactionReadiness` is `{disposition: "unassessed", reason}` and
 // `catalogObservedAt` is an integer. A row that does not match is refused,
 // never repaired, and no legacy field is read in its place.
-import { endpointRig } from '@kynesyslabs/dacs/wire/node-endpoint';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { encodeAddressSegment } from '@kynesyslabs/dacs/canonical';
 import { isRevocationBinding } from '@kynesyslabs/dacs/listing/read-only';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
@@ -187,10 +187,10 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
   let simulated = false;
   // The generic TP-1 client receives its origin from the caller. A rig client is
   // confined to the same selected profile at construction and at each read.
-  const rig = endpointRig();
+  const rig = activeRig();
   if (rig && !rig.directoryOrigins.includes(origin)) throw new OutboundError('invalid', 'directory origin not in rig profile');
   const observingFetch = async (input, init) => {
-    if (endpointRig()?.hash !== rig?.hash) throw new OutboundError('invalid', 'directory profile changed');
+    if (activeRig()?.hash !== rig?.hash) throw new OutboundError('invalid', 'directory profile changed');
     const response = await fetchImpl(input, init);
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;

@@ -5,7 +5,7 @@ import { activeRig, assertRigWrite } from '@kynesyslabs/dacs/rig';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { isDevnetDemoTransport, isQualificationObserverSource } from '../dacs/devnet-source.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
@@ -121,7 +121,7 @@ async function boundedRead(read, signal, limits, what) {
 function reviewedBuildOf(evidence, binding, clock) {
   const problem = deploymentEvidenceProblem(evidence), { endpoint, chainIdentity } = evidence ?? {};
   if (problem) unverified(problem);
-  if (canonicalNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
+  if (selectedNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
   if (chainIdentity !== binding.profile.chainIdentity) unverified('the deployment evidence is for another chain');
   const rig = activeRig();
   const builds = rig ? [{ ...rig.deployment.payload, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS }] : QUALIFIED_NODE_BUILDS;

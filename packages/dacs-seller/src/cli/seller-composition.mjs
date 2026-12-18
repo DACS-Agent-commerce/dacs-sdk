@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { admitRawJson, canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -88,7 +88,7 @@ export function sellerNodeConnection(config, { fetchImpl = globalThis.fetch } = 
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   let endpoint;
   try { endpoint = new URL(config.rpcUrl).href; } catch (cause) { throw Object.assign(new OperationError('transport_mismatch', 'rpcUrl is not a node URL'), { cause }); }
-  if (canonicalNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
+  if (selectedNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
   return Object.freeze({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl });
 }
 

@@ -1,7 +1,7 @@
 import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The signed deployment record (the deployer's signature over one node build's evidence), checked against given pins and bounds.
 import { canonicalize, ed25519Verify, isCanonicalBase64Url, publicKeyFromRaw, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../operations.mjs';
 
 const RECORD_SCHEMA = 'dacs-testnet-deployment/v1';
@@ -55,7 +55,7 @@ export function verifyDeploymentRecord(bytes, { digest, publicKey, clock, maxAge
   const signed = new TextEncoder().encode(SIGNED_PREFIX + canonicalize(payload));
   if (!ed25519Verify(signed, Buffer.from(signature.value, 'base64url'), publicKeyFromRaw(Buffer.from(publicKey, 'hex')))) unverified('the deployment record signature does not verify under the deployer key');
   if (testnetOnly && payload.chainIdentity !== networkIdentityRecord().chainIdentity) unverified('deployment record for another chain under a testnet-only deployer key');
-  if (canonicalNodeEndpoint(payload.endpoint, { chainIdentity: payload.chainIdentity }) !== payload.endpoint) unverified('the deployment record endpoint is not a canonical node root');
+  if (selectedNodeEndpoint(payload.endpoint, { chainIdentity: payload.chainIdentity }) !== payload.endpoint) unverified('the deployment record endpoint is not a canonical node root');
   const age = clock.now() - payload.observedAt;
   if (!(age >= 0 && age <= maxAgeMs)) unverified('the deployment record is older than its age bound or from the future');
   return payload;

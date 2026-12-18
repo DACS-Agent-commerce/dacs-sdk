@@ -26,7 +26,10 @@
 // owner must hold its connection/endpoint fence through those external actions.
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { canonicalNodeEndpoint, endpointRig } from '@kynesyslabs/dacs/wire/node-endpoint';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { NetworkBindingError } from './node-endpoint.mjs';
+export { NetworkBindingError, assertNodeRpcEndpoint } from './node-endpoint.mjs';
 
 export const DEMOS_NETWORK_BINDING_VERSION = 'dacs-demos-network-binding/v1';
 const HASH = /^(?:0x)?([0-9a-f]{64})$/;
@@ -37,14 +40,6 @@ const CONTEXT_KEYS = ['network', 'endpoint', 'transportAuthority', 'connectionId
 const RECORD_KEYS = ['bindingVersion', 'bindingId', ...EXPECTED_KEYS, 'connectionId', 'source', 'observedAt', 'expiresAt'];
 const STABILISED_GENESIS_REPRESENTATION = 'stabilised-genesis';
 const STABILISED_GENESIS_KEYS = ['representation', 'documentation', 'chainId', 'genesisHash', 'genesisDataHash', 'blockOneHash'];
-
-export class NetworkBindingError extends Error {
-  constructor(code, message, { cause } = {}) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'NetworkBindingError';
-    this.code = code;
-  }
-}
 
 const fail = (code, message, cause) => { throw new NetworkBindingError(code, message, cause === undefined ? undefined : { cause }); };
 const exactMatch = (pattern, value) => typeof value === 'string' && pattern.exec(value)?.[0] === value;
@@ -75,25 +70,10 @@ function identity(value, code = 'malformed_observation') {
 
 // The pin's endpoint, by the wire's one rule under the pinned chain identity.
 function endpoint(value, code, chainIdentity) {
-  if (canonicalNodeEndpoint(value, { chainIdentity }) === null) {
+  if (selectedNodeEndpoint(value, { chainIdentity }) === null) {
     fail(code, 'A canonical root endpoint is required: https, or plain http on the approved testnet chain only; no path, credentials, query or fragment');
   }
   return value;
-}
-
-/**
- * Checks a configured node RPC URL by the wire's one endpoint rule and returns it unchanged: a canonical https root
- * under any label, or a canonical plain-http root only for `network: 'testnet'` with the approved testnet
- * `chainIdentity`. Under any other or missing label no chain identity is passed on, so plain http is refused.
- * It reads nothing from the network and grants no payment; a purchase still binds to the chain before it pays.
- * Throws NetworkBindingError(rpc_endpoint_invalid) for anything else, with no URL or credential in its message.
- */
-export function assertNodeRpcEndpoint({ rpcUrl, network, chainIdentity } = {}) {
-  const root = canonicalNodeEndpoint(rpcUrl, network === 'testnet' ? { chainIdentity } : {});
-  if (root === null) {
-    fail('rpc_endpoint_invalid', 'The node RPC URL must be a canonical root: https, or plain http on testnet under the approved chain identity; no path, credentials, query or fragment');
-  }
-  return root;
 }
 
 function identifier(value, code) {
@@ -430,7 +410,7 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
       const deadline = performance.now() + timeoutMs;
       if (saved !== undefined) persisted(saved, { allowExpired: recovery });
       const connection = await context(deadline);
-      const rig = endpointRig();
+      const rig = activeRig();
       if (rig) {
         const { value } = await readChainIdentity(connection, deadline);
         if (expected.chainIdentity !== rig.chain.genesisHash || expected.pinVersion !== rig.record.pinVersion ||

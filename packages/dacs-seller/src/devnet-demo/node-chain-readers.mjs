@@ -3,7 +3,7 @@ import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // admission reads the agent asks and the payment observation the approval policy asks. Each asks `chain()` for the finalized
 // session first, reads the chain again on every call, keeps no answer between calls and signs or sends nothing.
 import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { currentEnrollment } from '../dacs/authority-reader.mjs';
 import { boundedCall } from '../dacs/bounded-call.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -155,7 +155,7 @@ export function createNodeChainReaders(inputs) {
   // The read-only SR-2 adapter over the bound transport, built once for it; throws when its endpoint is not a canonical node root.
   function markerAdapter({ transport, binding, observeIdentity, clock }) {
     if (adapters.has(transport)) return adapters.get(transport);
-    const rpcUrl = canonicalNodeEndpoint(transport.pins.endpoint, { chainIdentity: binding.profile.chainIdentity });
+    const rpcUrl = selectedNodeEndpoint(transport.pins.endpoint, { chainIdentity: binding.profile.chainIdentity });
     if (rpcUrl === null) throw new OperationError('node_endpoint_refused', 'the bound node endpoint is not a canonical node root');
     const adapter = createDemosSr2Adapter({ rpcUrl, journal: createReadOnlyDemosSr2Journal(), sourceCapability: transport, binding, observeIdentity,
       ownWriter: claim(), now: () => clock.now() });

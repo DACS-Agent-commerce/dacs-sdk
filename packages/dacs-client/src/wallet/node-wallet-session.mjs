@@ -9,7 +9,7 @@ import { networkIdentityRecord, activeRig, assertRigWrite } from '@kynesyslabs/d
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { assertTp1Binding, bindTp1Profile, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding, bindTp1Profile, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';
@@ -134,7 +134,7 @@ export function createRpcStampSource(clock) {
 }
 
 function readCanonicalRoot(endpoint, chainIdentity) {
-  const root = canonicalNodeEndpoint(endpoint, { chainIdentity });
+  const root = selectedNodeEndpoint(endpoint, { chainIdentity });
   if (root === null) fail('transport_mismatch');
   return new URL(root);
 }
@@ -144,7 +144,7 @@ function readCanonicalRoot(endpoint, chainIdentity) {
  * Fences are granted one at a time in request order; `release` frees a fence once. Inside `runInEffectPass`, an acquisition shares the pass's own fence
  * and is granted at once; its `release` frees nothing. `fetchImpl` reaches only the endpoint origin and refuses redirects.
  * `chainIdentity` is the chain identity the caller pins for this connection, if any. Throws OperationError(transport_mismatch) for an endpoint
- * `canonicalNodeEndpoint` refuses under it (a canonical root over https, or over plain http only when it is the approved TP-1 chain identity)
+ * `selectedNodeEndpoint` refuses under it (a canonical root over https, or over plain http only when it is the approved TP-1 chain identity)
  * or an authority that is not a plain token. An owner over plain http serves reads only (the observer and the authority capability):
  * the sessions below refuse it with transport_mismatch before any key or signature. After `close()`,
  * `currentLocal`, `getContext`, `fetchImpl` and `acquireConnectionFence` throw transport_closed and queued waiters are rejected.

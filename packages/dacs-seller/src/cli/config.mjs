@@ -3,7 +3,7 @@ import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
@@ -58,7 +58,7 @@ function httpsUrl(value, field) {
 // identity. A refusal is rpc_url_not_canonical_root when the scheme is allowed but credentials, a path, a query or a fragment follow.
 function nodeRoot(rpcUrl, chainIdentity) {
   const options = { chainIdentity };
-  const root = typeof rpcUrl === 'string' ? canonicalNodeEndpoint(rpcUrl, options) ?? canonicalNodeEndpoint(`${rpcUrl}/`, options) : null;
+  const root = typeof rpcUrl === 'string' ? selectedNodeEndpoint(rpcUrl, options) ?? selectedNodeEndpoint(`${rpcUrl}/`, options) : null;
   if (root !== null) return root;
   let protocol;
   try { ({ protocol } = new URL(rpcUrl)); } catch { protocol = null; }

@@ -234,11 +234,20 @@ const connectionDigest = (decision: Tp1AuthorityDecision) => sha256Hex(canonical
   local: decision.local, chainIdentity: decision.chainIdentity, provenance: decision.provenance,
 }));
 
-// One actor's connection, its endpoint checked by canonicalNodeEndpoint under the pinned `chainIdentity`.
+/** Apply the explicit profile selection here. The standalone endpoint rule
+ * remains dependency-free and knows only the public testnet exception. */
+export function selectedNodeEndpoint(endpoint: unknown, options: { chainIdentity?: unknown } = {}): string | null {
+  const rig = activeRig();
+  if (!rig) return canonicalNodeEndpoint(endpoint, options);
+  if (options.chainIdentity !== undefined && options.chainIdentity !== rig.chain.genesisHash) return null;
+  return typeof endpoint === "string" && rig.rpcOrigins.some(origin => endpoint === origin + "/") ? endpoint : null;
+}
+
+// One actor's connection, its endpoint checked by selectedNodeEndpoint under the pinned `chainIdentity`.
 function localBinding(supplied: unknown, chainIdentity: string): LocalNetworkBinding {
   const local = ownedConfig(supplied, "tp1_local_binding_invalid");
   if (!hasKeys(local, ["endpoint", "transportAuthority", "connectionId"])) return fail("tp1_local_binding_invalid", 500);
-  const endpoint = canonicalNodeEndpoint(local.endpoint, { chainIdentity });
+  const endpoint = selectedNodeEndpoint(local.endpoint, { chainIdentity });
   if (endpoint === null || !isIdentifier(local.transportAuthority) || !isIdentifier(local.connectionId)) {
     return fail("tp1_local_binding_invalid", 500);
   }

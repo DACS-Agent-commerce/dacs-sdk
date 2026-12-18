@@ -5,7 +5,6 @@ import { canonicalize } from "../canonical/jcs.js";
 import { contentHash, sha256Hex } from "../canonical/hash.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import { activeRig, rigScope, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
-import { connectRigScope } from "./node-endpoint.js";
 import { assertPrivateChain } from "./rig-deny.js";
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from "./profile.js";
 
@@ -159,7 +158,7 @@ export function assertRigWrite(): void {
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: typeof process.stderr): Promise<T> {
   check(!activeRig() || activeRig()?.hash === rig.hash);
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
-  return connectRigScope().then(() => rigScope.run(rig, run, rig));
+  return Promise.resolve().then(() => rigScope.run(rig, run, rig));
 }
 
 export const networkIdentityRecord = () => activeRig()?.record ?? TP1_APPROVED_IDENTITY_RECORD;

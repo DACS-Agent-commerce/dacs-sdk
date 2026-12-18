@@ -4,7 +4,7 @@
 // record, and never retries a step. `buy` creates the run's state directory; `readback` reads a retained purchase after a
 // crash or an interrupted run through a passive-only service. It adds no package code.
 import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -350,7 +350,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   try {
     const select = parsed.command === 'readback' ? withRigRecovery : withRigProfile;
     return select(file, () => {
-      if (canonicalNodeEndpoint(parsed.values.rpc) === null ||
+      if (selectedNodeEndpoint(parsed.values.rpc) === null ||
           (parsed.command === 'buy' && originProblem(parsed.values['directory-origin']))) {
         errorOutput.write('rig_profile_invalid\n');
         return RUN_USAGE_EXIT;
