@@ -462,7 +462,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return sourceRead(signal,async()=>{
       await makeBinder(false,signal).bind();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
-      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message) && !(activeRig() && body?.params?.[0]?.message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
+      const message=body?.params?.[0]?.message;
+      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(message) && !(activeRig() && ['getChainIdentity','getLastBlockNumber'].includes(message))))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
       const answer = await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
       return checkedRead(body, answer);
     });
@@ -974,6 +975,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const acceptsConfirmation = (answer, tx) => {
     if (answer?.result !== 200 || answer.response?.data?.valid !== true) return false;
     if (JSON.stringify(answer.response.data.transaction) !== JSON.stringify(tx)) fail('signed_bytes_changed','the new native transport requires byte-identical signed confirmation');
+    if (activeRig() && tx.content.data?.[1]?.metadata?.artifactKind === 'Listing') {
+      const height = tx.content.reference_block;
+      if (!Number.isSafeInteger(height) || height < 0 || answer.response.data.reference_block !== height) return false;
+    }
     return true;
   };
   // Throws `approval_required` unless the seller policy, if any, approves this confirmation.
