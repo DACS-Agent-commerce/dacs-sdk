@@ -1,3 +1,4 @@
+import { selectedTransactionMessage } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
 // loopback reads are permitted. The adapter has no key and never broadcasts.
 // It plans immutable CREATEs, authenticates the exact wallet authorization,
@@ -605,7 +606,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || approved.contentHash !== current.hash || approved.envelopeHash !== current.envelopeHash || (current.artifactKind !== undefined && approved.artifactKind !== current.artifactKind)
         || canonicalize(approved.transaction?.content) !== canonicalize(current.payload.content)
         || signed.hash !== walletRecord.hash || !HASH.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
-        || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: signed.hash, signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
+        || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: selectedTransactionMessage(signed.hash), signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
       const initial = current.payload.content;
       if (c.from !== current.owner || c.from_ed25519_address !== current.owner || c.to !== current.nativeAddress || c.nonce !== current.nonce
         || c.timestamp !== initial.timestamp || wireInteger(c.amount) !== 0 || c.network !== initial.network || c.chainIdentity !== initial.chainIdentity

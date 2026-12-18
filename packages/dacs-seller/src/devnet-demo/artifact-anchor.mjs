@@ -1,3 +1,4 @@
+import { selectedTransactionMessage } from '../dacs/signature-domain.mjs';
 import { verifyComponent } from '../dacs/listing.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { signedListingValid } from './listing.mjs';
@@ -743,7 +744,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(!projectionShapeAdmitted(projection)) return false;
     const text=projectionContentText(projection.content);
     return text!==null && sha256Hex(text)===projection.hash
-      && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:projection.hash,signature:projection.signature.data})
+      && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:selectedTransactionMessage(projection.hash),signature:projection.signature.data})
       && receipt.transactionRef.value===projection.hash;
   };
   async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false}) {

@@ -1,5 +1,5 @@
 import { emptyOrNull, rigReadReply } from '../util/node-read-envelope.mjs';
-import { activeRig } from '../util/network-selection.mjs';
+import { activeRig, matchesRigDomain } from '../util/network-selection.mjs';
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
 // The caller supplies independently trusted pins, the actual transport owner
@@ -92,7 +92,13 @@ const IDENTITY_MAX_AGE_MS = 60000;
 // The node calls a source read may make: preparation and inclusion reads, and the storage-proof and finalized-head reads of the
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
 function checkedRead(body, answer) {
-  return activeRig() && body?.method === 'nodeCall' ? rigReadReply(body.params?.[0]?.message, answer) : answer;
+  if (!activeRig() || body?.method !== 'nodeCall') return answer;
+  const message = body.params?.[0]?.message;
+  rigReadReply(message, answer);
+  if (message === 'getNetworkInfo' && answer?.result === 200 && !matchesRigDomain(answer.response)) {
+    fail('identity_mismatch', 'rig signature domain changed');
+  }
+  return answer;
 }
 
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
@@ -899,7 +905,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     try { info = await node('getNetworkInfo', {}); } catch (cause) {
       throw Object.assign(new Error('the node\'s signature domain could not be read', { cause }), { code:'signature_domain_unreadable' });
     }
-    if (activeRig() && info?.chainId !== activeRig().signatureChainId) fail('identity_mismatch', 'rig signature domain changed');
     const active = info?.forks?.signatureDomain?.activated, chainId = info?.chainId;
     if (typeof active !== 'boolean' || (active && !(Number.isSafeInteger(chainId) && chainId >= 0))) fail('signature_domain_malformed','the node\'s getNetworkInfo does not say whether the signature domain is active, or gives no chain id for it');
     if (!sameContext(await context(), connection)) fail('connection_changed','the connection changed while the signature domain was read');

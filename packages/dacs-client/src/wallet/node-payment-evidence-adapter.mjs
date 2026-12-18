@@ -1,3 +1,4 @@
+import { selectedTransactionMessage, matchesRigDomain } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // The seller composition's payment-evidence CREATE adapter. `signCreate` signs one storage CREATE on the signer reservation
 // (`signer-reservation.mjs`) and sends nothing. `broadcast` confirms and dispatches the stored bytes, and `readTransactionState`
@@ -232,7 +233,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     await observer.observe({ signal });
     const info = await observer.readNodeInfo('getNetworkInfo', { signal }), parameters = await observer.readNodeInfo('getNetworkParameters', { signal });
     const postFork = info?.forks?.osDenomination?.activated;
-    if (typeof postFork !== 'boolean' || !isWholeDem(parameters?.networkFee) || !isWholeDem(parameters?.rpcFee)) throw refuse('node_reply_invalid');
+    if (!matchesRigDomain(info) || typeof postFork !== 'boolean' || !isWholeDem(parameters?.networkFee) || !isWholeDem(parameters?.rpcFee)) throw refuse('node_reply_invalid');
     return { postFork, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee) };
   }
 
@@ -305,7 +306,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     try { tx = JSON.parse(signedTransaction); } catch (cause) { throw refuse(RETAINED_INVALID, cause); }
     const content = tx?.content;
     const signed = hasKeys(tx, ['hash', 'content', 'signature']) && hasKeys(tx.signature, ['type', 'data']) && tx.hash === txHash && tx.signature.type === 'ed25519'
-      && isObject(content) && sha256Hex(JSON.stringify(content)) === txHash && verifyDemosSignature({ address: signer, message: txHash, signature: tx.signature.data });
+      && isObject(content) && sha256Hex(JSON.stringify(content)) === txHash && verifyDemosSignature({ address: signer, message: selectedTransactionMessage(txHash), signature: tx.signature.data });
     if (!(signed && content.from === signer && content.type === 'storageProgram' && content.data?.[0] === 'storageProgram' && content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')) throw refuse(RETAINED_INVALID);
     return tx;
   }

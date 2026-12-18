@@ -1,3 +1,4 @@
+import { hasTransactionHashShape, signsTransactionHash } from '../dacs/transaction-signature-domain.mjs';
 import { networkIdentityRecord, activeRig, assertRigWrite, selectedNodeEndpoint } from '../util/network-selection.mjs';
 // The client's Node wallet session, held while purchase actions are held: the reviewed SDK wallet
 // session on Node demosdk, whose only route to the node is the client's native transport in the
@@ -51,9 +52,6 @@ const OS_AMOUNT = /^(?:0|[1-9][0-9]*)$/;
 const GATED_EXECUTE_STAGES = ['confirmTx', 'broadcastTx'];
 const TP1_LABEL_PREFIX = 'TP1-';
 const TP1_LABEL_DIGEST_LENGTH = 32;
-const SIGNATURE_DOMAIN = Buffer.from('demos-tx:v1:');
-const CHAIN_ID_FIELD = /^[0-9]+:$/;
-const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
 
 // The error each failed request's closed envelope was made from, keyed by that envelope object.
 const causes = new WeakMap();
@@ -299,22 +297,6 @@ class NodeRpcFailure extends Error {
   }
 }
 
-// Whether `message` is what demosdk signs for a transaction with this hash: the bare hash, or, once the
-// node's signatureDomain fork is active, `demos-tx:v1:<decimal chain id>:<hash>`.
-function signsTransactionHash(message, hash) {
-  const signed = Buffer.from(message), hashBytes = Buffer.from(hash, 'utf8');
-  if (signed.equals(hashBytes)) return true;
-  const hashStart = signed.length - hashBytes.length;
-  return hashStart > SIGNATURE_DOMAIN.length && signed.subarray(0, SIGNATURE_DOMAIN.length).equals(SIGNATURE_DOMAIN)
-    && signed.subarray(hashStart).equals(hashBytes) && CHAIN_ID_FIELD.test(signed.subarray(SIGNATURE_DOMAIN.length, hashStart).toString('latin1'));
-}
-
-// Whether `message` has the shape of a transaction signature's input: a bare SHA-256 hex hash, or that hash after the signatureDomain prefix.
-// A transaction signature is the same Ed25519 signature over those bytes, so a general request to sign them would hand out a spendable signature.
-function hasTransactionHashShape(message) {
-  return TRANSACTION_HASH_SHAPE.test(Buffer.from(message).toString('latin1'));
-}
-
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
 
 // Runs synchronously, so nothing can change the transaction between these checks and the inner signature. Returns the approved debit.
@@ -520,6 +502,13 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       const attempt = { dispatched: false };
       try {
         if (url !== rpcUrl) fail('transport_mismatch');
+        // The SDK adds null transmission fields and undefined identity/signature headers
+        // to unauthenticated reads. Use the same exact request as the rig observer.
+        if (activeRig() && request.method === 'nodeCall' && request.params?.length === 1) {
+          const { message, data } = request.params[0];
+          const read = { method: 'nodeCall', params: [{ message, data }] };
+          return { data: await attempts.run(attempt, () => transport.rpc(read, {})) };
+        }
         const stamped = { ...headers };
         if (stamped.signature) {
           stamped.timestamp = String(stamps.next(stamped.identity));

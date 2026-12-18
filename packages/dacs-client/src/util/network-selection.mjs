@@ -15,6 +15,17 @@ export const networkStamp = () => JSON.stringify(activeRig()?.stamp);
 export const assertRigWrite = () => selection()?.assertWrite();
 export const assertPrivateChain = (hash, id) => selection().assertPrivateChain(hash, id);
 
+// Only a selected rig changes the legacy bare-hash checks on locally issued transactions.
+export function selectedTransactionMessage(hash) {
+  const rig = activeRig();
+  return rig ? `demos-tx:v1:${rig.signatureChainId}:${hash}` : hash;
+}
+
+export function matchesRigDomain(info) {
+  const rig = activeRig();
+  return !rig || (info?.chainId === rig.signatureChainId && info?.forks?.signatureDomain?.activated === true);
+}
+
 export function readEvidence(record) {
   const selected = selection();
   if (selected) return selected.readEvidence(record);
