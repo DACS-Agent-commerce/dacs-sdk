@@ -120,6 +120,18 @@ export const DEM_DELIVERY_CONTEXT_LIMITS = Object.freeze({
 // interactive approval and then waits for Node2 inclusion; 15s is too short.
 // A composition may set dacsProtocol.sellerRequestTimeoutMs (1-300s).
 const AUTHENTICATED_SELLER_TIMEOUT_MS = 240000;
+// The fixed-price seller's orchestrator profile writes one CompositeVerificationRecord
+// per party, serially. Allow inclusion, confirmation and one block of scheduling
+// slack per write, in addition to the route's normal HTTP budget. The composition
+// supplies the network cadence, never an untrusted request or seller answer.
+const DEMOS_BLOCK_TIME_MS = 10_000;
+const PROPOSAL_VET_WRITES = 2;
+const BLOCKS_PER_VET_WRITE = 3;
+function proposalDeadlineMs(blockTimeMs = DEMOS_BLOCK_TIME_MS) {
+  if (!Number.isSafeInteger(blockTimeMs) || blockTimeMs < 1) throw new TypeError('proposalBlockTimeMs must be a positive integer');
+  return Math.min(AUTHENTICATED_SELLER_TIMEOUT_MS, SELLER_REQUEST_POLICY[DACS_SELLER_HTTP_PATHS.proposals].timeoutMs
+    + PROPOSAL_VET_WRITES * BLOCKS_PER_VET_WRITE * blockTimeMs);
+}
 // A page request waits this long for a running Agreement plan step (which can
 // wait on seller approvals), inside a tunnel's 100 s response limit. A
 // composition may set dacsProtocol.planWaitMs (1-90s).
@@ -765,6 +777,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   const walletConfig = dacsProtocol?.walletAgreement;
   const sellerConnector = createSellerHttpsConnector();
+  const proposalTimeoutMs = proposalDeadlineMs(dacsProtocol?.proposalBlockTimeMs);
   const sellerRequestTimeoutMs = dacsProtocol?.sellerRequestTimeoutMs ?? AUTHENTICATED_SELLER_TIMEOUT_MS;
   if (!Number.isSafeInteger(sellerRequestTimeoutMs) || sellerRequestTimeoutMs < 1000 || sellerRequestTimeoutMs > 300000) throw new TypeError('sellerRequestTimeoutMs must be an integer from 1000 through 300000');
   const planWaitMs = dacsProtocol?.planWaitMs ?? PLAN_WAIT_MS;
@@ -989,6 +1002,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (entry.answer) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
+    if (entry.route === DACS_SELLER_HTTP_PATHS.proposals) timeoutMs = proposalTimeoutMs;
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
     const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
     keepBinding(holder, saved);

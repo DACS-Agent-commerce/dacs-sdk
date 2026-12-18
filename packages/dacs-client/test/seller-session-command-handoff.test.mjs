@@ -1336,6 +1336,19 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     assert.deepEqual([protocolOf(b, second.p).stage, counts.baseCalls.receiveProposal, b.signatures() - signatures], ['agreement-anchored', 2, 0], 'one seller proposal run and no new wallet signature');
   });
 
+  await t.test('two ten-second Vet writes can finish before the proposal deadline without extending state reads', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const held = b.holdNext(PROPOSALS), call = p.call('agreementSubmit', signature);
+    await held.reached;
+    t.mock.timers.tick(25_000);
+    held.release();
+    await call;
+    assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+    assert.deepEqual(b.deadlines(PROPOSALS), [75_000]);
+    assert.ok(b.deadlines(STATE).length && b.deadlines(STATE).every(ms => ms === 15_000));
+  });
+
   await t.test('a delegated proposal whose answer was lost is recovered under a new request ID that carries the Agreement hash', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), { counts } = b.host;
     const c0 = { log: b.sent(COMMANDS).length, runs: counts.baseCalls.receiveProposal, signatures: sellerSignatures(b) };
