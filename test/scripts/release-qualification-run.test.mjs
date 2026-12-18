@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, fstatSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
-import { nodeEvidenceFs, PLUGIN_NAMES, QualificationEvidenceError } from "../../scripts/produce-qualification-manifest.mjs";
+import { createEvidencePublisher, nodeEvidenceFs, PLUGIN_NAMES, QualificationEvidenceError } from "../../scripts/produce-qualification-manifest.mjs";
 import { dependencyGraphIdentity, QUALIFICATION_GRAPH_NAMES, REQUIRED_QUALIFICATION_RESULTS, validateQualificationManifest } from "../../scripts/qualification-manifest.mjs";
 import { produceQualificationManifestForTests, qualificationGraphIdentities, readFrozenIdentities, recordBindings } from "../../scripts/qualification-producer.mjs";
 import {
@@ -1091,11 +1091,15 @@ test("the Node 20 child started on a real Node 20.19.0 binary imports a valid co
 const packedImportOutput = JSON.stringify({ nodeVersion: "20.19.0", entries: [] }) + "\n";
 const installKind = "empty-directory-install", runKind = "two-process-run";
 const buyerConfig = { buyerPassphraseFd: "7", listingId: "listing", publicOrigin: "https://buyer.test" };
-const clientUnavailable = { code: "two_process_client_unavailable" };
 
-async function twoProcessSetup(t) {
+
+async function twoProcessSetup(t, checkout = false) {
   const { twoProcessCommand } = await import("../../scripts/qualification-two-process.mjs");
   const { input: { sourceRoot, provenance, releaseSetDirectory }, ports: archivePorts, directory } = await frozenInput(t);
+  if (checkout) {
+    archivePorts.loadPolicy = loadPolicy;
+    provenance.source.lockfileSha256 = sha256Hex(await readFile(join(REPOSITORY, "package-lock.json")));
+  }
   const model = createEvidenceFsModel(), set = await frozenSet({ model });
   // Make both consumer locks and both plugin locks refer to the archives actually packed.
   set.writeFile(PROVENANCE, Buffer.from(JSON.stringify(provenance)));
@@ -1135,7 +1139,7 @@ async function twoProcessSetup(t) {
   }
   const imports = { ...createRunCommandRecorder([{ stdout: packedImportOutput }]), consumeImports: async () => {} };
   const ports = {
-    nodeVersion: "22.22.2", sourceRoot, randomHex: size => "ab".repeat(size),
+    nodeVersion: "22.22.2", sourceRoot: checkout ? REPOSITORY : sourceRoot, randomHex: size => "ab".repeat(size),
     fstat: () => ({ isFile: () => true, size: 1 }), close: fd => closed.push(fd),
     openHostApprovalChannel(input) {
       opened.push(input);
@@ -1160,7 +1164,7 @@ async function twoProcessSetup(t) {
     return produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "check", recheckTestRun: async () => {} });
   };
   return { options, context, ports, calls, afterStep, opened, closed, disposed, observation, imports, graphs, identities, model,
-    runs, runDirectory, read, produce, run: () => twoProcessCommand.run(options, context) };
+    nodePorts, runs, runDirectory, read, produce, run: () => twoProcessCommand.run(options, context) };
 }
 
 async function checkRecordRoundTrip(setup, record, required) {
@@ -1198,8 +1202,8 @@ test("a node record whose commit or qualified operations differ from the fresh o
 });
 
 test("the two-process command publishes an empty-directory-install record only from a passing imports result, with both Node versions sorted, and the shared record validator accepts it and refuses it without them", async t => {
-  const setup = await twoProcessSetup(t);
-  await assert.rejects(setup.run(), clientUnavailable);
+  const setup = await clientRun(t);
+  await setup.run();
   const record = setup.read(installKind);
   assert.deepEqual(record.nodeVersions, ["v20.19.0", "v22.22.2"]);
   assert.deepEqual(record.evidence, [{ name: "node20-output", sha256: sha256Hex(packedImportOutput) }]);
@@ -1214,22 +1218,30 @@ test("the two-process command publishes an empty-directory-install record only f
 });
 
 test("an empty-directory-install record published by its command is accepted by the producer with the other required records and a manifest is created", async t => {
-  const setup = await twoProcessSetup(t);
-  await assert.rejects(setup.run(), clientUnavailable);
-  const record = setup.read(installKind);
+  await checkPublishedResult(t, installKind);
+});
+
+async function checkPublishedResult(t, kind) {
+  const setup = await clientRun(t);
+  await setup.run();
+  const record = setup.read(kind);
   const { outcome, manifestPath, manifestSha256 } = await setup.produce(record);
   assert.equal(outcome, "created");
   assert.equal(dirname(manifestPath), join(EVIDENCE, "manifests"));
   const bytes = setup.model.read(manifestPath);
   assert.equal(sha256Hex(bytes), manifestSha256);
   const manifest = validateQualificationManifest(bytes);
-  assert.deepEqual(manifest.results.find(item => item.record.kind === installKind).record, record);
-});
+  assert.deepEqual(manifest.results.find(item => item.record.kind === kind).record, record);
+}
 
 test("an empty-directory-install record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", async t => {
-  const setup = await twoProcessSetup(t);
-  await assert.rejects(setup.run(), clientUnavailable);
-  const record = setup.read(installKind);
+  await checkResultGraphs(t, installKind);
+});
+
+async function checkResultGraphs(t, kind) {
+  const setup = await clientRun(t);
+  await setup.run();
+  const record = setup.read(kind);
   async function refuseGraphs(graphs) {
     await assert.rejects(setup.produce({ ...record, bindings: { ...record.bindings, graphs } }), { code: "result_graph_incomplete" });
     assert.deepEqual(writesOf(setup.model), []);
@@ -1242,28 +1254,7 @@ test("an empty-directory-install record whose command left out, changed or added
   }
   await refuseGraphs({ ...record.bindings.graphs, extra: sha256Hex("extra") });
   assert.equal((await setup.produce(record)).outcome, "created");
-});
-
-test("a run that cannot start the client step after the install keeps the install record, publishes one failed run record that names the client step as not available, and closes the approval channel and the passphrase descriptor once and removes the install scratch", async t => {
-  const setup = await twoProcessSetup(t), { QualificationRunError } = await modeGuard();
-  await assert.rejects(setup.run(), error => error instanceof QualificationRunError && error.code === clientUnavailable.code);
-  assert.deepEqual(await readdir(setup.runs), ["run-19700101T000000Z-abababab"]);
-  assert.deepEqual((await readdir(setup.runDirectory)).sort(), [installKind + ".json", runKind + ".json"]);
-  const install = setup.read(installKind), failed = setup.read(runKind);
-  assert.equal(install.status, "passed");
-  assert.deepEqual([failed.status, failed.authority, failed.scope, failed.skipped], ["failed", "production", "full", 0]);
-  assert.ok(failed.cause.startsWith(clientUnavailable.code) && failed.cause.length <= 512);
-  assert.deepEqual(failed.bindings, install.bindings);
-  assert.equal(failed.bindings.nodeRecordSha256, setup.identities.node.recordSha256);
-  assert.deepEqual(failed.evidence, [{ name: "node-observed-evidence", sha256: setup.observation.evidence.digest },
-    { name: "node-record-raw", sha256: setup.identities.nodeRecord.sha256 }]);
-  await checkRecordRoundTrip(setup, failed, ["scope", "skipped", "bindings"]);
-  assert.deepEqual(setup.opened.map(Object.keys), [["stopped"]]);
-  assert.equal(setup.opened[0].stopped(), true);
-  assert.deepEqual(setup.closed, ["channel", 7]);
-  assert.equal(setup.disposed.length, 1);
-  await assert.rejects(stat(setup.disposed[0]), { code: "ENOENT" });
-});
+}
 
 test("a missing, closed or non-file passphrase descriptor, or a malformed configured descriptor number, stops the run before the install, the seller or any child starts", async t => {
   const { options, ports, calls, opened, closed, run } = await twoProcessSetup(t);
@@ -1375,4 +1366,585 @@ test("less than a second left stops imports or node observation and cleanup pres
     assert.deepEqual([closed, disposed.length], [["channel", 7], 1]);
     await assert.rejects(stat(runs), { code: "ENOENT" });
   }
+});
+const fixturePath = name => join(import.meta.dirname, "fixtures", "qualification-" + name + ".mjs");
+const sellerOrigin = "https://seller.test", paidKind = "two-process-paid-fee-unreadable";
+const listing = { listingId: buyerConfig.listingId, version: 1, seller: "seller", endpoint: sellerOrigin,
+  contentHash: sha256Hex("listing"), provenance: { source: "verified" } };
+const twoProcessModule = () => import("../../scripts/qualification-two-process.mjs");
+const readJson = path => JSON.parse(readFileSync(path));
+const decisionPath = (setup, n) => join(setup.options.evidence, "approvals", "run-19700101T000000Z-abababab", "decision-" + n + ".json");
+
+async function clientRun(t, scenario = "ok", overrides = {}, checkout = false) {
+  const setup = await twoProcessSetup(t, checkout);
+  const { options, ports, closed, opened, context } = setup;
+  const trace = join(options["scratch-parent"], "launches"), secret = randomBytes(32).toString("hex");
+  writeFileSync(trace + ".input", secret);
+  const fd = openSync(trace + ".input", "r"), events = [], starts = [];
+  t.after(() => { if (!closed.includes(fd)) closeSync(fd); });
+  const config = { ...buyerConfig, buyerPassphraseFd: String(fd), scenario, trace, ...overrides };
+  const configure = patch => writeFileSync(options["client-config"], JSON.stringify({ ...config, ...patch }));
+  configure({});
+  const seller = deferred();
+  Object.assign(ports, {
+    fstat: fstatSync, close(value) { events.push("descriptor-close"); closed.push(value); closeSync(value); },
+    readBoundSellerConfig: async () => ({ publicOrigin: sellerOrigin }),
+    startSeller() {
+      events.push("seller-start");
+      return { exited: seller.promise, stop() { events.push("seller-exit"); seller.resolve({ exitCode: 0 }); } };
+    },
+    fetchReady: async origin => { assert.equal(origin, sellerOrigin); return { ready: true, causes: [] }; },
+    sleep: async () => assert.fail("unexpected retry"), readVerifiedListing: async () => listing,
+    driverSource: fixturePath("stand-in-child"),
+    driverStart(file, args, settings) {
+      events.push("child-spawn");
+      starts.push({ file, args, settings });
+      const child = spawn(file, args, settings);
+      child.once("exit", () => events.push("child-exit"));
+      return child;
+    },
+    openHostApprovalChannel(input) {
+      events.push("open");
+      opened.push(input);
+      assert.equal(input.stopped(), false);
+      return {
+        attach: start => (file, args, settings) => start(file, args, { ...settings, stdio: [...settings.stdio, "pipe"] }),
+        close() { assert.ok(input.stopped()); events.push("close"); closed.push("channel"); },
+      };
+    },
+  });
+  setup.afterStep.install = installed => ({ ...installed, dispose() { events.push("dispose"); return installed.dispose(); } });
+  const inputs = () => readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const dispatch = async () => {
+    const argv = Object.entries(options).flatMap(([key, values]) => [values].flat().flatMap(value => ["--" + key, value]));
+    return runCommand(["two-process", ...argv], context);
+  };
+  return { ...setup, trace, fd, secret, events, starts, inputs, configure, dispatch };
+}
+
+async function checkFailure(setup, code) {
+  await assert.rejects(setup.run(), { code });
+  assert.equal(setup.read(installKind).status, "passed");
+  const failed = setup.read(runKind);
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.cause.startsWith(code) && failed.cause.length <= 512, failed.cause);
+  assert.deepEqual(failed.bindings, setup.read(installKind).bindings);
+  assert.deepEqual(setup.closed, ["channel", setup.fd]);
+  assert.equal(setup.disposed.length, 1);
+  assert.ok(!existsSync(setup.disposed[0]));
+  return failed;
+}
+
+test("a mismatched archive, graph or node identity, a missing or duplicate reviewed pin, an unavailable or late node read, a timeout, a crashed child or a failed assertion leaves no passing two-process record, and a passing record binds the frozen source, the five archives, all nine dependency graphs and the digest of the accepted node record, and the passing record is accepted by the shared record validator while the same record without its scope or skipped count is refused, and the same record with any one of the nine graph names removed or changed is refused by the manifest producer", async t => {
+  const ok = await clientRun(t);
+  await ok.run();
+  const record = ok.read(runKind);
+  assert.deepEqual(ok.calls.map(call => call.name), ["load", "install", "imports", "node"]);
+  const [[load], [install], imports, node] = ok.calls.map(call => call.args);
+  assert.equal(load.provenance, ok.identities.provenance);
+  assert.equal(install.authority, "production");
+  assert.ok(!("execute" in install));
+  assert.deepEqual(imports[1], { nodeVersion: "22.22.2" });
+  assert.deepEqual(node, [{ node: ok.identities.node, nodeRecord: ok.identities.nodeRecord, env: nodeEnv, clock: node[0].clock }]);
+  assert.deepEqual(ok.inputs(), [{ sellerOrigin, buyerPublicOrigin: buyerConfig.publicOrigin, listing,
+    pinnedIdentity: ok.identities.node.chainIdentity }]);
+  assert.deepEqual([record.status, record.authority, record.scope, record.skipped, record.cause], ["passed", "production", "full", 0, null]);
+  assert.deepEqual(record.bindings, recordBindings(ok.identities, ok.graphs));
+  assert.equal(record.bindings.archives.length, 5);
+  assert.equal(record.bindings.nodeRecordSha256, ok.identities.node.recordSha256);
+  assert.deepEqual(Object.keys(record.bindings.graphs).sort(), [...QUALIFICATION_GRAPH_NAMES].sort());
+  assert.deepEqual(record.evidence.slice(0, 2), [{ name: "node-observed-evidence", sha256: ok.observation.evidence.digest },
+    { name: "node-record-raw", sha256: ok.identities.nodeRecord.sha256 }]);
+  await checkRecordRoundTrip(ok, record, ["scope", "skipped", "bindings"]);
+  for (const code of ["node_pin_unmatched", "node_pin_ambiguous", "node_read_unavailable", "node_read_timeout"]) {
+    const setup = await clientRun(t), { nodePorts } = setup;
+    if (code === "node_pin_unmatched") nodePorts.builds = [];
+    if (code === "node_pin_ambiguous") nodePorts.builds.push(nodePorts.builds[0]);
+    if (code === "node_read_unavailable") nodePorts.readQualificationObservation = async () => { throw new Error("offline"); };
+    if (code === "node_read_timeout") {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      nodePorts.readQualificationObservation = async () => { t.mock.timers.tick(30000); return setup.observation; };
+    }
+    await assert.rejects(setup.run(), { code });
+    assert.ok(!existsSync(setup.runs));
+    assert.deepEqual(setup.starts, []);
+    t.mock.timers.reset();
+  }
+  for (const step of ["install", "load", "node"]) {
+    const setup = await clientRun(t);
+    setup.afterStep[step] = result => {
+      if (step === "install") return { ...result, graphs: {} };
+      if (step === "load") { setup.identities.archives.reverse(); return result; }
+      return { ...result, nodeRecordSha256: sha256Hex("other") };
+    };
+    await assert.rejects(setup.run(), { code: "two_process_binding_mismatch" });
+    assert.ok(!existsSync(setup.runs));
+    assert.ok(!setup.events.includes("seller-start"));
+  }
+  const crash = await checkFailure(await clientRun(t, "crash"), "two_process_client_failed");
+  assert.equal(crash.evidence.at(-1).name, "paid-write-agreement-create");
+  await checkFailure(await clientRun(t, "no-lines"), "driver_output_invalid");
+});
+
+test("a two-process-run record published by its command is accepted by the producer with the other required records and a manifest is created", async t => { await checkPublishedResult(t, runKind); });
+test("a two-process-run record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", async t => { await checkResultGraphs(t, runKind); });
+
+const paidEvidence = [{ name: "paid-write-agreement-create", sha256: sha256Hex("agreement-hash") },
+  { name: "paid-write-payment", sha256: sha256Hex("payment-hash") }];
+const ceilingOs = "18000000000";
+test("a buyer paid-write fee total of exactly 18 DEM passes with its hash recorded, and one OS more leaves no passing record and names the attempted total", async t => {
+  const ok = await clientRun(t, "ok", { totals: [ceilingOs, ceilingOs] });
+  await ok.run();
+  assert.equal(ok.read(runKind).status, "passed");
+  assert.deepEqual(ok.read(runKind).evidence.slice(2), paidEvidence);
+  const failed = await checkFailure(await clientRun(t, "over"), "fee_total_over_ceiling");
+  assert.equal(failed.cause, "fee_total_over_ceiling: payment 18000000001");
+  assert.deepEqual(failed.evidence.slice(2), paidEvidence);
+});
+
+test("a missing or unreadable fee total for a recorded paid write leaves no passing record", async t => {
+  for (const total of ["1.5", "-1", "00", 1, undefined]) {
+    const setup = await clientRun(t, total === undefined ? "missing" : "ok", { totals: ["0", total] });
+    await checkFailure(setup, "fee_total_unreadable");
+  }
+});
+
+const writes = [{ event: "paid-write", kind: "agreement-create", hash: "a", feeTotalOs: "0" },
+  { event: "paid-write", kind: "payment", hash: "p", feeTotalOs: "1" }];
+const terminal = { outcome: "deliverable-verified", jobId: "job", agreementCreateTxHash: "a", paymentTxHash: "p" };
+const lines = (...events) => events.map(event => JSON.stringify(event) + "\n").join("");
+
+test("a run whose child prints no paid-write line, only one of the two, a repeated line of one kind, a line of an unknown kind, a line whose hash differs from the completed transcript, or no terminal line leaves no passing record and the failed record names the incomplete fee evidence", async t => {
+  const { checkDriverOutput } = await twoProcessModule(), [a, p] = writes;
+  for (const [scenario, events, reason, count] of [
+    ["no-fee-lines", [terminal], "agreement-create missing", 0],
+    ["one-fee-line", [p, terminal], "agreement-create missing", 1],
+    ["duplicate-fee-line", [p, p, terminal], "payment duplicate", 1],
+    ["unknown-kind", [{ ...p, kind: "other" }, a, p, terminal], "unknown-kind", 2],
+    ["wrong-hash", [a, { ...p, hash: "wrong" }, terminal], "payment hash differs", 2],
+    ["no-terminal", [a, p, { event: "stopped", operationId: "operation" }], "", 2],
+  ]) {
+    const code = reason ? "fee_evidence_incomplete" : "driver_output_invalid";
+    const failed = await checkFailure(await clientRun(t, scenario), code);
+    assert.ok(failed.cause.includes(reason), failed.cause);
+    assert.equal(failed.evidence.length, count + 2);
+    assert.throws(() => checkDriverOutput(lines(...events), { ceilingOs }), { code });
+  }
+  for (const output of ["{", "[]", lines(a, p, terminal, terminal), lines(a, terminal, p), lines(a, p, { ...terminal, paymentTxHash: "" }),
+    lines({ event: "operation", id: "ü".repeat(2050) }, a, p, terminal), '{"event":"a","event":"operation"}\n' + lines(a, p, terminal)]) {
+    assert.throws(() => checkDriverOutput(output, { ceilingOs }), { code: "driver_output_invalid" });
+  }
+  await checkFailure(await clientRun(t, "late-failure"), "two_process_client_failed");
+});
+
+test("a completed paid run whose fee total cannot be read is recorded as paid with the fee unreadable and never as failed, keeps both paid-write hashes, and one readback launch on the same descriptor and channel with readable totals at or under the ceiling gives the passing record", async t => {
+  const { checkDriverOutput } = await twoProcessModule(), [a, p] = writes;
+  const unknown = { ...p, feeTotalOs: null };
+  assert.equal(checkDriverOutput(lines(a, p, terminal), { ceilingOs }).outcome, "passed");
+  const paid = checkDriverOutput(lines(a, unknown, terminal), { ceilingOs });
+  assert.deepEqual(paid, { outcome: "paid-fee-unreadable", jobId: "job", paidWrites: writes.map(({ kind, hash }, i) =>
+    ({ kind, hash, feeTotalOs: i ? null : "0" })) });
+  assert.throws(() => checkDriverOutput(lines({ ...a, feeTotalOs: "18000000001" }, unknown, terminal), { ceilingOs }),
+    { code: "fee_total_over_ceiling" });
+  for (const [readback, reason] of [["ok"], ["null", "unreadable"], ["crash", "two_process_client_failed"],
+    ["other-hash", "two_process_readback_differs"], ["other-job", "two_process_readback_differs"], ["over"],
+    ["none", "not-run"], ["both", "unreadable"]]) {
+    const both = readback === "both";
+    const s = await clientRun(t, "fee-null", { readback: both ? "null" : readback, totals: [both ? null : "1", "2"] });
+    if (readback === "none") s.context.now = () => s.starts.length ? 1800000 : 0;
+    if (reason) {
+      await assert.rejects(s.run(), { code: "two_process_paid_fee_unreadable" });
+      const record = s.read(paidKind);
+      assert.deepEqual(Object.keys(record).sort(), ["authority", "bindings", "cause", "evidence", "id", "kind", "readbackRunStep", "status"]);
+      assert.equal(record.status, "paid-fee-unreadable");
+      assert.equal(record.cause, "fee_unreadable: " + (both ? "agreement-create," : "") + "payment; readback: " + reason);
+      assert.equal(record.readbackRunStep, "run two-process again with the same client config, purchase store, passphrase file and seller data directory; the driver reads the completed purchase back and sends nothing; the run passes only when both read totals are at or under the ceiling");
+      assert.deepEqual(record.evidence.slice(2), paidEvidence);
+      assert.ok(!existsSync(join(s.runDirectory, runKind + ".json")));
+      const { readResultRecords } = await import("../../scripts/qualification-result-records.mjs");
+      await mkdir(join(s.options.evidence, "results"));
+      await copyFile(join(s.runDirectory, paidKind + ".json"), join(s.options.evidence, "results", paidKind + ".json"));
+      await assert.rejects(readResultRecords(s.options.evidence, nodeEvidenceFs), { code: "result_entry_unexpected" });
+    } else {
+      if (readback === "over") await checkFailure(s, "fee_total_over_ceiling");
+      else { await s.run(); assert.equal(s.read(runKind).status, "passed"); }
+      assert.deepEqual(s.read(runKind).evidence.slice(2), paidEvidence);
+      assert.ok(!existsSync(join(s.runDirectory, paidKind + ".json")));
+    }
+    assert.equal(s.starts.length, readback === "none" ? 1 : 2);
+    assert.equal(s.opened.length, 1);
+    for (const start of s.starts) {
+      assert.deepEqual(start.args, s.starts[0].args);
+      assert.deepEqual(start.settings.stdio.slice(3), [s.fd, "pipe"]);
+    }
+    assert.deepEqual(s.closed, ["channel", s.fd]);
+  }
+});
+
+test("the supervisor gives the child the passphrase descriptor as its fourth slot, the child reads it twice from the same descriptor, and nothing prints it", async t => {
+  const { runDriverChild } = await twoProcessModule(), s = await clientRun(t);
+  const options = { nodeBinary: process.execPath, driverPath: fixturePath("fd-probe-child"), configPath: s.options["client-config"],
+    input: {}, cwd: s.ports.sourceRoot, passphraseFd: s.fd, env: { NODE_OPTIONS: "invalid" }, seconds: 10, start: s.ports.driverStart };
+  for (let launch = 0; launch < 2; launch++) {
+    const result = await runDriverChild(options);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout.trim(), String(s.secret.length));
+    assert.ok(!JSON.stringify([result, s.starts]).includes(s.secret));
+    assert.deepEqual(s.starts[launch].settings.stdio, ["ignore", "pipe", "pipe", s.fd]);
+    assert.deepEqual(s.starts[launch].settings.env, {});
+  }
+  await assert.rejects(runDriverChild({ ...options, passphraseFd: -1 }), { code: "passphrase_fd_invalid" });
+  assert.equal(s.starts.length, 2);
+});
+
+test("the run closes the passphrase descriptor once on success, on a failed launch and on timeout", async t => {
+  const success = await clientRun(t);
+  await success.run();
+  assert.deepEqual(success.closed, ["channel", success.fd]);
+  const refused = await clientRun(t);
+  refused.ports.driverStart = (_, args, options) => spawn(join(options.cwd, "missing"), args, options);
+  await checkFailure(refused, "two_process_client_launch_failed");
+  const timeout = await clientRun(t, "hang");
+  timeout.context.now = () => timeout.events.includes("seller-start") ? 1799000 : 0;
+  await checkFailure(timeout, "two_process_timeout");
+});
+
+test("the verified Listing record from the listing reader reaches the client child unchanged, and a malformed record or configured Listing id, or a record for another Listing id, stops the run before the child starts", async t => {
+  for (const version of [1, 2]) {
+    const s = await clientRun(t);
+    s.ports.readVerifiedListing = async args => {
+      assert.deepEqual(args, { listingId: listing.listingId, publicOrigin: sellerOrigin, pinnedIdentity: s.identities.node.chainIdentity });
+      return { ...listing, version };
+    };
+    await s.run();
+    assert.deepEqual(s.inputs()[0].listing, { ...listing, version });
+  }
+  const five = { ...listing };
+  delete five.provenance;
+  for (const invalid of [five, { ...listing, extra: true }, ...Object.entries({
+    listingId: ["other"], version: ["1", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, null, true],
+    seller: [1, ""], contentHash: [listing.contentHash.toUpperCase(), "a"], endpoint: [buyerConfig.publicOrigin],
+    provenance: [{}, [], { text: "ü".repeat(8192) }],
+  }).flatMap(([key, values]) => values.map(value => ({ ...listing, [key]: value }))), null]) {
+    const s = await clientRun(t);
+    s.ports.readVerifiedListing = async () => {
+      if (!invalid) throw Object.assign(new Error("unverified"), { code: "listing_read_unverified" });
+      return invalid;
+    };
+    await checkFailure(s, invalid ? "two_process_listing_invalid" : "listing_read_unverified");
+    assert.equal(s.starts.length, 0);
+  }
+});
+
+test("distinct seller and buyer origins remain separate, the buyer snapshot survives a later config rewrite, and invalid buyer origins refuse before effects", async t => {
+  const s = await clientRun(t), install = s.afterStep.install;
+  s.afterStep.install = result => { s.configure({ publicOrigin: "https://changed.test" }); return install(result); };
+  s.ports.readVerifiedListing = async ({ publicOrigin }) => { assert.equal(publicOrigin, sellerOrigin); return listing; };
+  await s.run();
+  assert.deepEqual(s.inputs(), [{ sellerOrigin, buyerPublicOrigin: buyerConfig.publicOrigin, listing, pinnedIdentity: s.identities.node.chainIdentity }]);
+  for (const publicOrigin of [undefined, 1, "bad", "http://buyer.test", "https://buyer.test/", "https://buyer.test/x", "https://user@buyer.test"]) {
+    const invalid = await clientRun(t, "ok", { publicOrigin });
+    await assert.rejects(invalid.run(), { code: "client_config_invalid" });
+    assert.deepEqual([invalid.events, invalid.calls], [[], []]);
+  }
+});
+
+async function sellerRun(t, scenario, checkout = false) {
+  const s = await clientRun(t, scenario === "client-crash" ? "crash" : "ok", {}, checkout);
+  const { ports, context, options } = s, directory = options["seller-data-dir"];
+  await mkdir(directory);
+  writeFileSync(join(directory, "scenario"), scenario);
+  const listener = join(directory, "listener"), probes = [];
+  delete ports.startSeller;
+  delete ports.fetchReady;
+  let elapsed = 0, cwd;
+  context.now = () => elapsed;
+  ports.sleep = async ms => {
+    if (ms === 10000) return new Promise(() => {});
+    assert.equal(ms, 1000);
+    elapsed += 900000;
+  };
+  const install = s.afterStep.install;
+  s.afterStep.install = async installed => {
+    cwd = installed.consumers["with-native"];
+    const bin = join(cwd, "node_modules/@kynesyslabs/dacs-seller/bin/dacs-seller.mjs");
+    await mkdir(dirname(bin), { recursive: true });
+    if (scenario !== "missing") await copyFile(fixturePath("seller-stub-bin"), bin);
+    return install(installed);
+  };
+  ports.fetchImpl = async (url, settings) => {
+    if (scenario === "exit-early") return new Promise(() => {});
+    while (!existsSync(listener) && !settings.signal.aborted) await new Promise(resolve => setImmediate(resolve));
+    const { port } = readJson(listener);
+    probes.push([String(url), settings.method ?? "GET", settings.redirect, s.starts.length]);
+    return fetch("http://127.0.0.1:" + port + new URL(url).pathname, settings);
+  };
+  function checkSeller() {
+    const info = readJson(listener);
+    assert.deepEqual(info.args, ["start", "--data-dir", directory]);
+    assert.equal(info.cwd, cwd);
+    assert.equal(info.options, undefined);
+    assert.ok(probes.length);
+    for (const probe of probes) assert.deepEqual(probe, [sellerOrigin + "/ready", "GET", "error", 0]);
+    for (const pid of [info.pid, info.child]) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  }
+  return { ...s, directory, listener, probes, checkSeller };
+}
+
+test("the default seller launcher starts the installed seller command with its start arguments in its own process group, waits for the ready answer, refuses a seller that exits early, never becomes ready, is missing, or has an origin that is not a plain https origin, and ends the whole group on success and on every refusal", async t => {
+  for (const scenario of ["ready", "exit-early", "not-ready", "bad-body", "bad-status", "duplicate", "extra",
+    "http://seller.test", "https://seller.test/x", "missing", "client-crash", "no-reader", "with-reader"]) {
+    const s = await sellerRun(t, scenario);
+    if (scenario.endsWith("-reader")) {
+      delete s.ports.readBoundSellerConfig;
+      const path = join(s.ports.sourceRoot, "packages/dacs-seller/src/cli/config.mjs");
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, scenario === "no-reader" ? "" : 'export const readBoundSellerConfig = () => ({ publicOrigin: "https://seller.test" });');
+    }
+    const invalid = scenario.startsWith("http");
+    if (invalid) s.ports.readBoundSellerConfig = () => ({ publicOrigin: scenario });
+    if (["ready", "with-reader"].includes(scenario)) {
+      await s.run();
+      assert.equal(s.read(runKind).status, "passed");
+      s.checkSeller();
+    } else if (scenario === "client-crash") {
+      await checkFailure(s, "two_process_client_failed");
+      s.checkSeller();
+    } else {
+      const unavailable = ["missing", "no-reader"].includes(scenario);
+      const code = invalid ? "two_process_seller_origin_invalid" : unavailable ? "two_process_seller_unavailable" :
+        scenario === "exit-early" ? "two_process_seller_exited" : "two_process_timeout";
+      const failed = await checkFailure(s, code);
+      assert.equal(s.starts.length, 0);
+      if (unavailable) assert.ok(!existsSync(s.listener));
+      else if (scenario === "exit-early") {
+        assert.match(failed.cause, /: 1$/);
+        assert.throws(() => process.kill(Number(readFileSync(join(s.directory, "early"))), 0), { code: "ESRCH" });
+      } else if (!invalid) { s.checkSeller(); assert.equal(s.probes.length, 2); }
+    }
+  }
+});
+
+test("the default config import uses the real checkout export and its directory-binding guard", async t => {
+  for (const mismatch of [false, true]) {
+    const s = await sellerRun(t, "ready", true);
+    delete s.ports.readBoundSellerConfig;
+    await writeFile(join(s.directory, "seller.json"), JSON.stringify({
+      format: "dacs-seller-config/v1", dataDirectory: mismatch ? dirname(s.directory) : s.directory,
+      keyPath: join(mismatch ? dirname(s.directory) : s.directory, "seller-key.json"), rpcUrl: "https://rpc.example.invalid/", publicOrigin: sellerOrigin,
+      listener: { mode: "proxy", host: "127.0.0.1", port: 8080 }, directoryOrigin: null,
+      listing: { listingId: "listing", displayName: "seller", title: "text", description: "description",
+        category: "test.text", tags: ["test"], priceDem: "1.00", deadlineSecAfterCommit: 3600 },
+      service: { kind: "fixed-text", text: "response" }, sellerApproval: { mode: "policy" },
+    }));
+    if (mismatch) {
+      await checkFailure(s, "seller_config_directory_mismatch");
+      assert.ok(!existsSync(s.listener) && !s.starts.length);
+    } else {
+      await s.run();
+      s.checkSeller();
+      assert.equal(s.inputs()[0].sellerOrigin, sellerOrigin);
+      assert.equal(s.inputs()[0].buyerPublicOrigin, buyerConfig.publicOrigin);
+      assert.equal(s.read(runKind).status, "passed");
+    }
+  }
+});
+
+const signature = { method: "sign", address: "buyer", message: "confirm ✓" };
+const transfer = { method: "sendTransaction", address: "buyer", purpose: "purchase",
+  content: { action: "native DEM transfer", feeCeilingOs: "1" } };
+const agreement = { ...transfer, content: { action: "immutable DACS storage anchor CREATE", artifactKind: "Agreement", jobId: "job", feeCeilingOs: ceilingOs } };
+const excessive = request => ({ ...request, content: { ...request.content, feeCeilingOs: "18000000001" } });
+
+test("the run opens the host approval channel before the install with its stop check and its own approval source, gives the client child its approval slot, closes the channel once after both process groups have exited, and then retires the source", async t => {
+  const s = await clientRun(t);
+  s.afterStep.load = async candidate => {
+    const [channel] = s.opened;
+    assert.deepEqual(Object.keys(channel).sort(), ["answer", "stopped"]);
+    assert.equal(channel.stopped(), false);
+    assert.equal(await channel.answer(agreement), true);
+    const decision = readJson(decisionPath(s, 1));
+    assert.deepEqual(decision.request, agreement);
+    assert.equal(decision.requestSha256, sha256Hex(canonicalize(agreement)));
+    return candidate;
+  };
+  await s.run();
+  assert.deepEqual(s.events, ["open", "seller-start", "child-spawn", "child-exit", "seller-exit", "close", "descriptor-close", "dispose"]);
+  assert.deepEqual(s.starts[0].settings.stdio, ["ignore", "pipe", "pipe", s.fd, "pipe"]);
+  assert.equal(s.opened[0].stopped(), true);
+  assert.equal(await s.opened[0].answer(transfer), false);
+  assert.ok(!existsSync(decisionPath(s, 2)));
+  const invalid = await clientRun(t);
+  invalid.options["approval-source"] = "other";
+  await assert.rejects(invalid.run(), { code: "two_process_option_invalid" });
+  assert.deepEqual(invalid.events, []);
+});
+
+async function withoutAnswer(t, setup) {
+  const root = join(workDirectory(t), "scripts"), scripts = join(REPOSITORY, "scripts");
+  await mkdir(root);
+  await symlink(join(REPOSITORY, "packages"), join(dirname(root), "packages"));
+  await symlink(join(REPOSITORY, "node_modules"), join(root, "node_modules"));
+  for (const file of await readdir(scripts)) {
+    if (file === "qualification-two-process.mjs") {
+      const text = await readFile(join(scripts, file), "utf8");
+      await writeFile(join(root, file), text.replace(/,\s*answer:\s*source\.answer/, ""));
+    } else if (file === "run-qualification.mjs") await copyFile(join(scripts, file), join(root, file));
+    else await symlink(join(scripts, file), join(root, file));
+  }
+  const { main: dispatch } = await import(join(root, "run-qualification.mjs"));
+  const argv = Object.entries(setup.options).flatMap(([key, values]) => [values].flat().flatMap(value => ["--" + key, value]));
+  const stderr = capture();
+  const code = await dispatch(["two-process", ...argv], { ...setup.context, stdout: capture(), stderr });
+  return { code, stderr: stderr.chunks.join("") };
+}
+
+async function approvalRun(t, requests, reasons, { manual, concurrent, omit, failLog, scenario = "approval-bounded" } = {}) {
+  const path = join(workDirectory(t), "requests");
+  await writeFile(path, JSON.stringify(requests));
+  const s = await clientRun(t, scenario, { requests: path, concurrent });
+  delete s.ports.openHostApprovalChannel;
+  const install = s.afterStep.install;
+  s.afterStep.install = async installed => {
+    await symlink(join(REPOSITORY, "node_modules"), join(installed.consumers["without-native"], "node_modules"));
+    return install(installed);
+  };
+  const prompts = [];
+  if (manual) {
+    s.options["approval-source"] = "manual";
+    s.ports.readOperatorLine = async () => manual.shift();
+  }
+  s.context.fs = { ...nodeEvidenceFs, async link(from, to) {
+    if (to.includes("/approvals/")) {
+      if (failLog) throw new Error("log unavailable");
+      if (to.endsWith("decision-1.json")) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(!existsSync(s.trace + ".permits"));
+      }
+    }
+    return nodeEvidenceFs.link(from, to);
+  } };
+  const { code, stderr } = await (omit ? withoutAnswer(t, s) : s.dispatch());
+  for (const line of stderr.trim().split("\n").filter(Boolean)) {
+    const message = JSON.parse(line);
+    if (message.event === "approval-request") prompts.push(message);
+    else assert.equal(message.code, "two_process_client_failed", stderr);
+  }
+  const { counts, outcomes, bytes } = readJson(s.trace + ".answers");
+  const expected = requests.map((r, i) => i >= reasons.length || reasons[i] ? "refuse" : "accept");
+  let permits = 0, previews = 0;
+  for (const [i, request] of requests.entries()) {
+    const sign = "message" in request || request.method === "sign", accepted = expected[i] === "accept";
+    if (!sign) previews++;
+    assert.equal(outcomes[i], sign ? accepted : accepted ? ++permits : "paid_send_declined");
+    if (i >= reasons.length) { assert.ok(!existsSync(decisionPath(s, i + 1))); continue; }
+    const decision = readJson(decisionPath(s, i + 1));
+    const kind = reasons[i] === "kind_not_allowed" ? null : sign ? "sign" : request.content.jobId ? "agreement-create" : "payment";
+    assert.equal(canonicalize(request), bytes[i]);
+    assert.deepEqual(decision, { seq: i + 1, at: 0, mode: manual ? "manual" : "policy", decision: expected[i],
+      kind, reason: reasons[i], request, requestSha256: sha256Hex(bytes[i]) });
+    if (manual && [null, "operator_declined"].includes(reasons[i])) assert.deepEqual(prompts.shift(),
+      { event: "approval-request", seq: i + 1, kind, request, requestSha256: sha256Hex(bytes[i]) });
+  }
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(counts, { previews, permits, sends: 0 });
+  if (reasons.length) assert.equal(readdirSync(dirname(decisionPath(s, 1))).length, reasons.length);
+  else if (!failLog) assert.ok(!existsSync(join(s.options.evidence, "approvals")));
+  const passed = permits === 2 && !expected.includes("refuse");
+  assert.equal(code, passed ? 0 : 1, stderr);
+  assert.equal(s.read(installKind).status, "passed");
+  assert.equal(s.read(runKind).status, passed ? "passed" : "failed");
+  assert.deepEqual(s.events, ["seller-start", "child-spawn", "child-exit", "seller-exit", "descriptor-close", "dispose"]);
+  assert.deepEqual(s.closed, [s.fd]);
+  assert.ok(!existsSync(s.disposed[0]));
+}
+
+test("through the real host channel and the run's own approval source, an over-ceiling or not-allowed paid-send request is refused and logged, the child receives a refused answer, and the entry records a failed run after imports with no authorization or send; with the source left out the channel still refuses", async t => {
+  const scenario = "approval-default";
+  await approvalRun(t, [excessive(agreement)], ["over_ceiling"], { scenario });
+  await approvalRun(t, [{ ...agreement, content: { ...agreement.content, artifactKind: "Deliverable" } }], ["kind_not_allowed"], { scenario });
+  await approvalRun(t, [agreement], [], { scenario, omit: true });
+});
+
+const approvalModule = () => import("../../scripts/qualification-approval-source.mjs");
+async function sourceFixture() {
+  const { createRunApprovalSource } = await approvalModule();
+  const model = createEvidenceFsModel(), results = [], publisher = createEvidencePublisher(model.fs, "sample");
+  model.seedDirectory(dirname(EVIDENCE));
+  const create = overrides => createRunApprovalSource({ mode: "policy", ceilingOs, publisher, runId: "sample",
+    evidenceDirectory: EVIDENCE, canonicalize, sha256Hex, now: () => 0, readOperatorLine: async () => null, prompt() {}, ...overrides });
+  const publish = publisher.publishExclusive;
+  const observed = { ...publisher, async publishExclusive(...args) {
+    const result = await publish(...args);
+    results.push(result.outcome);
+    return result;
+  } };
+  return { create, model, publisher: observed, results };
+}
+
+test("through the real dispatcher, channel and approval source, the purchase's signature requests through the host inputs are approved within their count and wallet, one bounded Agreement request and one bounded payment request each reach the source once and each yield one permit, a second purchase, an over-ceiling request, another wallet, a malformed or excess signature request and a declined manual confirmation yield none, every decision is logged with its exact request bytes and hash, and removing the source wiring fails the paying case", async t => {
+  const signs = Array.from({ length: 5 }, (_, i) => ({ ...signature, message: "message " + i }));
+  const purchase = [...signs, agreement, transfer], accepted = purchase.map(() => null);
+  await approvalRun(t, purchase, accepted);
+  await approvalRun(t, [...purchase, transfer, agreement], [...accepted, "purchase_spent", "purchase_spent"]);
+  await approvalRun(t, [excessive(transfer)], ["over_ceiling"]);
+  await approvalRun(t, [agreement, { ...transfer, address: "different" }], [null, "wallet_differs"]);
+  await approvalRun(t, [transfer, { ...transfer, purpose: "second" }], [null, "purchase_spent"], { concurrent: true });
+  const hash = request => sha256Hex(canonicalize(request)), off = value => (value[0] === "0" ? "1" : "0") + value.slice(1);
+  for (const wrong of [off(hash(transfer)), "", null]) {
+    await approvalRun(t, [agreement, transfer, excessive(transfer)], [null, "operator_declined", "over_ceiling"],
+      { manual: [" " + hash(agreement) + " ", wrong] });
+  }
+  await approvalRun(t, signs.slice(0, 2), [null, "operator_declined"], { manual: [hash(signs[0]), off(hash(signs[1]))] });
+  await approvalRun(t, purchase, [], { omit: true });
+  await approvalRun(t, purchase, [], { failLog: true });
+  const malformed = [{ ...signature, purpose: "extra" }, { ...signature, message: 3 }, { ...signature, message: "" },
+    { ...agreement, method: "sign" }, { ...signature, method: "sendTransaction" }];
+  await approvalRun(t, [signature, { ...signature, address: "other" }, ...malformed, ...signs, ...signs],
+    [null, "wallet_differs", ...malformed.map(() => "kind_not_allowed"), ...Array(9).fill(null), "sign_limit_reached"]);
+  await approvalRun(t, Array(25).fill(malformed[0]), Array(24).fill("kind_not_allowed"));
+  const { create, model, publisher, results } = await sourceFixture();
+  assert.equal(await create({ publisher }).answer(signature), true);
+  const bytes = model.read(join(EVIDENCE, "approvals/sample/decision-1.json"));
+  assert.equal(bytes.length, Buffer.byteLength(canonicalize(JSON.parse(bytes))));
+  assert.equal(await create({ publisher }).answer(signature), false);
+  assert.deepEqual(results, ["created", "identical"]);
+});
+
+test("an interrupted manual approval refuses pending and queued requests without granting a retry", async () => {
+  const { create, model } = await sourceFixture(), started = deferred();
+  const source = create({ mode: "manual", readOperatorLine({ signal }) {
+    started.resolve();
+    return new Promise(resolve => signal.addEventListener("abort", () => resolve(null)));
+  } });
+  const pending = source.answer(agreement), queued = source.answer(transfer);
+  await started.promise;
+  await source.dispose();
+  await source.dispose();
+  assert.deepEqual(await Promise.all([pending, queued, source.answer(transfer)]), [false, false, false]);
+  assert.equal(JSON.parse(model.read(join(EVIDENCE, "approvals/sample/decision-1.json"))).reason, "source_disposed");
+});
+
+test("a failed approval log never grants a later request or recycles a spent kind", async () => {
+  const { create, publisher, results } = await sourceFixture();
+  const source = create({ publisher: { ...publisher, publishExclusive(...args) {
+    if (results.length) throw new Error("write interrupted");
+    return publisher.publishExclusive(...args);
+  } } });
+  assert.equal(await source.answer(agreement), true);
+  assert.equal(await source.answer(transfer), false);
+  assert.equal(await source.answer(agreement), false);
+  assert.deepEqual(results, ["created"]);
+});
+
+test("a run record publication failure leaves the install evidence and no passing run", async t => {
+  const s = await clientRun(t);
+  s.context.fs = { ...nodeEvidenceFs, link(from, to) {
+    if (to.endsWith("/two-process-run.json")) throw new Error("publication interrupted");
+    return nodeEvidenceFs.link(from, to);
+  } };
+  await assert.rejects(s.run());
+  assert.equal(s.read(installKind).status, "passed");
+  assert.ok(!existsSync(join(s.runDirectory, runKind + ".json")));
+  assert.deepEqual(s.events.slice(-4), ["seller-exit", "close", "descriptor-close", "dispose"]);
 });
