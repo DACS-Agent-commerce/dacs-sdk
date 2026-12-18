@@ -1622,15 +1622,17 @@ test('a paid delegated purchase asks the wallet for exactly three signatures, in
   assert.deepEqual([b.signatures(), Object.keys(args).filter((step) => Object.values(args[step]).some((value) => typeof value === 'string' && value !== b.address))],
     [3, ['agreementBeginAccept', 'agreementDelegation', 'agreementIdentityAccept']], 'the begin proof, the delegation and the presentation, once each');
   const session = () => canonicalize(['sessionBegin', 'sessionDelegation', 'sessionCommandCapability'].map((field) => protocolOf(b, p)[field]));
-  const saved = session();
+  const saved = JSON.parse(session());
+  assert.equal(saved[0].approvalSnapshot.approved, null);
   await p.call('agreementContextAccept');
   const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
   await p.call('agreementSubmit', { agreementSignature: b.walletSign(request.agreementMessage) });
   await b.handOff(p);
+  saved[0].approvalSnapshot.approved = firstPair(b, p);
   b.restart();
   await reportPayment(b, p);
   assert.deepEqual([b.commandSends(PAYMENTS).length, b.host.counts.baseCalls.submitDelegatedPayment], [1, 1], 'the payment went after the restart');
-  assert.deepEqual([b.signatures() - 1, session()], [3, saved], 'beside the Agreement signature, no step asked the wallet again');
+  assert.deepEqual([b.signatures() - 1, session()], [3, canonicalize(saved)], 'beside the Agreement signature, no step asked the wallet again');
 });
 
 test('the saved payment entries equal the authenticated answers and hold no token', async (t) => {
