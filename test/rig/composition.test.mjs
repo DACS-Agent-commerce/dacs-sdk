@@ -41,7 +41,11 @@ test('seller and client independently bind a private node and qualify the signed
   };
   assert.equal(await sellerMain(['start', '--data-dir', dir], { commands: { start: { run } }, stderr: quiet }), 0);
   assert.equal(seller.profile.pinVersion, 'rig/' + hash);
-  await assert.rejects(assertTp1Binding(seller, seller.local));
+  await assert.rejects(assertTp1Binding(seller, seller.local), { code: 'tp1_binding_required' });
+  const other = await fakeNode(t);
+  await withRigProfile(other.options.out, async () => {
+    await assert.rejects(assertTp1Binding(seller, seller.local), { code: 'tp1_binding_required' });
+  }, quiet);
   await withRigProfile(options.out, async () => {
     const owner = createNodeTransportOwner({ endpoint, transportAuthority: 'buyer' });
     try {

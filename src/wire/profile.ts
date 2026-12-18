@@ -195,6 +195,7 @@ const isIdentifier = (v: unknown): v is string => typeof v === "string" && IDENT
 // a copied object, field or tag is not in this set. The methods are taken at
 // module load, so patching Array or WeakSet prototypes later changes nothing.
 const bindings = new WeakSet<object>();
+const rigBindings = new WeakSet<object>();
 const listHas = uncurry(Array.prototype.includes) as (list: readonly string[], value: string) => boolean;
 function approvedDigest(digest: string): boolean {
   const rig = activeRig();
@@ -290,15 +291,18 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
     localDigest: sha256Hex(canonicalize(local)),
     authorityDigest: connectionDigest(decision),
   });
-  addBinding(bindings, binding);
+  addBinding(activeRig() ? rigBindings : bindings, binding);
   authoritySet(authorities, binding, reader);
   return binding;
 }
 
-/** Only an object bindTp1Profile returned. */
-const isTp1Binding = (binding: unknown): binding is Tp1Binding =>
-  typeof binding === "object" && binding !== null && isBinding(bindings, binding) &&
-  approvedDigest((binding as Tp1Binding).recordDigest);
+/** Admission checks approval once. A rig binding also needs its original scope on every use. */
+function isTp1Binding(binding: unknown): binding is Tp1Binding {
+  if (typeof binding !== "object" || binding === null) return false;
+  const rig = activeRig();
+  return rig ? isBinding(rigBindings, binding) && (binding as Tp1Binding).recordDigest === rig.recordDigest
+    : isBinding(bindings, binding);
+}
 
 /**
  * Called first by every wire signer and every wire verifier. The binding must

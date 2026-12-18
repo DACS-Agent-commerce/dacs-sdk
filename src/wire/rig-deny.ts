@@ -1,5 +1,5 @@
 import { TP1_APPROVED_CHAIN_IDENTITY } from "./node-endpoint.js";
-import { TP1_REFUSED_CHAIN_IDENTITIES } from "./approval.js";
+import { TP1_REFUSED_CHAIN_IDENTITIES } from "./profile.js";
 
 // Include the shared release deny-list as it grows. No Demos mainnet genesis
 // is published in this snapshot. Never infer a genesis from a network label.
