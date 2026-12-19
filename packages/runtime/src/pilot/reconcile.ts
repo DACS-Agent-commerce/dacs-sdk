@@ -63,7 +63,7 @@ const evidence = object({
   pointer: field(value => value === null || is(digest, value)),
   sourceEvent: field(value => value === null || is(historyEvent, value)),
   retained: field(value => value === null || is(retention, value)),
-  recoveryBytes: field(isUint8Array), purchaseExpected: field(isExpected),
+  recoveryBytes: field(isUint8Array), purchaseExpected: field(isRecord),
   binding: object({ operationId: string(), subject: field(isRecord), revision: natural, request: digest, source, ...coordinates }),
 });
 
@@ -76,6 +76,16 @@ function agrees(input: Evidence, expected: Infer<typeof independent>) {
     expected.journalId === journalId && expected.lane === laneKey &&
     equal(input.binding, { operationId, subject, revision, request, source: { journalId, laneKey, entryKey },
       network, payer, nonce, transitionDigest });
+}
+
+function deliveryEvidence(state: unknown, events: HistoryEvent[]) {
+  const protocol = isRecord(state) && isRecord(state.protocol) ? state.protocol : undefined;
+  const delivery = protocol?.delivery;
+  const reports = events.filter(event => event.type === "protocol_delivery");
+  if (!reports.length && delivery == null && protocol?.stage !== "delivered") return "absent";
+  const delivered = protocol?.stage === "delivered" && isRecord(delivery) && delivery.status === "delivered";
+  const verified = reports.some(({ data }) => data.stage === "delivered" && data.outcome === "verified");
+  return delivered && verified ? "matching" : "incomplete";
 }
 
 const paymentSources = new Set(["portal", "portal-wallet-error", "verify_deal", "source-readback", "retained-native-journal"]);
@@ -98,10 +108,8 @@ function history(input: Evidence, value: RecoveryValue) {
   if (row.id !== operationId || row.account_id !== subject.accountId || row.job_id !== subject.jobId ||
       row.request_hash !== request || typeof row.state !== "string") return;
   const state: unknown = JSON.parse(row.state);
-  const protocol = isRecord(state) && isRecord(state.protocol) ? state.protocol : undefined;
-  const delivery = protocol?.delivery;
-  const delivered = protocol?.stage === "delivered" && isRecord(delivery) && delivery.status === "delivered";
-  let deliveryEvent = false, verifiedDelivery = false, audit = false, recorded = false;
+  const events: HistoryEvent[] = [];
+  let audit = false, recorded = false;
   let handoff = false, first: HistoryEvent | null = null, previous = 0;
   const rejectedHashes: string[] = [];
   for (const event of copy.events) {
@@ -111,6 +119,7 @@ function history(input: Evidence, value: RecoveryValue) {
     previous = seq;
     const data: unknown = JSON.parse(event.data);
     if (!isRecord(data)) return;
+    events.push({ seq, type, data });
     if (type === "payment_handoff") {
       if (data.expectedNonce !== nonce) return;
       handoff = true;
@@ -127,15 +136,9 @@ function history(input: Evidence, value: RecoveryValue) {
       audit = true;
       if (first && data.txHash === pointer) recorded = true;
     }
-    if (type === "protocol_delivery") {
-      deliveryEvent = true;
-      if (data.stage === "delivered" && data.outcome === "verified") verifiedDelivery = true;
-    }
   }
   if (!equal(first, sourceEvent)) return;
-  const complete = delivered && verifiedDelivery;
-  const partial = delivery != null || protocol?.stage === "delivered" || deliveryEvent;
-  return { rejectedHashes, handoff, recorded, delivery: complete || partial ? "unresolved" : "blocked",
+  return { rejectedHashes, handoff, recorded, delivery: deliveryEvidence(state, events),
     audit: audit ? "unresolved" : "blocked" } as const;
 }
 
@@ -152,10 +155,11 @@ function corroborates(input: Evidence, facts: History, selected: Observation, cu
   }
   if (!equal(selected.source, binding.source)) return false;
   if (selected.kind === "conflict" || selected.kind === "withheld") return equal(selected, current);
-  if (selected.kind !== "issued" || !retained || current.kind !== (facts.recorded ? "recorded" : "issued")) return false;
+  if (selected.kind !== "issued" || !retained || (current.kind !== "issued" && current.kind !== "recorded")) return false;
+  if ((current.kind === "recorded") !== facts.recorded) return false;
   const transfer = { kind: "transfer", hash: retained.hash };
   return (!pointer || pointer === retained.hash) && !facts.rejectedHashes.includes(retained.hash) &&
-    equal(selected.artifacts, [transfer]) && "artifacts" in current && equal(current.artifacts[0], transfer);
+    equal(selected.artifacts, [transfer]) && equal(current.artifacts[0], transfer);
 }
 
 function matchesRow({ prior, event, exposure, state, permittedCalls }: RecoveryValue) {
@@ -198,9 +202,10 @@ export function reconcile(input: Evidence, expected: Infer<typeof independent>) 
     return finish();
   }
 
+  if (!isExpected(input.purchaseExpected)) return refuse("binding", pairDigest, "invalid_expected");
+  if (input.purchaseExpected.prior.exposure === "exposed") views.exposure = "exposed";
   if (!agrees(input, expected)) return refuse("binding", pairDigest, "invalid_binding");
   const { operationExport, journalExport, purchaseExpected, recoveryBytes, binding, pointer, packets, packetExpectations } = input;
-  if (purchaseExpected.prior.exposure === "exposed") views.exposure = "exposed";
   const purchase = readPurchaseExport(operationExport, purchaseExpected, recoveryBytes);
   if (!purchase.ok) return refuse("readPurchaseExport", rawDigests.operation, purchase.quarantine.reason);
   if (purchase.rawDigest !== rawDigests.operation) return refuse("readPurchaseExport", rawDigests.operation, "wrong_digest");
@@ -209,7 +214,8 @@ export function reconcile(input: Evidence, expected: Infer<typeof independent>) 
   if (value.exposure === "exposed") views.exposure = "exposed";
   const facts = history(input, value);
   if (!facts) return refuse("history", rawDigests.operation, "inconsistent_history");
-  views.delivery = facts.delivery;
+  // Neither matching nor incomplete records authenticate delivery.
+  views.delivery = facts.delivery === "absent" ? "blocked" : "unresolved";
   views.audit = facts.audit;
 
   const journal = readJournalExport(journalExport, { ...binding.source, requestDigest: binding.request,

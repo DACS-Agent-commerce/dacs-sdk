@@ -393,6 +393,12 @@ test("incomplete or extended packet expectations fail before either reader", () 
   inspect(sample, "binding");
 });
 
+test("a malformed packet list cannot erase validated prior exposure", () => {
+  const sample = withPacket();
+  sample.input.purchaseExpected.prior.exposure = "exposed";
+  sample.input.packets.pop();
+  assert.equal(inspect(sample, "binding").result.exposure, "exposed");
+});
 test("a foreign transaction stops the entire packet list before classification", () => {
   const sample = withPacket();
   sample.input.packets.push(sample.packet);
