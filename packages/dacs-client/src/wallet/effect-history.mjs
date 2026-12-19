@@ -105,6 +105,12 @@ async function storedRecords(readEntries, lane, prefix) {
  * `readLane({ lane })` resolves every record on that lane, across all
  * artifacts and operations, in commit order, with the same checks and
  * refusals as `read`. It throws `TypeError` without a lane.
+ *
+ * `withLane(lane, work)` runs `work(owner)` while `lane` is held. `owner` is the
+ * lane owner `append` accepts, so records written from `work` reuse this hold
+ * instead of taking the lane again. A caller that already holds `lane` keeps
+ * that hold: this does not acquire a second time and does not release it.
+ * It throws `TypeError` without a lane and a function.
  */
 export function createEffectHistory({ journal }) {
   async function classifyExisting(key, record) {
@@ -138,6 +144,10 @@ export function createEffectHistory({ journal }) {
     async readLane({ lane } = {}) {
       if (!isText(lane)) throw new TypeError('reading a lane needs a lane');
       return storedRecords(readEntries, lane, lanePrefix(lane));
+    },
+    withLane(lane, work) {
+      if (!isText(lane) || typeof work !== 'function') throw new TypeError('holding a history lane needs a lane and a function');
+      return journal.withOwnedOrAcquiredLane(lane, (owner) => work(owner));
     },
   };
 }
