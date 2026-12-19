@@ -17,6 +17,7 @@ import { claimForAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, RESPONSE_BYTE_LIMIT, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
 import { createAuthorityReader } from './authority-reader.mjs';
+import { registerWalletBinding } from './journal-identity.mjs';
 import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport, createSourceObserver } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
@@ -683,6 +684,7 @@ async function composeStages({ owner, journal, key, identityRecord, listings, pu
     const composition = await buildNodeComposition({ ...session, owner, journal, key, admission: { binding, currentLocal: owner.currentLocal } }, false, requirePass);
     try { walletClaim = claimForAddress(composition.wallet.getPublicAccount().address); }
     catch (error) { await composition.close(); throw error; }
+    registerWalletBinding(binding, journal, walletClaim);
     return Object.freeze({ ...composition, binding });
   } finally {
     if (key instanceof Uint8Array) key.fill(0);

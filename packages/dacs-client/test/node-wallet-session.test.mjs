@@ -7,7 +7,27 @@ import { purchaseApprovalChallengeText } from '../src/host/purchase-challenges.m
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
 import { causeChain, spiedWorld } from './helpers/node-wallet-signing-spy.mjs';
+import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { claimForAddress } from '../src/signatures.mjs';
+import { boundJournalId } from '../src/wallet/journal-identity.mjs';
 const refusal = code => error => error.code === code || error.message === code;
+
+test('a fresh wallet connection identifies only its own buyer and durable journal', async t => {
+  const first = await finalizedWorld(t);
+  const { binding, wallet } = await first.build();
+  const buyer = claimForAddress(wallet.getPublicAccount().address);
+  const id = boundJournalId(binding, first.journal, buyer);
+  assert.equal(id, first.journal.journalId);
+  const reopened = await first.restart();
+  const current = reopened.session.binding;
+  assert.notEqual(current.local.connectionId, binding.local.connectionId);
+  assert.equal(boundJournalId(current, reopened.journal, buyer), id);
+  assert.equal(boundJournalId(current, reopened.journal, 'another-buyer'), null);
+  assert.equal(boundJournalId(binding, reopened.journal, buyer), null);
+  assert.equal(boundJournalId({ ...current }, reopened.journal, buyer), null);
+  const other = await finalizedWorld(t);
+  assert.equal(boundJournalId(current, other.journal, buyer), null);
+});
 
 test("admitted through the test seam, a native send signs once, confirms once and broadcasts once on the scripted TP-1 node", async t => {
 const w = await world(t);const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();const original=Demos.prototype.sign;let signs=0;t.mock.method(Demos.prototype,'sign',function(...args){signs++;return Reflect.apply(original,this,args);}); const result = await w.send();assert.equal(signs,1); assert.equal(result.success, true, JSON.stringify(result)); assert.equal(w.node.confirms.length, 1); assert.equal(w.node.broadcasts.length, 1); assert.deepEqual(w.node.confirms[0], w.node.broadcasts[0]);

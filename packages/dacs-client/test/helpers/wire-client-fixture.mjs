@@ -1,3 +1,4 @@
+import { fixtureApproval, seedApproval } from './approval-reader.mjs';
 // C0 keys and real wire verification; no network or wall-clock dependency.
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -125,13 +126,13 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   const { createProtocolPurchases } = await import('../../src/index.mjs');
   let policies = 0;
   const transport = createSourceDemoSellerTransport({
-    authority: 'TEST-wire', ...(delegatedCommandsFor === undefined ? {} : { delegatedCommandsFor }), sessionPolicyFor: (op) => {
+    authority: 'TEST-wire', ...(delegatedCommandsFor === undefined ? {} : { delegatedCommandsFor: operation => delegatedCommandsFor(operation, reader) }), sessionPolicyFor: (op) => {
       policies++;
       return policy(op);
     }, endpointProofFor: () => w.endpointProof, effectBoundary: w.options.effectBoundary
   });
   const listing = signedListing ?? fixtureListing(w.seller, { now: T0 });
-  const terms = {
+  const terms = { approvalExpiresAt: new Date(T0 + 3600000).toISOString(),
     buyer: { wallet: w.buyer.address }, seller: { claim: w.seller.claim, payee: w.seller.address }, listing: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) }, price: { amount: '2.5', currency: 'DEM', amountOs: '2500000000' }, rail: 'demos-native:DEM', protocol: {
       jobId: JOB, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', sellerAgent: w.publicEndpoint, sellerTransport: declaration ?? transport.declaration, wireProfile: w.binding.profile
     }
@@ -177,11 +178,12 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     });
   }
   const dir = mkdtempSync(join(tmpdir(), 'wire-purchase-')), path = join(dir, 'state.sqlite');
-  let db, ops, service;
+  let db, ops, service, reader;
   const reopen = () => {
     if (db)
       db.close();
     db = openDatabase(path);
+    if (delegatedCommandsFor) reader = fixtureApproval({ db, binding: w.binding, approvedAt: paid ? T0 : null });
     ops = createOperationStore({ db, handoffSecret: 'TEST-wire-fixture-'.repeat(3), now: () => w.state.time });
     service = withSeller(seller, () => createProtocolPurchases({
       db, ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(), coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {
@@ -199,8 +201,9 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   const discovery = answerDiscovery(t, { binding: w.sellerBinding ?? w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
     now: () => w.state.time - (w.state.discoveryAge ?? 0), ready: () => w.state.discoveryReady ?? true, gate: async (request) => w.state.discoveryGate?.(request) });
   const op = ops.createIdempotent({
-    accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: new Date(T0 + 3600000).toISOString()
+    accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: terms.approvalExpiresAt
   }).operation;
+  if (delegatedCommandsFor) seedApproval(db, op, w.binding, paid ? T0 : null);
   return {
     get service() {
       return service;
@@ -230,5 +233,5 @@ export function savedBegin(w) {
   return { requestId: 'TEST-begin', scope, challengeScope, proofPayload, buyerProofMessage, buyerProofSignature, body, claim: w.session.claim };
 }
 // A purchase whose transport resolves delegated commands to the fixture's unreachable endpoint; unless `begun` is false, its begin is saved.
-export const delegatedPurchase = (t, w, { begun = true, ...options } = {}) => purchase(t, w, { delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }),
+export const delegatedPurchase = (t, w, { begun = true, ...options } = {}) => purchase(t, w, { delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }),
   ...(begun ? { protocolPatch: { sessionBegin: savedBegin(w) } } : {}), ...options });

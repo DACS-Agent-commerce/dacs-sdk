@@ -63,8 +63,16 @@ async function refusedPrepare(t, omitted, code) {
   assert.deepEqual(world.status, []);
 }
 
-async function begin(t) {
-  const { world, buyer, prepare, options } = await purchase(t);
+test('an endpoint alone cannot authorize a delegated begin', async t => {
+  seams.endpointOnly = true;
+  t.after(() => { seams.endpointOnly = false; });
+  const setup = await purchase(t);
+  await assert.rejects(begin(t, setup), { code: 'seller_agent_unavailable' });
+  assert.equal(setup.world.sellerCalls.filter(call => call.method === 'POST').length, 0);
+});
+
+async function begin(t, setup) {
+  const { world, buyer, prepare, options } = setup ?? await purchase(t);
   const { operation } = await prepare();
   const { accountId, operationId, token } = buyer.soleRetainedPurchase();
   assert.equal(operation.id, operationId);
