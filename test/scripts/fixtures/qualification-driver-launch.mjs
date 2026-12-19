@@ -91,3 +91,30 @@ export async function assertCompletedPurchase(result, world, total = "3000000000
   assert.equal(world.checkpoint().appliedPayments, 1);
   return observed;
 }
+
+export const event = (w, name) => {
+  const rows = w.trace().filter(row => row.name === name);
+  assert.equal(rows.length, 1, name);
+  return rows[0];
+};
+
+export function refusal(result, code, exit = 1) {
+  assert.equal(result.exitCode, exit, result.stderr);
+  assert.equal(result.lines.at(-1)?.code, code, result.stderr);
+  assert.ok(result.stderr.includes(code));
+  assert.ok(!result.lines.some(line => line.outcome === "deliverable-verified"));
+}
+
+export async function assertCheckedPurchase(lines) {
+  const passed = await checked(lines);
+  assert.equal(passed.outcome, "passed");
+  assert.equal(passed.jobId, lines[3].jobId);
+  assert.deepEqual(passed.paidWrites.map(write => write.hash), lines.slice(1, 3).map(write => write.hash));
+  for (const index of [1, 2]) {
+    await assert.rejects(checked(lines.filter((_, i) => i !== index)));
+    const over = lines.with(index, { ...lines[index], feeTotalOs: "18000000001" });
+    await assert.rejects(checked(over), { code: "fee_total_over_ceiling" });
+  }
+  await assert.rejects(checked([lines[0], { ...lines[1], hash: lines[2].hash }, ...lines.slice(2)]));
+  await assert.rejects(checked([...lines.slice(0, 3), { outcome: lines[3].outcome, jobId: passed.jobId }]));
+}
