@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement,
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { T0, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import { ENDPOINT, T0, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
 import { RECEIPT_FEE_CEILINGS, buyer } from './protocol-fixture.mjs';
 
@@ -621,7 +621,7 @@ function withSessionHook(capabilities, hook) {
  * (failing the test when a CREATE released with a refusal was sent), closes the host and the node watch, and then holds the
  * client's purchases again.
  */
-export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
   beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, onLease = null, onPortOpen = null, publications = undefined } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
@@ -649,7 +649,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
-  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
+  const options = await portOptions(node, async () => keyRecordBytes(), { endpoint, approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
     buyerAccess, participantImplementations, publications: publications ?? publicationsWithEvidence(), journalMode });
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
