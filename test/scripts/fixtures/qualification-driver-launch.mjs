@@ -1,0 +1,68 @@
+import { spawn } from "node:child_process";
+import { closeSync, openSync, writeFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { runDriverChild } from "../../../scripts/qualification-two-process.mjs";
+import { runReleaseCommand } from "../../../scripts/release-command.mjs";
+import { leaseFor } from "./qualification-installed-purchase-transport.mjs";
+
+const launches = new WeakMap(), seconds = 55;
+
+/** Starts a bounded installed child. Closes only the descriptor opened here. */
+export async function launchDriver(options) {
+  const { consumer, configPath, passphraseFile, input, approvalChannel, signalAfter, loader, rawInput } = options;
+  const driverPath = join(consumer, "qualification-client-driver.mjs");
+  const passphraseFd = typeof passphraseFile === "number" ? passphraseFile : openSync(passphraseFile, "r");
+  let lease, preload;
+  try {
+    if (loader) {
+      lease = leaseFor(loader, signalAfter);
+      preload = join(consumer, "register.mjs");
+      const hook = new URL("qualification-installed-driver-loader.mjs", import.meta.url);
+      const registration = { ...loader, lease: lease.current.id, driver: pathToFileURL(driverPath).href };
+      writeFileSync(preload, "import { install } from " + JSON.stringify(hook.href) + ";\ninstall(" + JSON.stringify(registration) + ");",
+        { flag: "wx", mode: 0o600 });
+    }
+    const start = (command, args, settings) => {
+      if (rawInput !== undefined) args[2] = rawInput;
+      const child = spawn(command, [...(loader ? ["--import", preload] : []), ...args], settings);
+      if (lease) lease.current.child = child;
+      return child;
+    };
+    const result = await runDriverChild({ nodeBinary: process.execPath, driverPath, configPath, input, passphraseFd,
+      approvalChannel, cwd: consumer, env: process.env, seconds, start });
+    if (result.timedOut || result.signal || result.cause) throw Error(result.stderr || "fixture_child_failed", { cause: result.cause });
+    const lines = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const answer = { exitCode: result.exitCode, lines, stderr: result.stderr };
+    launches.set(answer, options);
+    return answer;
+  } finally {
+    if (typeof passphraseFile !== "number") closeSync(passphraseFd);
+    if (preload) unlinkSync(preload);
+    await lease?.end();
+  }
+}
+
+/** Relaunches the same buyer on its retained store and original host channel. */
+export function restartDriver(first, options) {
+  const saved = launches.get(first);
+  if (!saved) throw Error("fixture_launch_missing");
+  for (const key of ["configPath", "passphraseFile", "approvalChannel"]) {
+    if (options[key] !== saved[key]) throw Error("fixture_restart_mismatch");
+  }
+  return launchDriver(options);
+}
+
+/** Spawns a direct composition case with no preload and optional descriptor three. */
+export async function runComposeBuyerCase({ consumer, configPath, passphraseFile, input, caseName }) {
+  const fd = passphraseFile && openSync(passphraseFile, "r");
+  try {
+    const path = join(import.meta.dirname, "qualification-compose-buyer-child.mjs");
+    const result = await runReleaseCommand(process.execPath, [path, configPath, JSON.stringify(input), caseName], {
+      cwd: consumer, seconds, env: { NODE_NO_WARNINGS: "1" }, maxOutputBytes: 4096,
+      start: (file, args, settings) => spawn(file, args, { ...settings, stdio: ["ignore", "pipe", "pipe", ...(fd ? [fd] : [])] }),
+    });
+    if (result.exitCode !== 0) throw Error(result.stderr || "composition_child_failed");
+    return JSON.parse(result.stdout);
+  } finally { if (fd) closeSync(fd); }
+}
