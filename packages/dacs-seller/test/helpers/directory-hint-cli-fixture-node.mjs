@@ -18,7 +18,7 @@ const { readbackFixture } = await import('./sr2-readback-fixture.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
 const { createPassiveListingReader } = await import('../../src/devnet-demo/passive-listing-reader.mjs');
 const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
-const { listingTermsFromListing } = await import('../../src/cli/config.mjs');
+const { listingTermsFromConfig, listingTermsFromListing } = await import('../../src/cli/config.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
@@ -82,7 +82,7 @@ const httpsFetch = (ca) => (url, init = {}) => new Promise((resolve, reject) => 
 export async function makeSignedDirectoryHintListing({ identity, listing }) {
   const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt: NOW - 1000, sessionNonce: SESSION_NONCE });
   const identityBundle = attachIdentityPresentation(unsigned, identity.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
-  const draft = buildListingDraft({ ...listing.listing, identityBundle, publicEndpoint: listing.publicOrigin, listingVersion: 1, notBefore: NOW - 60_000,
+  const draft = buildListingDraft({ ...listingTermsFromConfig(listing, identity.claim), identityBundle, listingVersion: 1, notBefore: NOW - 60_000,
     notAfter: NOW + 7 * 24 * 3600_000 });
   const signed = attachListingSignature(draft, identity.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
   const created = publishedCreate(signed, identity);

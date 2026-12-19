@@ -278,10 +278,23 @@ describe("DemosAdapter", () => {
       await expect(adapter.getChainIdentity()).resolves.toBe(genesisHash);
     });
 
+    it.each([0, 1337, Number.MAX_SAFE_INTEGER, "1337"])("preserves a matching chain id %j", async chainId => {
+      const response = { ...nodeIdentity, chainId };
+      const { adapter } = await identityAdapter({ result: 200, response }, { genesisHash, chainId });
+      await expect(adapter.getChainIdentityDetails()).resolves.toEqual({ ...response, source: "node-call" });
+    });
+
+    it.each([[1337, "1337"], ["1337", 1337], ["01337", 1337], [1338, 1337]] as const)(
+      "refuses chain id %j for pin %j", async (chainId, pin) => {
+        const { adapter } = await identityAdapter({ result: 200, response: { ...nodeIdentity, chainId } }, { genesisHash, chainId: pin });
+        await expect(adapter.getChainIdentityDetails()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
+      },
+    );
+
     it.each([
       null, [], {}, { ...nodeIdentity, genesisHash: undefined },
       { ...nodeIdentity, genesisHash: 5 }, { ...nodeIdentity, genesisHash: " " },
-      { ...nodeIdentity, chainId: 5 }, { ...nodeIdentity, chainId: undefined },
+      ...[undefined, "", " ", 1.5, -1, 2 ** 53, true, false, {}, []].map(chainId => ({ ...nodeIdentity, chainId })),
       { ...nodeIdentity, genesisDataHash: [] }, { ...nodeIdentity, genesisDataHash: undefined },
     ])("refuses malformed identity replies: %j", async (response) => {
       const { adapter, fetch } = await identityAdapter({ result: 200, response });

@@ -3,6 +3,8 @@
 // the packaged seller started as its own process. The script enforces the run's limits itself, records one closed result
 // record, and never retries a step. `buy` creates the run's state directory; `readback` reads a retained purchase after a
 // crash or an interrupted run through a passive-only service. It adds no package code.
+import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -36,6 +38,8 @@ const USAGE_LINES = [
   '    --keystore <file> --buyer-address <Demos address> --directory-origin <https origin> --listing-id <id>',
   '    --listing-version <positive integer> --seller-claim <did:demos:agent claim> --seller-enrollment-file <absolute file>',
   '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
+  '  testnet-buy.mjs resume <same options as buy, existing --state-dir and a new --result file>',
+  '    Continue a retained purchase with a signed Agreement within the original authorization window.',
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',
@@ -60,26 +64,26 @@ function parseOptions(argv) {
   if (!Array.isArray(argv) || argv.length === 0) throw usageError('a command is required');
   if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) return { help: true };
   const [command, ...rest] = argv;
-  if (command !== 'buy' && command !== 'readback') throw usageError(`unknown command: ${String(command)}`);
-  const allowed = command === 'buy' ? BUY_OPTIONS : READBACK_OPTIONS;
+  if (!['buy', 'resume', 'readback'].includes(command)) throw usageError(`unknown command: ${String(command)}`);
+  const allowed = command !== 'readback' ? BUY_OPTIONS : READBACK_OPTIONS;
   const values = Object.create(null);
   for (let index = 0; index < rest.length; index += 2) {
     const flag = rest[index], value = rest[index + 1];
     if (typeof flag !== 'string' || !flag.startsWith('--')) throw usageError(`unexpected argument: ${String(flag)}`);
     const name = flag.slice(2);
-    if (!allowed.has(name)) throw usageError(`unknown option: ${flag}`);
+    if (name !== 'network-profile' && !allowed.has(name)) throw usageError(`unknown option: ${flag}`);
     if (Object.hasOwn(values, name)) throw usageError(`repeated option: ${flag}`);
     if (value === undefined || (typeof value === 'string' && value.startsWith('--'))) throw usageError(`missing value for ${flag}`);
-    if (PATH_OPTIONS.has(name) && !isAbsolute(value)) throw usageError(`${flag} must be an absolute path`);
+    if ((name === 'network-profile' || PATH_OPTIONS.has(name)) && !isAbsolute(value)) throw usageError(`${flag} must be an absolute path`);
     values[name] = value;
   }
   return { command, values };
 }
 
 function checkSelector(command, values) {
-  if (command !== 'buy') return;
+  if (command === 'readback') return;
   if (!values['directory-origin']) throw usageError('--directory-origin is required');
-  if (originProblem(values['directory-origin'])) throw usageError('--directory-origin must be a bare public HTTPS origin');
+  if (values['network-profile'] === undefined && originProblem(values['directory-origin'])) throw usageError('--directory-origin must be a bare public HTTPS origin');
   if (!values['listing-id'] || typeof values['listing-id'] !== 'string') throw usageError('--listing-id is required');
   if (!values['listing-version'] || !POSITIVE_INTEGER.test(values['listing-version']) || !Number.isSafeInteger(Number(values['listing-version']))) {
     throw usageError('--listing-version must be a positive integer');
@@ -94,13 +98,13 @@ function checkArguments(command, values) {
   if (!values.keystore || !values['buyer-address']) {
     return { exitCode: RUN_USAGE_EXIT, message: NO_WALLET_MESSAGE };
   }
-  if (command === 'buy' && values['fee-ceiling-os'] !== undefined) assertFeeCeiling(values['fee-ceiling-os']);
+  if (command !== 'readback' && values['fee-ceiling-os'] !== undefined) assertFeeCeiling(values['fee-ceiling-os']);
   checkSelector(command, values);
-  const required = command === 'buy'
+  const required = command !== 'readback'
     ? ['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'fee-ceiling-os', 'purchase-policy', 'result', 'seller-enrollment-file']
     : ['state-dir', 'rpc', 'transport-authority', 'purchase-policy', 'result', 'seller-enrollment-file'];
   for (const name of required) if (!values[name]) throw usageError(`--${name} is required`);
-  if (command === 'buy') assertFeeCeiling(values['fee-ceiling-os']);
+  if (command !== 'readback') assertFeeCeiling(values['fee-ceiling-os']);
   return null;
 }
 
@@ -177,10 +181,10 @@ async function openStateRoot(command, stateDir) {
   let info;
   try { info = await nodeFs.stat(stateDir); }
   catch (cause) {
-    if (cause?.code === 'ENOENT') throw Object.assign(new Error('the readback state directory does not exist', { cause }), { code: 'state_dir_missing' });
-    throw Object.assign(new Error('the readback state directory cannot be read', { cause }), { code: 'state_dir_invalid' });
+    if (cause?.code === 'ENOENT') throw Object.assign(new Error('the retained state directory does not exist', { cause }), { code: 'state_dir_missing' });
+    throw Object.assign(new Error('the retained state directory cannot be read', { cause }), { code: 'state_dir_invalid' });
   }
-  if (!info.isDirectory()) throw Object.assign(new TypeError('the readback state path is not a directory'), { code: 'state_dir_invalid' });
+  if (!info.isDirectory()) throw Object.assign(new TypeError('the retained state path is not a directory'), { code: 'state_dir_invalid' });
 }
 
 async function openResultFile(path) {
@@ -219,20 +223,22 @@ function stopIfLatched(latch, step) {
   throw Object.assign(new Error('the run stopped before the purchase was prepared'), { code: 'run_stopped', step, stopReason: latch.reason() });
 }
 
-async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow }) {
+async function runBuy({ command, values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
-  await openStateRoot('buy', stateDir);
-  const policy = await openPurchasePolicy({ stateDir, mode: 'buy', policy: values.policy });
+  const resume = command === 'resume';
+  await openStateRoot(command, stateDir);
+  const policy = await openPurchasePolicy({ stateDir, mode: resume ? 'readback' : 'buy', policy: values.policy });
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
   stopIfLatched(latch, 'seller-start');
   const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
   let buyer = null, seller = null;
   try {
-    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
+    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: command, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
+    if (resume) record.purchaseId = buyer.resume.operation.id;
     seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
     record.step('seller-start', 'ok');
     record.step('seller-ready', 'ok');
@@ -258,9 +264,9 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     stopIfLatched(latch, 'discovery-verify');
 
     const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
-      publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
+      publicEndpoint: seller.publicOrigin, ...(resume ? {} : { idempotencyKey: randomUUID() }), protocol: OFFLINE_AGREEMENT_MODE };
     const passiveReadback = createInRunPassiveReadback(buyer);
-    await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+    await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock, resume });
   } finally {
     try {
       if (seller !== null) {
@@ -342,12 +348,32 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     return RUN_USAGE_EXIT;
   }
 
+  const run = () => runSelected({ parsed, input, output, errorOutput, wallNow, clock, fetchImpl, spawnImpl });
+  const file = parsed.values['network-profile'];
+  if (file === undefined) return run();
+  try {
+    const select = parsed.command === 'readback' ? withRigRecovery : withRigProfile;
+    return select(file, () => {
+      if (selectedNodeEndpoint(parsed.values.rpc) === null ||
+          (parsed.command !== 'readback' && originProblem(parsed.values['directory-origin']))) {
+        errorOutput.write('rig_profile_invalid\n');
+        return RUN_USAGE_EXIT;
+      }
+      return run();
+    }, errorOutput);
+  } catch {
+    errorOutput.write('rig_profile_invalid\n');
+    return RUN_USAGE_EXIT;
+  }
+}
+
+async function runSelected({ parsed, input, output, errorOutput, wallNow, clock, fetchImpl, spawnImpl }) {
   const { command, values } = parsed;
   let policy, enrollment;
   try {
     policy = await readPurchasePolicy(values['purchase-policy']);
     enrollment = await readSellerEnrollment({ file: values['seller-enrollment-file'] });
-    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0) {
+    if (command !== 'readback' && enrollment.entriesFor(values['seller-claim']).length === 0) {
       throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
     }
   } catch (error) {
@@ -368,13 +394,13 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   const runValues = { ...values, policy };
   try {
     try {
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
+      if (command !== 'readback') await runBuy({ command, values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
         record.step('readback', 'incomplete', error.code);
         record.stop = { reason: latch.reason() ?? 'unknown-outcome', code: error.code };
-      } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
+      } else refusalRecord(record, error?.step ?? (command !== 'readback' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
     if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);

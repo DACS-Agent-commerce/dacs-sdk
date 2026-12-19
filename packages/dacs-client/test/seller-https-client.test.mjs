@@ -237,6 +237,20 @@ test('http and loopback endpoints and any fetch, resolver or CA option are refus
   assert.throws(() => createSellerHttpsClient({ publicEndpoint: `https://${SELLER_HOST}`, connector: seller.connector }), TypeError, 'authentication is required');
 });
 
+test('seller deadlines follow the serial writes of each profile and leave reads at the normal HTTP limit', async () => {
+  const { sellerCommandDeadlineMs } = await import('../src/dacs/seller-http.mjs');
+  const { DACS_SELLER_HTTP_PATHS: paths } = await import('@kynesyslabs/dacs/wire');
+  for (const [name, seconds] of Object.entries({ contextChallenge: 15, context: 240, proposals: 75, commitments: 45,
+    commitmentSignature: 45, payments: 105, bundleRequest: 15, bundleCountersignature: 45, bundleBuyerCopy: 15, state: 15 })) {
+    assert.ok(paths[name]);
+    assert.equal(sellerCommandDeadlineMs(paths[name]), seconds * 1000, name);
+  }
+  assert.equal(sellerCommandDeadlineMs(paths.payments, 10_000, true), 75_000);
+  assert.equal(sellerCommandDeadlineMs(paths.commitments, 2_000), 21_000);
+  assert.equal(sellerCommandDeadlineMs(paths.commitments, Number.MAX_SAFE_INTEGER), 240_000);
+  for (const value of [0, -1, 0.1, '10000', NaN]) assert.throws(() => sellerCommandDeadlineMs(paths.payments, value), TypeError);
+});
+
 test('the stand-in connector ends a send that outlives its deadline with the real connector\'s timeout error and passes an answer that comes in time', async () => {
   const send = { origin: `https://${SELLER_HOST}`, path: '/p', method: 'POST', headers: {}, body: new Uint8Array() };
   const answered = await connectorFromFetch(async () => new Response('in time', { status: 200 })).send({ ...send, deadlineMs: 5000 });

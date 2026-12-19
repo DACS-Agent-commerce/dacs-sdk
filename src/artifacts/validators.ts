@@ -1,4 +1,5 @@
 import { MAX_NESTING_DEPTH } from "../canonical/jcs.js";
+import { activeRig } from "../internal/rig-context.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -352,9 +353,11 @@ const isClaimRef = (v: unknown): v is string =>
 const isRecordOfStrings = (v: unknown): boolean =>
   isObj(v) && Object.values(v).every(isStr);
 
-/** DACS-1 §6.3.4 `seller.publicEndpoint`: syntax-only HTTPS validation. */
+/** DACS-1 §6.3.4 `seller.publicEndpoint`: syntax-only HTTPS validation outside a selected private rig. */
 export function isListingPublicEndpoint(v: unknown): v is string {
   if (!isStr(v)) return false;
+  const rig = activeRig();
+  if (rig) return rig.sellerOrigins.includes(v);
   try {
     const parsed = new URL(v);
     return parsed.protocol === "https:" && parsed.hostname.length > 0;

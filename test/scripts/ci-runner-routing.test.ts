@@ -389,21 +389,24 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     const seller = (SHARD.steps ?? []).find((s) => s.run === "npm run seller:test");
     const client = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-client-tests.mjs");
     const unit = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-unit-tests.mjs");
+    const rig = (SHARD.steps ?? []).find((s) => s.run === "npm run rig:test");
     const kitClient = (SHARD.steps ?? []).find((s) => s.run === "npm run kit-client:test");
     expect(seller?.env?.DACS_SELLER_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(client?.env?.DACS_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(unit?.env?.DACS_UNIT_TEST_SHARD).toBe("${{ matrix.shard }}");
+    expect(rig).toBeDefined();
     expect(kitClient).toBeDefined();
     for (const event of EVENTS) {
       for (const entry of shards.plan(event) as Entry[]) {
         expect(holds(seller?.if, { matrix: entry })).toBe(entry.suite === "seller");
         expect(holds(client?.if, { matrix: entry })).toBe(entry.suite === "client");
         expect(holds(unit?.if, { matrix: entry })).toBe(entry.suite === "unit");
+        expect(holds(rig?.if, { matrix: entry })).toBe(entry.suite === "kit-client");
         expect(holds(kitClient?.if, { matrix: entry })).toBe(entry.suite === "kit-client");
       }
     }
     // None of them runs in build-test-main, and nothing there runs the whole root Vitest suite.
-    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$|run-unit-tests|kit-client:test|^npm test$|^npx vitest run$/
+    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$|run-unit-tests|rig:test|kit-client:test|^npm test$|^npx vitest run$/
       .test(s.run ?? ""))).toEqual([]);
   });
 

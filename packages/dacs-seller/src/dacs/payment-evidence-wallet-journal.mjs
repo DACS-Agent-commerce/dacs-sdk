@@ -1,3 +1,4 @@
+import { assertRigWrite, networkStamp } from '@kynesyslabs/dacs/rig';
 // The seller wallet's journal for the payment-evidence anchor (DACS-4 PC-7(b),
 // write-once): the operator's wallet primitives composed so that what the
 // agent relies on from anchorEvidence, ensureEvidence and reconciliation holds
@@ -148,6 +149,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -314,7 +316,10 @@ function signedCreateProblem(answer, input, signatureDomain, ceilingCleared = fa
   buildStorageProgramCreatePayload({ from, storageAddress, programName, logicalAddress: input.logicalAddress,
     signedListing: input.artifact, nonce: answer.nonce, timestamp: content.timestamp });
   // Around the node fee and the execution edits the signer adds (demosdk sign): the zero-value public on-chain CREATE.
-  if (!Object.keys(content).every((key) => CONTENT_MEMBERS.has(key)) || !Object.keys(op).every((key) => OPERATION_MEMBERS.has(key))
+  const rig = activeRig();
+  if (rig && (content.chainIdentity !== rig.chain.genesisHash || !Number.isSafeInteger(content.reference_block)
+      || content.reference_block < 0)) return 'does not bind a rig reference block';
+  if (!Object.keys(content).every((key) => CONTENT_MEMBERS.has(key) || (rig && key === 'reference_block')) || !Object.keys(op).every((key) => OPERATION_MEMBERS.has(key))
       || !Object.keys(metadata).every((key) => METADATA_MEMBERS.has(key))) return 'carries a member a storage CREATE does not';
   if (!ZERO_AMOUNTS.includes(content.amount) || !object(op.acl) || Object.keys(op.acl).join() !== 'mode' || op.acl.mode !== 'public' || op.storageLocation !== 'onchain') return 'is not the public zero-value on-chain CREATE';
   return feeAndEditsProblem(content, from, op, ceilingCleared);
@@ -385,11 +390,13 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         // Another first opener may have initialized while this one waited for the writer lock.
         if (!db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get()) {
           if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw new TypeError('the wallet journal lost its identity while retaining signed CREATEs');
+          if (networkStamp()) db.prepare("INSERT INTO journal_meta VALUES ('network_profile', ?)").run(networkStamp());
           db.prepare("INSERT INTO journal_meta VALUES ('journal-id', ?)").run(randomBytes(16).toString('hex'));
         }
       }).immediate();
       journalId = db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get().value;
     }
+    if (db.prepare("SELECT value FROM journal_meta WHERE key = 'network_profile'").get()?.value !== networkStamp()) throw new TypeError('wallet journal network profile mismatch');
     const own = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const foreign = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '*_creates' AND name <> ?").get(table);
     if (!own || foreign) throw new TypeError('the wallet journal file was made for another kind of journal; it is not read');
@@ -481,7 +488,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
     let invoking = false;
-    const invoke = (options) => { permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
+    const invoke = (options) => { permit(); assertRigWrite(); invoking = true; marked?.sending(); return broadcast(retained, options); };
     try {
       if (!approvesAhead) { await beforeSend?.(); return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash)); }
       const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
@@ -581,7 +588,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   function signatureFor(input, permit, ahead) {
     if (ahead?.answer !== undefined) { permit(); return ahead.answer; }
     const options = (signal) => (ahead ? { signal, approval: ahead.approval, authorize: authorizationOf(permit) } : { signal });
-    return withDeadline((signal) => { permit(); return signCreate(structuredClone(input), options(signal)); },
+    return withDeadline((signal) => { permit(); assertRigWrite(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
   async function prepareAnchor(input, observed, permit = allow, ahead = null) {

@@ -153,3 +153,16 @@ test('readBackRecords answers indeterminate, not present, when a retained record
   const out = await silent.readBackRecords({ jobId: JOB, buyer: BUYER.claim });
   assert.equal(out.disposition, 'indeterminate', JSON.stringify(out));
 });
+
+test('resolving the same job after a restart reuses both confirmed orchestrator Vet records', async t => {
+  const f = await orchestratorFixture(t, { real: true, disk: true, signRpc: async () => 'TEST rpc authentication' });
+  const first = await f.run();
+  assertPresent(first);
+  const signatures = f.controls.signatures.length;
+  assert.deepEqual(f.native.captured.map(request => request.logicalAddress).sort(), [address(BUYER), address(SELLER)].sort());
+  const repeated = await f.run(f.fresh());
+  assertPresent(repeated);
+  assert.deepEqual(repeated.value, first.value);
+  assert.equal(f.controls.signatures.length, signatures);
+  assert.equal(f.native.captured.length, 2);
+});

@@ -153,3 +153,27 @@ test('directory validation preserves filesystem refusal causes', async () => {
   const dataDirectory = new URL(import.meta.url).pathname;
   await assert.rejects(parseCliArguments(['init', '--data-dir', dataDirectory + '/child']), error => error.cause?.code === 'ENOTDIR');
 });
+
+test('CLI reports only closed upstream read names through a Listing substrate failure', async t => {
+  const { main } = await load();
+  const { SubstrateError } = await import('@kynesyslabs/dacs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-cli-cause-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = async cause => {
+    const { output, io } = captured();
+    const commands = { fail: { effect: false, run: () => { throw new SubstrateError('TEST hidden', { cause }); } } };
+    assert.equal(await main(['fail', '--data-dir', dir], { ...io, commands }), 1);
+    assert.equal(output.stdout, '');
+    return JSON.parse(output.stderr);
+  };
+  const failed = name => `the configured Demos node did not answer ${name}; nothing was signed`;
+  assert.deepEqual(await report(new Error('upstream_unavailable: ' + failed('getNetworkInfo'))),
+    { code: 'upstream_unavailable', nodeCall: 'getNetworkInfo' });
+  assert.deepEqual(await report(new Error('TEST hidden', { cause: Object.assign(new Error(failed('getAddressNonce')), { code: 'upstream_unavailable' }) })),
+    { code: 'upstream_unavailable', nodeCall: 'getAddressNonce' });
+  assert.deepEqual(await report({ code: 'upstream_unavailable', message: failed('TEST hidden') }), { code: 'upstream_unavailable' });
+  const cyclic = { get message() { throw new Error('getter invoked'); } };
+  cyclic.cause = cyclic;
+  assert.deepEqual(await report(cyclic), { code: 'substrate_error' });
+  assert.deepEqual(await report(new Error('upstream_unavailable: ' + failed('getNetworkInfo') + ' TEST hidden')), { code: 'substrate_error' });
+});

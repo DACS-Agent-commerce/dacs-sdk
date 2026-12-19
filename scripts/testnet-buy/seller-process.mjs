@@ -1,3 +1,4 @@
+import { activeRig, loadRigProfile } from '@kynesyslabs/dacs/rig';
 // Seller process control for the testnet buy driver: starts the packaged seller from a state directory, reads its two startup
 // lines, waits for the Host-aware readiness answer, and reaps the child on every refusal. The seller's approvals stay its own:
 // the driver never answers one, and a manual approval mode is refused before a child starts.
@@ -59,6 +60,14 @@ function readStartupModes(sellerDataDir) {
   } finally { if (fd !== undefined) closeSync(fd); }
   let config;
   try { config = JSON.parse(new TextDecoder().decode(bytes)); } catch (cause) { throw refusal('seller_config_invalid', `${SELLER_CONFIG_FILE} is not JSON`, cause); }
+  const selected = config?.networkProfile, rig = activeRig();
+  if (selected !== undefined || rig) {
+    try {
+      if (!rig || selected?.kind !== 'rig' || Object.keys(selected).length !== 2 || loadRigProfile(selected.file).hash !== rig.hash) {
+        throw new Error('network_profile_mismatch');
+      }
+    } catch { throw refusal('seller_config_invalid', 'the seller and buyer must select the same network profile'); }
+  }
   const listener = config?.listener, approval = config?.sellerApproval ?? null;
   if (listener?.mode === TLS_LISTENER) throw refusal('seller_listener_mode_unsupported', 'the seller listener must be a plain proxy listener');
   if (listener?.mode !== PROXY_LISTENER || typeof listener?.host !== 'string') throw refusal('seller_config_invalid', 'seller.json names no proxy listener');
@@ -193,7 +202,7 @@ function watchStartup(stream, state, deadline) {
   });
 }
 
-// The parsed listener and public origin: loopback plain http, and an https origin with no path, query or credentials.
+// Keep the listener on loopback. A rig seller reports the exact advertised origin in the selected profile.
 function checkReportedUrls(listening, publicOrigin) {
   let listener;
   try { listener = new URL(listening); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed listening URL', cause); }
@@ -201,7 +210,8 @@ function checkReportedUrls(listening, publicOrigin) {
   if (!LOOPBACK_HOSTS.has(socketHostname(listener))) throw refusal('seller_listener_not_loopback', 'the seller listener is not on loopback');
   let origin;
   try { origin = new URL(publicOrigin); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed public origin', cause); }
-  if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
+  const rig = activeRig();
+  if (rig ? !rig.sellerOrigins.includes(publicOrigin) : origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
       || origin.username !== '' || origin.password !== '') throw refusal('seller_output_invalid', 'the seller public origin is not a bare https origin');
   return { listener, origin };
 }

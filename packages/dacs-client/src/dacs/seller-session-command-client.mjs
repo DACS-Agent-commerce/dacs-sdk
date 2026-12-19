@@ -7,7 +7,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
-import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, sellerCommandDeadlineMs, SELLER_REQUEST_POLICY } from './seller-http.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { verifySessionAnswer } from './session-answer-proof.mjs';
 
@@ -133,7 +133,8 @@ function withheldAnswer(bytes) {
  * Agreement hash must equal `expected.contextAgreementHash`: the hash of the accepted context scope with the buyer's identity
  * bundle hash added. On the proposal and state routes the signed Agreement hash must be the planned one, `h`: with
  * `expected.request.agreementHash` as the pair `[null, h]` the answer may name no bound Agreement or `h`, and with it as `h` it must
- * name `h`. `timeoutMs`, when given, replaces the route's deadline for that
+ * name `h`. `replayOnly` asks for a completed commitment or payment answer with the original ID and bytes.
+ * `timeoutMs`, when given, replaces the route's deadline for that
  * one call. `explicitResumeScope`, when given, is the `{operationId, lane, hash}` of the withheld seller CREATE a payment command
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
  * `finish()` stores the answer for replay; the caller calls it once, after its own save. A command's `finish` also takes
@@ -225,13 +226,14 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     };
   }
 
-  async function command({ body, expected, timeoutMs, explicitResumeScope }) {
+  async function command({ body, expected, timeoutMs, explicitResumeScope, replayOnly = false }) {
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < MIN_TIMEOUT_MS || timeoutMs > MAX_TIMEOUT_MS)) {
       throw new TypeError('timeoutMs must be an integer from 1000 through 300000');
     }
-    const headers = explicitResumeScope === undefined ? SENT_HEADERS : { ...SENT_HEADERS, [EXPLICIT_RESUME_SCOPE_HEADER]: scopeHeader(explicitResumeScope, body) };
+    if (replayOnly && explicitResumeScope !== undefined) throw commandRefused();
+    const headers = replayOnly ? { ...SENT_HEADERS, 'x-dacs-replay-only': '1' } : explicitResumeScope === undefined ? SENT_HEADERS : { ...SENT_HEADERS, [EXPLICIT_RESUME_SCOPE_HEADER]: scopeHeader(explicitResumeScope, body) };
     const path = DACS_SELLER_SESSION_PATHS.commands;
-    const sent = await exchange(path, body, timeoutMs, headers);
+    const sent = await exchange(path, body, timeoutMs ?? sellerCommandDeadlineMs(body.body.route), headers);
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
     if (typeof peerHeader !== 'string') throw commandRefused();
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);

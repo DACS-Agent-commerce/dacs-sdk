@@ -1,3 +1,5 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // `dacs-seller listing publish`: publishes the seller's Listing once and reports it. A new Listing goes through five stage
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
 // signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
@@ -8,7 +10,7 @@
 // already on chain it adopts it. After the report it posts the unsigned Directory hint (directory-hint.mjs) when seller.json
 // names a Directory, and reports the hint's outcome without changing the command's.
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, isReportableTitle, logicalListingAddress, normalizeDemAmount,
@@ -39,8 +41,8 @@ const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
-const createOperationId = (claim, logicalAddress) => `demo/artifact/${sha256Hex(canonicalize([TP1_APPROVED_IDENTITY_RECORD.network,
-  TP1_APPROVED_IDENTITY_RECORD.chainIdentity, claim, logicalAddress]))}`;
+const createOperationId = (claim, logicalAddress) => `demo/artifact/${sha256Hex(canonicalize([networkIdentityRecord().network,
+  networkIdentityRecord().chainIdentity, claim, logicalAddress]))}`;
 
 // True when the wallet CREATE lane holds a record for one of this Listing's first versions. Throws the history's own
 // refusal for a lane that cannot be read whole: that is never proof that nothing was sent.
@@ -53,7 +55,7 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
 
 // True when `listing` has the seller `claim` and the terms the config gives; a Listing the kit would not build differs.
 function sameTerms(listing, config, claim) {
-  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim)); } catch (error) {
+  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion)); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
@@ -91,7 +93,7 @@ async function adoptOrPublishListing(run) {
     await assertPinCapacity(dataDirectory);
     // The evidence is loaded before the intent, so a refused load leaves no attempt behind.
     const evidence = await publicationEvidence(run);
-    await publishIntent(run, listingTermsFromConfig(config, claim), size + 1);
+    await publishIntent(run, listingTermsFromConfig(config, claim, size + 1), size + 1);
     return resumePublication(run, size + 1, evidence);
   }
   const { listing, logicalAddress } = highest;
@@ -107,7 +109,7 @@ async function adoptOrPublishListing(run) {
 // another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
 function assertSameAttempt([intent], config, claim) {
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
-  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim))) throw listingRefusal('listing_terms_differ_from_attempt');
+  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion))) throw listingRefusal('listing_terms_differ_from_attempt');
 }
 
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
@@ -254,7 +256,7 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
   } catch (error) {
     line = error instanceof KitOperationGuardError ? { code: error.code, entry: error.entry } : hintFailureLine(error);
   }
-  stdout.write(`${JSON.stringify(line)}\n`);
+  stdout.write(`${JSON.stringify(stampEvidence(line))}\n`);
 }
 
 /**

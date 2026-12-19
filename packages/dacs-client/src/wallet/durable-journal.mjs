@@ -1,3 +1,4 @@
+import { activeRig, networkStamp } from '../util/network-selection.mjs';
 // EXPLICIT durable public wallet journal (node:sqlite). Opt-in only: nothing in
 // application configuration constructs it. It stores public signed intents,
 // approvals and receipts; it never holds a key, mnemonic, password or vault.
@@ -89,6 +90,8 @@ function translate(error) {
 export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTimeoutMs = 2000, pollMs = 20, busyTimeoutMs = 1000,
   maxRecords = 4096, maxKeyBytes = 512, maxValueBytes = 256 * 1024, maxTotalBytes = 32 * 1024 * 1024, identity = OS_IDENTITY } = {}) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.startsWith('file:')) fail('journal-invalid', 'an explicit absolute caller-owned database path is required');
+  const readOnly = activeRig()?.readOnly === true;
+  if (readOnly && mode !== 'open') fail('journal-invalid', 'recovery requires an existing journal');
   if (mode !== 'create' && mode !== 'open') fail('journal-invalid', "mode must be explicitly 'create' or 'open'");
   if (expectedJournalId !== undefined && (typeof expectedJournalId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedJournalId))) fail('journal-invalid', 'expected journal id is malformed');
   bounded('lockTimeoutMs', lockTimeoutMs, 0, 60_000); bounded('pollMs', pollMs, 5, 1000); bounded('busyTimeoutMs', busyTimeoutMs, 0, 10_000);
@@ -105,9 +108,9 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   let db;
   try {
-    db = new DatabaseSync(path);
+    db = new DatabaseSync(path, { readOnly });
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-    if (db.prepare('PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
+    if (db.prepare(readOnly ? 'PRAGMA journal_mode' : 'PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
     db.exec('PRAGMA synchronous = FULL');
     if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') fail('journal-integrity', 'the journal database failed its integrity check');
   } catch (error) { try { db?.close(); } catch { /* already failed */ } throw translate(error); }
@@ -123,19 +126,20 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   let journalId;
   try {
-    journalId = tx('BEGIN IMMEDIATE', () => {
+    journalId = tx(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE', () => {
       if (mode === 'create') {
         if (db.prepare("SELECT count(*) AS n FROM sqlite_schema").get().n !== 0) fail('journal-exists', 'create found an existing schema');
         for (const statement of SCHEMA) db.exec(statement);
         const id = randomBytes(16).toString('hex');
         const insert = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
         for (const [k, v] of [['format', DURABLE_WALLET_JOURNAL_FORMAT], ['version', String(DURABLE_WALLET_JOURNAL_VERSION)], ['journal_id', id], ['records', '0'], ['total_bytes', '0'], ['next_seq', '1'], ['fence', '0']]) insert.run(k, v);
+        if (networkStamp()) insert.run('network_profile', networkStamp());
         return id;
       }
       let rows;
       try { rows = db.prepare('SELECT key, value FROM meta').all(); } catch (error) { fail('journal-integrity', 'the journal schema is absent or changed', { cause: error }); }
       const meta = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-      if (meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
+      if (meta.network_profile !== networkStamp() || meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
       if (expectedJournalId !== undefined && meta.journal_id !== expectedJournalId) fail('journal-integrity', 'the journal identity differs from the expected journal');
       return meta.journal_id;
     });
@@ -156,7 +160,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // changed, moved or removed row fails closed instead of reading as absent.
   function meta() {
     const m = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((r) => [r.key, r.value]));
-    if (m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
+    if (m.network_profile !== networkStamp() || m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
     const totals = db.prepare('SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes, coalesce(max(seq), 0) AS seq FROM records').get();
     if (String(totals.n) !== m.records || String(totals.bytes) !== m.total_bytes || totals.seq >= Number(m.next_seq)) fail('journal-integrity', 'journal record totals changed outside this journal');
     return m;

@@ -26,7 +26,9 @@
 // owner must hold its connection/endpoint fence through those external actions.
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire/node-endpoint';
+import { activeRig, selectedNodeEndpoint } from '../util/network-selection.mjs';
+import { NetworkBindingError } from './node-endpoint.mjs';
+export { NetworkBindingError, assertNodeRpcEndpoint } from './node-endpoint.mjs';
 
 export const DEMOS_NETWORK_BINDING_VERSION = 'dacs-demos-network-binding/v1';
 const HASH = /^(?:0x)?([0-9a-f]{64})$/;
@@ -37,14 +39,6 @@ const CONTEXT_KEYS = ['network', 'endpoint', 'transportAuthority', 'connectionId
 const RECORD_KEYS = ['bindingVersion', 'bindingId', ...EXPECTED_KEYS, 'connectionId', 'source', 'observedAt', 'expiresAt'];
 const STABILISED_GENESIS_REPRESENTATION = 'stabilised-genesis';
 const STABILISED_GENESIS_KEYS = ['representation', 'documentation', 'chainId', 'genesisHash', 'genesisDataHash', 'blockOneHash'];
-
-export class NetworkBindingError extends Error {
-  constructor(code, message, { cause } = {}) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'NetworkBindingError';
-    this.code = code;
-  }
-}
 
 const fail = (code, message, cause) => { throw new NetworkBindingError(code, message, cause === undefined ? undefined : { cause }); };
 const exactMatch = (pattern, value) => typeof value === 'string' && pattern.exec(value)?.[0] === value;
@@ -75,25 +69,10 @@ function identity(value, code = 'malformed_observation') {
 
 // The pin's endpoint, by the wire's one rule under the pinned chain identity.
 function endpoint(value, code, chainIdentity) {
-  if (canonicalNodeEndpoint(value, { chainIdentity }) === null) {
+  if (selectedNodeEndpoint(value, { chainIdentity }) === null) {
     fail(code, 'A canonical root endpoint is required: https, or plain http on the approved testnet chain only; no path, credentials, query or fragment');
   }
   return value;
-}
-
-/**
- * Checks a configured node RPC URL by the wire's one endpoint rule and returns it unchanged: a canonical https root
- * under any label, or a canonical plain-http root only for `network: 'testnet'` with the approved testnet
- * `chainIdentity`. Under any other or missing label no chain identity is passed on, so plain http is refused.
- * It reads nothing from the network and grants no payment; a purchase still binds to the chain before it pays.
- * Throws NetworkBindingError(rpc_endpoint_invalid) for anything else, with no URL or credential in its message.
- */
-export function assertNodeRpcEndpoint({ rpcUrl, network, chainIdentity } = {}) {
-  const root = canonicalNodeEndpoint(rpcUrl, network === 'testnet' ? { chainIdentity } : {});
-  if (root === null) {
-    fail('rpc_endpoint_invalid', 'The node RPC URL must be a canonical root: https, or plain http on testnet under the approved chain identity; no path, credentials, query or fragment');
-  }
-  return root;
 }
 
 function identifier(value, code) {
@@ -176,11 +155,25 @@ function genesisProjection(value) {
   return genesis;
 }
 
+// Only a selected rig may use rc.33's exact projection for numeric zero.
+// A full block still needs a confirmed status and the ordinary height checks.
+export function rigGenesisProjection(height, value) {
+  if (height === 0 && activeRig() && value?.result === 200 && value.response?.status === undefined) {
+    return genesisProjection(value);
+  }
+}
+
+// Keep text distinct from numbers even when their decimal spelling matches.
+function validChainId(value) {
+  return value === null || (typeof value === 'string' && value.trim().length > 0) ||
+    (Number.isSafeInteger(value) && value >= 0);
+}
+
 // The node's `getChainIdentity` answer: `{ chainId, genesisHash, genesisDataHash }` in the exact RPC envelope.
 function chainIdentityAnswer(value) {
   const answer = exactRpcResponse(value);
   exactKeys(answer, ['chainId', 'genesisHash', 'genesisDataHash'], 'malformed_observation');
-  if (answer.chainId !== null && typeof answer.chainId !== 'string') fail('malformed_observation', 'The chain id must be text or null');
+  if (!validChainId(answer.chainId)) fail('malformed_observation', 'The chain id must be non-empty text, a non-negative safe integer or null');
   bareHash(answer.genesisHash);
   bareHash(answer.genesisDataHash);
   return answer;
@@ -211,8 +204,8 @@ function stabilisedGenesisPolicy(value, expected) {
   if (typeof policy.documentation !== 'string' || !policy.documentation.trim() || policy.documentation.length > 512) {
     fail('invalid_policy', 'A stabilised genesis requires a reviewed reference');
   }
-  if (policy.chainId !== null && (typeof policy.chainId !== 'string' || !policy.chainId.trim() || policy.chainId.length > 160)) {
-    fail('invalid_policy', 'The reviewed chain id must be bounded text or null');
+  if (!validChainId(policy.chainId) || (typeof policy.chainId === 'string' && policy.chainId.length > 160)) {
+    fail('invalid_policy', 'The reviewed chain id must be bounded text, a non-negative safe integer or null');
   }
   for (const key of ['genesisHash', 'genesisDataHash', 'blockOneHash']) policy[key] = identity(policy[key], 'invalid_policy');
   if (policy.genesisHash !== expected.chainIdentity) fail('invalid_policy', 'The reviewed genesis hash must be the pinned chain identity');
@@ -232,7 +225,7 @@ function stabilisedGenesisPolicy(value, expected) {
  * observation; it is never read as the literal-error marker.
  *
  * `stabilisedGenesis` must be exactly { representation: 'stabilised-genesis',
- * documentation, chainId (text or null), genesisHash (the pinned chain identity),
+ * documentation, chainId (text, non-negative safe integer or null), genesisHash (the pinned chain identity),
  * genesisDataHash, blockOneHash }. The reader must also have
  * `getChainIdentity(policy)`. Every bind reads numeric 0 (a confirmed block, never
  * the literal error), the chain identity and numeric 1. The three reads must agree
@@ -339,7 +332,8 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
 
   async function read(height, connection, deadline) {
     const { value, observedAt } = await receiptOf(policy => reader.getBlockByNumber(height, policy), connection, deadline);
-    return { value: height === '0' ? genesisProjection(value) : sdkValue(value), observedAt };
+    const projection = height === '0' ? genesisProjection(value) : rigGenesisProjection(height, value);
+    return { value: projection ?? sdkValue(value), observedAt, projected: projection !== undefined };
   }
 
   async function readChainIdentity(connection, deadline) {
@@ -379,7 +373,7 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
   async function observeLiteralPolicy(connection, deadline) {
     const zero = await read(0, connection, deadline);
     if (zero.value !== 'error') {
-      exactHeight(zero.value, 0);
+      if (!zero.projected) exactHeight(zero.value, 0);
       const blockZeroHash = identity(zero.value.hash);
       exactAliases(zero.value, blockZeroHash);
       return { observedIdentity: blockZeroHash, observedAt: zero.observedAt, source: { kind: 'block-zero-hash', blockNumber: 0, blockHash: blockZeroHash, fallbackDocumentation: null } };
@@ -424,6 +418,14 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
       const deadline = performance.now() + timeoutMs;
       if (saved !== undefined) persisted(saved, { allowExpired: recovery });
       const connection = await context(deadline);
+      const rig = activeRig();
+      if (rig) {
+        const { value } = await readChainIdentity(connection, deadline);
+        if (expected.chainIdentity !== rig.chain.genesisHash || expected.pinVersion !== rig.record.pinVersion ||
+            value.genesisHash !== rig.chain.genesisHash || value.chainId !== rig.chain.chainId || value.genesisDataHash !== rig.chain.genesisDataHash) {
+          fail('identity_mismatch', 'The live rig identity differs from the profile');
+        }
+      }
       const { observedIdentity, observedAt, source } = await (stabilised ? observeStabilised : observeLiteralPolicy)(connection, deadline);
       if (observedIdentity !== expected.chainIdentity) fail('identity_mismatch', 'The observed chain differs from the independently reviewed pin');
       if (!sameContext(await context(deadline), connection)) fail('connection_changed', 'The transport changed before the binding fence');

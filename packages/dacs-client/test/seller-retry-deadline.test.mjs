@@ -3,27 +3,29 @@ import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { storedWorld, PATHS, bodyFor } from './helpers/stored-request-fixture.mjs';
 import { signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
+import { sellerCommandDeadlineMs } from '../src/dacs/seller-http.mjs';
 const P = PATHS.proposals;
 const timeout = e => e.causeCode === 'timeout';
 
 for (const boundary of ['storage', 'evidence', 'authority', 'stop-check', 'host-sign', 'signed', 'check']) {
-  test(`one absolute deadline stops a send after ${boundary} consumes the budget`, async t => {
+  test(`one absolute deadline stops a send after ${boundary} exceeds the budget`, async t => {
     t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
-    const s = await storedWorld(t); let authentication = s.auth, requestRecords = s.records(), path = P;
-    if (boundary === 'storage') requestRecords = { ...requestRecords, start(...args) { const attempt = s.records().start(...args); s.advance(15000); return attempt; } };
-    if (boundary === 'authority') s.w.state.gate = async () => { s.advance(15000); };
+    const s = await storedWorld(t); let authentication = s.auth, requestRecords = s.records();
+    const path = boundary === 'evidence' ? PATHS.payments : P;
+    const exceedBudget = () => s.advance(sellerCommandDeadlineMs(path) + 1);
+    if (boundary === 'storage') requestRecords = { ...requestRecords, start(...args) { const attempt = s.records().start(...args); exceedBudget(); return attempt; } };
+    if (boundary === 'authority') s.w.state.gate = async () => { exceedBudget(); };
     if (boundary === 'evidence') {
-      path = PATHS.payments;
       const bytes = value => Buffer.from(canonicalize(value));
       authentication = s.w.signedPeerAuthentication({ ...s.w.options, evidence: async () => {
-        s.advance(15000); return { commitment: bytes(s.made.anchored), agreement: bytes(s.made.agreement), signedListing: bytes(s.made.listing) };
+        exceedBudget(); return { commitment: bytes(s.made.anchored), agreement: bytes(s.made.agreement), signedListing: bytes(s.made.listing) };
       } });
     }
-    if (boundary === 'stop-check') s.w.requests.control.onStop = () => { s.advance(15000); };
+    if (boundary === 'stop-check') s.w.requests.control.onStop = exceedBudget;
     if (boundary === 'host-sign') authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner: { claim: s.w.session.claim,
-      async sign(bytes) { s.w.state.signs.push(bytes); s.advance(15000); return s.w.session.sign(bytes); } } });
-    if (boundary === 'signed') authentication = { ...s.auth, async request(...args) { const signed = await s.auth.request(...args); s.advance(15000); return signed; } };
-    if (boundary === 'check') requestRecords = { ...requestRecords, start(...args) { const attempt = s.records().start(...args); return { ...attempt, check() { attempt.check(); s.advance(15000); } }; } };
+      async sign(bytes) { s.w.state.signs.push(bytes); exceedBudget(); return s.w.session.sign(bytes); } } });
+    if (boundary === 'signed') authentication = { ...s.auth, async request(...args) { const signed = await s.auth.request(...args); exceedBudget(); return signed; } };
+    if (boundary === 'check') requestRecords = { ...requestRecords, start(...args) { const attempt = s.records().start(...args); return { ...attempt, check() { attempt.check(); exceedBudget(); } }; } };
     const client = s.client({ authentication, requestRecords });
     await assert.rejects(client.request(path, bodyFor(path)), timeout);
     assert.equal(s.fetches.length, 0); assert.equal(client.failureCause, 'timeout');

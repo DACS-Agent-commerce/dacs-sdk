@@ -38,6 +38,7 @@ export async function installPaidWorldSeams({ mock }) {
     const slot = {};
     const selected = seller.createSourceDemoSellerTransport({ ...options, delegatedCommandsFor(operation) {
       const route = options.delegatedCommandsFor(operation);
+      if (route && seams.endpointOnly) return { endpoint: route.endpoint };
       return route && slot.reader ? { ...route, approval: slot.reader } : route;
     }, endpointProofFor(claim) {
       seams.endpointProofs.push(claim);

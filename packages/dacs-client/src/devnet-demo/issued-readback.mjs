@@ -1,3 +1,4 @@
+import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
@@ -120,4 +121,29 @@ async function assertNothingIssued({ sourceCapability, coordinates, laneKey, fai
       throw fail('signed bytes of this transfer exist with no intent row', classifyDispatchHistory(records.filter((record) => record.artifactHash === signed.artifactHash)));
     }
   }
+}
+
+// Explicit rig resume only. Ordinary protocol rechecks remain read-only.
+// Accept one complete pre-dispatch failure of this exact handoff. A dispatch
+// record (even an interrupted one), an active claim or ambiguity forbids a send.
+export async function failedRigConfirmation(source, coords) {
+  const lane = nativeWalletLaneKey(source.pins, coords.from);
+  const records = await createEffectHistory({ journal: source.journal }).readLane({ lane });
+  const matches = [];
+  for (const record of records) {
+    if (record.state !== 'signed') continue;
+    const tx = decodeSignedTransaction(record.bytes);
+    if (paysHandoff(tx.content, coords)) matches.push({ record, tx });
+  }
+  if (matches.length !== 1) return null;
+  const { record, tx } = matches[0];
+  const history = records.filter(row => row.operationId === record.operationId || row.artifactHash === record.artifactHash);
+  if (history.length !== 3 || history[0] !== record || history[1].state !== 'confirm-started'
+    || history[2].state !== 'confirm-unknown' || history[2].cause?.code !== 'signed_bytes_changed'
+    || history.some(row => row.passId !== record.passId || row.pinVersion !== source.pins.pinVersion
+      || row.operationId !== record.operationId || row.artifactHash !== record.artifactHash)) return null;
+  if (await nativePayloadDigest(tx.content) !== await nativePayloadDigest(coords.payload.content)
+    || await source.nativeTransferClaimed(coords.from, coords.payload) !== null
+    || await source.journal.get(INTENT_PREFIX + tx.hash)) return null;
+  return { operationId: record.operationId, lane, hash: tx.hash };
 }

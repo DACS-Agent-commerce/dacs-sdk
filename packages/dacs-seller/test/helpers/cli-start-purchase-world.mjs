@@ -3,9 +3,7 @@
 // drives jobs over loopback HTTP to a host startSellerHost runs with the real createSellerCapabilityFactory.
 //
 // Each stand-in is here because the real piece cannot run against the scripted node:
-// - The Listing carries its deliverable's size and is signed for the scripted node's clock (T0). `listing publish` signs neither:
-//   its terms have no expectedSizeBytes, which the seller agent requires before it answers a proposal, and its clock is the wall
-//   clock, while the scripted node's blocks are at T0. So stage 5 is adopted from a CREATE this world signs with the fixture key.
+// - Most tests adopt a Listing made at the scripted node's clock (T0). The rig replay runs listing publish at T0 instead.
 // - The buyer's Agreement CREATE is signed here with the buyer's key and served by the fixture node; `node.serve` signs with the
 //   seller's key, and the seller's Agreement reader requires the buyer as writer.
 // - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
@@ -68,7 +66,7 @@ const BUYER_CONNECTION = Object.freeze({ endpoint: 'https://buyer-node.test.inva
 
 // A new private data directory `init` made with the fixture mnemonic, and its seller.json (written), complete for start and
 // changed by `change(config)`.
-async function newDataDirectory(t, change) {
+export async function newDataDirectory(t, change) {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
   chmodSync(parent, 0o700);
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -104,7 +102,7 @@ async function fixtureSigner() {
 
 // The seller's signed Listing for seller.json's terms, valid around T0 and sized for the report `produce` makes.
 function purchaseListing(config, signer, produce) {
-  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${config.listing.listingId}:1` });
   const identityBundle = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
   const terms = { ...config.listing, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS };
   const unsized = buildListingDraft(terms);
@@ -303,17 +301,25 @@ function answerAsks(world) {
  * or, as a seller that published over the same node connection, that session's exact transport binding.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, replay } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
-  const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
+  const { dataDirectory, config } = reopened === null ? await (replay?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
   const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
-  const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
-  const listingProgram = publishListing(node, listing, signer, listingBinding);
-  const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
-    : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
+  let stage5, listingProgram;
+  if (replay) {
+    replay.install(node);
+    await replay.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch });
+    stage5 = (await readListingPublication(dataDirectory, config.listing.listingId)).at(-1);
+  } else {
+    const signed = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
+    listingProgram = publishListing(node, signed, signer, listingBinding);
+    stage5 = reopened === null ? await publishListingStage(dataDirectory, signed.listingId, 5, await adoptedStageFields(node, signed))
+      : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
+  }
+  const listing = stage5.listing;
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
     manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
@@ -322,17 +328,17 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
   };
   world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
-    standInFor(t, dataDirectory, { beforeBuild });
+    if (!replay) standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
     const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
-      railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
+      ...(replay?.evidence ?? { railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
-      return result;
+      return replay ? { ...result, publishSignedCreates: true, afterFinalize: replay.afterFinalize(result, stage5, node) } : result;
     }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); },
     ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
@@ -343,7 +349,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
     const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close,
       abortJob: (jobId) => requestAdmissionCompensation(jobId, { trigger: 'operator-abort' }) };
-    started.buyer = await buyerDriver(world, started);
+    if (!replay) started.buyer = await buyerDriver(world, started);
     return started;
   };
   return world;

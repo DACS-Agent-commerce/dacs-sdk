@@ -21,7 +21,7 @@ import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-ho
 import { T0, jsonResponse, ok } from '../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs';
 import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback } from '../../scripts/testnet-buy/buyer.mjs';
-import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
+import { assertListingWithinLimit, createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, readbackPurchase, runPurchase } from '../../scripts/testnet-buy/steps.mjs';
 import { assertSellerChainHandoff, createSellerFixtureNode } from './seller-child.mjs';
 import { createScriptedTerminal } from './testnet-buy-terminal.mjs';
@@ -70,9 +70,9 @@ function answerBuyerReads(world) {
   };
 }
 
-async function startDelegated(world) {
+async function startDelegated(world, restart = false) {
   const { config, dataDirectory } = world;
-  await runSessionKey({ dataDirectory, stdout: { write() {} } });
+  if (!restart) await runSessionKey({ dataDirectory, stdout: { write() {} } });
   const encryptionKey = await readSellerSessionKey({ dataDirectory, filePath: config.delegatedSessions.encryptionKeyPath });
   const count = sellerAgentCalls().length;
   try {
@@ -80,8 +80,8 @@ async function startDelegated(world) {
     assert.ok(started.host.sessions);
     assert.equal(sellerAgentCalls().length, count + 1);
     const builds = sessionBuilds.filter(({ args }) => args[0].lease.dataDirectory === dataDirectory);
-    assert.equal(builds.length, 1);
-    assert.equal(builds[0].args[0].walletSession, started.walletSession);
+    assert.equal(builds.length, restart ? 2 : 1);
+    assert.equal(builds.at(-1).args[0].walletSession, started.walletSession);
     return started;
   } finally { encryptionKey.fill(0); }
 }
@@ -95,7 +95,7 @@ async function chainListing(world) {
 }
 
 function transport(world) {
-  const { verification, started, node, config, directory, relay } = world;
+  const { verification, node, config, directory, relay } = world;
   const forward = fetchAsHost({ authority: new URL(config.publicOrigin).host });
   const summary = { ...summaryFor(verification.listing, verification.anchor.locator, { observedAt: T0 }),
     transactionReadiness: { disposition: 'unassessed', reason: 'not assessed' }, catalogObservedAt: T0 };
@@ -107,7 +107,7 @@ function transport(world) {
       assert.ok((call.method === 'POST' && path === '/') || (call.method === 'GET' && path.startsWith('/storage-program/stor-')));
       return node.fetch(url, init);
     }
-    if (origin === DIRECTORY) {
+    if (origin === world.options.directoryOrigin) {
       assert.equal(call.method, 'GET');
       if (directory.status === 'absent') {
         return path === '/api/dacs/listings' ? Response.json({ listings: [] }) : Response.json({}, { status: 404 });
@@ -119,7 +119,7 @@ function transport(world) {
       assert.ok((call.method === 'GET' && path === '/.well-known/dacs-seller.json')
         || (call.method === 'POST' && SESSION_PATHS.has(path)));
       world.sellerCalls.push(call);
-      const response = await forward(started.host.url + path + search, init);
+      const response = await forward(world.started.host.url + path + search, init);
       call.status = response.status;
       return response;
     }
@@ -179,12 +179,19 @@ async function openBuyer(t, world) {
   await openPurchasePolicy({ stateDir: options.stateDir, mode: 'buy', policy: options.purchasePolicy });
   const buyer = observeBuyer(world, await composeTestnetBuyer(options));
   t.after(() => buyer.close());
-  buyer.registerVerifiedSeller(verification, { publicOrigin: config.publicOrigin });
+  let verified = verification;
+  if (world.replay) {
+    verified = await buyer.verifier.verify(options.selection);
+    assert.equal(verified.transactable, true, JSON.stringify(verified.checks));
+    assert.equal(verified.evidence.chainMode, 'rig-chain-read');
+    assertListingWithinLimit(verified, options.feeCeilingOs, (await buyer.readTransactionFees()) - 1_000_000_000n);
+  }
+  buyer.registerVerifiedSeller(verified, { publicOrigin: config.publicOrigin });
   return buyer;
 }
 
 /** Starts a delegated seller and one shared chain. Returns the buyer inputs and observers or rejects on setup failure. */
-export async function createPaidWorld(t, { seams, refused = false }) {
+export async function createPaidWorld(t, { seams, refused = false, replay }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
@@ -193,22 +200,28 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   privateKey.fill(0);
   const nativeSignatures = [];
   const world = await purchaseWorld(t, {
-    config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) } }),
+    replay, config: (config) => ({ ...config, ...replay?.config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) } }),
     onSigned(tx) { if (tx.content.type === 'native') nativeSignatures.push(tx.hash); },
   });
   assert.notEqual(buyerAddress, world.signer.address);
-  const pki = createLoopbackTestCa(join(root, 'ca'));
-  const caFile = join(root, 'ca.pem');
-  await writeFile(caFile, pki.ca, { mode: 0o600 });
-  const relay = await createSellerFixtureNode(world, pki.issue(Date.now() + 3_600_000, { san: 'IP:127.0.0.1' }));
-  t.after(() => relay.close());
+  world.replay = replay;
+  let relay, caFile;
+  if (replay) relay = replay.binding;
+  else {
+    const pki = createLoopbackTestCa(join(root, 'ca'));
+    caFile = join(root, 'ca.pem');
+    await writeFile(caFile, pki.ca, { mode: 0o600 });
+    relay = await createSellerFixtureNode(world, pki.issue(Date.now() + 3_600_000, { san: 'IP:127.0.0.1' }));
+    t.after(() => relay.close());
+  }
   const now = () => T0 + world.wall.offsetMs;
-  t.mock.method(Date, 'now', now);
+  if (!replay) t.mock.method(Date, 'now', now);
   const verification = await chainListing(world);
   const directory = { status: 'active', set(status) { this.status = status; } };
-  Object.assign(seams, { verification, directory, refused, freshAnswer: null });
+  Object.assign(seams, { verification: replay ? null : verification, directory, refused, freshAnswer: null });
   world.nodeCreates = new Set();
   seams.nodeCreate = (address) => {
+    if (replay) return undefined;
     const matches = world.node.broadcasts.filter((tx) => tx.content.type === 'storageProgram'
       && tx.content.data[1].metadata.logicalAddress === address && world.node.applied.has(tx.hash));
     if (matches.length !== 1) return undefined;
@@ -221,27 +234,44 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   const terminal = approvingTerminal(world.prompts);
   const clock = scriptedClock(world), latch = createRunLatch();
   const sellerEnrollmentFile = join(root, 'enrollment.json');
-  await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [entryFor(world.signer.claim)] }), { mode: 0o600 });
+  await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [replay ? replay.entry(world.signer.claim) : entryFor(world.signer.claim)] }), { mode: 0o600 });
   const { listingId, version, seller } = verification;
   Object.assign(world, { started, caFile, root, terminal, clock, relay, directory, verification, nativeSignatures,
     prepared: [], active: [], passive: [], status: [], calls: [], sellerCalls: [] });
-  world.manual.answer = (shown) => shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
+  world.manual.answer = (shown) => !replay && shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
   const fetchImpl = transport(world);
   globalThis.__dacsTestnetBuyFetchImpl = fetchImpl;
   t.after(() => { delete globalThis.__dacsTestnetBuyFetchImpl; });
   t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected global fetch'); });
   world.options = { stateDir: join(root, 'buyer'), rpcUrl: relay.endpoint, transportAuthority: 'vector-authority',
     keystorePath: keystoreDir(t).file(keystoreOf(phrase)), passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '18000000000', latch,
-    approval: createTerminalApproval({ ...terminal, latch }), clock, now, fetchImpl, directoryOrigin: DIRECTORY,
-    purchasePolicy: validatePurchasePolicy({ ...POLICY }), sellerEnrollmentFile, selection: { listingId, version, seller } };
+    approval: createTerminalApproval({ ...terminal, latch }), clock, now, fetchImpl, directoryOrigin: replay?.config.directoryOrigin ?? DIRECTORY,
+    purchasePolicy: validatePurchasePolicy({ ...POLICY, origin: replay?.policyOrigin ?? POLICY.origin }), sellerEnrollmentFile, selection: { listingId, version, seller } };
   world.open = () => openBuyer(t, world);
   world.selection = (buyer) => ({ ...world.options.selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
     publicEndpoint: world.config.publicOrigin, idempotencyKey: 'TEST-paid-purchase', protocol: OFFLINE_AGREEMENT_MODE });
-  world.run = async () => {
+  world.run = async ({ stopBeforeReport = false } = {}) => {
     const buyer = await world.open();
+    if (stopBeforeReport) buyer.service.reportWalletResult = async () => { throw new Error('TEST stopped before report'); };
     const passiveReadback = countedPassive(world, createInRunPassiveReadback(buyer));
     const record = createRunRecord(new Date(now()).toISOString());
     await runPurchase({ buyer, passiveReadback, latch, record, selection: world.selection(buyer), clock });
+    return { buyer, record };
+  };
+  world.restartSeller = async () => {
+    await world.started.close();
+    world.started = await startDelegated(world, true);
+  };
+  world.resume = async () => {
+    const latch = createRunLatch();
+    const buyer = observeBuyer(world, await composeTestnetBuyer({ ...world.options, mode: 'resume', latch,
+      approval: createTerminalApproval({ ...terminal, latch }) }));
+    t.after(() => buyer.close());
+    const verified = await buyer.verifier.verify({ ...world.options.selection, fresh: true });
+    buyer.registerVerifiedSeller(verified, { publicOrigin: world.config.publicOrigin });
+    const record = createRunRecord(new Date(now()).toISOString());
+    await runPurchase({ buyer, passiveReadback: createInRunPassiveReadback(buyer), latch, record,
+      selection: world.selection(buyer), clock, resume: true });
     return { buyer, record };
   };
   world.readback = (buyer) => readbackPurchase({ service: buyer.openPassiveService(), clock, ...buyer.soleRetainedPurchase() });

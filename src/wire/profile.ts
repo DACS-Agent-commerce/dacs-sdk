@@ -6,6 +6,7 @@
 // Approval is held in SDK source (./approval.ts) and never taken from the
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
+import { activeRig } from "../internal/rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
@@ -194,7 +195,12 @@ const isIdentifier = (v: unknown): v is string => typeof v === "string" && IDENT
 // a copied object, field or tag is not in this set. The methods are taken at
 // module load, so patching Array or WeakSet prototypes later changes nothing.
 const bindings = new WeakSet<object>();
+const rigBindings = new WeakSet<object>();
 const listHas = uncurry(Array.prototype.includes) as (list: readonly string[], value: string) => boolean;
+function approvedDigest(digest: string): boolean {
+  const rig = activeRig();
+  return rig ? digest === rig.recordDigest : listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, digest);
+}
 const isBinding = uncurry(WeakSet.prototype.has) as (set: WeakSet<object>, value: object) => boolean;
 const addBinding = uncurry(WeakSet.prototype.add) as (set: WeakSet<object>, value: object) => WeakSet<object>;
 const authorities = new WeakMap<object, Tp1AuthorityReader>();
@@ -228,11 +234,20 @@ const connectionDigest = (decision: Tp1AuthorityDecision) => sha256Hex(canonical
   local: decision.local, chainIdentity: decision.chainIdentity, provenance: decision.provenance,
 }));
 
-// One actor's connection, its endpoint checked by canonicalNodeEndpoint under the pinned `chainIdentity`.
+/** Apply the explicit profile selection here. The standalone endpoint rule
+ * remains dependency-free and knows only the public testnet exception. */
+export function selectedNodeEndpoint(endpoint: unknown, options: { chainIdentity?: unknown } = {}): string | null {
+  const rig = activeRig();
+  if (!rig) return canonicalNodeEndpoint(endpoint, options);
+  if (options.chainIdentity !== undefined && options.chainIdentity !== rig.chain.genesisHash) return null;
+  return typeof endpoint === "string" && rig.rpcOrigins.some(origin => endpoint === origin + "/") ? endpoint : null;
+}
+
+// One actor's connection, its endpoint checked by selectedNodeEndpoint under the pinned `chainIdentity`.
 function localBinding(supplied: unknown, chainIdentity: string): LocalNetworkBinding {
   const local = ownedConfig(supplied, "tp1_local_binding_invalid");
   if (!hasKeys(local, ["endpoint", "transportAuthority", "connectionId"])) return fail("tp1_local_binding_invalid", 500);
-  const endpoint = canonicalNodeEndpoint(local.endpoint, { chainIdentity });
+  const endpoint = selectedNodeEndpoint(local.endpoint, { chainIdentity });
   if (endpoint === null || !isIdentifier(local.transportAuthority) || !isIdentifier(local.connectionId)) {
     return fail("tp1_local_binding_invalid", 500);
   }
@@ -273,7 +288,7 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
     return fail("tp1_identity_refused", 500);
   }
   const recordDigest = sha256Hex(canonicalize(record));
-  if (!listHas(TP1_APPROVED_IDENTITY_RECORD_DIGESTS, recordDigest)) return fail("tp1_identity_unapproved", 500);
+  if (!approvedDigest(recordDigest)) return fail("tp1_identity_unapproved", 500);
   const local = localBinding(suppliedLocal, record.chainIdentity as string);
   if (typeof readAuthority !== "function") fail("tp1_authority_required", 500);
   const reader = readAuthority as Tp1AuthorityReader;
@@ -285,14 +300,18 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
     localDigest: sha256Hex(canonicalize(local)),
     authorityDigest: connectionDigest(decision),
   });
-  addBinding(bindings, binding);
+  addBinding(activeRig() ? rigBindings : bindings, binding);
   authoritySet(authorities, binding, reader);
   return binding;
 }
 
-/** Only an object bindTp1Profile returned. */
-const isTp1Binding = (binding: unknown): binding is Tp1Binding =>
-  typeof binding === "object" && binding !== null && isBinding(bindings, binding);
+/** Admission checks approval once. A rig binding also needs its original scope on every use. */
+function isTp1Binding(binding: unknown): binding is Tp1Binding {
+  if (typeof binding !== "object" || binding === null) return false;
+  const rig = activeRig();
+  return rig ? isBinding(rigBindings, binding) && (binding as Tp1Binding).recordDigest === rig.recordDigest
+    : isBinding(bindings, binding);
+}
 
 /**
  * Called first by every wire signer and every wire verifier. The binding must

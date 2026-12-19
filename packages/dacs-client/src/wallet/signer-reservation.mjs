@@ -1,3 +1,4 @@
+import { selectedTransactionMessage } from '../util/network-selection.mjs';
 // Internal durable signer reservation: one live write per signer, claimed before a nonce is chosen or anything is signed.
 // This module signs nothing and sends nothing; it records who may use a signer's next nonce and settles the approval ledger's
 // hold for that use.
@@ -92,7 +93,7 @@ function validateSigned(signed, signer, nonce) {
   check(sha256Hex(JSON.stringify(projection.content)) === signed.txHash, 'transaction hash mismatch');
   const { signature } = projection;
   check(signature?.type === 'ed25519' && typeof signature.data === 'string' && SIGNATURE_DATA.test(signature.data)
-    && verifyDemosSignature({ address: signer, message: signed.txHash, signature: signature.data }), 'transaction signature invalid');
+    && verifyDemosSignature({ address: signer, message: selectedTransactionMessage(signed.txHash), signature: signature.data }), 'transaction signature invalid');
 }
 
 /**

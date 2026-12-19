@@ -1,3 +1,5 @@
+import { activeRig } from '../util/network-selection.mjs';
+import { rigReadReply } from '../util/node-read-envelope.mjs';
 // One exact account balance read over a node transport owner's own connection, for a read-only command such as the seller doctor.
 import { OperationError } from '../client-errors.mjs';
 import { balanceOsFromNode, isRecord } from '../dacs/chain.mjs';
@@ -33,6 +35,7 @@ export async function readNodeAddressBalance({ owner, address, signal }) {
   if (owner.currentLocal().connectionId !== connectionId) throw refusal('seller_balance_connection_changed');
   if (!isRecord(reply)) throw refusal('seller_balance_malformed');
   if (reply.result !== 200) throw refusal('seller_balance_unavailable');
+  if (activeRig()) rigReadReply('getAddressInfo', reply);
   const balance = isRecord(reply.response) ? balanceOsFromNode(reply.response.balance, 'os-string') : null;
   if (balance === null) throw refusal('seller_balance_malformed');
   return { address: normalized, balanceOs: balance.toString() };

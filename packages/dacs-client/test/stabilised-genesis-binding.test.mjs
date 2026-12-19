@@ -23,7 +23,7 @@ test('a stabilised genesis is part of the pin and is checked when the binder is 
     ['an extra field', { ...stabilisedGenesis, extra: true }],
     ['a block-one hash that is not canonical', { ...stabilisedGenesis, blockOneHash: stabilisedGenesis.blockOneHash.toUpperCase() }],
     ['a genesis hash that is not the pinned chain identity', { ...stabilisedGenesis, genesisHash: OTHER }],
-    ['a chain id that is neither text nor null', { ...stabilisedGenesis, chainId: 7 }],
+    ['a fractional chain id', { ...stabilisedGenesis, chainId: 7.5 }],
     ['empty documentation', { ...stabilisedGenesis, documentation: ' ' }],
     ['a policy that is not a record', stabilisedGenesis.representation],
   ]) await t.test(`a stabilised genesis policy with ${name} is refused`, () => {
@@ -32,6 +32,24 @@ test('a stabilised genesis is part of the pin and is checked when the binder is 
   await t.test('a stabilised genesis needs a reader with a chain-identity read', () => {
     assert.throws(() => createDemosNetworkBinder({ ...BINDER_OPTIONS, reader: { getContext: reader.getContext, getBlockByNumber: reader.getBlockByNumber } }), { code: 'invalid_reader' });
   });
+});
+
+test('chain id pins preserve the type of the reviewed value and reject malformed ids on both inputs', async () => {
+  function bind(chainId, pin) {
+    const replies = stabilisedReplies();
+    replies.chainIdentity.response.chainId = chainId;
+    return stabilisedShared({ replies, policy: { ...stabilisedGenesis, chainId: pin } }).binder.bind();
+  }
+  for (const id of [0, 1337, Number.MAX_SAFE_INTEGER, '1337', null]) {
+    assert.equal((await bind(id, id)).chainIdentity, record.chainIdentity);
+  }
+  for (const [id, pin] of [[1337, '1337'], ['1337', 1337], ['01337', 1337], [1338, 1337]]) {
+    await assert.rejects(bind(id, pin), { code: 'identity_mismatch' });
+  }
+  for (const chainId of ['', ' ', -1, 1.25, 2 ** 53, true, false, {}, []]) {
+    assert.throws(() => createDemosNetworkBinder({ ...BINDER_OPTIONS, stabilisedGenesis: { ...stabilisedGenesis, chainId } }), { code: 'invalid_policy' });
+    await assert.rejects(bind(chainId, 1337), { code: 'malformed_observation' });
+  }
 });
 
 test('numeric block zero, the chain-identity read and confirmed block one bind only when all three match every reviewed value', async t => {

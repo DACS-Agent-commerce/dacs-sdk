@@ -15,6 +15,8 @@
 // only after the attempt's own end, so a superseded attempt never records one and no attempt starts after it. An attempt is issued only if its lease still runs
 // when its publication is done. Every request's nonce key is published too: the same signed request again is peer_request_replayed (409).
 import { randomBytes } from "node:crypto";
+import { activeRig } from "../internal/rig-context.js";
+import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statfsSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -107,7 +109,7 @@ function publish(store: Store, name: string, contents: string): boolean {
   let published = true, primary: unknown;
   try {
     try {
-      const bytes = Buffer.from(contents, "utf8");
+      const bytes = Buffer.from(activeRig() ? canonicalize(stampEvidence(JSON.parse(contents) as JsonRecord)) : contents, "utf8");
       for (let offset = 0; offset < bytes.length;) {
         const count = writeSync(fd, bytes, offset, bytes.length - offset);
         if (count === 0) corrupt("STORE-WRITE-NO-PROGRESS");
@@ -143,7 +145,7 @@ function readRecord(store: Store, name: string, maxBytes: number): JsonRecord | 
   const fd = openSync(join(store.directory, name), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > maxBytes) corrupt("STORE-ENTRY-TOO-LARGE");
+    if (!stat.isFile() || stat.size > maxBytes + (activeRig() ? 128 : 0)) corrupt("STORE-ENTRY-TOO-LARGE");
     const bytes = Buffer.alloc(stat.size);
     let read = 0;
     while (read < bytes.length) {
@@ -153,7 +155,7 @@ function readRecord(store: Store, name: string, maxBytes: number): JsonRecord | 
     }
     try {
       const value: unknown = JSON.parse(bytes.subarray(0, read).toString("utf8"));
-      return isRecord(value) ? value : undefined;
+      return isRecord(value) ? readEvidence(value) : undefined;
     } catch { return undefined; }
   } finally { closeSync(fd); }
 }

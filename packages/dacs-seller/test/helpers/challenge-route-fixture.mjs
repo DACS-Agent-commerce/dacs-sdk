@@ -54,12 +54,12 @@ export function watchSql(t) {
 
 // `resume` is `{ directory, generation }` of an earlier world whose store and journal are closed: this world opens the same files, as a restart does.
 // sellerRoles: the seller key's roles the wire signs answers with, in place of the fixture seller's.
-export async function challengeWorld(t, { store: storeOptions = {}, requireDelegation = false, resume = null, sellerRoles = null } = {}) {
+export async function challengeWorld(t, { store: storeOptions = {}, requireDelegation = false, resume = null, sellerRoles = null, expectedSizeBytes } = {}) {
   const directory = resume?.directory ?? await mkdtemp(join(tmpdir(), 'TEST-challenge-route-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'transport.sqlite'), journalDirectory = join(directory, 'wire-journal');
   if (resume === null) mkdirSync(journalDirectory, { mode: 0o700 });
-  const listing = fixtureListing(SELLER, { now: T0 }), pin = listingPin(listing), support = purchaseSupport(listing);
+  const listing = fixtureListing(SELLER, { now: T0, expectedSizeBytes }), pin = listingPin(listing), support = purchaseSupport(listing);
   const state = { time: T0, ledgerClock: null, stop: () => false, ready: () => true, sessionState: () => null, generation: resume?.generation ?? 0, authority: true };
   const calls = { access: 0, known: 0, connection: 0, continuationEvidenceOf: 0, readCommitmentReceipt: 0, transportAgreementOf: 0 };
   const policy = { access: async () => {}, known: async () => true };

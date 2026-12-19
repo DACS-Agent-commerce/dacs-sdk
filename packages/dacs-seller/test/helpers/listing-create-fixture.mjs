@@ -23,9 +23,9 @@ export const pendingNode = ({ statusUnavailable }) => (row) => {
 };
 
 /** The `sendTransaction` request of `signer`'s Listing CREATE over `transport`, from `address` at `nonce`. */
-export function listingCreateRequest({ transport, address, signer, nonce }) {
+export function listingCreateRequest({ transport, address, signer, nonce, publicEndpoint }) {
   const writer = signer.claim;
-  const artifact = fixtureListing(signer, { now: T0 }), contentHashOf = contentHash(artifact), envelopeHash = sha256Hex(canonicalize(artifact));
+  const artifact = fixtureListing(signer, { now: T0, publicEndpoint }), contentHashOf = contentHash(artifact), envelopeHash = sha256Hex(canonicalize(artifact));
   const logicalAddress = listingAddress(writer, artifact.listingId, artifact.listingVersion), programName = logicalToStorageProgramName(logicalAddress);
   const transaction = buildStorageProgramCreatePayload({ from: address, storageAddress: deriveStorageAddress(address, programName, nonce, ''), programName, logicalAddress,
     signedListing: artifact, nonce, timestamp: T0 });

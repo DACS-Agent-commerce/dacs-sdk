@@ -5,7 +5,7 @@ import { approvalIdOfName } from './cli/approval-files.mjs';
 import { REPORT_DIRECTORY_MAX_ENTRIES } from './cli/report-limits.mjs';
 
 const DIAGNOSTIC_CODES = new Set([
-  'seller_diagnostic_unknown', 'runtime_unsupported', 'commitment_failed',
+  'seller_diagnostic_unknown', 'upstream_unavailable', 'substrate_error', 'runtime_unsupported', 'commitment_failed',
   'seller_key_unavailable', 'seller_key_location_invalid', 'seller_key_format_invalid',
   'seller_key_derivation_failed', 'seller_key_claim_mismatch', 'seller_key_role_refused', 'seller_key_closed',
   // The delegated sessions key (cli/session-key.mjs): absent, refused by the loader, malformed, or outside the data directory.
@@ -30,7 +30,7 @@ const DIAGNOSTIC_CODES = new Set([
   'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
-  'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid', 'listing_expected_size_mismatch',
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
@@ -60,6 +60,7 @@ const CONTEXT_VALUES = Object.freeze({
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
     'retained-signature'],
+  nodeCall: ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
@@ -100,4 +101,26 @@ export function sellerDiagnostic(code, context) {
   const ids = valueOf('approvalIds');
   if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];
   return diagnostic;
+}
+
+
+// The Listing adapter retains a failed wallet response as a bounded "code: message"
+// Error. Recognize only the wallet's fixed read refusals. Never copy a cause or
+// arbitrary message text, and never invoke an accessor on the cause chain.
+export function sellerCauseDiagnostic(error, fallback) {
+  if (!['seller_diagnostic_unknown', 'upstream_unavailable'].includes(fallback.code)) return fallback;
+  let code = fallback.code;
+  for (let depth = 0; depth < 8 && error && typeof error === 'object' && !nodeTypes.isProxy(error); depth++) {
+    const own = name => Object.getOwnPropertyDescriptor(error, name)?.value;
+    if (own('name') === 'SubstrateError' && code === 'seller_diagnostic_unknown') code = 'substrate_error';
+    const upstream = own('code') === 'upstream_unavailable';
+    if (upstream) code = 'upstream_unavailable';
+    const message = own('message');
+    if (typeof message === 'string') {
+      const match = /^(upstream_unavailable: )?the configured Demos node did not answer (getNetworkInfo|getNetworkParameters|getAddressNonce); nothing was signed$/.exec(message);
+      if (match && (upstream || match[1])) return sellerDiagnostic('upstream_unavailable', { nodeCall: match[2] });
+    }
+    error = own('cause');
+  }
+  return code === fallback.code ? fallback : sellerDiagnostic(code);
 }

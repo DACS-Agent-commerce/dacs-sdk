@@ -1,18 +1,17 @@
 // `doctor`'s Listing check: the Listing seller.json names, as its stored stage 5 holds it, counts only once it is read back
 // fresh from the chain through the passive Listing reader and its terms match seller.json. Stage 5 is only the expected bytes.
 // The check builds no wallet, signer, anchor, journal or recovery capability and writes nothing.
-import { canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
-import { assertNodeRpcEndpoint } from '@kynesyslabs/dacs-client/rpc-endpoint';
+import { sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
-import { listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
+import { differingListingTerms, listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
 import { checkResult, failedCheck } from './doctor-result.mjs';
 import { readListingPublication } from './listing-publication-record.mjs';
 
 const LISTING = 'listing';
 const PUBLISHED_STAGE = 5;
 // The client's caller label for the TP-1 testnet; under it an http root is admitted only with the approved chain identity pin.
-const NODE_NETWORK = 'testnet';
 // The stage reader's refusals, shown as they are; any other refusal is listing_records_unavailable.
 const STAGE_READ_CODES = ['listing_records_disagree', 'seller_data_directory_unavailable'];
 // The readback's own reasons a Listing is unconfirmed, and the passive reader's codes for a failed read.
@@ -38,17 +37,18 @@ async function storedStages(dataDirectory, listingId) {
   }
 }
 
-// A passive reader on seller.json's node root, admitted by the client's node endpoint rule with seller.json's own chain pin.
+// A passive reader on seller.json's node root, admitted by the selected node endpoint rule with seller.json's own chain pin.
 function passiveReader(config, fetchImpl) {
-  const endpoint = assertNodeRpcEndpoint({ rpcUrl: `${new URL(config.rpcUrl).origin}/`, network: NODE_NETWORK, chainIdentity: config.rpcChainIdentity ?? null });
+  const endpoint = selectedNodeEndpoint(`${new URL(config.rpcUrl).origin}/`, { chainIdentity: config.rpcChainIdentity ?? null });
+  if (!endpoint) throw new Error('node-endpoint-refused');
   return createPassiveListingReader({ endpoint, fetchImpl });
 }
 
 // The seller.json members whose terms differ from the Listing's, sorted; throws listing_terms_unrecognized for a Listing the kit
 // does not build.
 function differingTerms(config, sellerClaim, listing) {
-  const fromListing = listingTermsFromListing(listing), fromConfig = listingTermsFromConfig(config, sellerClaim);
-  return Object.keys(fromListing).filter((term) => canonicalize(fromListing[term]) !== canonicalize(fromConfig[term])).sort();
+  const fromListing = listingTermsFromListing(listing), fromConfig = listingTermsFromConfig(config, sellerClaim, listing.listingVersion);
+  return differingListingTerms(fromListing, fromConfig).sort();
 }
 
 /**
@@ -80,6 +80,7 @@ export async function checkPublishedListing({ dataDirectory, config, sellerClaim
   }
   let differing;
   try { differing = differingTerms(config, sellerClaim, published.listing); } catch { return withoutListing(failedCheck(LISTING, 'listing_terms_differ', 'listing_terms_unrecognized')); }
+  if (differing[0] === 'expectedSizeBytes') return withoutListing(failedCheck(LISTING, 'listing_expected_size_mismatch'));
   if (differing.length > 0) return withoutListing(failedCheck(LISTING, 'listing_terms_differ', differing.join(',')));
   const evidence = { version: published.listingVersion, address: published.logicalAddress, origin: published.origin };
   return { result: checkResult(LISTING, 'PASS', undefined, undefined, evidence), authenticatedListing: published.listing };

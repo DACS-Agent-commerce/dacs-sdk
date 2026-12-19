@@ -1,3 +1,4 @@
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // `dacs-seller doctor`: the read-only preflight. It runs its checks in a fixed order, prints one bounded line for each and says
 // whether every applicable check passed. It signs nothing, takes no state lock, opens no store for writing and creates no file: the
 // seller key is loaded only to derive its claim and then cleared, the node is only read, the TLS files are only parsed, the
@@ -6,7 +7,7 @@ import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
@@ -160,7 +161,7 @@ function checkRuntime() {
 async function checkPin(node) {
   try {
     await node.observer.observe();
-    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: node.owner.currentLocal(), readAuthority: node.readAuthority });
+    const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: node.owner.currentLocal(), readAuthority: node.readAuthority });
     return { result: passed('node-pin', 'tp1_pin_ok'), binding };
   } catch (error) {
     return { result: failed('node-pin', pinFailureCode(error)), binding: null };

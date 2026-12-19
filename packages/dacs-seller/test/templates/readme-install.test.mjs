@@ -26,7 +26,7 @@ import { heldNodeOptions } from '../helpers/kit-guard-fixture-register.mjs';
 import { startHttpsCliFixtureNode } from '../helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild,
-  sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
+  sellerChildMode, serviceReportSize, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
 const { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, SELLER_SESSION_KEY_FILE, assertConfigBindsDirectory, parseSellerConfig } = await import('../../src/cli/config.mjs');
@@ -739,8 +739,9 @@ test('the README adoption path runs from an empty directory with recorded fixtur
 
   // The externally held Listing, signed by the seller-user child with the installed key, held by the node as applied, and funding.
   const now = Date.now();
+  const expectedSizeBytes = await serviceReportSize(config, staged.claim);
   const signed = await child('signHeldListing', { dataDirectory: DATA_DIRECTORY, presentedAt: now, sessionNonce: randomBytes(32).toString('hex'), listingVersion: 1,
-    notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, expectedSizeBytes: 1024, createNonce: 1, timestamp: now });
+    notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, expectedSizeBytes, createNonce: 1, timestamp: now });
   assert.deepEqual([Object.keys(signed).sort(), signed.claim, signed.listing.seller.identity.presentedBy], [['claim', 'listing', 'signedTransaction'], staged.claim, staged.claim]);
   node.holdListing({ listing: signed.listing, signedTransaction: signed.signedTransaction });
   node.credit(staged.address, FUNDING_DEM);

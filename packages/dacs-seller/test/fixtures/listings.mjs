@@ -17,19 +17,19 @@ export function fixtureIdentityBundle(wallet, presentedAt) {
   return { ...unsigned, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature: sig }] } };
 }
 
-export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline } = {}) {
+export function fixtureListing(wallet, { publicEndpoint = 'https://seller.example/agent', listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, expectedSizeBytes } = {}) {
   const draft = {
     dacsVersion: '1',
     listingVersion: version,
     listingId,
     requiredCapabilities: ['SR-1', 'SR-2'],
-    seller: { identity: fixtureIdentityBundle(wallet, now - 1000), displayName: 'Fixture Seller', publicEndpoint: 'https://seller.example/agent' },
+    seller: { identity: fixtureIdentityBundle(wallet, now - 1000), displayName: 'Fixture Seller', publicEndpoint },
     offering: {
       title,
       description: 'SIMULATED fixture listing for local tests.',
       category,
       tags: ['fixture'],
-      deliverable: { kind: 'storage-program', schemaUrl: 'urn:fixture', accessModel: 'public' },
+      deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:fixture', accessModel: 'public' },
     },
     buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
     pipeline: pipeline ?? [

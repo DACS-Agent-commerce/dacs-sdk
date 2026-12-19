@@ -70,6 +70,27 @@ function runEffectsChild(mode, dataDirectory, options) {
   });
 }
 
+test('listing publish signs the module declaration without executing its code and pins it on retries', async t => {
+  const w = await commandWorld(t);
+  const service = { kind: 'text-module', modulePath: '/TEST/not-loaded.mjs', expectedSizeBytes: 1234 };
+  writeConfig(w.dataDirectory, { ...w.config, service });
+  await w.run();
+  const stages = await storedStages(w);
+  assert.equal(stages[0].terms.expectedSizeBytes, 1234);
+  assert.equal(stages.at(-1).listing.offering.deliverable.expectedSizeBytes, 1234);
+  writeConfig(w.dataDirectory, { ...w.config, service: { ...service, expectedSizeBytes: 1235 } });
+  await assert.rejects(w.run(), { code: 'listing_already_published' });
+  assert.equal(w.node.broadcasts.length, 1);
+});
+
+test('a change in fixed report size cannot reuse an unfinished publication', async t => {
+  const w = await commandWorld(t);
+  await storeIntent(w);
+  writeConfig(w.dataDirectory, { ...w.config, service: { kind: 'fixed-text', text: 'a longer response' } });
+  await assert.rejects(w.run(), { code: 'listing_terms_differ_from_attempt' });
+  assert.equal(w.node.broadcasts.length, 0);
+});
+
 test('for each canonical base64url text, 0x hex text and byte signer answer, the real Listing publisher writes stage 4 with publishListingStage, reloads its signature, publishes exactly one authenticated finalized Listing whose signature verifies for the seller and makes exactly one CREATE; a rerun returns the stored value with zero new Listing signatures or CREATEs; an answer that verifies in no form sends no CREATE', async (t) => {
   const forms = { base64url: (bytes) => Buffer.from(bytes).toString('base64url'), hex: (bytes) => `0x${Buffer.from(bytes).toString('hex')}`, bytes: (bytes) => bytes,
     unverifiable: () => Buffer.alloc(64, 7).toString('base64url') };

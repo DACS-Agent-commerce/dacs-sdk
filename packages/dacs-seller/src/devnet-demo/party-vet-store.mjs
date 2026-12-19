@@ -1,3 +1,4 @@
+import { networkStamp } from '@kynesyslabs/dacs/rig';
 // The seller's party Vet store (SQLite): one row per job with the job's
 // Vet binding, its SDK operation checkpoints, the write-ahead record of each
 // signature, the context the seller's Agreement step reads, or a quarantine
@@ -109,7 +110,7 @@ function initializePartyVetStore(path) {
     db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; BEGIN IMMEDIATE');
     for (const sql of Object.values(STORE_TABLES)) db.exec(sql);
     const id = randomBytes(16).toString('hex'), insert = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
-    for (const [key, value] of [['format', PARTY_VET_STORE_FORMAT], ['version', String(PARTY_VET_STORE_VERSION)], ['store_id', id], ['totals', totalsRecord(id, 0, 0)]]) insert.run(key, value);
+    for (const [key, value] of [['format', networkStamp() ?? PARTY_VET_STORE_FORMAT], ['version', String(PARTY_VET_STORE_VERSION)], ['store_id', id], ['totals', totalsRecord(id, 0, 0)]]) insert.run(key, value);
     db.exec('COMMIT'); db.close(); db = null;
     syncPath(candidate, constants.O_RDONLY | constants.O_NOFOLLOW);
     try { linkSync(candidate, path); } catch (error) { throw error.code === 'EEXIST' ? new PartyVetStoreError('journal-exists', 'another opener created the party Vet store first', { cause: error }) : error; }
@@ -220,7 +221,7 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
       }
       let meta;
       try { meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((row) => [row.key, row.value])); } catch (error) { fail('journal-integrity', 'the party Vet store schema is absent or changed', { cause: error }); }
-      if (Object.keys(meta).sort().join() !== 'format,store_id,totals,version' || meta.format !== PARTY_VET_STORE_FORMAT || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      if (Object.keys(meta).sort().join() !== 'format,store_id,totals,version' || meta.format !== (networkStamp() ?? PARTY_VET_STORE_FORMAT) || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
       return meta.store_id;
     });
   } catch (error) { try { db?.close(); } catch { /* already failed */ } closed = true; throw translate(error); }

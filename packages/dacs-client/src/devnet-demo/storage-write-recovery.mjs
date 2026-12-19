@@ -1,14 +1,10 @@
+import { rpcEnvelope } from '../util/node-read-envelope.mjs';
+
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
 export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
 
-export function rpcEnvelope(answer, result, extra) {
-  return answer!==null && typeof answer==='object' && !Array.isArray(answer)
-    && Object.keys(answer).length===4
-    && ['result','response','require_reply','extra'].every(key=>Object.hasOwn(answer,key))
-    && answer.result===result && answer.require_reply===false
-    && (typeof extra==='function'?extra(answer.extra):answer.extra===extra);
-}
+export { rpcEnvelope };
 
 function exactFields(value, keys) {
   return value!==null && typeof value==='object' && !Array.isArray(value)

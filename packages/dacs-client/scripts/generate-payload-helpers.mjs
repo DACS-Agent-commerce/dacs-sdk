@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 export function payloadHelpersSource(provider) {
   const names = ['EmbeddedWalletError', 'sha256HexOfText', 'anchorJson', 'isPlainObject',
-    'nativePayloadDigest', 'hasKeys', 'storageConfirmationShapeMatches'];
+    'nativePayloadDigest', 'hasKeys', 'OS_STRING', 'OS_PER_DEM', 'osOf', 'confirmationTransaction', 'storageConfirmationShapeMatches'];
   const declarations = names.map(name => {
     const declaration = provider.match(new RegExp(`^(?:export )?(?:async )?(?:class|function) ${name}\\b[\\s\\S]*?^\\}`, 'm'))?.[0]
       ?? provider.match(new RegExp(`^const ${name} = .+;$`, 'm'))?.[0];

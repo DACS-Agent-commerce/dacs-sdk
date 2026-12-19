@@ -1,3 +1,4 @@
+import { readEvidence } from '@kynesyslabs/dacs/rig';
 // The doctor's read-only reports of the seller's transport store at <dataDirectory>/transport/transport.sqlite: the admission rows
 // whose cleanup is still open, and the purchase capacity with its reconciliation and exhaustion holds. The store is opened read-only
 // after no-follow checks; nothing is created, written, locked, migrated or recovered. Each result set is read to at most one row past
@@ -114,6 +115,10 @@ function readStoreReport(dataDirectory, project) {
   if (opened.db === undefined) return ended(opened.status);
   try {
     if (!STORE_TABLES.every((name) => hasTable(opened.db, name))) return ended('dirty', 'store_schema_unknown');
+    if (hasTable(opened.db, 'peer_meta')) {
+      const row = opened.db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
+      if (row) readEvidence(JSON.parse(row.value));
+    }
     const report = project(opened.db);
     return Buffer.byteLength(JSON.stringify(report)) > MAX_REPORT_BYTES ? ended('report-limit') : deepFreeze(report);
   } catch (error) {

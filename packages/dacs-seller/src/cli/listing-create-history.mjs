@@ -2,6 +2,8 @@
 // of the CREATE by stage: `confirm` (the node checks the signed bytes; never a send) and `dispatch` (the send), and their
 // recovery twins. A held or withheld record proves only that its own pass sent nothing, so a later one never discharges an
 // earlier pass that may have reached the node.
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { confirmationTransaction } from '@kynesyslabs/dacs-client/node-wallet';
 import { canonicalize } from '@kynesyslabs/dacs';
 
 const CONFIRM_STAGES = ['confirm', 'recovery-confirm'];
@@ -27,7 +29,9 @@ function reachedRecords(records, stages) {
 // Whether `record` is a node confirmation that accepted exactly the retained transaction `tx`, as the transport keeps it.
 const usableConfirmation = (record, tx) => record.state === 'confirm-acknowledged' && record.confirmation?.result === 200
   && record.confirmation.response?.data?.valid === true && Object.hasOwn(record, 'gasOperation')
-  && canonicalize(record.confirmation.response.data.transaction ?? null) === canonicalize(tx);
+  && (activeRig()
+    ? JSON.stringify(confirmationTransaction(record.confirmation.response.data, true)) === JSON.stringify(tx)
+    : canonicalize(record.confirmation.response.data.transaction ?? null) === canonicalize(tx));
 
 // Whether `records` are only the pass the client held right after recording the signature: `p1 signed`, then `p1 signed-held`.
 const heldPassOnly = (records) => records.length === 2 && records[0].state === 'signed' && records[1].state === 'signed-held'

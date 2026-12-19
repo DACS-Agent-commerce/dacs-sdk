@@ -1,9 +1,12 @@
+import { networkIdentityRecord, activeRig, matchesRigProfile } from '@kynesyslabs/dacs/rig';
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, isPublicEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
+import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
+import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
@@ -20,13 +23,12 @@ export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
 const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 // The fields whose null is a real choice: no Directory hint, and the seller policy default for approval.
 const NULL_IS_A_CHOICE_FIELDS = new Set(['directoryOrigin', 'sellerApproval']);
-const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
+const OPTIONAL_KEYS = ['networkProfile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
 // An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
 const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
@@ -57,14 +59,16 @@ function httpsUrl(value, field) {
 // identity. A refusal is rpc_url_not_canonical_root when the scheme is allowed but credentials, a path, a query or a fragment follow.
 function nodeRoot(rpcUrl, chainIdentity) {
   const options = { chainIdentity };
-  const root = typeof rpcUrl === 'string' ? canonicalNodeEndpoint(rpcUrl, options) ?? canonicalNodeEndpoint(`${rpcUrl}/`, options) : null;
+  const root = typeof rpcUrl === 'string' ? selectedNodeEndpoint(rpcUrl, options) ?? selectedNodeEndpoint(`${rpcUrl}/`, options) : null;
   if (root !== null) return root;
   let protocol;
   try { ({ protocol } = new URL(rpcUrl)); } catch { protocol = null; }
-  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
+  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === networkIdentityRecord().chainIdentity));
   return fail('rpcUrl', undefined, schemeAllowed ? 'rpc_url_not_canonical_root' : 'seller_config_invalid');
 }
 function origin(value, field) {
+  const rig = activeRig();
+  if (rig) return requireValue((field === 'directoryOrigin' ? rig.directoryOrigins : rig.sellerOrigins).includes(value), field);
   const url = httpsUrl(value, field);
   if (!isPublicEndpoint(value) || value !== url.origin) fail(field, undefined, 'seller_config_invalid', url.origin);
 }
@@ -140,9 +144,14 @@ function listenerConfig(value) {
 }
 function serviceConfig(value) {
   requireValue(value !== null && typeof value === 'object' && ['fixed-text', 'text-module'].includes(value.kind), 'service.kind');
-  closed(value, value.kind === 'fixed-text' ? ['kind', 'text'] : ['kind', 'modulePath'], 'service');
-  if (value.kind === 'text-module') { if (value.modulePath !== null) absolutePath(value.modulePath, 'service.modulePath'); return; }
-  if (value.text !== null) requireValue(typeof value.text === 'string' && value.text.length > 0 && Buffer.byteLength(value.text, 'utf8') <= SERVICE_TEXT_MAX_BYTES
+  if (value.kind === 'text-module') {
+    if (value.modulePath !== null) absolutePath(value.modulePath, 'service.modulePath');
+    closed(value, ['kind', 'modulePath', 'expectedSizeBytes'], 'service');
+    if (value.expectedSizeBytes !== null) positiveInteger(value.expectedSizeBytes, 'service.expectedSizeBytes', MAX_STORAGE_ARTIFACT_BYTES);
+    return;
+  }
+  closed(value, ['kind', 'text'], 'service');
+  if (value.text !== null) requireValue(typeof value.text === 'string' && value.text.length > 0 && Buffer.byteLength(value.text, 'utf8') <= MAX_STORAGE_ARTIFACT_BYTES
     && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ud800-\udfff]/u.test(value.text), 'service.text');
 }
 function approvalConfig(value) {
@@ -174,6 +183,13 @@ function delegatedSessionsConfig(value, dataDirectory) {
   requireValue(value.encryptionKeyPath === join(dataDirectory, SELLER_SESSION_KEY_FILE), 'delegatedSessions.encryptionKeyPath');
 }
 
+function rigSelector(value) {
+  closed(value, ['kind', 'file'], 'networkProfile');
+  requireValue(value.kind === 'rig', 'networkProfile.kind');
+  absolutePath(value.file, 'networkProfile.file');
+  return value;
+}
+
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
   if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
@@ -190,14 +206,25 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
   if (Object.hasOwn(config, 'delegatedSessions')) delegatedSessionsConfig(config.delegatedSessions, config.dataDirectory);
+  if (Object.hasOwn(config, 'networkProfile')) {
+    const { file } = rigSelector(config.networkProfile);
+    const rig = activeRig();
+    requireValue(rig && matchesRigProfile(file), 'networkProfile');
+    if (!Object.hasOwn(config, 'rpcChainIdentity')) config.rpcChainIdentity = rig.chain.genesisHash;
+    if (!Object.hasOwn(config, 'enrollmentAttestationKey')) config.enrollmentAttestationKey = rig.enrollmentAttestationKey;
+    requireValue(config.enrollmentAttestationKey === rig.enrollmentAttestationKey, 'enrollmentAttestationKey');
+  } else requireValue(!activeRig(), 'networkProfile');
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
   // The root is judged first, so an http root under another pin is refused as the rpcUrl.
   if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
-  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
+  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === networkIdentityRecord().chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
   if (config.service !== null) serviceConfig(config.service);
+  const { listing, service } = config;
+  if (listing?.listingId != null && listing.title !== null && service !== null
+      && (service.kind === 'fixed-text' ? service.text : service.expectedSizeBytes) !== null) expectedReportSize(config, 1);
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
   if (Object.hasOwn(config, 'enrollmentAttestationKey')) attestationKey(config.enrollmentAttestationKey);
   if (Object.hasOwn(config, 'receiptFeeCeilings')) receiptFeeCeilings(config.receiptFeeCeilings);
@@ -252,7 +279,7 @@ export async function readBoundSellerConfig(dataDirectory) {
  */
 export function sellerEnrollmentTrustPin(config) {
   if (!Object.hasOwn(config, 'enrollmentAttestationKey')) fail('enrollmentAttestationKey', undefined, 'seller_config_incomplete');
-  return Object.freeze({ chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, publicKey: config.enrollmentAttestationKey });
+  return Object.freeze({ chainIdentity: networkIdentityRecord().chainIdentity, publicKey: config.enrollmentAttestationKey });
 }
 
 /**
@@ -293,9 +320,23 @@ export function sellerApprovalFromConfig(config) {
   return config.sellerApproval === null ? sellerApprovalSettings(undefined) : config.sellerApproval;
 }
 
+// A module must promise a constant total size. Its smallest legal result is one ASCII byte.
+// Recheck for the actual publication version, whose decimal representation may be wider.
+function expectedReportSize({ listing, service }, version) {
+  if (service.kind === 'text-module') {
+    positiveInteger(service.expectedSizeBytes, 'service.expectedSizeBytes', MAX_STORAGE_ARTIFACT_BYTES);
+    requireValue(service.expectedSizeBytes >= purchasedReportSize(listing, version, 'x'), 'service.expectedSizeBytes');
+    return service.expectedSizeBytes;
+  }
+  const size = purchasedReportSize(listing, version, service.text);
+  requireValue(size <= MAX_STORAGE_ARTIFACT_BYTES, 'service.text');
+  return size;
+}
+
 /** Returns canonical-comparable Listing terms from a complete config and seller claim; throws on an invalid price. */
-export function listingTermsFromConfig(config, seller) {
-  return { seller, ...config.listing, publicEndpoint: config.publicOrigin, priceDem: price(config.listing.priceDem) };
+export function listingTermsFromConfig(config, seller, version = 1) {
+  return { seller, ...config.listing, publicEndpoint: config.publicOrigin, priceDem: price(config.listing.priceDem),
+    expectedSizeBytes: expectedReportSize(config, version) };
 }
 
 /** Returns represented terms, ignoring version/times/signatures; throws listing_terms_unrecognized for non-produced Listing bytes. */
@@ -306,11 +347,21 @@ export function listingTermsFromListing(listing) {
       displayName: listing.seller.displayName, title: listing.offering.title, description: listing.offering.description,
       category: listing.offering.category, tags: listing.offering.tags, priceDem: price(listing.pricing.price.amount),
       deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit };
+    // Keep pre-size publication records readable, so doctor can diagnose their missing field.
+    const { expectedSizeBytes } = listing.offering.deliverable;
+    if (expectedSizeBytes !== undefined) terms.expectedSizeBytes = expectedSizeBytes;
     const rebuilt = buildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
-      notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter, expectedSizeBytes: listing.offering.deliverable.expectedSizeBytes });
+      notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter });
     const unsigned = { ...listing }; delete unsigned.signature;
     matchesRebuiltDraft = canonicalize(rebuilt) === canonicalize(unsigned);
   } catch (cause) { fail('$', cause, 'listing_terms_unrecognized'); }
   if (!matchesRebuiltDraft) fail('$', undefined, 'listing_terms_unrecognized');
   return terms;
+}
+
+/** Compare operator terms first, so a changed title is reported at its source even if it changes the report size. */
+export function differingListingTerms(fromListing, fromConfig) {
+  const differing = Object.keys(fromListing).filter(term => term !== 'expectedSizeBytes' && canonicalize(fromListing[term]) !== canonicalize(fromConfig[term]));
+  if (differing.length === 0 && fromListing.expectedSizeBytes !== fromConfig.expectedSizeBytes) return ['expectedSizeBytes'];
+  return differing;
 }
