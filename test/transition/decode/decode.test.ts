@@ -213,6 +213,44 @@ it("only a complete plain caller binding is accepted before reading bytes", () =
     // @ts-expect-error Malformed caller bindings are rejected at runtime.
     refuse("invalid_expected", Buffer.of(255), binding);
 });
+it.each(["root", "subject", "prior"] as const)("rejects a proxy at the binding %s before reflection or parsing", (field) => {
+  const traps = { get: vi.fn(Reflect.get), getPrototypeOf: vi.fn(Reflect.getPrototypeOf), ownKeys: vi.fn(Reflect.ownKeys) };
+  const binding = field === "root"
+    ? new Proxy<Expected>(expected, traps)
+    : { ...expected, [field]: new Proxy(expected[field], traps) };
+  for (const bytes of [canonical(sample), Buffer.of(255), Buffer.alloc(16_385)]) {
+    refuse("invalid_expected", bytes, binding);
+  }
+  for (const trap of Object.values(traps)) assert.equal(trap.mock.calls.length, 0);
+});
+
+function proxy<T extends object>(value: T): T {
+  return new Proxy(value, {});
+}
+function observed(observation: Observation) {
+  return envelope(0, observation, "exposed");
+}
+it.each<[string, RecoveryInput]>([
+  ["envelope", proxy(sample)],
+  ["subject", { ...sample, subject: proxy(sample.subject) }],
+  ["prior", { ...sample, prior: proxy(sample.prior) }],
+  ["plan", { ...sample, plan: proxy(sample.plan) }],
+  ["key", { ...sample, plan: { ...sample.plan, key: proxy(key) } }],
+  ["resources", { ...sample, plan: { ...sample.plan, resources: proxy(sample.plan.resources) } }],
+  ["event", { ...sample, event: proxy(sample.event) }],
+  ["unknown", observed(proxy({ kind: "unknown", why: "no-handoff" }))],
+  ["withheld", observed(proxy({ kind: "withheld", source, artifacts: [] }))],
+  ["conflict", observed(proxy({ kind: "conflict", why: "mismatch", source, artifacts: [] }))],
+  ["issued", observed(proxy(issued))],
+  ["recorded", observed(proxy({ ...issued, kind: "recorded" }))],
+  ["source", observed({ ...issued, source: proxy(source) })],
+  ["artifacts", observed({ ...issued, artifacts: proxy(issued.artifacts) })],
+  ["transfer", observed({ ...issued, artifacts: [proxy(transfer)] })],
+  ["proof", observed({ ...issued, artifacts: [transfer, proxy({ kind: "proof", digest: hash })] })],
+])("rejects a proxy in the recovery %s before encoding", (_, input) => {
+  assert.throws(() => encode(input), TypeError);
+});
+
 it("invalid or incomplete bytes return only the first parsing problem", () => {
   // @ts-expect-error Non-byte input at the wire boundary.
   refuse("invalid_bytes", "text");
