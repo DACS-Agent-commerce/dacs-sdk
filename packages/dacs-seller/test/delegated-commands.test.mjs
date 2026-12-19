@@ -212,7 +212,7 @@ test('the command route refuses every command while its command slot is empty, w
   }
 });
 
-test('the command route forwards the exact body bytes in a frozen seven-member context, and a handler gets eight members', async (t) => {
+test('the command route forwards the exact body bytes in a frozen eight-member context, and a handler gets eight members', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   const text = `{"body":{"route":"TEST"},"requestId":"TEST-command-1","unknown":[1,2]}`;
@@ -220,14 +220,14 @@ test('the command route forwards the exact body bytes in a frozen seven-member c
   const command = dispatching(w, s, STATE_PATH);
   w.hooks.command = async (ctx) => {
     seen.push({ keys: Object.keys(ctx), frozen: Object.isFrozen(ctx), raw: Buffer.from(ctx.rawBody).toString('utf8'), body: structuredClone(ctx.body),
-      explicitResumeScope: ctx.explicitResumeScope });
+      explicitResumeScope: ctx.explicitResumeScope, replayOnly: ctx.replayOnly });
     return command(ctx);
   };
   const answer = await post(w, null, { text });
   assert.equal(answer.status >= 200 && answer.status < 600, true);
-  // The six members the mount always gave come first, in order; the request's resume scope pointer, null without one, is the seventh.
-  assert.deepEqual(seen, [{ keys: ['rawBody', 'body', 'wire', 'agent', 'dispatchSellerCommand', 'signCommandAnswer', 'explicitResumeScope'], frozen: true, raw: text,
-    body: JSON.parse(text), explicitResumeScope: null }]);
+  // An ordinary command has no explicit resume scope and permits fresh dispatch.
+  assert.deepEqual(seen, [{ keys: ['rawBody', 'body', 'wire', 'agent', 'dispatchSellerCommand', 'signCommandAnswer', 'explicitResumeScope', 'replayOnly'], frozen: true, raw: text,
+    body: JSON.parse(text), explicitResumeScope: null, replayOnly: false }]);
   assert.deepEqual(w.counts.handlers.map((call) => call.keys.sort()), [['agent', 'body', 'encode', 'header', 'path', 'rawBody', 'run', 'wire']]);
 });
 

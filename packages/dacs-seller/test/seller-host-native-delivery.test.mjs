@@ -28,6 +28,7 @@ import { createNativeDemDeliveryCapability, deadRefusedCreate, isDeadRefusedCrea
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } from '../src/dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
+import { inlineDeliverySizeProblem } from '../src/dacs/inline-delivery.mjs';
 import { railSteward } from './helpers/rail-authority-fixture.mjs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, inspectWireOperation } from '@kynesyslabs/dacs/wire';
 import { wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
@@ -2461,6 +2462,18 @@ for (const kind of ['never-settles', 'late', 'throws', 'malformed', 'invalid']) 
   assert.equal(w.createsAt(`dacs4:deliverable:${p.jobId}`), 1);
 });
 
+// The host now refuses the context request before the buyer can submit a proposal.
+async function assertInlineSizeRefused(w, reason) {
+  assert.match(inlineDeliverySizeProblem(w.listing), reason);
+  await assert.rejects(w.purchase({ expectSigned: false }), {
+    status: 409, code: 'unsupported_inline_delivery', message: /the context request was refused/,
+  });
+  assert.equal(w.effects.componentSigns.filter(bytes => [core.ARTIFACT_SEPARATORS.AgreementDocument, core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument].some(separator => bytes.startsWith(separator))).length, 0, 'no Agreement contribution is signed');
+  assert.equal(w.effects.published.length, 0, 'no commitment is published');
+  assert.equal(w.effects.signCreate.length, 0, 'no payment evidence is signed');
+  assert.equal(w.effects.deliverySubmit.length, 0, 'no delivery is submitted');
+}
+
 test('an unspecified-size Listing with oversized actual output is refused before any Agreement', async (t) => {
   const producer = (input) => {
     const payload = report({ body: [''] })(input);
@@ -2468,12 +2481,7 @@ test('an unspecified-size Listing with oversized actual output is refused before
     return payload;
   };
   const w = await world(t, { deliverableProducer: producer, omitExpectedSize: true });
-  const answer = await w.purchase({ expectSigned: false });
-  assert.notEqual(answer.disposition, 'complete', shown(answer));
-  assert.match(answer.reason, /unsupported Listing: inline storage delivery requires expectedSizeBytes/);
-  assert.equal(w.effects.componentSigns.filter(bytes => [core.ARTIFACT_SEPARATORS.AgreementDocument, core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument].some(separator => bytes.startsWith(separator))).length, 0, 'no Agreement contribution is signed');
-  assert.equal(w.effects.published.length, 0, 'no commitment is published');
-  assert.equal(w.effects.signCreate.length, 0, 'no payment evidence is signed');
+  await assertInlineSizeRefused(w, /unsupported Listing: inline storage delivery requires expectedSizeBytes/);
   await w.restart(); // The Listing can still reopen its retained state for recovery.
 });
 
@@ -2500,9 +2508,7 @@ test('inline size admission accepts feasible minimal reports and refuses impossi
   const size = Buffer.byteLength(core.canonicalize(w.writtenAt(`dacs4:deliverable:${p.jobId}`)));
   for (const expectedSizeBytes of [0, size - 1, size + 1, size + 4]) {
     const small = await world(t, { schemaUrl: false, deliverableProducer: producer, deliverableExtension: { expectedSizeBytes } });
-    const refused = await small.purchase({ expectSigned: false });
-    assert.notEqual(refused.disposition, 'complete', shown(refused));
-    assert.match(refused.reason, /inline storage delivery requires expectedSizeBytes/);
+    await assertInlineSizeRefused(small, /inline storage delivery requires expectedSizeBytes/);
   }
   const extended = await world(t, { schemaUrl: false, deliverableProducer: input => ({ ...producer(input), '': 0 }) });
   const extra = await extended.purchase(), delivered = await extra.claim(extra.pay());
@@ -3489,10 +3495,9 @@ for(const field of ['artifact','missing-artifact','projection','receipt'])test(`
 for(const size of [16385,131072])test(`a ${size}-byte Listing above the CREATE cap is refused before an Agreement or payment`,async t=>{
  const producer=input=>{const value=report({body:['']})(input);value.body[0]='a'.repeat(size-Buffer.byteLength(core.canonicalize(value)));return value;};
  const w=await world(t,{deliverableProducer:producer,deliverableExtension:{expectedSizeBytes:size}});
- const refused=await w.purchase({expectSigned:false});assert.equal(refused.disposition,'rejected');assert.match(refused.reason,/16384/);
- assert.equal(w.effects.componentSigns.filter(bytes=>[core.ARTIFACT_SEPARATORS.AgreementDocument,core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument].some(separator=>bytes.startsWith(separator))).length,0);
- assert.equal(w.effects.deliverySubmit.length,0);assert.equal(w.effects.published.length,0);assert.equal(w.effects.signCreate.length,0);
- await w.restart();assert.equal((await w.purchase({expectSigned:false})).disposition,'rejected');
+ await assertInlineSizeRefused(w, /16384/);
+ await w.restart();
+ await assertInlineSizeRefused(w, /16384/);
 });
 
 for(const restart of [false,true])test(`a corrected schema-invalid producer report keeps the same paid order retryable${restart?' after restart':''}`,async t=>{
