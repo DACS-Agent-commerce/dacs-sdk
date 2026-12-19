@@ -60,7 +60,7 @@ The variable alone selects nothing. Every explicit selection verifies the operat
 
 The document pins the exact `getChainIdentity` triple, block two, the numeric signature-domain chain ID, allowed origins, deployment and deployer, rail and steward, and enrollment key. The identity ID retains its JSON type. It may be a non-negative safe integer, a private chain name or null. A numeric ID must match `getNetworkInfo` exactly. Numeric text must have the same canonical decimal spelling and remains distinct from a number on subsequent reads. The deployment pins the canonical RPC root, reported version, commit, dirty flag, artifact digest and native operations. The seller checks its exact deployment endpoint. Live reads compare the reported build fields and any reported artifact digest. Deployment evidence expires after 30 days.
 
-The SDK rejects the approved TP-1 genesis, fixture and release-refused identities, and mainnet or production chain names. The snapshot specifies **no mainnet genesis hashes**. Add confirmed hashes to the shared refusal list in `src/wire/approval.ts` before using a new release. A private IP or a chain name alone cannot identify every network. Never run this against mainnet.
+The SDK rejects the approved TP-1 genesis, fixture and release-refused identities, and mainnet or production chain names. The snapshot specifies **no mainnet genesis hashes**. Add confirmed hashes to the shared refusal list in `src/wire/rig-deny.ts` before using a new release. A private IP or a chain name alone cannot identify every network. Never run this against mainnet.
 
 ## Configure the seller
 
