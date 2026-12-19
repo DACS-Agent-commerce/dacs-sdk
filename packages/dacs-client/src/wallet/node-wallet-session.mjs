@@ -23,6 +23,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
+import { hasTransactionHashShape, isDacsProof, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
@@ -51,10 +52,6 @@ const OS_AMOUNT = /^(?:0|[1-9][0-9]*)$/;
 const GATED_EXECUTE_STAGES = ['confirmTx', 'broadcastTx'];
 const TP1_LABEL_PREFIX = 'TP1-';
 const TP1_LABEL_DIGEST_LENGTH = 32;
-const SIGNATURE_DOMAIN = Buffer.from('demos-tx:v1:');
-const CHAIN_ID_FIELD = /^[0-9]+:$/;
-const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
-
 // The error each failed request's closed envelope was made from, keyed by that envelope object.
 const causes = new WeakMap();
 const recordCause = (envelope, error) => { causes.set(envelope, error); };
@@ -300,22 +297,6 @@ class NodeRpcFailure extends Error {
   }
 }
 
-// Whether `message` is what demosdk signs for a transaction with this hash: the bare hash, or, once the
-// node's signatureDomain fork is active, `demos-tx:v1:<decimal chain id>:<hash>`.
-function signsTransactionHash(message, hash) {
-  const signed = Buffer.from(message), hashBytes = Buffer.from(hash, 'utf8');
-  if (signed.equals(hashBytes)) return true;
-  const hashStart = signed.length - hashBytes.length;
-  return hashStart > SIGNATURE_DOMAIN.length && signed.subarray(0, SIGNATURE_DOMAIN.length).equals(SIGNATURE_DOMAIN)
-    && signed.subarray(hashStart).equals(hashBytes) && CHAIN_ID_FIELD.test(signed.subarray(SIGNATURE_DOMAIN.length, hashStart).toString('latin1'));
-}
-
-// Whether `message` has the shape of a transaction signature's input: a bare SHA-256 hex hash, or that hash after the signatureDomain prefix.
-// A transaction signature is the same Ed25519 signature over those bytes, so a general request to sign them would hand out a spendable signature.
-function hasTransactionHashShape(message) {
-  return TRANSACTION_HASH_SHAPE.test(Buffer.from(message).toString('latin1'));
-}
-
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
 
 // Runs synchronously, so nothing can change the transaction between these checks and the inner signature. Returns the approved debit.
@@ -463,7 +444,7 @@ function assertCryptoGuarded(demos, allowNone = false) {
   }
 }
 
-// demosdk 4.0.23's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
+// demosdk 4.0.34's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
 // crypto shadows the class accessor. The value moves back behind the accessor, which keeps it off the instance's own keys; any other shape
 // is refused by assertCryptoGuarded.
 function routeCryptoThroughAccessor(demos) {
@@ -505,7 +486,12 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       // One lane per signature: Ed25519 signs the same message to the same bytes, and the history keys a record by its lane and bytes.
       const operationId = `wallet-message:${randomUUID()}`;
       const operation = { operationId, lane: operationId, kind: 'signature', paidWrite: false, pinVersion };
-      await boundary.signerFor(operation, { sign: async () => { answer = await super.signMessage(message, options); return answer.data; } }).sign(Buffer.from(message));
+      // A DACS proof is signed byte for byte. Set raw only inside the effect boundary,
+      // never at the provider call site where it would take the RPC authentication path.
+      await boundary.signerFor(operation, { sign: async () => {
+        answer = await super.signMessage(message, isDacsProof(message) ? { ...options, raw: true } : options);
+        return answer.data;
+      } }).sign(Buffer.from(message));
       return answer;
     }
 
@@ -531,6 +517,13 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       } catch (cause) {
         throw new NodeRpcFailure(cause, attempt.dispatched ? STAGE_DISPATCHED_NO_ACK : STAGE_NOT_DISPATCHED);
       }
+    }
+
+    // getLastBlockNumber turns a failed nodeCall into text. Preserve the transport cause and stage first.
+    async nodeCall(message, args) {
+      const answer = await super.nodeCall(message, args);
+      if (message === 'getLastBlockNumber' && answer?.response instanceof NodeRpcFailure) throw answer.response;
+      return answer;
     }
 
     // The SDK's `call` returns a post failure as {result: 500, response: error}; confirm rethrows it.
@@ -591,6 +584,11 @@ function createBindingRelay(transport) {
 export function createNodeWalletSession(options = {}) {
   return buildNodeComposition(options, false);
 }
+
+// Allow identity setup to prime the reviewed loader without opening a session or exposing a signer.
+Object.defineProperty(createNodeWalletSession, 'prepareSdk', {
+  value: async () => { await loadNodeDemos(); },
+});
 
 /** A Listing CREATE is the seller's own public offer; the confirmed-write policy decides only its other writes. */
 function isListingCreate({ content }) {
@@ -748,7 +746,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback) } : {};
     const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent });
-    session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
+    session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });
     const mnemonic = decodeMnemonic(keyCopy);
     await session.importMnemonic(mnemonic);

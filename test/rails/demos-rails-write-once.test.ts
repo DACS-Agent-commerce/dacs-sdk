@@ -88,6 +88,7 @@ async function startNode(failures: Record<string, number>, recordsTransfers = fa
         "execute:confirmTx": () => confirmation(content.data),
         "nodeCall:getNetworkInfo": () => ({ forks: { osDenomination: { activated: true } } }),
         "nodeCall:getAddressNonce": () => 0,
+        "nodeCall:getLastBlockNumber": () => 6,
         "nodeCall:getTransactionStatus": () => ({ state: "pending" }),
         "nodeCall:broadcastNativeTransaction": () => ({ success: true, blockNumber: 7 }),
         "nodeCall:getTxByHash": () =>

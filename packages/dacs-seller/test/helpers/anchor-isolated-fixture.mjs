@@ -54,8 +54,9 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
 
 // Use the installed SDK's execution edits rather than signing the request unchanged.
 export async function signSdkCreate(transaction,{postFork=false,writer=fixtureSeller}={}){
- const {createRequire}=await import('node:module'),{dirname,join}=await import('node:path'),{pathToFileURL}=await import('node:url');
- const {GCRGeneration}=await import(pathToFileURL(join(dirname(createRequire(import.meta.url).resolve('@kynesyslabs/demosdk')),'websdk/GCRGeneration.js')).href);
+ const {createNodeWalletSession}=await import('@kynesyslabs/dacs-client/node-wallet');
+ await createNodeWalletSession.prepareSdk();
+ const {GCRGeneration}=await import('@kynesyslabs/demosdk/websdk');
  const signed=structuredClone(transaction);signed.hash='';signed.content.gcr_edits=await GCRGeneration.generate(signed);
  signed.content.transaction_fee={network_fee:1,rpc_fee:0,additional_fee:0,rpc_address:null};
  if(postFork){signed.content.amount='0';for(const field of ['network_fee','rpc_fee','additional_fee'])signed.content.transaction_fee[field]=String(BigInt(signed.content.transaction_fee[field])*1000000000n);for(const edit of signed.content.gcr_edits)if(edit.type==='balance')edit.amount=String(BigInt(edit.amount)*1000000000n);}

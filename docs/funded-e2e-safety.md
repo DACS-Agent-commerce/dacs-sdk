@@ -105,16 +105,12 @@ or signed transaction and does not authorize a new native transfer.
 Non-observation, absence without an independent replay fence, or an ambiguous
 transaction must never cause an automatic broadcast.
 
-Hash-first observation has a finite wait even when demosdk's broadcast promise
-or a status call never settles. A pending JavaScript promise alone does not keep
-Node alive, but demosdk 4.0.16 does not expose cancellation or a request timeout
-for the underlying Axios broadcast, status, or nonce reads. An active socket may
-outlive the SDK result and keep the process open. The operator may terminate
-that process after preserving the durable records; termination never authorizes
-a rerun. One SDK broadcast invocation may also contain demosdk's internal
-retries of the same signed transaction on selected transport errors. Those
-attempts retain one hash and nonce; the SDK does not invoke broadcast again
-after ambiguity.
+Hash-first observation has its own deadline. Demos SDK 4.0.34 defaults to
+120 seconds per HTTP attempt and can retry reads. It never retries
+`broadcastTx`. A request may still be in flight when observation ends.
+If the acknowledgement is lost, preserve the durable records and reconcile
+the original transaction hash with read-only queries. Terminating the
+process never authorizes a rerun.
 
 All persisted inputs, including operation, run id and marker details, must be
 public reconciliation facts. Never pass private keys, mnemonics, credentials,

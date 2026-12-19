@@ -660,14 +660,11 @@ the two values must match rather than silently defaulting or dropping the
 configured discriminator.
 
 The inclusion wait is bounded independently of the broadcast response and never
-starts a second SDK broadcast. In demosdk 4.0.16, however, the underlying Axios
-requests used by broadcast, status, and nonce reads have no cancellation or
-request timeout. An open transport socket may therefore keep a Node process
-alive after the rail has returned an unresolved result. Terminating that process
-does not make the marked attempt retryable: retain the marker and checkpoint and
-reconcile read-only from another process. demosdk may internally retry the same
-signed transaction on selected transport errors inside that one SDK broadcast
-invocation; every such attempt retains the same canonical hash and nonce.
+starts a second SDK broadcast. Demos SDK 4.0.34 sets a default deadline of
+120 seconds per HTTP attempt. It can retry reads but sends `broadcastTx` only
+once. If the acknowledgement is lost, keep the marker and checkpoint and
+reconcile the original transaction hash with read-only queries. Stopping the
+process does not make the marked attempt retryable.
 
 Run the funded test only with the complete guarded environment described above:
 
@@ -1063,13 +1060,9 @@ node that cannot be reached, has no `/version` endpoint or sends an unusable
 reply is `skip` with `node build unknown (no build RPC)`; a routed or
 credential-bearing URL makes no request. This check never changes the exit code.
 
-The doctor's runtime check enforces `^22.22.2 || ^24.15.0`, the range the
-purchase, key and wallet operations need: the `@kynesyslabs/demosdk` dependency
-chain (sigstore 5 and its dependencies) requires `^22.22.2 || ^24.15.0 || >=26.0.0`,
-and `better-sqlite3` supports Node up to 25.x. The package `engines` are wider,
-`^20.19.0 || >=22.12.0`, so npm admits installation on Node 20.19 and 22.12; on
-those versions the demosdk chain makes npm warn (`EBADENGINE`) and fail under
-`engine-strict`. Generated projects keep the narrower `^22.22.2 || ^24.15.0`.
+The package supports installation on Node `^20.19.0 || >=22.12.0`.
+Purchase, key and wallet operations require `^22.22.2 || ^24.15.0`.
+The doctor's runtime check and generated projects use that narrower range.
 
 Secrets must not be passed directly as command-line values. Direct `--rpc` only
 accepts origin-only URLs such as `https://node2.demos.sh`. For RPC URLs with
@@ -1114,7 +1107,7 @@ used without pulling in `demosdk`:
 | --- | --- | --- |
 | `@kynesyslabs/dacs` | optional (`createAgent` needs `demosdk`) | pure verification, or building live agents |
 | `@kynesyslabs/dacs/substrate` | optional (lazy at runtime; `initialize()`/`connect()` need `demosdk`) | Demos adapter (`DemosAdapter`); importing, constructing, and explicit-owner HTTP scans work without `demosdk`; `raw` is available after `await adapter.initialize()` or `await adapter.connect()` |
-| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.17 | a check before each signature and send of one connected demosdk wallet |
+| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.34 | a check before each signature and send of one connected demosdk wallet |
 | `@kynesyslabs/dacs/cli` | no by default | read-only doctor helpers |
 | `@kynesyslabs/dacs/rails` | no | x402 buyer settlement and seller paywall, evm-erc20, provider-injected AP2 and Solana SPL safety cores, and optional AP2 admission/provider/replay adapters |
 | `@kynesyslabs/dacs/registry` | no | resolve steward-signed rails/recipes; rail dispatch |
@@ -1178,7 +1171,7 @@ Install it right after connecting the wallet. It supports ed25519 wallets only;
 another algorithm, and the deprecated raw-key signers `tx.signWithAlgorithm`,
 `transactions.sign`/`signWithAlgorithm` and `DemosTransactions.sign`/`signWithAlgorithm`,
 refuse with `write_attempt_unsupported_signer`. The guard was reviewed against
-demosdk 4.0.17 and the Axios 1.17.0 ESM module that demosdk itself resolves; it
+demosdk 4.0.34 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
 checks requests on that Axios copy. Install exactly those versions, with one
 Axios copy that both demosdk and `@kynesyslabs/dacs` resolve (npm's usual
 hoisted layout). With any other demosdk, a separate Axios copy under demosdk,

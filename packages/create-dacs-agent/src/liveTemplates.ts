@@ -49,7 +49,7 @@ function packageJson(options: LiveProjectTemplateOptions): string {
     dependencies: {
       "@kynesyslabs/dacs": SDK_VERSION,
       "@kynesyslabs/dacs-node": SDK_VERSION,
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/demosdk": "4.0.34",
       "better-sqlite3": BETTER_SQLITE_VERSION,
       ...(x402 ? {
         "@x402/core": "2.15.0",

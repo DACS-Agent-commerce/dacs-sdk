@@ -115,6 +115,8 @@ export async function startOvernightChain({ networkFee = 0, rpcFee = 0, osDenomi
 
   function nodeCall(message, data) {
     switch (message) {
+      case 'getLastBlockNumber':
+        return blocks.length;
       case 'getNetworkInfo':
         return { network: 'overnight-core-fixture', simulated: true, forks: { osDenomination: { activated: osDenominationActivated } } };
       case 'getNetworkParameters':

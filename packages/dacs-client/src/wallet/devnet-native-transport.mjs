@@ -90,7 +90,7 @@ const IDENTITY_MAX_AGE_MS = 60000;
 // The node calls a source read may make: preparation and inclusion reads, and the storage-proof and finalized-head reads of the
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
-  'searchStoragePrograms', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
+  'searchStoragePrograms', 'getLastBlockNumber', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
 // What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
 // An answer that the fork is not active is reused for this long; an active fork never goes back.
@@ -1430,7 +1430,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     },
     async rpc(body, headers) {
       const call=body?.params?.length === 1 ? body.params[0] : null;
-      if(body?.method === 'nodeCall' && ['getNetworkInfo','getNetworkParameters','getAddressNonce'].includes(call?.message)) return rawWithoutWriteProof(body,headers);
+      if(body?.method === 'nodeCall' && ['getNetworkInfo','getNetworkParameters','getAddressNonce','getLastBlockNumber'].includes(call?.message)) return rawWithoutWriteProof(body,headers);
       if(body?.method !== 'execute' || !['confirmTx','broadcastTx'].includes(call?.extra)) fail('native_only','this transport exposes only native sends and their preparation reads');
       // The pass's private context, read once here: it alone says which job class and current-authorization check the transmission has.
       const pass=currentPassContext(), reopen=reopening.getStore();

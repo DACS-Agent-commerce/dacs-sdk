@@ -22,10 +22,10 @@ import { Demos } from "@kynesyslabs/demosdk/websdk";
 import type { AxiosAdapter, InternalAxiosRequestConfig as AxiosConfig } from "axios";
 
 /** The demosdk and Axios versions whose call paths this guard was reviewed against. */
-const REVIEWED_DEMOSDK_VERSION = "4.0.17";
-const REVIEWED_AXIOS_VERSION = "1.17.0";
+const REVIEWED_DEMOSDK_VERSION = "4.0.34";
+const REVIEWED_AXIOS_VERSION = "1.22.0";
 const SUPPORTED_ALGORITHM = "ed25519";
-/** Axios 1.17.0's stock adapter selection; any other non-function selection is refused at install. */
+/** Axios 1.22.0's stock adapter selection; any other non-function selection is refused at install. */
 const STOCK_ADAPTER_SELECTION = ["xhr", "http", "fetch"];
 /** The only `call`/`_doPost` request method demosdk sends unsigned; every other method is a write here. */
 const UNSIGNED_READ_METHOD = "nodeCall";
@@ -74,7 +74,7 @@ export class WriteAttemptInstallError extends Error {
 class AttemptRefusalSignal extends Error {}
 
 type Method = (...args: unknown[]) => unknown;
-/** The parts of Axios 1.17.0 the guard uses; its `getAdapter` also takes the request config, which its types omit. */
+/** The parts of Axios 1.22.0 the guard uses; its `getAdapter` also takes the request config, which its types omit. */
 interface DemosAxios {
   defaults: { adapter?: unknown; transitional?: { legacyInterceptorReqResOrdering?: unknown } };
   interceptors: { request: { handlers?: unknown; use(fulfilled: (config: AxiosConfig) => AxiosConfig, rejected: undefined, options: { synchronous: boolean }): number } };
@@ -309,7 +309,7 @@ function applyPatches(patches: SlotPatch[]): void {
  * @throws {WriteAttemptInstallError} before changing anything: `write_attempt_already_installed` for a second
  *   install on the instance; `write_attempt_surface_missing` when a demosdk method or object is not found;
  *   `write_attempt_install_invalid` for a non-`Demos` value, a disconnected or non-ed25519 wallet, a guard that is
- *   not a function, a demosdk other than 4.0.17, a demosdk-resolved Axios other than 1.17.0 or other than the copy
+ *   not a function, a demosdk other than 4.0.34, a demosdk-resolved Axios other than 1.22.0 or other than the copy
  *   this package resolves, an Axios layout the guard cannot hold, or a property that cannot be replaced.
  */
 export function installWriteAttemptGuard(instance: Demos, guard: () => void): void {

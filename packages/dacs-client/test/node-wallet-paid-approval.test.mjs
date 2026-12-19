@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementRequest, ok, scriptedNode, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createWorld, queuingFenceOwner } = await import('./helpers/native-create-world.mjs');
@@ -16,6 +17,7 @@ const { openDurableWalletJournal } = await import('../src/wallet/durable-journal
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
+const { createPaidSendAuthorizer } = await import('../src/host/paid-send-authorizer.mjs');
 const { createPaidApproval } = await import('../src/wallet/paid-approval.mjs');
 const { createDevnetAgreementWalletTransport, EmbeddedWalletError, projectPaidWrite } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
 
@@ -28,7 +30,7 @@ const FEE = Object.freeze({ feeCeilingOs: '50000000000' });
 const DEBIT_NOTE = 'Everything this transaction commits to taking from this wallet: the seller amount, the SDK gas edit and the node fees. The wallet does not send if the signed or node-confirmed transaction differs.';
 const CREATE_NOTE = 'Complete debit: storage fee, SDK gas, network fee, RPC fee and zero additional fee. Exact CREATE bytes, signed fields and every edit are checked before one broadcast.';
 const SENDING = 'Signed in this page, validated by the node, then broadcast exactly once. Never retried automatically; the server confirms the result from its own chain readback.';
-const KEYSTORE_ONLY = (nonceSource) => ({ nonceSource, observedNonce: 1, feeCeilingOs: '50000000000' });
+const KEYSTORE_ONLY = (nonceSource) => ({ nonceSource, observedNonce: 1, referenceBlock: 1, feeCeilingOs: '50000000000' });
 const hasCode = code => error => { assert.equal(error?.code, code, error?.stack); return true; };
 
 /** The scripted node answers that the denomination fork is not active yet. */
@@ -60,12 +62,13 @@ async function assertUntouched(w, before, { admittedCalls = 0, readsAllowed = fa
   assert.deepEqual(after, { ...before, effects: 0, ...reads });
 }
 
+// demosdk 4.0.34 websdk/demosclass.js:912 signs the fixture head for both transaction kinds.
 const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
 const wire = (postFork, os, dem) => (postFork ? os : dem);
 
 function nativeVector(postFork) {
   const amount = wire(postFork, '2500000000', 2);
-  return { type: 'native', from: SENDER, to: PAYEE, amount, data: ['native', { nativeOperation: 'send', args: [PAYEE, amount] }], nonce: 1, timestamp: T0,
+  return { type: 'native', from: SENDER, to: PAYEE, amount, data: ['native', { nativeOperation: 'send', args: [PAYEE, amount] }], nonce: 1, timestamp: T0, reference_block: 1,
     transaction_fee: { network_fee: wire(postFork, '1000000000', 1), rpc_fee: wire(postFork, '0', 0), additional_fee: wire(postFork, '0', 0), rpc_address: null },
     from_ed25519_address: SENDER,
     gcr_edits: [edit('balance', 'remove', SENDER, amount), edit('balance', 'add', PAYEE, amount), edit('balance', 'remove', SENDER, wire(postFork, '1000000000', 1)), edit('nonce', 'add', SENDER, 1)] };
@@ -73,7 +76,7 @@ function nativeVector(postFork) {
 
 function createVector(request, postFork) {
   const { content } = request.params[0].transaction, op = content.data[1];
-  return { type: 'storageProgram', from: SENDER, to: STORAGE, amount: wire(postFork, '0', 0), data: content.data, nonce: 1, timestamp: T0,
+  return { type: 'storageProgram', from: SENDER, to: STORAGE, amount: wire(postFork, '0', 0), data: content.data, nonce: 1, timestamp: T0, reference_block: 1,
     transaction_fee: { network_fee: wire(postFork, '1000000000', 1), rpc_fee: wire(postFork, '0', 0), additional_fee: wire(postFork, '0', 0), rpc_address: null },
     network: 'demos-testnet', chainIdentity: CHAIN, from_ed25519_address: SENDER,
     gcr_edits: [edit('balance', 'remove', SENDER, wire(postFork, '1000000000', 1)),
@@ -81,7 +84,7 @@ function createVector(request, postFork) {
       edit('balance', 'remove', SENDER, wire(postFork, '1000000000', 1)), edit('nonce', 'add', SENDER, 1)] };
 }
 
-// The approval request, in the provider's member order; the keystore preview adds its three members at the end of the content.
+// The approval request, in the provider's member order; the keystore preview adds its four members at the end of the content.
 const nativeApproval = (connectionId, extra = {}) => ({ method: 'sendTransaction', address: SENDER,
   purpose: `Send 2.5 DEM from this embedded wallet to ${PAYEE}. Total debit 4.5 DEM: the amount, the SDK's 1 DEM gas and the node fees (explicit independently supplied transport pin; single node, not finality).`,
   content: { action: 'native DEM transfer', from: SENDER, to: PAYEE, amountOs: '2500000000', amountDem: '2.5', nonce: 1,
@@ -196,7 +199,7 @@ test('unqualified or non-testnet bindings refuse preview without a handle key ca
   const native = w.request(), create = await agreementRequest(w), observed = await w.session.transport.observeBinding();
   const before = await snapshot(w);
   const relayOrigin = 'https://node-wallet.invalid', transactionTransport = createDevnetAgreementWalletTransport(w.session.transport.profile(relayOrigin), { relayOrigin });
-  const answers = { getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true } } } };
+  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true } } } };
   const seen = { keyCalls: 0 };
   const preview = binding => createPaidApproval({ projectPaidWrite, EmbeddedWalletError, transactionTransport, relayOrigin, feeCeilingOs: FEE.feeCeilingOs,
     session: { getPublicAccount: () => ({ address: SENDER }), isLocked: () => false, request: async () => { seen.keyCalls += 1; } },
@@ -344,7 +347,7 @@ function changeNextBinding(t, change) {
 
 /** createPaidApproval over stand-in reads and a stand-in planner whose approval content is `content`; `send` stands for the wallet provider. */
 function standInApproval(content, send) {
-  const answers = { getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true } } } };
+  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true } } } };
   const approval = createPaidApproval({ EmbeddedWalletError, feeCeilingOs: FEE.feeCeilingOs, transactionTransport: null, relayOrigin: null, session: { getPublicAccount: () => ({ address: SENDER }) },
     transport: { pins: { network: 'demos-testnet', chainIdentity: CHAIN }, inspectWalletNonceLane: async () => null, observeBinding: async () => ({}),
       readRpc: async (_path, body) => ({ result: 200, response: answers[body.params[0].message] }) },
@@ -461,6 +464,78 @@ test('each changed native or CREATE approval field refuses with zero inner signa
   assert.equal(typeof await view.authorizePaidWrite(preview.prepared, preview.content), 'object');
 });
 
+test('a stale height recheck spends the preview handle even though no permit was issued', async t => {
+  const w = await paidWorld(t), view = w.session.wallet;
+  const { prepared, content } = await view.preparePaidWrite(w.request(), FEE);
+  assert.equal(content.content.referenceBlock, 1);
+  w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? Response.json(ok(0)) : null;
+  await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'));
+  await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_used'));
+});
+
+test('a head change requires a fresh preview and approval before any native or CREATE signature', async t => {
+  for (const create of [false, true]) {
+    const w = await paidWorld(t), view = w.session.wallet, request = create ? await agreementRequest(w) : w.request();
+    const effects = () => w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra);
+    let height = 1;
+    const asked = [];
+    w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? new Response(JSON.stringify(ok(height)), { headers: { 'content-type': 'application/json' } }) : null;
+    const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => {
+      asked.push(preview.content.referenceBlock);
+      if (height === 1) height++;
+      return true;
+    } });
+    const permit = await authorize(view, request, FEE);
+    assert.deepEqual(asked, [1, 2]);
+    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [0, [], 0]);
+    // The head moves again after the permit is issued. The final gate must still stop it.
+    height++;
+    const stale = await sendInPass(w, view, request, { paidApproval: permit });
+    assert.equal(stale.error?.code, 'paid_approval_mismatch');
+    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [0, [], 0]);
+    const fresh = await authorize(view, request, FEE);
+    assert.deepEqual(asked, [1, 2, 3]);
+    const sent = await sendInPass(w, view, request, { paidApproval: fresh });
+    assert.equal(sent.success, true, JSON.stringify(sent));
+    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [1, ['confirmTx', 'broadcastTx'], 1]);
+    assert.equal(w.node.broadcasts[0].content.reference_block, 3);
+  }
+});
+
+test('a declined refresh or a second head change stops without signing or sending', async t => {
+  for (const decline of [true, false]) {
+    const w = await paidWorld(t);
+    let height = 1;
+    const asked = [];
+    w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? new Response(JSON.stringify(ok(height)), { headers: { 'content-type': 'application/json' } }) : null;
+    const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => {
+      asked.push(preview.content.referenceBlock);
+      height++;
+      return !decline || asked.length === 1;
+    } });
+    await assert.rejects(authorize(w.session.wallet, w.request(), FEE), hasCode(decline ? 'paid_send_declined' : 'paid_approval_stale'));
+    assert.deepEqual(asked, [1, 2]);
+    assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [0, [], 0]);
+  }
+});
+
+test('a height read failure after permit issuance keeps its dispatch stage and original cause without signing', async t => {
+  const w = await paidWorld(t);
+  const request = w.request(), { permit } = await permitFor(w.session.wallet, request);
+  const timeout = new Error('height read timed out');
+  w.node.intercept = row => {
+    if (messageOf(row) === 'getLastBlockNumber') throw timeout;
+    return null;
+  };
+  const result = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+  assert.equal(result.error?.code, 'sdk_error');
+  assert.doesNotMatch(JSON.stringify(result), /height read timed out/);
+  const chain = causeChain(w.session.internalCauseOf(result));
+  assert.equal(chain.find(error => error.code === 'node_wallet_rpc_failed')?.stage, 'dispatched_no_ack');
+  assert.ok(chain.includes(timeout));
+  assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [0, [], 0]);
+});
+
 test('a changed binding fee fork or nonce after preview refuses before the inner signature', async t => {
   const w = await paidWorld(t);
   const answer = response => new Response(JSON.stringify(ok(response)), { headers: { 'content-type': 'application/json' } });
@@ -515,6 +590,7 @@ test('a consumed permit cannot approve a retry concurrent request or second wall
   // An entered request that fails before the approval callback (after the source authentication) still spends its permit.
   const f = await paidWorld(t);
   const failures = [['an unanswered fee read', row => { if (messageOf(row) === 'getNetworkParameters') throw new Error('TEST-read-timeout'); return null; }],
+    ['missing fork information', row => (messageOf(row) === 'getNetworkInfo' ? new Response(JSON.stringify(ok(null)), { headers: { 'content-type': 'application/json' } }) : null)],
     ['a refused nonce read', row => (messageOf(row) === 'getAddressNonce' ? new Response('TEST-unavailable', { status: 503 }) : null)]];
   for (const [name, failure] of failures) {
     const failedRequest = f.request(), entered = await permitFor(f.session.wallet, failedRequest);
@@ -522,6 +598,8 @@ test('a consumed permit cannot approve a retry concurrent request or second wall
     const failed = await sendInPass(f, f.session.wallet, failedRequest, { paidApproval: entered.permit });
     f.node.intercept = null;
     assert.equal(failed.success, false, name);
+    assert.equal(failed.data?.hash, undefined, name);
+    assert.equal(f.node.broadcasts.length, 0, name);
     const spent = marks(f);
     assert.deepEqual({ signed: spent.signed, effects: spent.effects }, { signed: 0, effects: 0 }, name);
     assert.equal((await sendInPass(f, f.session.wallet, failedRequest, { paidApproval: entered.permit })).error?.code, 'paid_approval_used', name);
@@ -592,6 +670,11 @@ test('a paid write whose broadcast acknowledgement is lost spends its permit and
   // A new approval starts from a preview, which refuses while the issued transfer is unread.
   await assert.rejects(w.session.preparePaidWrite(w.request(), FEE), hasCode('outcome_unknown'));
   assert.deepEqual(marks(w), sent);
+  const { hash } = w.node.broadcasts[0];
+  const observed = await w.session.transport.binding({ phase: 'readback', address: SENDER, hash });
+  assert.equal(observed.disposition, 'included');
+  assert.deepEqual(w.effects(), ['confirmTx', 'broadcastTx']);
+  assert.equal(w.node.broadcasts.length, 1);
 });
 
 test('higher and lower valid pass ceilings than the prepared ceiling refuse before an inner transaction signature', async t => {
