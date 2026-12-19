@@ -1,5 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -60,6 +63,22 @@ describe("private directory", () => {
         "wallet-spend-file-directory-unsafe",
       );
     }
+  });
+
+  it("removes temporary files of exited writers on reopen and keeps live ones", async () => {
+    const record = join(root, "a.json");
+    await replaceRecord(record, { a: 1 });
+    const exitedPid = spawnSync(process.execPath, ["-e", ""]).pid;
+    expect(typeof exitedPid).toBe("number");
+    const stale = writeRaw(`a.json.${String(exitedPid)}.${randomUUID()}.tmp`, "{");
+    const live = writeRaw(`a.json.${String(process.pid)}.${randomUUID()}.tmp`, "{");
+    const unrelated = writeRaw("notes.tmp", "x");
+    await ensurePrivateDirectory(root);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(live)).toBe(true);
+    expect(existsSync(unrelated)).toBe(true);
+    await expect(listRecordNames(root)).resolves.toEqual(["a.json"]);
+    await expect(readRecord(record, LIMIT)).resolves.toEqual({ a: 1 });
   });
 });
 
