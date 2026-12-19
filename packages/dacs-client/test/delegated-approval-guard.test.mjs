@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 const { authorityReader } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { alternateBeginReader, incompleteReader } = await import('./helpers/approval-reader.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
@@ -49,6 +49,37 @@ for (const change of ['authority', 'connection']) {
     assert.equal(protocol(b, p).sessionBegin.approvalSnapshot.bindingDigest, saved.bindingDigest);
   });
 }
+
+test('delegated commitments and payment claims use the authenticated seller deadline', async t => {
+  const { commitments, payments } = DACS_SELLER_HTTP_PATHS;
+  const b = await delegatedBuyerWorld(t, { paid: true, configure: options => ({ ...options, sellerRequestTimeoutMs: 45000 }) });
+  const { p } = await plannedPurchase(b);
+  await p.call('agreementSubmit', { agreementSignature: b.walletSign(protocol(b, p).planned.agreementMessage) });
+  await b.handOff(p);
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  await t.test('commitment', () => assert.deepEqual(b.deadlines(commitments), [45000]));
+  await t.test('payment', () => assert.deepEqual(b.deadlines(payments), [45000]));
+});
+
+test('a delegated commitment on signature gets the full default seller deadline', async t => {
+  let notify;
+  const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { commitOnSignature: true },
+    configure: options => ({ ...options, commitOnSignature: true, walletAgreement: { ...options.walletAgreement,
+      onCreateAuthorized: (id, callback) => { notify = callback; } } }) });
+  const { p } = await plannedPurchase(b);
+  const hold = b.holdAgreementWrite();
+  const submit = p.call('agreementSubmit', { agreementSignature: b.walletSign(protocol(b, p).planned.agreementMessage) });
+  try {
+    const { artifact, logicalAddress } = await hold.reached;
+    const answered = b.whenWritten(({ event }) => event === 'protocol_seller_command_answered');
+    notify(b.native.node.create(b.native.buyerKey, { logicalAddress, artifact, artifactKind: 'Agreement' }));
+    await answered;
+    assert.deepEqual(b.deadlines(DACS_SELLER_HTTP_PATHS.commitmentSignature), [240000]);
+  } finally {
+    hold.release();
+    await submit;
+  }
+});
 
 test('a delegated begin reads the approval once per stop check', async t => {
   const b = await delegatedBuyerWorld(t), { p, accept } = await prepared(b);

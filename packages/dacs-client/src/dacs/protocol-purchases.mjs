@@ -26,6 +26,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
+import { boundJournalId } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listing.mjs';
@@ -450,8 +451,17 @@ function approvalBaseline({ sessionBegin: begin }) {
   return saved;
 }
 
+// A reopened Node wallet has a new connection. Only a verified transfer can use
+// the same wallet's durable journal and admitted network to continue delivery.
+function recoveryDigest(binding, journal, buyer) {
+  const journalId = boundJournalId(binding, journal, buyer);
+  if (!journalId) return null;
+  const { profile, recordDigest, local: { endpoint, transportAuthority } } = binding;
+  return approvalDigest({ journalId, buyer, profile, recordDigest, endpoint, transportAuthority });
+}
+
 // Compare both the reader's signed bytes and the retained pair against the first verified revision.
-function checkApproval(row, answer, binding, time, payment) {
+function checkApproval(row, answer, binding, time, payment, journal) {
   const protocol = row.state.protocol, saved = approvalBaseline(protocol);
   const { sessionBegin: { scope }, sessionDelegation } = protocol;
   const { signedDelegation, rev, originalDeadline, currentDeadline, approvedAt, approvedAmountOs } = answer;
@@ -471,8 +481,10 @@ function checkApproval(row, answer, binding, time, payment) {
   if (originalDeadline !== saved.originalDeadline || currentDeadline !== saved.currentDeadline || scope.expiresAt !== saved.expiresAt) {
     throw approvalError('approval_deadline_changed');
   }
+  const recovering = row.status === 'settled_verified' && protocol.transfer && digestString(saved.recoveryDigest)
+    && recoveryDigest(binding, journal, saved.buyer) === saved.recoveryDigest;
   if (answer.purchaseId !== saved.purchaseId || row.id !== saved.purchaseId || answer.buyer !== saved.buyer || scope.buyer !== saved.buyer
-    || answer.binding !== binding || approvalDigest(binding) !== saved.bindingDigest
+    || answer.binding !== binding || (approvalDigest(binding) !== saved.bindingDigest && !recovering)
     || (payment && (approvedAt === null || approvedAmountOs === null))
     || (approvedAmountOs !== null && approvedAmountOs !== row.terms.price.amountOs)
     || (saved.approved && (saved.approved.approvedAt !== approvedAt || saved.approved.approvedAmountOs !== approvedAmountOs))) {
@@ -947,7 +959,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const saved = transaction(db, () => {
           const latest = ops.get(row.accountId, row.id);
           if (!latest) throw new StaleProtocolCheck(row);
-          const approvalSnapshot = checkApproval(latest, answer, admission.binding, time, payment);
+          const approvalSnapshot = checkApproval(latest, answer, admission.binding, time, payment, walletConfig?.journal);
           // A rival may already have finished this request. Only a new save requires unchanged progress.
           if (!approvalSnapshot) return latest;
           if (!sameProgress(row, latest)) throw new StaleProtocolCheck(row);
@@ -1115,8 +1127,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
     if (entry.answer) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
+    // Both commitment paths and payment claims wait for the seller's native writes.
+    const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
     const body = savedCommandBody(entry);
-    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
+    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: sellerWrite ? sellerRequestTimeoutMs : timeoutMs }));
     const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
     keepBinding(holder, saved);
     return finishAnswer(sent, requestRecords, saved);
@@ -1665,6 +1679,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const buyerProofMessage = `${SESSION_BEGIN_PROOF_DOMAIN}${canonicalize(proofPayload)}`;
     // The challenge scope is saved once, here: later steps read its time, and the context step compares the seller's copy with it.
     const approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: approvalDigest(admission.binding),
+      recoveryDigest: recoveryDigest(admission.binding, walletConfig?.journal, buyer),
       originalDeadline: approvalDate(operation.terms.approvalExpiresAt), currentDeadline: approvalDate(operation.expiresAt),
       expiresAt, signedRev: null, approved: null };
     const next = save(operation, { sessionBegin: { requestId, scope, challengeScope, proofPayload, buyerProofMessage, approvalSnapshot }, contextScopeHash, challengeScope },
