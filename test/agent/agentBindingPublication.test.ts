@@ -456,7 +456,8 @@ describe("Agent.publishListing binding publication (#54)", () => {
     expect(error).toMatchObject({
       category: "substrate",
       code: "anchor.native_address_empty",
-      message: "anchorWriteOnce returned an empty native address",
+      message:
+        "anchorWriteOnce returned an empty native address; the anchor may already be written, so read it back before any resend",
     });
     expect(state.creates).toBe(1);
     expect(bindings.snapshot()).toEqual([]);
