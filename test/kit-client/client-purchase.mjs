@@ -720,7 +720,16 @@ export async function beginCompletedPurchase(world, { onPrepared } = {}) {
 export async function submitCompletedAgreement(world, purchase) {
   const own = privateOf(world);
   own.expect(agreementCreate({ jobId: purchase.jobId, contentHash: purchase.agreementHash, wallet: own.address }));
-  return world.service.agreementSubmit({ operationId: purchase.operationId, token: purchase.token, agreementSignature: signAsBuyer(world, purchase.planned.request.agreementMessage) });
+  const request = { operationId: purchase.operationId, token: purchase.token };
+  let result = await world.service.agreementSubmit({ ...request, agreementSignature: signAsBuyer(world, purchase.planned.request.agreementMessage) });
+  // An anchored Agreement can still be waiting for the seller's commitment.
+  // Resume the saved submission without another signature before asking to pay.
+  for (let attempt = 0; attempt < RECHECK_LIMIT && result.operation.status === 'agreement_pending'; attempt++) {
+    const protocol = result.operation.state.protocol;
+    if (protocol.stage !== 'agreement-anchored' || protocol.sellerSuspension || protocol.attempts.at(-1)?.outcome !== 'indeterminate') break;
+    result = await world.service.agreementSubmit(request);
+  }
+  return result;
 }
 
 // The approval challenge, the handoff `approve` returns, the one-time wallet guard and its `guard-issue` frame, and the approver's
