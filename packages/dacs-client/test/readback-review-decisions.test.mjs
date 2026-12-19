@@ -110,6 +110,14 @@ function coordinator(t, { status='settled_verified', stage='delivered', retained
  state.commitmentReadback=protocolPatch.commitment?async()=>({status:'verified',...protocolPatch.commitment}):undefined;
  return {op,ops,service};
 }
+test('seeded purchases retain the complete admission binding digest', t => {
+ const previous=state.adapter;
+ t.after(()=>{state.adapter=previous;});
+ state.adapter={read:assert.fail,verifyReceipt:assert.fail};
+ const {op,ops}=coordinator(t);
+ const {approvalSnapshot}=ops.get(op.accountId,op.id).state.protocol.sessionBegin;
+ assert.equal(approvalSnapshot.bindingDigest,sha256Hex(canonicalize(offlineBinding)));
+});
 test('host chain-readback bookkeeping keeps its source and records a repeated hold once', t => {
  const {op,ops,service}=coordinator(t);
  const held=service.holdChainReadback(op,'TEST-host-retired-key');

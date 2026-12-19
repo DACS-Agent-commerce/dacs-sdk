@@ -25,7 +25,6 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // Only the source-bound native Agreement profile remains. Fixture and
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { approvedPins } from '../wallet/approved-record-pins.mjs';
 import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
@@ -418,8 +417,6 @@ const CLOSED_APPROVAL = new Set(['approval_missing', 'approval_withdrawn', 'appr
 const APPROVAL_FIELDS = ['current', 'purchaseId', 'buyer', 'binding', 'signedDelegation', 'rev', 'originalDeadline',
   'currentDeadline', 'approvedAt', 'approvedAmountOs', 'terminal', 'withdrawn'];
 const approvalDigest = value => sha256Hex(canonicalize(value));
-// Connection IDs and their digests change on reopen. Pin the approved profile and transport across sessions.
-const approvalBindingDigest = binding => approvalDigest({ profile: binding.profile, pins: approvedPins(binding) });
 const digestString = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const amountOs = value => typeof value === 'string' && OS_INTEGER.test(value);
@@ -475,7 +472,7 @@ function checkApproval(row, answer, binding, time, payment) {
     throw approvalError('approval_deadline_changed');
   }
   if (answer.purchaseId !== saved.purchaseId || row.id !== saved.purchaseId || answer.buyer !== saved.buyer || scope.buyer !== saved.buyer
-    || answer.binding !== binding || approvalBindingDigest(binding) !== saved.bindingDigest
+    || answer.binding !== binding || approvalDigest(binding) !== saved.bindingDigest
     || (payment && (approvedAt === null || approvedAmountOs === null))
     || (approvedAmountOs !== null && approvedAmountOs !== row.terms.price.amountOs)
     || (saved.approved && (saved.approved.approvedAt !== approvedAt || saved.approved.approvedAmountOs !== approvedAmountOs))) {
@@ -1667,7 +1664,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const proofPayload = { requestId, jobId, buyer, seller, listingPin, scopeHash: sha256Hex(canonicalize(scope)), expiresAt };
     const buyerProofMessage = `${SESSION_BEGIN_PROOF_DOMAIN}${canonicalize(proofPayload)}`;
     // The challenge scope is saved once, here: later steps read its time, and the context step compares the seller's copy with it.
-    const approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: approvalBindingDigest(admission.binding),
+    const approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: approvalDigest(admission.binding),
       originalDeadline: approvalDate(operation.terms.approvalExpiresAt), currentDeadline: approvalDate(operation.expiresAt),
       expiresAt, signedRev: null, approved: null };
     const next = save(operation, { sessionBegin: { requestId, scope, challengeScope, proofPayload, buyerProofMessage, approvalSnapshot }, contextScopeHash, challengeScope },

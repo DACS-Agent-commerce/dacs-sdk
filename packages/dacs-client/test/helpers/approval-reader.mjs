@@ -45,9 +45,7 @@ export function seedApproval(db, operation, binding, approvedAt = null) {
   const { protocol } = operation.state, { sessionBegin, sessionDelegation } = protocol;
   if (!sessionBegin) return;
   const { buyer, expiresAt } = sessionBegin.scope;
-  const { profile, local: { endpoint, transportAuthority } } = binding;
-  const pins = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion, endpoint, transportAuthority };
-  sessionBegin.approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: digest({ profile, pins }), expiresAt,
+  sessionBegin.approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: digest(binding), expiresAt,
     originalDeadline: Date.parse(operation.terms.approvalExpiresAt), currentDeadline: Date.parse(operation.expiresAt),
     signedRev: sessionDelegation?.signature ? digest({ payload: sessionDelegation.payload, signature: sessionDelegation.signature }) : null,
     approved: approvedAt === null ? null : { approvedAt, approvedAmountOs: operation.terms.price.amountOs } };

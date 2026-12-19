@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { authorityReader } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { alternateBeginReader, incompleteReader } = await import('./helpers/approval-reader.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
@@ -24,6 +25,29 @@ async function laterSteps(b) {
   const delegate = () => p.call('agreementDelegation', { delegationSignature: b.walletSign(delegation.message) });
   const identify = message => p.call('agreementIdentityAccept', { presentationSignature: b.walletSign(message) });
   return { p, delegate, identify, command: () => p.call('agreementContextAccept') };
+}
+
+test('the first begin proof records the complete admission binding', async t => {
+  const b = await delegatedBuyerWorld(t), { p } = await prepared(b);
+  const { approvalSnapshot } = protocol(b, p).sessionBegin;
+  assert.equal(approvalSnapshot.bindingDigest, sha256Hex(canonicalize(b.admission.binding)));
+});
+
+for (const change of ['authority', 'connection']) {
+  test(`reopening with a different ${change} at the same endpoint refuses delegation`, async t => {
+    const b = await delegatedBuyerWorld(t), { p, delegate } = await laterSteps(b);
+    const { binding } = b.admission, local = { ...binding.local }, read = authorityReader();
+    const saved = protocol(b, p).sessionBegin.approvalSnapshot;
+    if (change === 'connection') local.connectionId = 'another-connection';
+    const readAuthority = change === 'authority' ? scope => ({ ...read(scope), provenance: 'another-authority' }) : read;
+    b.admission.binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local, readAuthority });
+    b.setLocal(local);
+    b.restart();
+    b.control.change = (method, id, answer) => ({ ...answer, binding: b.admission.binding });
+    await assert.rejects(delegate(), { code: 'approval_scope_changed' });
+    assert.equal(b.sent(bootstrap).length, 0);
+    assert.equal(protocol(b, p).sessionBegin.approvalSnapshot.bindingDigest, saved.bindingDigest);
+  });
 }
 
 test('a delegated begin reads the approval once per stop check', async t => {
