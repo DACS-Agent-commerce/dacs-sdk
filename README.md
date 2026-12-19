@@ -660,14 +660,11 @@ the two values must match rather than silently defaulting or dropping the
 configured discriminator.
 
 The inclusion wait is bounded independently of the broadcast response and never
-starts a second SDK broadcast. In demosdk 4.0.16, however, the underlying Axios
-requests used by broadcast, status, and nonce reads have no cancellation or
-request timeout. An open transport socket may therefore keep a Node process
-alive after the rail has returned an unresolved result. Terminating that process
-does not make the marked attempt retryable: retain the marker and checkpoint and
-reconcile read-only from another process. demosdk may internally retry the same
-signed transaction on selected transport errors inside that one SDK broadcast
-invocation; every such attempt retains the same canonical hash and nonce.
+starts a second SDK broadcast. Demos SDK 4.0.34 sets a default deadline of
+120 seconds per HTTP attempt. It can retry reads but sends `broadcastTx` only
+once. If the acknowledgement is lost, keep the marker and checkpoint and
+reconcile the original transaction hash with read-only queries. Stopping the
+process does not make the marked attempt retryable.
 
 Run the funded test only with the complete guarded environment described above:
 
