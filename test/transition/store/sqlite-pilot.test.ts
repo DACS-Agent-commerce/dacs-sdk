@@ -363,3 +363,80 @@ test("embedded zero bytes remain distinct in request comparisons and readback", 
   assert.equal(recovery.resource?.holder, tx.newHolder);
   assert.equal(recovery.head[0]?.tail, tx.headTail);
 });
+
+test("a changed digest containing a lone surrogate conflicts before other guards", ({ file }) => {
+  file.setup("t1", "t2");
+  const db = file.open();
+  claim(db);
+  const before = snapshot(db, file.path);
+  assert.deepEqual(commit(db, { ...a, inputDigest: "d\ud800" }), { kind: "conflict" });
+  assert.deepEqual(reopened(file), before);
+});
+
+test("reopened request keys and digests distinguish exact code units", ({ file }) => {
+  file.setup("t1");
+  const tx = { ...a, requestKey: "k\udc00", inputDigest: "d\ud800" };
+  assert.equal(commit(file.open(), tx).kind, "fresh");
+  file.close();
+  const db = file.open();
+  assert.deepEqual(commit(db, tx), { kind: "duplicate" });
+  for (const suffix of ["\ufffd", "\ud801", "\ue000d800", "\ud800\udc00"]) {
+    assert.deepEqual(commit(db, { ...tx, inputDigest: "d" + suffix }), { kind: "conflict" });
+  }
+  assert.deepEqual(commit(db, { ...tx, requestKey: "k\ufffd" }), { kind: "stale" });
+});
+
+test("only the exact seeded ticket can be consumed once", ({ file }) => {
+  const ticket = "t\ud800";
+  file.setup(ticket);
+  const db = file.open();
+  assert.throws(() => seedTicket(db, ticket), /UNIQUE/);
+  assert.deepEqual(commit(db, { ...a, ticket: "t\ufffd" }), blocked);
+  assert.equal(commit(db, { ...a, ticket }).kind, "fresh");
+  assert.deepEqual(take(db, { ...b, ticket }), blocked);
+});
+
+test("head lookup and revision updates preserve stream and tail code units", ({ file }) => {
+  const stream = "s\ud800";
+  file.setup("t1", "t2");
+  const db = file.open();
+  assert.equal(commit(db, { ...a, stream, headTail: "h\udc00" }).kind, "fresh");
+  assert.deepEqual(readRecovery(db, resource).head, [{ stream, rev: 1, tail: "h\udc00" }]);
+  assert.deepEqual(take(db, { ...b, stream: "s\ufffd" }), { kind: "stale" });
+  assert.equal(take(db, { ...b, stream, headTail: "h\ud801" }).kind, "fresh");
+  file.close();
+  assert.deepEqual(readRecovery(file.open(), resource).head, [{ stream, rev: 2, tail: "h\ud801" }]);
+});
+
+test("takeover compares the exact resource and predecessor after reopening", ({ file }) => {
+  const slot = "slot\ud800";
+  const holder = "A\udc00";
+  file.setup("t1", "t2");
+  assert.equal(commit(file.open(), { ...a, resource: slot, newHolder: holder }).kind, "fresh");
+  file.close();
+  const db = file.open();
+  assert.deepEqual(readRecovery(db, slot).resource, { ...owner, holder });
+  const tx = { ...b, resource: slot, expectedResource: { ...owner, holder }, newHolder: "B\ud801" };
+  assert.deepEqual(take(db, { ...tx, resource: "slot\ufffd" }), fenced);
+  assert.deepEqual(take(db, { ...tx, expectedResource: { ...owner, holder: "A\ufffd" } }), fenced);
+  assert.equal(take(db, tx).kind, "fresh");
+  assert.equal(readRecovery(db, slot).resource?.holder, tx.newHolder);
+});
+
+test("observation rights, unique IDs and ordered bodies preserve exact strings", ({ file }) => {
+  const slot = "slot\udc00";
+  file.setup("t1");
+  const db = file.open();
+  const result = commit(db, { ...a, resource: slot });
+  assert(result.kind === "fresh");
+  const entry = { ...observation, resource: slot, right: result.right };
+  assert.deepEqual(appendObservation(db, { ...entry, resource: "slot\ufffd" }), fenced);
+  const rows = ["\ud800", "\udc00", "\ue000d800", "\ufffd", "😀"].map(id =>
+    ({ generation: 1, id, body: id + "\0\ud800" }));
+  for (const row of [...rows].reverse()) {
+    assert.deepEqual(appendObservation(db, { ...entry, ...row }), { kind: "observed" });
+  }
+  assert.throws(() => appendObservation(db, { ...entry, id: "\ud800" }), /UNIQUE/);
+  file.close();
+  assert.deepEqual(readRecovery(file.open(), slot).observations, rows);
+});
