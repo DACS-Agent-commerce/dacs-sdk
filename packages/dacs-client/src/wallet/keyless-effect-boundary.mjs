@@ -93,7 +93,8 @@ function createApprovalCheck({ bindingText, approval, now, stopSession }) {
  * method that takes a signing callback refuses `keyless_operation_forbidden` before calling it. Before each signature and before the
  * first byte it reads the approval again and refuses `approval_missing`, `approval_unreadable`, `approval_withdrawn`, `approval_terminal`,
  * `approval_revision_changed`, `approval_deadline_changed`, `approval_scope_changed` or `session_key_expired` (at the least of the first
- * signed delegation expiry and the approval's two deadlines); the last four and the withdrawn and terminal answers stop the key first.
+ * signed delegation expiry and the approval's two deadlines); a withdrawn, terminal, expired or changed-scope answer stops the key first,
+ * while a revision or deadline change leaves the key live.
  * Once built, the boundary is registered with the registry, so a purchase's key also stops when its seller session ends.
  * @throws {TypeError} keyless_options_invalid, keyless_binding_invalid, keyless_callback_invalid, keyless_clock_invalid,
  * keyless_history_invalid, keyless_fence_invalid, keyless_approval_invalid or keyless_stop_invalid; OperationError keyless_source_foreign for
