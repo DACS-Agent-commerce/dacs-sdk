@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { ed25519Verify, publicKeyFromRaw, signedBytes } from '@kynesyslabs/dacs/crypto';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
 const refusal = code => error => error.code === code || error.message === code;
@@ -170,6 +171,49 @@ test('construction snapshots admission and the consumed key before its first awa
 
 const TRANSACTION_SHAPED_HASH = 'ab'.repeat(32);
 const generalSign = (w, message) => w.session.wallet.request({ method: 'sign', params: [message] });
+
+test('the wallet signs the approved VerifyResult and bundle presentation bytes exactly', async t => {
+  const approvals = [];
+  const w = await world(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  const address = w.session.wallet.getPublicAccount().address;
+  const key = publicKeyFromRaw(Buffer.from(address.slice(2), 'hex'));
+  for (const domain of ['dacs-verifyresult:v1:', 'dacs-bundle-presentation:v1:']) {
+    const bytes = signedBytes(domain, 'ab'.repeat(32));
+    const message = Buffer.from(bytes).toString('utf8');
+    const result = await generalSign(w, message);
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.deepEqual(approvals.splice(0), [message]);
+    assert.ok(ed25519Verify(bytes, Buffer.from(result.data.signature, 'hex'), key));
+  }
+});
+
+test('unsupported DACS domains and malformed VerifyResult messages never reach approval', async t => {
+  const approvals = [];
+  const w = await world(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  for (const message of ['dacs-unknown:v1:' + 'a'.repeat(64), 'dacs-verifyresult:v1:' + 'a'.repeat(63)]) {
+    const result = await generalSign(w, message);
+    assert.equal(result.error?.code, 'unsupported');
+    assert.equal(result.data, null);
+  }
+  assert.deepEqual(approvals, []);
+});
+
+test('a parameterless Web2 proof is unsupported even with an identities provider and never reaches approval', async () => {
+  const { createSdkWalletSession } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
+  const { Demos, validateMnemonic } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
+  const calls = [];
+  const wallet = createSdkWalletSession({
+    DemosCtor: Demos, validateMnemonic,
+    IdentitiesCtor: class { createWeb2ProofPayload() { calls.push('proof'); } },
+    approve: request => { calls.push(request.method); return true; },
+  });
+  await wallet.importMnemonic(new TextDecoder().decode(mnemonicBytes()));
+  const result = await wallet.request({ method: 'getWeb2IdentityProofPayload', params: [] });
+  wallet.lock();
+  assert.equal(result.error?.code, 'unsupported');
+  assert.deepEqual(calls, []);
+});
+
 const assertMismatch = result => { assert.equal(result.success, false, JSON.stringify(result)); assert.equal(result.error.code, 'payload_mismatch'); };
 
 test('admitted, a general sign request for the hash of a sent transaction is refused payload_mismatch and returns no signature', async t => {

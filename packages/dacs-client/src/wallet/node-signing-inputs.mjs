@@ -18,9 +18,9 @@ export function hasTransactionHashShape(message) {
   return TRANSACTION_HASH_SHAPE.test(Buffer.from(message).toString('latin1'));
 }
 
-// Only these DACS proofs require byte-exact protocol signing inside the wallet's effect boundary.
+// The DACS proofs this wallet can sign byte for byte inside its effect boundary.
 export function isDacsProof(message) {
-  return typeof message === 'string' && (/^dacs-(?:bundle-presentation|payee-bound-agreement|listing|evidence|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
+  return typeof message === 'string' && (/^dacs-(?:bundle-presentation|payee-bound-agreement|listing|evidence|verifyresult|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
     || message.startsWith('dacs-seller-http:v1:delegation:{')
     || message.startsWith('dacs-session-begin:v1:{'));
 }

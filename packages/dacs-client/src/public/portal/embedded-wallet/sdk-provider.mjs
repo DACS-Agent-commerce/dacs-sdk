@@ -968,7 +968,7 @@ function proofHandle(context, proofUrl) {
 // `stopped()`, when given, is the host's synchronous stop check. It is read right before each confirm, before a storage CREATE's
 // `broadcast-started` marker and before each broadcast: true refuses `writes_stopped`, a throw `stop_check_failed` and any
 // non-boolean `stop_check_invalid`, so nothing more is sent. A non-function is a TypeError (`stop_seam_invalid`).
-export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, paidApprovalCheck, transactionTransport, validateMnemonic, anchorJournal, relayOrigin, bindingRelay, stamp = () => Date.now(), recordCause, stopped } = {}) {
+export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isDacsProof, paidApprovalCheck, transactionTransport, validateMnemonic, anchorJournal, relayOrigin, bindingRelay, stamp = () => Date.now(), recordCause, stopped } = {}) {
   if (typeof DemosCtor !== 'function') throw new TypeError('createSdkWalletSession requires the Demos SDK class as DemosCtor');
   if (stopped !== undefined && typeof stopped !== 'function') throw new TypeError('stop_seam_invalid');
   const transport = readTransport(transactionTransport, relayOrigin);
@@ -1041,6 +1041,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     if (!Array.isArray(params) || params.length !== 1 || typeof message !== 'string') {
       throw new EmbeddedWalletError('invalid_params', 'sign expects params: [message string]');
     }
+    if (message.startsWith('dacs-') && !isDacsProof?.(message)) {
+      throw new EmbeddedWalletError('unsupported', 'this wallet cannot sign the requested DACS message');
+    }
     const { address } = live;
     await approved({ method: 'sign', address, message });
     const signed = await live.demos.signMessage(message, { algorithm: 'ed25519' });
@@ -1050,19 +1053,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     }
     // Bare 128-hex of the 64-byte Ed25519 signature over the exact UTF-8 bytes.
     return { signature: signature.replace(/^0x/, ''), type: 'ed25519', address };
-  }
-
-  async function web2ProofPayload(params) {
-    if (typeof IdentitiesCtor !== 'function') throw new EmbeddedWalletError('not_configured', 'Demos Identities is not available in this runtime');
-    if (Array.isArray(params) && params.length) throw new EmbeddedWalletError('invalid_params', 'getWeb2IdentityProofPayload takes no parameters');
-    const { address } = live;
-    await approved({ method: 'getWeb2IdentityProofPayload', address, purpose: 'Create a legacy Demos proof over "dw2p". It is not bound to a handle and cannot be used on networks requiring bound proofs. Nothing is sent.' });
-    // This parameterless local operation explicitly requests the legacy proof shown above.
-    const proof = await new IdentitiesCtor().createWeb2ProofPayload(live.demos, undefined, { legacy: true });
-    if (typeof proof !== 'string' || !proof.startsWith('demos:dw2p:ed25519:')) {
-      throw new EmbeddedWalletError('sdk_error', 'Demos SDK produced an unexpected proof format');
-    }
-    return proof;
   }
 
   // ---------------- writes (only with a valid transport) ----------------
@@ -1557,7 +1547,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
         if (writable) return ok(await exclusive(() => write(method, params)));
         if (method === 'connect') return ok(live.address);
         if (method === 'sign') return ok(await sign(params));
-        if (method === 'getWeb2IdentityProofPayload') return ok(await web2ProofPayload(params));
         throw new EmbeddedWalletError('unsupported', `${method} is not supported by the embedded wallet`);
       } catch (error) {
         const envelope = closedEnvelope(error);

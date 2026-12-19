@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementRequest, ok, scriptedNode, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createWorld, queuingFenceOwner } = await import('./helpers/native-create-world.mjs');
@@ -507,6 +508,23 @@ test('a declined refresh or a second head change stops without signing or sendin
     assert.deepEqual(asked, [1, 2]);
     assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [0, [], 0]);
   }
+});
+
+test('a height read failure after permit issuance keeps its dispatch stage and original cause without signing', async t => {
+  const w = await paidWorld(t);
+  const request = w.request(), { permit } = await permitFor(w.session.wallet, request);
+  const timeout = new Error('height read timed out');
+  w.node.intercept = row => {
+    if (messageOf(row) === 'getLastBlockNumber') throw timeout;
+    return null;
+  };
+  const result = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+  assert.equal(result.error?.code, 'sdk_error');
+  assert.doesNotMatch(JSON.stringify(result), /height read timed out/);
+  const chain = causeChain(w.session.internalCauseOf(result));
+  assert.equal(chain.find(error => error.code === 'node_wallet_rpc_failed')?.stage, 'dispatched_no_ack');
+  assert.ok(chain.includes(timeout));
+  assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [0, [], 0]);
 });
 
 test('a changed binding fee fork or nonce after preview refuses before the inner signature', async t => {

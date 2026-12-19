@@ -518,6 +518,13 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       }
     }
 
+    // getLastBlockNumber turns a failed nodeCall into text. Preserve the transport cause and stage first.
+    async nodeCall(message, args) {
+      const answer = await super.nodeCall(message, args);
+      if (message === 'getLastBlockNumber' && answer?.response instanceof NodeRpcFailure) throw answer.response;
+      return answer;
+    }
+
     // The SDK's `call` returns a post failure as {result: 500, response: error}; confirm rethrows it.
     async confirm(tx) {
       const answer = await this.call('execute', '', tx, 'confirmTx');
@@ -737,7 +744,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback) } : {};
     const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent });
-    session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
+    session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });
     const mnemonic = decodeMnemonic(keyCopy);
     await session.importMnemonic(mnemonic);
