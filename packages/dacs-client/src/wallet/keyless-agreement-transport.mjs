@@ -122,6 +122,10 @@ export async function createKeylessAgreementTransport(options) {
  * as `binding` carries it, with its URLs under `publicOrigin`. It is the profile `createKeylessAgreementTransport` and every plain Agreement transport
  * over the same pins give, with the same `transportBinding` and `bindingId`. It is synchronous and pure: no owner, journal or node is touched. It checks
  * only that `binding` carries the approved record's digest and pin fields, not the wire's binding check, so pass a binding that check has admitted.
+ * The profile describes the pinned Agreement source, not what the keyless relay permits: it lists the Agreement broker and `agreementCreate: true`, yet the
+ * view `createKeylessAgreementTransport` returns refuses every write with OperationError(keyless_transport_write_refused) and serves only a retained-hash
+ * readback, a release of its own empty lease set and the node reads `getNetworkInfo`, `getNetworkParameters` and `getAddressNonce`, so do not plan an
+ * Agreement write through the relay from this profile.
  * Throws OperationError(admission_required) for a missing, malformed or other-record binding and TypeError(public_origin_invalid) unless `publicOrigin` is an `https:` origin.
  */
 export function keylessAgreementProfile({ binding, publicOrigin } = {}) {
