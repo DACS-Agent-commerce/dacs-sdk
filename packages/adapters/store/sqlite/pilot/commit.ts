@@ -37,10 +37,14 @@ function revision(value: unknown): number {
 
 function checkStrings(...values: unknown[]) {
   for (const value of values) {
-    if (typeof value !== "string" || !value || Buffer.from(value).toString() !== value) {
-      throw new TypeError("expected nonempty UTF-8 string");
-    }
+    if (typeof value !== "string" || !value) throw new TypeError("expected nonempty string");
   }
+}
+
+// SQLite binds text as UTF-8. Escape lone surrogates and the first code point
+// after their range so distinct strings keep their order under binary collation.
+function encode(value: string): string {
+  return value.replace(/[\ud800-\ue000]/gu, unit => "\ue000" + unit.charCodeAt(0).toString(16));
 }
 
 function publish(counter: string, seq: number) {
@@ -131,7 +135,7 @@ export function closePilot(db: Database): void {
 export function seedTicket(db: Database, ticket: string): void {
   checkStrings(ticket);
   locked(db, () => {
-    requireWrite(db.prepare("INSERT INTO tickets(ticket, consumed_at) VALUES (?, NULL)").run(ticket));
+    requireWrite(db.prepare("INSERT INTO tickets(ticket, consumed_at) VALUES (?, NULL)").run(encode(ticket)));
     return { kind: "seeded" };
   });
 }
@@ -139,11 +143,12 @@ export function seedTicket(db: Database, ticket: string): void {
 // Read text as bytes because SQLite's Node text conversion can stop at an embedded NUL.
 function decode(value: unknown): string {
   if (!(value instanceof Uint8Array)) throw new TypeError("invalid stored text");
-  return Buffer.from(value).toString();
+  return Buffer.from(value).toString().replace(/\ue000([a-f0-9]{4})/gu,
+    (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
 }
 
 function slot(db: Database, resource: string): Slot | null {
-  const row = db.prepare("SELECT rev, CAST(holder AS BLOB) AS holder, generation FROM resources WHERE resource=?").get(resource);
+  const row = db.prepare("SELECT rev, CAST(holder AS BLOB) AS holder, generation FROM resources WHERE resource=?").get(encode(resource));
   return row ? { rev: revision(row.rev), holder: decode(row.holder), generation: revision(row.generation) } : null;
 }
 
@@ -166,20 +171,20 @@ class Right {
 function claimSlot(db: Database, { resource, expectedResource: prior, newHolder }: Claim) {
   if (prior === null) {
     return db.prepare(`INSERT INTO resources(resource, rev, holder, generation)
-      VALUES (?, 1, ?, 1) ON CONFLICT(resource) DO NOTHING`).run(resource, newHolder).changes;
+      VALUES (?, 1, ?, 1) ON CONFLICT(resource) DO NOTHING`).run(encode(resource), encode(newHolder)).changes;
   }
   return db.prepare(`UPDATE resources SET rev=rev+1, holder=?, generation=generation+1
     WHERE resource=? AND rev=? AND holder=? AND generation=?`)
-    .run(newHolder, resource, prior.rev, prior.holder, prior.generation).changes;
+    .run(encode(newHolder), encode(resource), prior.rev, encode(prior.holder), prior.generation).changes;
 }
 
 function advanceHead(db: Database, { stream, expectedHeadRev, headTail }: Claim) {
   if (expectedHeadRev === null) {
     return db.prepare(`INSERT INTO heads(stream, rev, tail) VALUES (?, 1, ?)
-      ON CONFLICT(stream) DO NOTHING`).run(stream, headTail).changes;
+      ON CONFLICT(stream) DO NOTHING`).run(encode(stream), encode(headTail)).changes;
   }
   return db.prepare("UPDATE heads SET rev=rev+1, tail=? WHERE stream=? AND rev=?")
-    .run(headTail, stream, expectedHeadRev).changes;
+    .run(encode(headTail), encode(stream), expectedHeadRev).changes;
 }
 
 function validate(tx: Claim) {
@@ -198,11 +203,14 @@ function validate(tx: Claim) {
 /** Claims or transfers a slot. Only a fresh result grants a right. Invalid claims and storage failures throw. */
 export function commit(db: Database, tx: Claim): Result {
   validate(tx);
-  const { requestKey, inputDigest, stream, expectedHeadRev, ticket, resource } = tx;
+  const { stream, expectedHeadRev, resource } = tx;
+  const requestKey = encode(tx.requestKey);
+  const inputDigest = encode(tx.inputDigest);
+  const ticket = encode(tx.ticket);
   return locked(db, (seq): Result => {
     const request = db.prepare("SELECT input_digest=? AS matches FROM requests WHERE key=?").get(inputDigest, requestKey);
     if (request) return request.matches === 1 ? { kind: "duplicate" } : { kind: "conflict" };
-    const head = db.prepare("SELECT rev FROM heads WHERE stream=?").get(stream);
+    const head = db.prepare("SELECT rev FROM heads WHERE stream=?").get(encode(stream));
     if ((head ? head.rev : null) !== expectedHeadRev) return { kind: "stale" };
     if (!db.prepare("SELECT 1 FROM tickets WHERE ticket=? AND consumed_at IS NULL").get(ticket)) return unavailable;
     if (claimSlot(db, tx) !== 1) return { kind: "stale-fence" };
@@ -231,7 +239,7 @@ export function readRecovery(db: Database, resource: string) {
       FROM heads ORDER BY stream`)
       .all().map(row => ({ stream: decode(row.name), rev: revision(row.rev), tail: decode(row.tail) }));
     const observations = db.prepare(`SELECT generation, CAST(id AS BLOB) AS entry, CAST(body AS BLOB) AS body
-      FROM observations WHERE resource=? ORDER BY generation, id`).all(resource)
+      FROM observations WHERE resource=? ORDER BY generation, id`).all(encode(resource))
       .map(row => ({ generation: revision(row.generation), id: decode(row.entry), body: decode(row.body) }));
     return { kind: "ok", resource: slot(db, resource), head, observations, highWater };
   });
@@ -245,7 +253,7 @@ export function appendObservation(db: Database, entry: Observation) {
   return locked(db, () => {
     if (!Right.permits(db, entry)) return { kind: "stale-fence" };
     requireWrite(db.prepare("INSERT INTO observations(resource, generation, id, body) VALUES (?, ?, ?, ?)")
-      .run(resource, generation, id, body));
+      .run(encode(resource), generation, encode(id), encode(body)));
     return { kind: "observed" };
   });
 }
