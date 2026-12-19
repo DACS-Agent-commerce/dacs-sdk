@@ -55,7 +55,7 @@ function checkKeylessRequest(request, walletAddress) {
   return phase === READBACK_PHASE ? { phase, address, hash } : { phase, address, leaseId };
 }
 
-// Only the three preparation reads, and only for the bound wallet's nonce.
+// Only preparation reads are allowed. Nonce reads must name the bound wallet.
 function checkKeylessRead(body, walletAddress) {
   const call = body?.method === 'nodeCall' && Array.isArray(body.params) && body.params.length === 1 ? body.params[0] : null;
   if (!KEYLESS_NODE_READS.includes(call?.message) || (call.message === 'getAddressNonce' && call.data?.address !== walletAddress)) fail(KEYLESS_WRITE_REFUSED);

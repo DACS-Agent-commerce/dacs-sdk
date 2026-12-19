@@ -28,7 +28,7 @@ function checkWalletRequest(request, phases) {
   return named ? { ...request, transfer: { ...request.transfer } } : { ...request };
 }
 
-// Whether `body` is one of the three preparation reads (taking no relay check) or else one confirmTx or broadcastTx (taking at most one).
+// Whether `body` is a preparation read (taking no relay check) or one confirmTx or broadcastTx (taking at most one).
 function isPreparationRead(body, relay) {
   const call = Array.isArray(body?.params) && body.params.length === 1 ? body.params[0] : null;
   if (body?.method === 'nodeCall' && RELAY_NODE_READS.includes(call?.message) && relay.length === 0) return true;

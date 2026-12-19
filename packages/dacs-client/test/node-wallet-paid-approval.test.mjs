@@ -464,6 +464,15 @@ test('each changed native or CREATE approval field refuses with zero inner signa
   assert.equal(typeof await view.authorizePaidWrite(preview.prepared, preview.content), 'object');
 });
 
+test('a stale height recheck spends the preview handle even though no permit was issued', async t => {
+  const w = await paidWorld(t), view = w.session.wallet;
+  const { prepared, content } = await view.preparePaidWrite(w.request(), FEE);
+  assert.equal(content.content.referenceBlock, 1);
+  w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? Response.json(ok(0)) : null;
+  await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'));
+  await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_used'));
+});
+
 test('a head change requires a fresh preview and approval before any native or CREATE signature', async t => {
   for (const create of [false, true]) {
     const w = await paidWorld(t), view = w.session.wallet, request = create ? await agreementRequest(w) : w.request();
