@@ -12,6 +12,8 @@ export function createInstalledPurchaseNode({ feeForm }) {
   const key = testOnlyNodeKey(randomBytes(32).toString("hex"));
   const observedBlock = { height: 120345, blockHash: "b".repeat(64) };
   Object.assign(node, { trustedNode: trustedNodeFor(key), routes: [], exchanges: [], buyerReads: new Set(), listingReads: 0 });
+  // Block timestamps use whole seconds. A payment in the same second must not predate the seller commitment.
+  node.now = () => Math.floor(Date.now() / 1000) * 1000;
   node.checkpoint = () => {
     const writes = node.broadcasts.map(kind), applied = [...node.applied.values()].map(kind);
     return Object.freeze({ agreements: writes.filter(name => name === "Agreement").length,
@@ -57,7 +59,7 @@ export function createInstalledPurchaseNode({ feeForm }) {
     if (call?.message === "getBlockByNumber" && call.data.blockNumber > 0) {
       const block = await response.json();
       if (block.response.content) {
-        if (!times.has(call.data.blockNumber)) times.set(call.data.blockNumber, Math.floor(Date.now() / 1000));
+        if (!times.has(call.data.blockNumber)) times.set(call.data.blockNumber, node.now() / 1000);
         block.response.content.timestamp = times.get(call.data.blockNumber);
       }
       return Response.json(block);

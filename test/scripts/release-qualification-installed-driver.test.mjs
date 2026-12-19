@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { checkDriverOutput } from "../../scripts/qualification-two-process.mjs";
+import { assertCompletedPurchase, checked, launchDriver, restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
@@ -21,7 +21,7 @@ const supported = Number(process.versions.node.split(".")[0]) >= 22;
 const sqlite = supported && await import("./fixtures/qualification-installed-sqlite.mjs");
 const { startInstalledPurchaseWorld } = supported && await sqlite.loadPurchaseWorld();
 const caseTest = (title, run) => test(title, { skip: !supported, timeout: 240_000 }, run);
-const fee = "3000000000", noWrites = { agreements: 0, payments: 0, appliedPayments: 0, artifacts: [] };
+const noWrites = { agreements: 0, payments: 0, appliedPayments: 0, artifacts: [] };
 const paid = q => q.method === "sendTransaction";
 const approved = () => true;
 const results = new WeakMap();
@@ -85,7 +85,6 @@ async function consumerCopy(t, edits = []) {
 }
 
 async function setup(t, options = {}) {
-  const { launchDriver, restartDriver, runComposeBuyerCase } = await import("./fixtures/qualification-driver-launch.mjs");
   const { openScriptedApprovalChannel } = await import("../../packages/dacs-client/test/helpers/scripted-approval-channel.mjs");
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "buyer-world-")));
   const world = await startInstalledPurchaseWorld({ directory, feeForm: options.feeForm });
@@ -128,29 +127,7 @@ function refusal(result, code, exit = 1) {
   assert.ok(result.stderr.includes(code));
   assert.ok(!result.lines.some(line => line.outcome === "deliverable-verified"));
 }
-const stdout = lines => lines.map(line => JSON.stringify(line) + "\n").join("");
-async function checked(lines) {
-  const { PAID_WRITE_FEE_CEILING_OS: ceilingOs } = await import("@kynesyslabs/dacs-client");
-  return checkDriverOutput(stdout(lines), { ceilingOs });
-}
-
-async function completed(result, total = fee) {
-  const { lines, exitCode, stderr } = result, world = results.get(result);
-  assert.equal(exitCode, 0, stderr);
-  const observed = await world.observe();
-  const { jobId, agreementCreateTxHash, paymentTxHash } = observed;
-  assert.ok(lines[0].operationId);
-  assert.deepEqual(lines, [
-    { event: "operation", operationId: lines[0].operationId },
-    { event: "paid-write", kind: "agreement-create", hash: agreementCreateTxHash, feeTotalOs: total },
-    { event: "paid-write", kind: "payment", hash: paymentTxHash, feeTotalOs: total },
-    { outcome: "deliverable-verified", jobId, agreementCreateTxHash, paymentTxHash },
-  ]);
-  assert.equal(world.checkpoint().agreements, 1);
-  assert.equal(world.checkpoint().payments, 1);
-  assert.equal(world.checkpoint().appliedPayments, 1);
-  return observed;
-}
+const completed = (result, total) => assertCompletedPurchase(result, results.get(result), total);
 
 caseTest("the public verifier holds the payment rail before any operation or signature", async t => {
   const w = await setup(t, { held: true });
@@ -231,6 +208,19 @@ caseTest("the purchase runner requires the verified Listing and all nine argumen
     const w = await setup(t, { edits: [edit] });
     assert.equal((await w.run()).exitCode, 1);
     assert.equal(w.checkpoint().payments, 0);
+  }
+});
+
+for (const feeOs of ["18000000000", "18000000001"]) caseTest("both purchase factories apply the fee ceiling at " + feeOs + " OS", async t => {
+  const w = await setup(t, { trace: true, control: "fee-" + feeOs });
+  const result = await w.run();
+  for (const name of ["createProtocolPurchases", "createPurchaseService"]) assert.equal(event(w, name).feeCeilingOs, "18000000000");
+  if (feeOs === "18000000000") await completed(result);
+  else {
+    assert.equal(result.exitCode, 1);
+    assert.equal(event(w, "fee-refused").code, "write-fee-cap");
+    assert.deepEqual(w.checkpoint(), noWrites);
+    assert.equal(w.asked().filter(paid).length, 0);
   }
 });
 
@@ -415,10 +405,14 @@ caseTest("a fresh purchase world records the first writes and disposes resources
 });
 
 caseTest("only the canonical RPC root reaches enrollment and the wallet owner", async t => {
-  const w = await setup(t, { trace: true, held: true });
-  refusal(await w.run(), "listing_not_transactable");
-  for (const name of ["openBuyerEnrollment", "createNodeTransportOwner"]) assert.equal(event(w, name).endpoint, w.config.chainRpcOrigin + "/");
-  event(w, "wallet-opened");
+  for (const held of [true, false]) {
+    const w = await setup(t, { trace: true, held });
+    const result = await w.run();
+    if (held) refusal(result, "listing_not_transactable");
+    else await completed(result);
+    for (const name of ["openBuyerEnrollment", "createNodeTransportOwner"]) assert.equal(event(w, name).endpoint, w.config.chainRpcOrigin + "/");
+    event(w, "wallet-opened");
+  }
   const bad = await setup(t, { trace: true, edits: [['chainRpcOrigin + "/"', "chainRpcOrigin"]] });
   assert.equal((await bad.run()).exitCode, 1);
   assert.ok(!bad.trace().some(row => row.name === "wallet-opened"));
@@ -591,7 +585,11 @@ caseTest("the entry accepts both fee formats and rejects incomplete or inconsist
     assert.equal(passed.outcome, "passed");
     assert.equal(passed.jobId, lines[3].jobId);
     assert.deepEqual(passed.paidWrites.map(write => write.hash), lines.slice(1, 3).map(write => write.hash));
-    for (const missing of [1, 2]) await assert.rejects(checked(lines.filter((_, i) => i !== missing)));
+    for (const index of [1, 2]) {
+      await assert.rejects(checked(lines.filter((_, i) => i !== index)));
+      const over = lines.with(index, { ...lines[index], feeTotalOs: "18000000001" });
+      await assert.rejects(checked(over), { code: "fee_total_over_ceiling" });
+    }
     await assert.rejects(checked([lines[0], { ...lines[1], hash: lines[2].hash }, ...lines.slice(2)]));
     await assert.rejects(checked([...lines.slice(0, 3), { outcome: lines[3].outcome, jobId: passed.jobId }]));
   }

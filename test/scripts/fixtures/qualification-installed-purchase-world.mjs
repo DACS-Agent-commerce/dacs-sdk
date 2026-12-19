@@ -50,7 +50,7 @@ async function startSeller(node, dataDirectory, identity, after) {
   after(() => Object.assign(buyer, saved));
   let advance = 0;
   node.expire = () => { advance += 1_800_001; };
-  const now = () => Date.now() + advance;
+  const now = () => node.now() + advance;
   const observeIdentity = async ({ signal }) => {
     const response = await node.fetch(node.expected.endpoint, { signal, body: JSON.stringify({ method: "nodeCall",
       params: [{ message: "getBlockByNumber", data: { blockNumber: 0 } }] }) });

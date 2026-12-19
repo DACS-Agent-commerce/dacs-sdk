@@ -1,8 +1,9 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { closeSync, openSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { runDriverChild } from "../../../scripts/qualification-two-process.mjs";
+import { checkDriverOutput, runDriverChild } from "../../../scripts/qualification-two-process.mjs";
 import { runReleaseCommand } from "../../../scripts/release-command.mjs";
 import { leaseFor } from "./qualification-installed-purchase-transport.mjs";
 
@@ -65,4 +66,28 @@ export async function runComposeBuyerCase({ consumer, configPath, passphraseFile
     if (result.exitCode !== 0) throw Error(result.stderr || "composition_child_failed");
     return JSON.parse(result.stdout);
   } finally { if (fd) closeSync(fd); }
+}
+
+const stdout = lines => lines.map(line => JSON.stringify(line) + "\n").join("");
+export async function checked(lines) {
+  const { PAID_WRITE_FEE_CEILING_OS: ceilingOs } = await import("@kynesyslabs/dacs-client");
+  return checkDriverOutput(stdout(lines), { ceilingOs });
+}
+
+export async function assertCompletedPurchase(result, world, total = "3000000000") {
+  const { lines, exitCode, stderr } = result;
+  assert.equal(exitCode, 0, stderr);
+  const observed = await world.observe();
+  const { jobId, agreementCreateTxHash, paymentTxHash } = observed;
+  assert.ok(lines[0].operationId);
+  assert.deepEqual(lines, [
+    { event: "operation", operationId: lines[0].operationId },
+    { event: "paid-write", kind: "agreement-create", hash: agreementCreateTxHash, feeTotalOs: total },
+    { event: "paid-write", kind: "payment", hash: paymentTxHash, feeTotalOs: total },
+    { outcome: "deliverable-verified", jobId, agreementCreateTxHash, paymentTxHash },
+  ]);
+  assert.equal(world.checkpoint().agreements, 1);
+  assert.equal(world.checkpoint().payments, 1);
+  assert.equal(world.checkpoint().appliedPayments, 1);
+  return observed;
 }
