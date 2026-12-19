@@ -334,6 +334,18 @@ export function sourceBlockReader({ chainIdentity, reviewedReads, fallback, bloc
  * The pin names its genesis representation: the literal-error fallback taken from `record`, or, with
  * `stabilisedGenesis` (see `createDemosNetworkBinder`), the stabilised one in its place.
  */
+// The block-zero error envelope, block-one layout and reviewed block-two hash options, shared by the transport and the source
+// observer: each is admitted only with the literal-error binder fallback (never a stabilised genesis) and with the others.
+function assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash }) {
+  const refuse = (message) => { throw new TypeError(message); };
+  if (blockZeroErrorEnvelope !== null && blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE) refuse('the native block-zero error envelope policy is unsupported');
+  if (blockZeroErrorEnvelope !== null && fallback === null) refuse('the native block-zero error envelope requires an explicit binder fallback');
+  if (blockOneLayout !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) refuse('the native block-one layout policy is unsupported');
+  if (blockOneLayout !== null && (fallback === null || blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE)) refuse('the native block-one layout requires the exact observed block-zero fallback');
+  if (reviewedBlockTwoHash !== null && !HASH.test(reviewedBlockTwoHash)) refuse('the reviewed native block-two hash must be canonical');
+  if (blockOneLayout === DEVNET_NODE2_BLOCK_LAYOUT && reviewedBlockTwoHash === null) refuse('the native block-one layout requires the exact reviewed block-two hash');
+  if (reviewedBlockTwoHash !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) refuse('the reviewed block-two hash requires the exact native block-one layout');
+}
 export function createSourceObserver({ record, owner, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null, now = () => Date.now(), timeoutMs }) {
   if (typeof owner?.currentLocal !== 'function' || typeof owner.getContext !== 'function' || typeof owner.fetchImpl !== 'function') throw new TypeError('an unopened transport owner is required');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new TypeError('the observer read deadline must be a positive integer of milliseconds');
@@ -345,6 +357,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
   const reviewedReads = {};
   const bind = ({ signal } = {}) => createDemosNetworkBinder({ expected, fallback, stabilisedGenesis, now, timeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS,
     reader:sourceBlockReader({ chainIdentity:expected.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope:false, signal, context:async () => owner.getContext(), post, now }) }).bind();
+  assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash });
   return Object.freeze({ bind, post });
 }
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
@@ -376,13 +389,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // There is no observed-node pin admission or default fallback here.
   // The chain identity is canonicalised here once; every key, binding and comparison below uses this form.
   const pinned = expected ? pinnedFrom(expected) : expected;
-  if (blockZeroErrorEnvelope !== null && blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE) throw new TypeError('the native block-zero error envelope policy is unsupported');
-  if (blockZeroErrorEnvelope !== null && fallback === null) throw new TypeError('the native block-zero error envelope requires an explicit binder fallback');
-  if (blockOneLayout !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) throw new TypeError('the native block-one layout policy is unsupported');
-  if (blockOneLayout !== null && (fallback === null || blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE)) throw new TypeError('the native block-one layout requires the exact observed block-zero fallback');
-  if (reviewedBlockTwoHash !== null && !HASH.test(reviewedBlockTwoHash)) throw new TypeError('the reviewed native block-two hash must be canonical');
-  if (blockOneLayout === DEVNET_NODE2_BLOCK_LAYOUT && reviewedBlockTwoHash === null) throw new TypeError('the native block-one layout requires the exact reviewed block-two hash');
-  if (reviewedBlockTwoHash !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) throw new TypeError('the reviewed block-two hash requires the exact native block-one layout');
+  assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash });
   if(agreement && new URL(pinned?.endpoint ?? 'https://held.invalid').pathname !== '/') throw new TypeError('the explicit Agreement source supports the SDK root RPC contract only');
   if (settlement && (!settlementPublication || JSON.stringify(Object.keys(settlementPublication).sort()) !== JSON.stringify(['artifactKind','authority','phase','phaseIndex','policy','railId'])
     || settlementPublication.policy !== DEVNET_SETTLEMENT_POLICY || settlementPublication.artifactKind !== 'SettlementEvidence'
