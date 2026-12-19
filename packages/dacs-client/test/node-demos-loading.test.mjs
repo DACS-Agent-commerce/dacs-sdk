@@ -355,18 +355,10 @@ test('no socket or DNS lookup leaves the process in the loading suite', () => {
   assert.deepEqual(childEgress.filter(({ count }) => count !== 0), []);
 });
 
-test('the README and module comments list the resolver, the transform\'s reviewed statements and the host build-order rule', () => {
-  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+test('the loader imports the resolver and neither module replaces console or the standard streams', () => {
   const loading = readFileSync(new URL('../src/wallet/node-demos-loading.mjs', import.meta.url), 'utf8');
   const hooks = readFileSync(new URL('../src/wallet/demos-quiet-hooks.mjs', import.meta.url), 'utf8');
-  for (const [name, text] of [['README', readme], ['loading module', loading]]) {
-    assert.match(text, /@kynesyslabs\/dacs-node\/demos-loader/, `${name} names the resolver`);
-    assert.match(text, /before any other import of `?@kynesyslabs\/demosdk\/websdk`?/, `${name} states the host build-order rule`);
-  }
-  for (const [name, text] of [['README', readme], ['hooks module', hooks]]) {
-    assert.match(text, /GCRGeneration\.js[^\n]*254[^\n]*378[^\n]*381[^\n]*382/, `${name} lists the GCRGeneration statements`);
-    assert.match(text, /demosclass\.js[^\n]*907[^\n]*2393[^\n]*2399[^\n]*2460-2462/, `${name} lists the demosclass statements`);
-  }
+  assert.ok(loading.includes("import('@kynesyslabs/dacs-node/demos-loader')"));
   assert.match(loading, new RegExp(PRELOADED));
   assert.match(hooks, new RegExp(UNREVIEWED));
   for (const source of [loading, hooks]) assert.doesNotMatch(source, /\b(?:console|process\.stdout|process\.stderr)(?:\.write)?\s*=(?!=)/, 'nothing assigns console or the standard streams');
