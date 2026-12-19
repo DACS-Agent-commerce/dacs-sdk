@@ -91,7 +91,7 @@ async function turnsUntil(condition: () => boolean): Promise<void> {
 }
 
 /** A guard that throws `stop` on its `refuseOnCall`-th call (or always, from 1), counting calls. */
-function guardRefusingAt(refuseOnCall: number, stop: unknown): { guard: () => void; calls: () => number } {
+function guardRefusingAt(refuseOnCall: number, stop: unknown): { guard: () => undefined; calls: () => number } {
   let calls = 0;
   return {
     guard: () => {
@@ -374,6 +374,42 @@ describe("what a refusal looks like to the caller", () => {
       expect(signatures.count).toBe(0);
     }
     expect(node.writes()).toHaveLength(1);
+  });
+});
+
+describe("an async guard", () => {
+  it("an async guard's rejected promise is refused at each attempt and never left unhandled", async () => {
+    const node = nodeDouble();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const demos = await connectedWallet();
+      const signatures = countSignatures(demos);
+      const stop = new Error("async stop marker");
+      let guardCalls = 0;
+      Reflect.apply(installWriteAttemptGuard, undefined, [
+        demos,
+        async () => {
+          guardCalls += 1;
+          throw stop;
+        },
+      ]);
+
+      await expect(demos.signMessage("hello")).rejects.toMatchObject({ name: "WriteAttemptRefusedError", code: "write_attempt_refused" });
+      await expect(directPost(demos, WRITE_REQUEST)).rejects.toBeInstanceOf(WriteAttemptRefusedError);
+      // Unhandled rejections are reported after the microtask queue drains, so give the event loop a few turns.
+      for (let turn = 0; turn < 5; turn += 1) await new Promise((next) => setImmediate(next));
+
+      expect(unhandled).not.toContain(stop);
+      expect(guardCalls).toBe(2);
+      expect(signatures.count).toBe(0);
+      expect(node.writes()).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
 
