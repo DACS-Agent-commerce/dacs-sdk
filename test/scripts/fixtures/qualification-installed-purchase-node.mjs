@@ -9,9 +9,9 @@ const kind = tx => tx.content.data?.[1]?.metadata?.artifactKind ?? tx.content.ty
 /** Adds funding, enrollment and a signed Listing to the empty RPC ledger. Rejects unscripted reads. */
 export function createInstalledPurchaseNode({ feeForm }) {
   const node = scriptedNode(), send = node.fetch, times = new Map();
-  node.networkFee = 1;
+  node.fees = { networkFee: 1, rpcFee: 1, additionalFee: 0 };
   node.feeQuotes = {};
-  const networkFee = () => node.feeReadback ? node.readbackNetworkFee ?? node.networkFee : node.networkFee;
+  const fees = () => node.feeReadback ? node.readbackFees ?? node.fees : node.fees;
   const key = testOnlyNodeKey(randomBytes(32).toString("hex"));
   const observedBlock = { height: 120345, blockHash: "b".repeat(64) };
   Object.assign(node, { trustedNode: trustedNodeFor(key), routes: [], exchanges: [], buyerReads: new Set(), listingReads: 0 });
@@ -39,8 +39,7 @@ export function createInstalledPurchaseNode({ feeForm }) {
     }
     if (message === "getAddressInfo") return ok({ balance: "1000000000000000" });
     if (message === "getNetworkParameters") {
-      const changed = node.changeFee && node.feeReadback;
-      return ok({ networkFee: changed ? 2 : networkFee(), rpcFee: 1, additionalFee: 0 });
+      return ok(node.changeFee && node.feeReadback ? { ...fees(), networkFee: 2 } : fees());
     }
     if (message === "getTransactionHistory") {
       return ok([...node.applied.values()].reverse().filter(tx => tx.content.from === data.address));
@@ -54,7 +53,7 @@ export function createInstalledPurchaseNode({ feeForm }) {
     const response = await send(url, init);
     if (child && call?.message === "getNetworkParameters") {
       const quote = await response.clone().json();
-      node.feeQuotes[node.feeReadback ? "readback" : "purchase"] = quote.response.networkFee;
+      node.feeQuotes[node.feeReadback ? "readback" : "purchase"] = quote.response;
     }
     if (call?.extra === "broadcastTx" && node.losePaymentAnswer && node.broadcasts.at(-1).content.type === "native") {
       throw new Error("lost acknowledgement");
@@ -75,7 +74,10 @@ export function createInstalledPurchaseNode({ feeForm }) {
       const body = await response.json();
       if (body.response.content) {
         const unit = feeForm === "numbers" ? Number : String;
-        body.response.content.transaction_fee = { network_fee: unit(networkFee() * 1e9), rpc_fee: unit(1e9), additional_fee: unit(0) };
+        const { networkFee, rpcFee, additionalFee } = fees();
+        body.response.content.transaction_fee = {
+          network_fee: unit(networkFee * 1e9), rpc_fee: unit(rpcFee * 1e9), additional_fee: unit(additionalFee * 1e9),
+        };
       }
       return Response.json(body);
     }

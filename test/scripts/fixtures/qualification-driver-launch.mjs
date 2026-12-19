@@ -105,6 +105,29 @@ export function refusal(result, code, exit = 1) {
   assert.ok(!result.lines.some(line => line.outcome === "deliverable-verified"));
 }
 
+/** Runs both purchase factories at the quoted fee and checks the wallet preview and confirmed charges. */
+export async function assertFeeCeiling(world, feeDem) {
+  // Leave one DEM for Agreement storage in the wallet's debit. The node quotes gas plus
+  // the network fee and one additional DEM, with no RPC fee, throughout the purchase.
+  const quote = { networkFee: feeDem - 2, rpcFee: 0, additionalFee: 1 };
+  world.node.fees = quote;
+  const result = await world.run();
+  for (const name of ["createProtocolPurchases", "createPurchaseService"]) assert.equal(event(world, name).feeCeilingOs, "18000000000");
+  assert.deepEqual(world.node.feeQuotes.purchase, quote);
+  if (feeDem > 18) {
+    assert.equal(result.exitCode, 1);
+    assert.equal(event(world, "fee-refused").code, "write-fee-cap");
+    return;
+  }
+  await assertCompletedPurchase(result, world, "18000000000");
+  assert.deepEqual(world.node.feeQuotes.readback, quote);
+  const [create, payment] = world.asked().filter(request => request.method === "sendTransaction");
+  assert.equal(create.content.debit.totalOs, "18000000000");
+  // The native wallet preview includes gas and the network and RPC fees, without storage.
+  assert.equal(BigInt(payment.content.debit.totalOs) - BigInt(payment.content.amountOs), 17_000_000_000n);
+  await assertCheckedPurchase(result.lines);
+}
+
 export async function assertCheckedPurchase(lines) {
   const passed = await checked(lines);
   assert.equal(passed.outcome, "passed");

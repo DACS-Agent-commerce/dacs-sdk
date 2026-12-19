@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, checked, event, launchDriver, refusal,
+import { assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, assertFeeCeiling, checked, event, launchDriver, refusal,
   restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
@@ -208,17 +208,15 @@ caseTest("the purchase runner requires the verified Listing and all nine argumen
 
 for (const fee of [18, 19]) caseTest("both purchase factories apply the fee ceiling at " + fee + " DEM", async t => {
   const w = await setup(t, { trace: true });
-  w.node.networkFee = fee - 2; // The node also charges one DEM each for gas and RPC.
-  const result = await w.run();
-  for (const name of ["createProtocolPurchases", "createPurchaseService"]) assert.equal(event(w, name).feeCeilingOs, "18000000000");
-  assert.equal(w.node.feeQuotes.purchase, fee - 2);
-  if (fee === 18) await completed(result, "18000000000");
-  else {
-    assert.equal(result.exitCode, 1);
-    assert.equal(event(w, "fee-refused").code, "write-fee-cap");
+  await assertFeeCeiling(w, fee);
+  if (fee === 19) {
     assert.deepEqual(w.checkpoint(), noWrites);
     assert.equal(w.asked().filter(paid).length, 0);
   }
+});
+
+caseTest("both paid writes reach the fee ceiling with numeric fee evidence", async t => {
+  await assertFeeCeiling(await setup(t, { trace: true, feeForm: "numbers" }), 18);
 });
 
 caseTest("declining the paid write leaves both readers and the wallet unable to send", async t => {
@@ -588,9 +586,9 @@ caseTest("the entry accepts both fee formats and rejects incomplete or inconsist
 
 caseTest("the checker refuses the numeric fees reported above the ceiling after both writes", async t => {
   const w = await setup(t, { feeForm: "numbers" });
-  w.node.readbackNetworkFee = 17;
+  w.node.readbackFees = { networkFee: 17, rpcFee: 1, additionalFee: 0 };
   const result = await w.run();
-  assert.equal(w.node.feeQuotes.readback, 17);
+  assert.deepEqual(w.node.feeQuotes.readback, w.node.readbackFees);
   await completed(result, "19000000000");
   await assert.rejects(checked(result.lines), { code: "fee_total_over_ceiling" });
 });
