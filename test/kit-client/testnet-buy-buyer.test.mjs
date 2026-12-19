@@ -766,7 +766,7 @@ test('the buyer holds no seller session key and resolves the seller only through
   const source = await fs.readFile(new URL('../../scripts/testnet-buy/buyer.mjs', import.meta.url), 'utf8');
   assert.equal(source.includes('createSellerSessionKeys'), false);
   assert.equal(source.includes('sessionSignerFor'), false);
-  assert.match(source, /delegatedCommandsFor:\s*sellerCommandsResolver\(binder\)/);
+  assert.match(source, /delegatedCommandsFor:\s*sellerCommandsResolver\(binder, sellerApprovalReader\(db, binding, walletAddress\)\)/);
   const binder = createSelectionBinder({ selection: SELECTION });
   binder.registerVerifiedSeller(verifiedListing(), { publicOrigin: ORIGIN });
   const resolve = sellerCommandsResolver(binder);

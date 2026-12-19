@@ -30,6 +30,8 @@ export function createSellerHttpsConnector() {
       const command = REPLAY_TIMEOUT_MS && options.body && JSON.parse(Buffer.from(options.body)).body?.route;
       const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), command ? options.deadlineMs : REPLAY_TIMEOUT_MS ?? options.deadlineMs ?? DEFAULT_DEADLINE_MS);
       try {
+        try { options.beforeTransmit?.(); }
+        catch (cause) { throw new SellerHttpsConnectorError('prepare', 'other', 'seller request stopped before transmission', cause); }
         const answer = await fetchImpl(new URL(options.path, options.origin).href, { method: options.method ?? 'GET',
           headers: options.headers, body: options.body, signal: controller.signal, redirect: 'error' });
         const bytes = new Uint8Array(await answer.arrayBuffer());

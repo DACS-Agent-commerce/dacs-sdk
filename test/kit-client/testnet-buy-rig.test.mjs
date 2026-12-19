@@ -84,6 +84,9 @@ test('a rig buyer prepares delegated native terms and accepts a signed session b
       const begin = await buyer.service.agreementBeginRequest({ operationId, token, address: buyer.walletAddress });
       assert.equal(begin.operation.state.protocol.sessionBegin.scope.route, '/dacs/v1/sessions/begin');
       assert.equal(begin.operation.state.protocol.sessionBegin.scope.seller, seller);
+      const { approvalSnapshot } = begin.operation.state.protocol.sessionBegin;
+      assert.equal(approvalSnapshot.bindingDigest, sha256Hex(canonicalize(buyer.binding)));
+      assert.match(approvalSnapshot.recoveryDigest, /^[0-9a-f]{64}$/);
       const signed = await buyer.wallet.request({ method: 'sign', params: [begin.message] });
       assert.equal(signed.success, true, signed.error?.code);
       const accepted = await buyer.service.agreementBeginAccept({ operationId, token, buyerProofSignature: signed.data.signature ?? signed.data });

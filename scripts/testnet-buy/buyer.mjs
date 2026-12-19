@@ -10,7 +10,7 @@ import * as nodeFs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalize, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
+import { canonicalize, parseDemosAgentClaimReference, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
 import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
   createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer, isOfflineWalletAgreement,
@@ -355,13 +355,37 @@ export function deliverySourceOptions(options) {
     blockOneLayout: options.blockOneLayout, reviewedBlockTwoHash: options.reviewedBlockTwoHash });
 }
 
-/**
- * sellerCommandsResolver(binder) returns the seller transport's `delegatedCommandsFor` resolver: for an operation whose
- * `terms.seller.claim` the binder registered, `{ endpoint }` is that Listing's public HTTPS endpoint; the binder's own
- * refusal propagates unchanged for any other seller, so no endpoint is returned and nothing is signed or sent.
- */
-export function sellerCommandsResolver(binder) {
-  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim) });
+// Read the purchase and its optional payment approval together on each check.
+// The wallet and admission binding belong to this open buyer session.
+function sellerApprovalReader(db, binding, wallet) {
+  const buyer = `did:demos:agent:${wallet.replace(/^0x/i, '').toLowerCase()}`;
+  const lookup = db.prepare(`SELECT o.status, o.state, o.terms, o.terms_hash, o.expires_at,
+      a.signer_address, a.terms_hash AS approved_hash, a.approved_at
+    FROM operations o LEFT JOIN approvals a ON a.operation_id = o.id
+    WHERE o.id = ? AND o.kind = 'purchase' AND o.account_id = ?`);
+  function read(id, begin) {
+    const row = lookup.get(id, `local:${wallet}`);
+    if (!row) return { current: false, code: 'approval_missing' };
+    if (row.status === 'cancelled') return { current: false, code: 'approval_withdrawn' };
+    const { protocol } = JSON.parse(row.state), terms = JSON.parse(row.terms);
+    if (protocol.sellerSessionFinalAt !== undefined) return { current: false, code: 'approval_terminal' };
+    const approved = row.approved_at !== null;
+    if (terms.buyer.wallet !== wallet || (approved && (row.signer_address !== wallet || row.approved_hash !== row.terms_hash))) {
+      return { current: false, code: 'approval_unreadable' };
+    }
+    if (begin) return { current: true };
+    const { payload, signature } = protocol.sessionDelegation, signedDelegation = { payload, signature };
+    return { current: true, purchaseId: id, buyer, binding, signedDelegation,
+      rev: sha256Hex(canonicalize(signedDelegation)), originalDeadline: Date.parse(terms.approvalExpiresAt),
+      currentDeadline: Date.parse(row.expires_at), approvedAt: approved ? Date.parse(row.approved_at) : null,
+      approvedAmountOs: approved ? terms.price.amountOs : null, terminal: false, withdrawn: false };
+  }
+  return Object.freeze({ readBeginState: id => read(id, true), read: id => read(id, false) });
+}
+
+/** Resolve the registered seller and attach the buyer's synchronous approval reader when supplied. */
+export function sellerCommandsResolver(binder, approval) {
+  return operation => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim), ...(approval && { approval }) });
 }
 
 // The fee answer of the held chain, read once within FEE_READ_DEADLINE_MS of the monotonic clock and frozen.
@@ -499,7 +523,7 @@ export async function composeTestnetBuyer(options) {
       return { expiresAt };
     };
     const sellerTransport = createSourceDemoSellerTransport({ authority: token, binding, sessionPolicyFor, endpointProofFor: binder.endpointProofFor,
-      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder) });
+      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder, sellerApprovalReader(db, binding, walletAddress)) });
     const buyerAccess = Object.freeze({ assertWallet(wallet) {
       if (wallet !== walletAddress || (localAccounts && localAccounts.accountId !== `local:${wallet}`)) {
         throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');

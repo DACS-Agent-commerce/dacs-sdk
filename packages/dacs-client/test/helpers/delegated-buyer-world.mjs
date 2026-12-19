@@ -1,3 +1,4 @@
+import { fixtureApproval } from './approval-reader.mjs';
 // A buyer of the real delegated seller host: the public purchase service and protocol over a durable purchase store, a seller
 // transport whose delegated resolver names the Listing's endpoint, and the real pinned HTTPS connector, which reaches the host
 // through a loopback TLS front. The buyer and the seller share one clock. The front counts each request by path and can lose a
@@ -384,10 +385,20 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     resolveHost: async (...args) => { const hook = connectHook; connectHook = null; await hook?.(); return tls.resolveHost(...args); },
     request: (options, callback) => tls.request({ ...options, port, servername: sellerHost }, callback) });
   const deadlines = [];
-  const connector = { send: (options) => { deadlines.push({ route: routeOf(options), deadlineMs: options.deadlineMs }); return pinned.send(options); } };
+  const control = { calls: [], change: null, entered: 0, passed: 0 };
+  const connector = { send(options) {
+    const route = routeOf(options);
+    deadlines.push({ route, deadlineMs: options.deadlineMs });
+    return pinned.send({ ...options, beforeTransmit() {
+      control.entered++;
+      control.beforeTransmit?.(route);
+      options.beforeTransmit();
+      control.passed++;
+    } });
+  } };
 
   // The transport: the delegated resolver names the Listing's endpoint.
-  let resolveEndpoint = () => ({ endpoint });
+  let resolveEndpoint = () => ({ endpoint, approval: current.reader });
   const delegatedCommandsFor = (operation) => resolveEndpoint(operation);
   const optional = { 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
   if (!optional) throw new TypeError('TEST unknown resolvers');
@@ -446,7 +457,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyerKey.address }] }, chain, protocol: serviceProtocol(protocol), admission, ...approval,
       config: { demAmountEncoding: 'os-string', publicOrigin: PUBLIC_ORIGIN, purchaseLimits: PURCHASE_LIMITS }, now, purposes: { APPROVE_PURCHASE: APPROVE_PURPOSE }, stopped: isStopped,
       feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
-    return { db, raw, service, protocol, internalProtocol, coordinates };
+    return { db, raw, service, protocol, internalProtocol, coordinates, reader: fixtureApproval({ db, binding, control }) };
   };
   let current = open();
   t.after(() => {
@@ -458,16 +469,17 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const purchase = ({ agreementContext } = {}) => {
     const jobId = jobOf(jobs++);
     const transportBinding = (paidSide?.source ?? source.source).transportBinding;
-    const terms = { buyer: { wallet: buyerKey.address }, seller: { claim: seller, payee: support.payee }, listing: listingPin(listing), price: { ...support.price },
+    const later = (ms) => new Date(Math.max(Date.now(), now()) + ms).toISOString();
+    const approvalExpiresAt = later(PURCHASE_WINDOW_MS);
+    const terms = { approvalExpiresAt, buyer: { wallet: buyerKey.address }, seller: { claim: seller, payee: support.payee }, listing: listingPin(listing), price: { ...support.price },
       rail: 'demos-native:DEM', domain: paid ? { ...DOMAIN, chainIdentity: chain.pinnedIdentity } : DOMAIN, ...(paid ? { network: DOMAIN.network } : {}),
       protocol: { jobId, profile: OFFLINE_AGREEMENT_PROFILE, sellerAgent: endpoint, wireProfile: binding.profile, sellerTransport: transport.declaration, transportBinding,
         ...(agreementContext ? { agreementContext } : {}), ...(paid ? PAID_TERMS : {}) } };
     if (paid && [terms.network, terms.domain.network, transportBinding.network].some((network) => network !== chain.network)) throw new Error('TEST the paid terms name another network');
     if (paid && [terms.domain.chainIdentity, transportBinding.chainIdentity].some((identity) => identity !== chain.pinnedIdentity)) throw new Error('TEST the paid terms name another chain');
     // The service also reads purchase and handoff expiry against the wall clock, which the host world's fixed clock does not follow.
-    const later = (ms) => new Date(Math.max(Date.now(), now()) + ms).toISOString();
     const { operation } = current.raw.createIdempotent({ accountId: ACCOUNT_ID, kind: 'purchase', idempotencyKey: `TEST-${jobId}`, request: {}, status: 'agreement_pending', terms,
-      termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, attempts: [] } }, expiresAt: later(PURCHASE_WINDOW_MS) });
+      termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, attempts: [] } }, expiresAt: approvalExpiresAt });
     current.db.prepare('UPDATE operations SET handoff_expires_at = ? WHERE id = ?').run(later(HANDOFF_TTL_MS), operation.id);
     const token = current.raw.handoffTokenFor(operation.id);
     return { id: operation.id, jobId, token, call: (method, args = {}) => current.service[method]({ operationId: operation.id, token, ...args }) };
@@ -492,6 +504,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     get service() { return current.service; },
     get protocol() { return current.protocol; },
     get internalProtocol() { return current.internalProtocol; },
+    control, get reader() { return current.reader; },
     purchase, stored, host, now, address: buyerKey.address, seedProtocol, commandSends,
     // How often the armed binding edit fired, and the number of seller commands sent when it last fired (paid worlds only).
     get bindingEditFired() { return paidSide?.edits.fired; },
