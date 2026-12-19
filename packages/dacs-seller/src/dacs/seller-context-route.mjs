@@ -34,7 +34,7 @@ const record = (value) => value !== null && typeof value === 'object' && !Array.
 const keys = (value, expected) => record(value) && Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 const failureText = (error) => { try { return String(error?.message ?? error); } catch { return 'unreadable error'; } };
-const refuse = (code) => { throw new SellerTransportError(code, 409); };
+const refuse = (code, message = code) => { throw Object.assign(new SellerTransportError(code, 409), { message }); };
 function requireJobId(jobId) {
   if (!isCanonicalJobId(jobId)) refuse('peer_job_invalid');
 }
@@ -306,7 +306,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   // and the answer carries its retained `accepted` record, to continue from.
   function attemptChallenge(request, body) {
     const input = challengeAttemptInput(request, body);
-    if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery');
+    if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery', sizeProblem);
     const result = ledger.attempt(input);
     if (result.kind === 'refused') throw new SellerTransportError(result.code, result.status, { cause: result.cause });
     if (result.kind === 'continuation') return { accepted: result.accepted };
@@ -403,7 +403,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
       }
       // Completed answers may replay. New and recovered attempts can publish both Vet CREATEs before a proposal.
-      if (sizeProblem) refuse('unsupported_inline_delivery');
+      if (sizeProblem) refuse('unsupported_inline_delivery', sizeProblem);
       if (challenge.accepted === undefined) {
         try { await admitFirstContact(request, admitted, challenge); } catch (error) {
           const { code, status } = refusalOf(error);
