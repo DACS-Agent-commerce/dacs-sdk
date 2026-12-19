@@ -81,10 +81,10 @@ function provesNotSent(error: unknown): boolean {
 }
 
 /**
- * A Demos client that sends each transaction post exactly once. demosdk
- * resends a post after a 502/503/504 or a dropped connection, which would
- * submit the same signed transaction again; a failed attempt instead takes the
- * caller's unknown-outcome path. When the failure proves the post never
+ * A Demos client that requests zero transport retries for transaction posts.
+ * In the pinned demosdk, broadcastTx already makes one POST; this wrapper also
+ * covers other transaction post paths through `_doPost`. An ambiguous failure
+ * takes the caller's unknown-outcome path. When the failure proves the post never
  * reached the node, the client throws {@link TransactionPostNotSentError}
  * instead, and demosdk's `call` hands it back as the answer's `response`.
  * Reads keep demosdk's retries.

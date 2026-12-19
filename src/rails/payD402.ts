@@ -26,8 +26,9 @@ import { canonicalDemosTxHash } from "./payDem.js";
  * ⚠️ EXPERIMENTAL — preview only. With demosdk 4.0.17 and later, `D402Client.settle`
  * signs and broadcasts the payment, then polls the node for the transaction by
  * hash under a 60-second poll-loop deadline (the default). The deadline is
- * checked between calls, and a single lookup call has no timeout of its own, so
- * a stalled call can outlast it. It returns `success: true` once the
+ * checked between calls. The pinned demosdk gives each HTTP attempt a 120-second
+ * timeout, so a stalled lookup can still outlast the poll-loop deadline. It
+ * returns `success: true` once the
  * transaction is in a block, a failure when it was refused or included as
  * failed, and `pending: true` with the hash when the poll ends before the
  * transaction is seen. A pending payment may still land, so the rail reports it
