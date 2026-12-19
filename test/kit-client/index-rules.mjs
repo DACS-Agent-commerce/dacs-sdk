@@ -2,6 +2,7 @@
 import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { isDevnetPurchasedReport } from '../../packages/dacs-client/src/devnet-demo/deliverable.mjs';
+import { isRecord } from '../../packages/dacs-client/src/dacs/chain.mjs';
 
 const PR_ID = /^P\d+(?:[a-z]+\d*)*$/;
 export const CASE_IDS = ['K12-H1', 'K12-H2', 'K12-H3', 'K12-H4-wire', 'K12-H4-host', 'K12-H5', 'K12-H6a', 'K12-H6b', 'K12-H7'];
@@ -18,7 +19,6 @@ const HASH = /^[0-9a-f]{64}$/;
 
 const extraMembers = (value, allowed) => Object.keys(value).filter((key) => !allowed.includes(key));
 const isCount = (value) => Number.isInteger(value) && value >= 0;
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isIdentifier = (value) => typeof value === 'string' && value.length > 0 && value.trim() === value;
 
 function currentProblems(entry) {
