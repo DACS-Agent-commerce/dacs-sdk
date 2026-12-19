@@ -220,7 +220,8 @@ export function install(loader) {
     }
     assert.equal((await delivery.read({ logicalAddress: "unused-delivery", deliveryBinding })).status, "absent");
     await assert.rejects(delivery.read({ ...scope, deliveryBinding: {} }), { code: "invalid" });
-    trace("callbacks", { valid: true });
+    const methods = reader => [...new Set(reader.reads().map(read => read.method))];
+    trace("callbacks", { valid: true, publicReads: methods(readers[0]), settlementReads: methods(readers[1]) });
   } };
   registerHooks({ load(url, context, next) {
     if (url === driver) {
@@ -235,6 +236,13 @@ export function install(loader) {
         "export const createSellerHttpsConnector = () => ({ send: globalThis.purchaseFixture.send }); function unusedConnector(");
       return { format: "module", source, shortCircuit: true };
     }
-    return next(url, context);
+    try { return next(url, context); }
+    catch (error) {
+      // Node 22 can discard the source after inferring CommonJS, then reject
+      // the empty result of its own load hook for an untyped JavaScript file.
+      if (error.code !== "ERR_INVALID_RETURN_PROPERTY_VALUE" || context.format != null ||
+          !url.startsWith("file:") || !url.endsWith(".js")) throw error;
+      return { format: "commonjs", source: readFileSync(new URL(url)), shortCircuit: true };
+    }
   } });
 }

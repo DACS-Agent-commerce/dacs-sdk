@@ -118,13 +118,15 @@ function verifyHandoffSecret({ db, ops }) {
   }
 }
 
-function recordingChain(reader) {
+function recordingChain(reader, feeChain) {
   const { network, pinnedIdentity, rpcOrigin, observer } = reader, log = [];
   const wrapper = { network, pinnedIdentity, rpcOrigin, observer, reads: () => log.slice() };
   Object.defineProperty(wrapper, "evidenceMode", { get: () => reader.evidenceMode, enumerable: true });
   for (const method of ["readStorageProgram", "networkIdentity", "getAddressNonce", "getAddressBalance", "getTransactionFees",
     "getTransaction", "findTransferAtNonce", "getIdentities", "observeTransfer", "observePurchaseTransfer", "observePassiveTransfer"]) {
-    if (typeof reader[method] === "function") wrapper[method] = (...args) => {
+    if (feeChain && ["getTransactionFees", "getAddressBalance", "getAddressNonce"].includes(method)) {
+      wrapper[method] = feeChain[method];
+    } else if (typeof reader[method] === "function") wrapper[method] = (...args) => {
       log.push({ method, args });
       return reader[method](...args);
     };
@@ -232,7 +234,7 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     const adapters = paidAdapters({ session, owner, approval, stopped, feeCeilingOs });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
-    const chain = recordingChain(inputs.sourceCapability.chainReader());
+    const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
     const verifier = createListingVerifier({ admission, directory: inputs.directory, chain: feeChain });
     const kind = TP1_CAPABILITIES.services.find(value => value === "fixed-text");
     if (!kind) refuse("driver_input_missing");

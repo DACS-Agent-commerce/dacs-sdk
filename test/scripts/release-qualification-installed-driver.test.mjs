@@ -18,9 +18,9 @@ import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mj
 const root = resolve(import.meta.dirname, "../.."), file = "qualification-client-driver.mjs";
 const script = join(root, "scripts", file), text = path => readFileSync(path, "utf8");
 const supported = Number(process.versions.node.split(".")[0]) >= 22;
-const caseTest = (title, run) => test(title, { skip: !supported, timeout: 240_000 }, async t => {
-  await run(t);
-});
+const sqlite = supported && await import("./fixtures/qualification-installed-sqlite.mjs");
+const { startInstalledPurchaseWorld } = supported && await sqlite.loadPurchaseWorld();
+const caseTest = (title, run) => test(title, { skip: !supported, timeout: 240_000 }, run);
 const fee = "3000000000", noWrites = { agreements: 0, payments: 0, appliedPayments: 0, artifacts: [] };
 const paid = q => q.method === "sendTransaction";
 const approved = () => true;
@@ -85,7 +85,6 @@ async function consumerCopy(t, edits = []) {
 }
 
 async function setup(t, options = {}) {
-  const { startInstalledPurchaseWorld } = await import("./fixtures/qualification-installed-purchase-world.mjs");
   const { launchDriver, restartDriver, runComposeBuyerCase } = await import("./fixtures/qualification-driver-launch.mjs");
   const { openScriptedApprovalChannel } = await import("../../packages/dacs-client/test/helpers/scripted-approval-channel.mjs");
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "buyer-world-")));
@@ -113,11 +112,7 @@ async function setup(t, options = {}) {
   };
   const direct = (caseName, changes) => runComposeBuyerCase({ configPath, passphraseFile, input, consumer, caseName, ...changes });
   const configure = changes => writeFileSync(configPath, typeof changes === "string" ? changes : JSON.stringify({ ...config, ...changes }));
-  const query = async sql => {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(join(store, "purchases.sqlite"), { readOnly: true });
-    try { return db.prepare(sql).all(); } finally { db.close(); }
-  };
+  const query = async sql => sqlite.readPurchases(store, sql);
   const operation = async () => {
     const rows = await query("SELECT * FROM operations");
     assert.equal(rows.length, 1);
@@ -307,7 +302,15 @@ caseTest("the factories share one verifier and use separate public and settlemen
   assert.ok(protocol.keys.includes("listingVerifier"));
   assert.ok(protocol.keys.includes("buyerAccess"));
   assert.equal(event(w, "protocolReady").available, true);
-  assert.equal(event(w, "callbacks").valid, true);
+  const { valid, publicReads, settlementReads } = event(w, "callbacks");
+  assert.equal(valid, true);
+  for (const method of ["getTransactionFees", "getAddressBalance", "getAddressNonce"]) {
+    await t.test(method + " uses only the public reader", () => {
+      assert.ok(publicReads.includes(method) && !settlementReads.includes(method));
+    });
+  }
+  assert.ok(settlementReads.includes("networkIdentity"));
+  assert.ok(!publicReads.includes("getTransaction"));
   const order = ["createListingVerifier", "createAuthenticatedReceiptReader", "createNativeDemDeliveryCapability",
     "createProtocolPurchases", "createPurchaseService", "driveCompletedPublicPurchase"];
   assert.deepEqual(rows.map(row => row.name).filter(name => order.includes(name)), order);
@@ -352,7 +355,6 @@ caseTest("the factories share one verifier and use separate public and settlemen
 });
 
 caseTest("a fresh purchase world records the first writes and disposes resources once", async t => {
-  const { startInstalledPurchaseWorld } = await import("./fixtures/qualification-installed-purchase-world.mjs");
   const w = await setup(t);
   assert.deepEqual(Object.keys(w).slice(0, 9), ["seller", "node", "input", "configPath", "passphraseFile", "loader", "checkpoint", "observe", "close"]);
   assert.deepEqual(readdirSync(w.store), []);
