@@ -1,0 +1,23 @@
+{
+  "cases": "b75255060fef2cfcd2ebb250774138b83132a4283fc3044dadeff57c8d8f4e92",
+  "contract": {
+    "transitions": "6d3e0dea0aaf84ce04ccee74630d74a6cf2c6a4fbe0eb10e466594fd54c1413b",
+    "types.ts": "acce1ec3e4d3f948a7889445ad2312e5b662ec5e43063a8730303049cf67e1da",
+    "encode.ts": "82efefa7d8b0cc10ff5f8a7b1ea631b3288c78a60d940657f225ebcf10c3eecd",
+    "decode.ts": "e7b4d99bccb68adae1fc1b16b773fdd1ace27b8bb89fda06602709356aa7b993"
+  },
+  "model": {
+    "model.ts": "63b583e95df3f58594f1458232844eeb00b6f96186ab77ea1ef5507e4b8d5540",
+    "trace.ts": "29be513af4427b088e8a1cd5b62869bd0c68c3d1dc12ea3f4b828da0c8ffcb16"
+  },
+  "views": {
+    "no-send": "31bea1115c6f564976890eb1898752d617d9a60014a2d0650b0b12b923eb67ed",
+    "refusal": "31bea1115c6f564976890eb1898752d617d9a60014a2d0650b0b12b923eb67ed",
+    "lost-reply": "3df640eba363a76db07682230cf533a884226b9217256510a6b274f676868de3",
+    "saved-pointer-without-source-event": "b4f65b1241f706f8bb80575f8af30385ea06786f93165c91851c45e956f22c61",
+    "issued-match": "3df640eba363a76db07682230cf533a884226b9217256510a6b274f676868de3",
+    "mismatch": "2a960f2896ce9484016a8e43f91e9f8f4076249f83e46beb6d2c3863e2689fa3",
+    "rejected-hash": "2a960f2896ce9484016a8e43f91e9f8f4076249f83e46beb6d2c3863e2689fa3",
+    "paid-delivery-missing-countersignature": "2a960f2896ce9484016a8e43f91e9f8f4076249f83e46beb6d2c3863e2689fa3"
+  }
+}
