@@ -24,14 +24,17 @@ function bindingLines(binding) {
 }
 
 /** purchaseApprovalChallengeText({origin,purpose,address,binding,nonce,issuedAt,expiresAt}) returns the exact text a wallet signs for a
- * purchase approval challenge: the origin's host, the approval statement, then one line per field with the binding's keys sorted.
+ * purchase approval challenge. The first line names the host, or the full origin for a host starting with the SDK's reserved `dacs-`
+ * prefix. The approval statement follows, then one line per field with the binding's keys sorted.
  * It reads and writes nothing.
  * @throws {OperationError} challenge_binding_invalid when the binding is not an object or a key or value is not a single line of text.
  * @throws {TypeError} when origin is not a URL.
  */
 export function purchaseApprovalChallengeText({ origin, purpose, address, binding, nonce, issuedAt, expiresAt }) {
+  const host = new URL(origin).host;
+  const requester = host.startsWith('dacs-') ? origin : host;
   return [
-    `${new URL(origin).host} requests a DACS wallet signature`, '', APPROVAL_STATEMENT, '',
+    `${requester} requests a DACS wallet signature`, '', APPROVAL_STATEMENT, '',
     `origin: ${origin}`, `purpose: ${purpose}`, `address: ${address}`,
     ...bindingLines(binding),
     `nonce: ${nonce}`, `issued-at: ${issuedAt}`, `expires-at: ${expiresAt}`,

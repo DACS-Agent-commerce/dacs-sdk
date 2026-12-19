@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { ed25519Verify, publicKeyFromRaw, signedBytes } from '@kynesyslabs/dacs/crypto';
+import { purchaseApprovalChallengeText } from '../src/host/purchase-challenges.mjs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
 const refusal = code => error => error.code === code || error.message === code;
@@ -171,6 +172,23 @@ test('construction snapshots admission and the consumed key before its first awa
 
 const TRANSACTION_SHAPED_HASH = 'ab'.repeat(32);
 const generalSign = (w, message) => w.session.wallet.request({ method: 'sign', params: [message] });
+
+test('a purchase host starting with dacs- reaches approval and signs the exact challenge', async t => {
+  const approvals = [];
+  const w = await world(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  const address = w.session.wallet.getPublicAccount().address;
+  const origin = 'https://dacs-buyer.example';
+  const message = purchaseApprovalChallengeText({
+    origin, purpose: 'approve-purchase', address, binding: { account: `local:${address}` },
+    nonce: 'n', issuedAt: new Date(0).toISOString(), expiresAt: new Date(60000).toISOString(),
+  });
+  const result = await generalSign(w, message);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.deepEqual(approvals, [message]);
+  assert.equal(message.split('\n')[0], `${origin} requests a DACS wallet signature`);
+  const key = publicKeyFromRaw(Buffer.from(address.slice(2), 'hex'));
+  assert.ok(ed25519Verify(Buffer.from(message), Buffer.from(result.data.signature, 'hex'), key));
+});
 
 test('the wallet signs the approved VerifyResult and bundle presentation bytes exactly', async t => {
   const approvals = [];
