@@ -13,6 +13,7 @@ import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createWorld, queuingFenceOwner } = await import('./helpers/native-create-world.mjs');
+const { deferred } = await import('./helpers/source-read-world.mjs');
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
@@ -471,6 +472,45 @@ test('a stale height recheck spends the preview handle even though no permit was
   w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? Response.json(ok(0)) : null;
   await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'));
   await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_used'));
+});
+
+test('native approval returns a permit only if writes stay enabled through the height recheck', async t => {
+  for (const stopAt of ['approval', 'recheck', 'never']) {
+    let stopped = false, reads = 0;
+    const isStopped = () => stopped;
+    const w = await previewWorld(t, { stopped: isStopped });
+    const started = deferred(), release = deferred(), asked = [];
+    w.node.intercept = row => {
+      if (messageOf(row) !== 'getLastBlockNumber') return null;
+      if (++reads !== 2) return Response.json(ok(1));
+      started.resolve();
+      return release.promise;
+    };
+    const authorize = createPaidSendAuthorizer({ stopped: isStopped, approval: preview => {
+      asked.push(preview.content.referenceBlock);
+      if (stopAt === 'approval') stopped = true;
+      return true;
+    } });
+    const view = w.session.wallet, request = w.request();
+    const pending = authorize(view, request, FEE);
+    if (stopAt !== 'approval') {
+      await Promise.race([started.promise, pending]);
+      if (stopAt === 'recheck') stopped = true;
+    }
+    release.resolve(Response.json(ok(1)));
+    if (stopAt === 'never') {
+      const permit = await pending;
+      assert.equal(reads, 2);
+      const sent = await sendInPass(w, view, request, { paidApproval: permit });
+      assert.equal(sent.success, true, JSON.stringify(sent));
+      assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [1, ['confirmTx', 'broadcastTx'], 1]);
+    } else {
+      await assert.rejects(pending, hasCode('writes_stopped'));
+      assert.equal(reads, stopAt === 'approval' ? 1 : 2);
+      assert.deepEqual(marks(w), { keys: 0, signed: 0, effects: 0, broadcasts: 0 });
+    }
+    assert.deepEqual(asked, [1]);
+  }
 });
 
 test('a head change requires a fresh preview and approval before any native or CREATE signature', async t => {
