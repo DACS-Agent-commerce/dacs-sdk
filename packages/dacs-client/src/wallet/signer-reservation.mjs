@@ -9,13 +9,19 @@
 // and no step depends on another record. A put that throws is read back: the same record means it committed, another
 // record means it did not (the put's error is rethrown), and an unreadable answer is `signer_reservation_uncertain`.
 //
-// Order of one write: `reserve` claims the nonce, `bindApprovalIntent` stores the exact approval request text before the
-// approval is prepared, `bindApproval` attaches the approval ledger's id (a null manual id is kept by this instance only),
-// and `bindSigned` stores the signed bytes. The caller sends the bytes only after `bindSigned` returns them. If the
-// approval ends while signed bytes are kept, `renewApproval` stores the id of a replacement for the same request text.
+// Order of one write: `reserve` claims the nonce and, when the caller has one, the input digest those bytes must carry.
+// `bindApprovalIntent` stores the exact approval request text before the approval is prepared, `bindApproval` attaches the
+// approval ledger's id (a null manual id is kept by this instance only), and `bindSigned` stores the signed bytes only when
+// their input digest is the one `reserve` stored. The same put appends an attempt the record keeps after the reservation
+// ends, so the hash still finds those bytes. The caller sends the bytes only after `bindSigned` returns them. `noteDispatch`
+// records `started` before the send and `answered` after it, and must run while the caller already holds this signer's lock.
+// A repeated `reserve` of a claim whose dispatch has started is `signer_lane_busy`. If the approval ends while signed bytes
+// are kept, `renewApproval` stores the id of a replacement for the same request text.
 //
 // A reservation ends in one put. `consume` ends it on an authenticated execution of the stored bytes and moves the floor past
-// the nonce; `retireUnsigned` ends one that has no signed bytes and keeps the floor, so the nonce can be chosen again. Each first
+// the nonce; `retireUnsigned` ends one that has no signed bytes and keeps the floor, so the nonce can be chosen again.
+// `retireUndispatched` is the one way signed bytes end without an execution: dispatch is still null and the chain nonce the
+// caller read is below the reserved nonce, so those bytes were never sent. The floor stays. Each first
 // settles the approval ledger's hold by id (`spent` or `released`), which is idempotent, so a crash between the settlement and the
 // put is finished by repeating the call. `consume` never reads the ledger to decide: a caller that has shown the ledger no longer
 // holds the approval open passes `approvalEnded: true`, and only then does `consume` end the reservation without a settlement.
@@ -37,8 +43,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 
-const FORMAT = 'dacs-signer-reservation/v3';
+const FORMAT = 'dacs-signer-reservation/v4';
+const ATTEMPT_FORMAT = 'dacs-signer-attempt/v1';
 const KEY_ROOT = 'devnet/signer-reservation';
+const ATTEMPT_ROOT = 'devnet/signer-attempt';
 const MAX_TEXT_BYTES = 256 * 1024;
 const MAX_ID_BYTES = 256;
 const OPERATIONS = ['payment-evidence', 'native', 'artifact'];
@@ -100,7 +108,8 @@ function validateSigned(signed, signer, nonce) {
  * network, chain identity and pin version every record carries. `openApproval(requestText)` resolves null or the one open
  * `{ledgerId, requestText}` for those exact bytes; `settleApproval(ledgerId, outcome, reason, requestText)` settles by id and the exact
  * request text and is idempotent for the same outcome. Both refuse until supplied. Returns `reserve`, `bindApprovalIntent`, `bindApproval`, `bindSigned`,
- * `renewApproval`, `retireUnsigned`, `consume`, `recover` and the read-only `current(signer)`, which returns the signer's record or null.
+ * `noteDispatch`, `renewApproval`, `retireUnsigned`, `retireUndispatched`, `consume`, `recover`, `attemptByHash` and the read-only
+ * `current(signer)`, which returns the signer's record or null.
  * Throws `signer_reservation_invalid` for a malformed record or argument, `signer_reservation_stale` for a handle that is
  * not the stored record, `signer_reservation_uncertain` when a failed write cannot be read back, `signer_lane_busy`,
  * `invalid_nonce`, `signer_retirement_unfinished`, `approval_lookup_refused`, `signer_settlement_failed` and `signer_execution_unproven`; journal errors such
@@ -114,13 +123,35 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   // The reservation is still stored, so nothing may sign for it; `reserve` or a repeated `retireUnsigned` finishes it.
   const unfinishedRetirements = new Map();
   const keyOf = signer => { check(isAddress(signer), 'invalid signer'); return signerReservationKey(pins, signer); };
+  const attemptKey = (signer, txHash) => `${ATTEMPT_ROOT}/${JSON.stringify([pins.network, pins.chainIdentity, signer, txHash])}`;
 
   function validateActive(active, record) {
     check(isText(active.attemptId) && OPERATIONS.includes(active.operation) && isText(active.operationKey), 'invalid active identity');
     check(isCount(active.nonce) && active.nonce > 0 && active.nonce >= record.floor, 'invalid nonce');
     check(active.approvalIntent === null || isText(active.approvalIntent, MAX_TEXT_BYTES), 'invalid approval intent');
     check(active.approvalId === null || (isText(active.approvalId) && active.approvalIntent !== null), 'invalid approval id');
+    check(active.inputDigest === null || isHex64(active.inputDigest), 'invalid input digest');
+    check(active.dispatch === null || active.dispatch === 'started' || active.dispatch === 'answered', 'invalid dispatch stage');
     if (active.signed !== null) { check(active.approvalIntent !== null, 'signed without approval intent'); validateSigned(active.signed, record.signer, active.nonce); }
+  }
+  function validateAttempts(attempts, signer) {
+    check(Array.isArray(attempts), 'invalid attempts');
+    for (const attempt of attempts) {
+      check(isHex64(attempt?.txHash) && isHex64(attempt.inputDigest), 'invalid attempt');
+      check(attempt.projectionText === undefined || isText(attempt.projectionText, MAX_TEXT_BYTES), 'invalid attempt projection');
+      check(isCount(attempt.nonce) && OPERATIONS.includes(attempt.operation) && isText(attempt.operationKey), 'invalid attempt identity');
+      if (attempt.projectionText !== undefined) validateSigned({ txHash: attempt.txHash, inputDigest: attempt.inputDigest, projectionText: attempt.projectionText }, signer, attempt.nonce);
+    }
+  }
+  // The live claim holds the projection. When the claim ends, that projection moves to its own record so the signer's
+  // record does not keep every past projection.
+  async function archiveAttempt(record) {
+    const row = record.attempts.find(attempt => attempt.txHash === record.active.signed.txHash);
+    check(row !== undefined, 'missing attempt');
+    const attempt = { format: ATTEMPT_FORMAT, ...row, projectionText: record.active.signed.projectionText };
+    validateSigned({ txHash: attempt.txHash, inputDigest: attempt.inputDigest, projectionText: attempt.projectionText }, record.signer, attempt.nonce);
+    await journal.put(attemptKey(record.signer, attempt.txHash), attempt);
+    return record.attempts.filter(candidate => candidate.txHash !== attempt.txHash);
   }
   async function readRecord(signer) {
     const record = await journal.get(keyOf(signer));
@@ -128,6 +159,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     check(record?.format === FORMAT && record.signer === signer && isText(record.pinVersion), 'format or signer mismatch');
     check(record.network === pins.network && record.chainIdentity === pins.chainIdentity, 'chain mismatch');
     check(isCount(record.revision) && record.revision > 0 && isCount(record.floor), 'invalid revision or floor');
+    validateAttempts(record.attempts, signer);
     if (record.active !== null) validateActive(record.active, record);
     return record;
   }
@@ -140,33 +172,42 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     }
     return record;
   }
-  // Runs `step` on the stored record under the signer's lock; a handle that is not the stored record is stale.
-  // `step` returns the next `active`, UNCHANGED to return the stored record without a write, null to end the reservation
-  // keeping the floor, or SPENT to end it with the floor past its nonce.
-  async function update(reservation, step) {
+  // Runs `step` on the stored record. A handle that is not the stored record is stale. `step` returns the next `active`,
+  // `{active, attempts}` when the attempt list changes, UNCHANGED to return the stored record without a write, null to end
+  // the reservation keeping the floor, or SPENT to end it with the floor past its nonce. Does not take the signer lock.
+  async function apply(reservation, step) {
     check(isAddress(reservation?.signer), 'reservation required');
-    return journal.withWalletLock(keyOf(reservation.signer), async () => {
-      const record = await readRecord(reservation.signer);
-      if (!isDeepStrictEqual(record, reservation)) fail('signer_reservation_stale');
-      check(record.active !== null, 'active reservation required');
-      const active = await step(record);
-      if (active === UNCHANGED) return record;
-      const spent = active === SPENT;
-      check(isCount(record.revision + 1) && (!spent || isCount(record.active.nonce + 1)), 'revision or nonce exhausted');
-      return write({ ...record, revision: record.revision + 1, floor: spent ? Math.max(record.floor, record.active.nonce + 1) : record.floor, active: spent ? null : active });
-    });
+    const record = await readRecord(reservation.signer);
+    if (!isDeepStrictEqual(record, reservation)) fail('signer_reservation_stale');
+    check(record.active !== null, 'active reservation required');
+    const result = await step(record);
+    if (result === UNCHANGED) return record;
+    const shaped = result !== null && typeof result === 'object' && Object.hasOwn(result, 'attempts');
+    const active = shaped ? result.active : result;
+    const attempts = shaped ? result.attempts : record.attempts;
+    const spent = active === SPENT;
+    check(isCount(record.revision + 1) && (!spent || isCount(record.active.nonce + 1)), 'revision or nonce exhausted');
+    if (shaped) validateAttempts(attempts, record.signer);
+    return write({ ...record, revision: record.revision + 1, floor: spent ? Math.max(record.floor, record.active.nonce + 1) : record.floor,
+      active: spent || active === null ? null : active, attempts });
   }
+  // The locked form of `apply`.
+  const update = (reservation, step) => journal.withWalletLock(keyOf(reservation.signer), () => apply(reservation, step));
 
   /**
-   * Claims the signer for `operation` and `operationKey` under its lock, before any nonce is chosen. Returns
-   * `{reservation, nonce}`: the stored reservation unchanged when this operation already holds the signer (no write and
-   * no chain read), else a new claim at `max(chain + 1, floor)`, where `chain` is read through `readChainNonce({signal})`.
-   * A reservation whose retirement settled its approval but did not commit is finished first (see `retireUnsigned`) and
-   * the claim is then new. Another operation holding the signer is `signer_lane_busy`; a nonce without a safe successor is `invalid_nonce`.
-   * `beforeClaim()`, when given, runs first under the signer's lock; a throw refuses the claim and nothing is read or written.
+   * Claims the signer for `operation` and `operationKey` under its lock, before any nonce is chosen. `inputDigest`, when
+   * given, is the digest `bindSigned` must present. Returns `{reservation, nonce}`: the stored reservation unchanged when
+   * this operation already holds the signer and dispatch has not started (no write and no chain read), else a new claim at
+   * `max(chain + 1, floor)`, where `chain` is read through `readChainNonce({signal})`. A reservation whose retirement
+   * settled its approval but did not commit is finished first (see `retireUnsigned`) and the claim is then new. Another
+   * operation, a claim whose dispatch has started, or a different stored input digest is `signer_lane_busy`. A nonce
+   * without a safe successor is `invalid_nonce`. `beforeClaim()`, when given, runs first under the signer's lock; a throw
+   * refuses the claim and nothing is read or written.
    */
-  async function reserve({ signer, operation, operationKey, readChainNonce, signal, beforeClaim } = {}) {
+  async function reserve({ signer, operation, operationKey, inputDigest, readChainNonce, signal, beforeClaim } = {}) {
     check(isAddress(signer) && OPERATIONS.includes(operation) && isText(operationKey) && typeof readChainNonce === 'function', 'invalid claim');
+    check(inputDigest === undefined || inputDigest === null || isHex64(inputDigest), 'invalid input digest');
+    const digest = inputDigest ?? null;
     return journal.withWalletLock(keyOf(signer), async () => {
       await beforeClaim?.();
       signal?.throwIfAborted();
@@ -177,7 +218,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         unfinishedRetirements.delete(signer);
       }
       if (record?.active) {
-        if (record.active.operation !== operation || record.active.operationKey !== operationKey) fail('signer_lane_busy');
+        if (record.active.dispatch !== null || record.active.operation !== operation || record.active.operationKey !== operationKey) fail('signer_lane_busy');
+        if (record.active.inputDigest !== null && digest !== null && record.active.inputDigest !== digest) fail('signer_lane_busy');
         return { reservation: record, nonce: record.active.nonce };
       }
       const floor = record?.floor ?? 0;
@@ -188,7 +230,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const nonce = Math.max(chain + 1, floor), revision = (record?.revision ?? 0) + 1;
       check(isCount(revision), 'revision exhausted');
       const reservation = await write({ format: FORMAT, network: pins.network, chainIdentity: pins.chainIdentity, pinVersion: pins.pinVersion,
-        signer, revision, floor, active: { attemptId: randomUUID(), operation, operationKey, nonce, approvalIntent: null, approvalId: null, signed: null } });
+        signer, revision, floor, attempts: record?.attempts ?? [],
+        active: { attemptId: randomUUID(), operation, operationKey, nonce, approvalIntent: null, approvalId: null, signed: null, inputDigest: digest, dispatch: null } });
       return { reservation, nonce };
     });
   }
@@ -221,19 +264,55 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   }
   /**
    * Stores the exact signed projection `{txHash, projectionText, inputDigest}` in one write and returns the reservation
-   * holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, and a projection whose
-   * hash, signer, nonce or Ed25519 signature do not match. Refuses `signer_retirement_unfinished` for a reservation whose
-   * retirement settled the approval released but did not commit.
+   * holding it. The same write appends an attempt the record keeps after the reservation ends. Refuses a stale handle, a
+   * reservation without an approval, bytes already bound, an input digest other than the one `reserve` stored, and a
+   * projection whose hash, signer, nonce or Ed25519 signature do not match. Refuses `signer_retirement_unfinished` for a
+   * reservation whose retirement settled the approval released but did not commit.
    */
   async function bindSigned(reservation, { txHash, projectionText, inputDigest } = {}) {
-    return update(reservation, ({ signer, revision, active }) => {
+    return update(reservation, ({ signer, revision, active, attempts }) => {
       check(active.signed === null, 'signed bytes already bound');
       if (unfinishedRetirements.get(signer) === active.attemptId) fail('signer_retirement_unfinished', 'the approval was released and the retirement is not committed');
       check(active.approvalId !== null || (active.approvalIntent !== null && manualApprovals.get(signer) === revision), 'approval required before signed binding');
+      if (active.inputDigest !== null && active.inputDigest !== inputDigest) fail('signer_reservation_invalid', 'input digest mismatch');
       const signed = { txHash, inputDigest, projectionText };
       validateSigned(signed, signer, active.nonce);
-      return { ...active, signed };
+      const attempt = { txHash, inputDigest, nonce: active.nonce, operation: active.operation, operationKey: active.operationKey };
+      const known = attempts.find(row => row.txHash === txHash);
+      const sameAttempt = known && known.inputDigest === attempt.inputDigest && known.nonce === attempt.nonce && known.operation === attempt.operation && known.operationKey === attempt.operationKey
+        && (known.projectionText === undefined || known.projectionText === projectionText);
+      if (known && !sameAttempt) fail('signer_reservation_invalid', 'attempt record conflict');
+      return { active: { ...active, signed }, attempts: known ? attempts : [...attempts, attempt] };
     });
+  }
+  /**
+   * Records `started` before a send and `answered` after the send's answer, and returns the reservation. The caller must
+   * already hold this signer's lock: this does not take it. The same stage again changes nothing. A `started` note after
+   * `answered` changes nothing.
+   */
+  function noteDispatch(reservation, stage) {
+    check(stage === 'started' || stage === 'answered', 'invalid dispatch stage');
+    return apply(reservation, ({ active }) => {
+      check(active.signed !== null, 'signed bytes required before dispatch');
+      if (active.dispatch === stage || (stage === 'started' && active.dispatch === 'answered')) return UNCHANGED;
+      if (stage === 'started') check(active.dispatch === null, 'dispatch already noted');
+      if (stage === 'answered') check(active.dispatch === 'started', 'dispatch has not started');
+      return { ...active, dispatch: stage };
+    });
+  }
+  /**
+   * The attempt `{txHash, inputDigest, projectionText, nonce, operation, operationKey}` stored for this hash, or null.
+   * It remains after `consume` and `retireUndispatched` clear the live claim.
+   */
+  async function attemptByHash(signer, txHash) {
+    check(isAddress(signer) && isHex64(txHash), 'invalid attempt query');
+    const archived = await journal.get(attemptKey(signer, txHash));
+    if (archived?.format === ATTEMPT_FORMAT && archived.txHash === txHash) return archived;
+    const record = await readRecord(signer);
+    const attempt = record?.attempts.find(row => row.txHash === txHash) ?? null;
+    if (attempt === null) return null;
+    const signed = record.active?.signed;
+    return signed?.txHash === txHash ? { ...attempt, projectionText: signed.projectionText } : attempt;
   }
 
   /**
@@ -276,6 +355,21 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     if (unfinishedRetirements.get(retired.signer) === reservation.active.attemptId) unfinishedRetirements.delete(retired.signer);
     return retired;
   }
+  /**
+   * Ends a reservation whose signed bytes were never dispatched, when `chainNonce` is below the reserved nonce: settles
+   * the approval released, then clears the claim and keeps the floor and the attempt. A dispatch that has started, a
+   * chain nonce that has reached the reserved nonce, or a reservation with no signed bytes is refused and nothing changes.
+   */
+  async function retireUndispatched(reservation, chainNonce) {
+    check(isCount(chainNonce), 'invalid chain nonce');
+    return update(reservation, async record => {
+      const { active } = record;
+      check(active.signed !== null && active.dispatch === null, 'only a never-dispatched signed reservation can be retired this way');
+      if (chainNonce >= active.nonce) fail('signer_lane_busy', 'the chain nonce does not show the reserved nonce unused');
+      await settle(active.approvalId, active.approvalIntent, 'released', 'never-dispatched');
+      return { active: null, attempts: await archiveAttempt(record) };
+    });
+  }
   // Settles the approval of an unsigned reservation released, then marks the reservation unfinished until its put commits.
   async function settleRetirement(record) {
     check(record.active.signed === null, 'signed bytes cannot be retired as unsigned');
@@ -291,12 +385,13 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * ends all the same. The handle is stale afterwards. Returns the stored record.
    */
   async function consume(reservation, observation, { approvalEnded = false } = {}) {
-    return update(reservation, async ({ active }) => {
+    return update(reservation, async record => {
+      const { active } = record;
       check(active.signed !== null, 'signed bytes required');
       const { txHash, projectionText } = active.signed;
       if (!(observation?.status === 'executed' && observation.authenticated === true && observation.txHash === txHash && observation.projectionText === projectionText)) fail('signer_execution_unproven');
       if (!approvalEnded) await settle(active.approvalId, active.approvalIntent, 'spent', 'executed');
-      return SPENT;
+      return { active: SPENT, attempts: await archiveAttempt(record) };
     });
   }
   /**
@@ -313,5 +408,5 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       if (record.active?.signed === null) await retireUnsigned(record);
     }
   }
-  return Object.freeze({ reserve, bindApprovalIntent, bindApproval, bindSigned, renewApproval, retireUnsigned, consume, recover, current: readRecord });
+  return Object.freeze({ reserve, bindApprovalIntent, bindApproval, bindSigned, noteDispatch, renewApproval, retireUnsigned, retireUndispatched, consume, recover, attemptByHash, current: readRecord });
 }

@@ -353,18 +353,19 @@ test("release() of an unused hold never rejects: a retirement that fails resolve
   assert.equal((await signWith(w, input, next)).nonce, FIRST_NONCE); assertNothingSent(w);
 });
 
-test("an approveAhead aborted while the ledger has not answered keeps the reservation as signer_reservation_uncertain and asks nothing more; after the next construction's recovery the next approval signs at the same nonce", async t => {
+test("an approveAhead aborted while the ledger has not answered keeps the reservation until the ledger can be read; the next call then releases that approval and approves at the same nonce", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w), stop = new AbortController();
   w.approval.script.push(() => { stop.abort(new Error('TEST-deadline')); return new Promise(() => {}); });
   await assert.rejects(w.adapter.approveAhead(input, { signal: stop.signal }), error => error.code === 'signer_reservation_uncertain' && /TEST-deadline/.test(error.cause?.message));
   const kept = await recordOf(w);
   assert.equal(kept.active.approvalIntent, w.approval.entries[0].requestText, 'the request text is kept'); assert.equal(kept.active.approvalId, null);
+  w.approval.lookupDown = true;
   await assert.rejects(w.adapter.approveAhead(input), { code: 'signer_reservation_uncertain' });
-  assert.deepEqual(await recordOf(w), kept, 'the second call writes nothing'); assert.equal(w.approval.prepared.length, 1, 'and asks nothing');
+  assert.deepEqual(await recordOf(w), kept, 'an unreadable ledger writes nothing'); assert.equal(w.approval.prepared.length, 1, 'and asks nothing');
   assert.equal(w.innerSigns.length, 0);
-  await w.restart();
-  assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], 'recovery finds the preparation by its exact text and releases it once');
+  w.approval.lookupDown = false;
   const { approval: next } = await w.adapter.approveAhead(input);
+  assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], 'the stored approval is released once the ledger can be read');
   assert.equal(w.approval.prepared.length, 2);
   assert.equal((await signWith(w, input, next)).nonce, FIRST_NONCE); assertNothingSent(w);
 });
