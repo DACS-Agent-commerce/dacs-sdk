@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { assertCompletedPurchase, checked, launchDriver, restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
+import { assertCheckedPurchase, assertCompletedPurchase, checked, event, launchDriver, refusal,
+  restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
@@ -121,12 +122,6 @@ async function setup(t, options = {}) {
   return { ...world, directory, consumer, config, configure, store, secret, channel, asked, trace, run, direct, query, operation, node };
 }
 
-function refusal(result, code, exit = 1) {
-  assert.equal(result.exitCode, exit, result.stderr);
-  assert.equal(result.lines.at(-1)?.code, code, result.stderr);
-  assert.ok(result.stderr.includes(code));
-  assert.ok(!result.lines.some(line => line.outcome === "deliverable-verified"));
-}
 const completed = (result, total) => assertCompletedPurchase(result, results.get(result), total);
 
 caseTest("the public verifier holds the payment rail before any operation or signature", async t => {
@@ -272,12 +267,6 @@ const protocolKeys = ["authority", "sourceCapability", "nativePaymentEvidence", 
   "receiptFeeCeilings", "buyerMandateCapOs", "close", "nativeSellerCommitment", "buyerAccess"];
 const nested = ["walletAgreement", "nativeSellerCommitment", "nativeAgreementPayment", "nativePaymentEvidence",
   "sellerTransport", "demDeliveryContext", "nativeDemDelivery"];
-const event = (w, name) => {
-  const rows = w.trace().filter(row => row.name === name);
-  assert.equal(rows.length, 1, name);
-  return rows[0];
-};
-
 caseTest("the factories share one verifier and use separate public and settlement readers", async t => {
   const w = await setup(t, { trace: true, control: "callbacks" });
   await completed(await w.run());
@@ -413,8 +402,18 @@ caseTest("only the canonical RPC root reaches enrollment and the wallet owner", 
     for (const name of ["openBuyerEnrollment", "createNodeTransportOwner"]) assert.equal(event(w, name).endpoint, w.config.chainRpcOrigin + "/");
     event(w, "wallet-opened");
   }
-  const bad = await setup(t, { trace: true, edits: [['chainRpcOrigin + "/"', "chainRpcOrigin"]] });
-  assert.equal((await bad.run()).exitCode, 1);
+});
+
+for (const factory of ["openBuyerEnrollment", "createNodeTransportOwner"]) caseTest(factory + " refuses a slashless RPC origin", async t => {
+  const owner = factory === "createNodeTransportOwner";
+  const edits = [[factory + "({ endpoint,", factory + "({ endpoint: chainRpcOrigin,"]];
+  const bad = await setup(t, { trace: true, edits });
+  refusal(await bad.run(), "transport_mismatch");
+  assert.equal(event(bad, "openBuyerEnrollment").endpoint, bad.config.chainRpcOrigin + (owner ? "/" : ""));
+  if (owner) assert.equal(event(bad, factory).endpoint, bad.config.chainRpcOrigin);
+  else assert.ok(!bad.trace().some(row => row.name === "createNodeTransportOwner"));
+  assert.equal(bad.trace().filter(row => row.name === "enrollment-closed").length, owner ? 1 : 0);
+  assert.equal(bad.asked().filter(paid).length, 0);
   assert.ok(!bad.trace().some(row => row.name === "wallet-opened"));
   assert.deepEqual(bad.checkpoint(), noWrites);
 });
@@ -579,20 +578,18 @@ caseTest("a paid permit works once for the original request on its own wallet vi
 caseTest("the entry accepts both fee formats and rejects incomplete or inconsistent evidence", async t => {
   for (const feeForm of ["strings", "numbers"]) {
     const w = await setup(t, { feeForm });
-    const answer = await w.run(), { lines } = answer;
+    const answer = await w.run();
     await completed(answer);
-    const passed = await checked(lines);
-    assert.equal(passed.outcome, "passed");
-    assert.equal(passed.jobId, lines[3].jobId);
-    assert.deepEqual(passed.paidWrites.map(write => write.hash), lines.slice(1, 3).map(write => write.hash));
-    for (const index of [1, 2]) {
-      await assert.rejects(checked(lines.filter((_, i) => i !== index)));
-      const over = lines.with(index, { ...lines[index], feeTotalOs: "18000000001" });
-      await assert.rejects(checked(over), { code: "fee_total_over_ceiling" });
-    }
-    await assert.rejects(checked([lines[0], { ...lines[1], hash: lines[2].hash }, ...lines.slice(2)]));
-    await assert.rejects(checked([...lines.slice(0, 3), { outcome: lines[3].outcome, jobId: passed.jobId }]));
+    await assertCheckedPurchase(answer.lines);
   }
+});
+
+caseTest("the checker refuses the numeric fees reported above the ceiling after both writes", async t => {
+  const w = await setup(t, { feeForm: "numbers", control: "readback-18000000001" });
+  w.node.readbackFees = { network_fee: 16_000_000_000, rpc_fee: 1_000_000_000, additional_fee: 1 };
+  const result = await w.run();
+  await completed(result, "18000000001");
+  await assert.rejects(checked(result.lines), { code: "fee_total_over_ceiling" });
 });
 
 caseTest("the child accepts approval only from the host channel", async t => {

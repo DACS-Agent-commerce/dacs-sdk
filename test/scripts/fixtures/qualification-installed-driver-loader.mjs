@@ -53,13 +53,15 @@ export function install(loader) {
   };
   const stops = new WeakMap(), readers = [], endpoints = new WeakSet();
   let next = 0, enrollment, authority, session, inputs, admission, verifier, receipts, delivery, capability, ops, operationId;
+  let readingFees = false;
   function observe(reader) {
     const readOnly = Object.isFrozen(reader) && !Object.keys(reader).some(key => /send|write|broadcast/i.test(key));
     assert.ok(readOnly && reader.rpcOrigin && reader.observer && reader.evidenceMode);
     // The RPC only quotes whole DEM. Exercise single-OS boundaries on its public reader.
-    if (!readers.length && control?.startsWith("fee-")) {
-      const fee = BigInt(control.slice(4));
-      reader = Object.freeze({ ...reader, getTransactionFees: async () => fee });
+    if (!readers.length && /^(fee|readback)-/.test(control)) {
+      const [phase, amount] = control.split("-"), { getTransactionFees } = reader;
+      reader = Object.freeze({ ...reader, getTransactionFees: async () =>
+        phase === "fee" || readingFees ? BigInt(amount) : getTransactionFees() });
     }
     readers.push(reader);
     trace("reader", { network: reader.network, readOnly });
@@ -134,7 +136,9 @@ export function install(loader) {
       let result;
       try { result = real(options); }
       catch (error) { trace("refused", { factory: name, type: error.name }); throw error; }
-      if (name === "openBuyerEnrollment") return result.then(value => enrollment = value);
+      if (name === "openBuyerEnrollment") return result.then(value => enrollment = Object.freeze({
+        ...value, close() { value.close(); trace("enrollment-closed"); },
+      }));
       if (name === "openKeystoreWalletSession") return result.then(value => { trace("wallet-opened"); return session = value; });
       if (name === "createBuyerHostInputs") {
         endpoints.add(result.endpointProofFor);
@@ -203,7 +207,10 @@ export function install(loader) {
       return answer;
     } });
   }
-  globalThis.purchaseFixture = { wrap, send, event, observe, instrument, async callbacks() {
+  globalThis.purchaseFixture = { wrap, send, observe, instrument, async fees() {
+    await event("fees");
+    readingFees = true;
+  }, async callbacks() {
     if (control !== "callbacks") return;
     const { delivery: saved, chainReadback } = ops.getByHandoff(operationId, ops.handoffTokenFor(operationId)).state.protocol;
     const logicalAddress = saved.deliverableRef.anchor.locator, signedProjection = chainReadback[logicalAddress];
@@ -235,7 +242,7 @@ export function install(loader) {
       let source = wrapImports(readFileSync(new URL(url), "utf8"), loader);
       source = source.replace("return Object.freeze(wrapper);", "return fixture.observe(Object.freeze(wrapper));")
         .replace("const completed = await", "fixture.instrument(purchase); const completed = await")
-        .replace("await report(completed", 'await fixture.callbacks(); await fixture.event("fees"); await report(completed');
+        .replace("await report(completed", "await fixture.callbacks(); await fixture.fees(); await report(completed");
       return { format: "module", source, shortCircuit: true };
     }
     if (url.endsWith("/dacs-client/src/dacs/seller-https-connector.mjs")) {

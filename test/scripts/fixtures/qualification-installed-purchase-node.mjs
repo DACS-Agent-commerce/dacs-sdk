@@ -68,7 +68,7 @@ export function createInstalledPurchaseNode({ feeForm }) {
       const body = await response.json();
       if (body.response.content) {
         const unit = feeForm === "numbers" ? Number : String;
-        body.response.content.transaction_fee = { network_fee: unit(1e9), rpc_fee: unit(1e9), additional_fee: unit(0) };
+        body.response.content.transaction_fee = node.readbackFees ?? { network_fee: unit(1e9), rpc_fee: unit(1e9), additional_fee: unit(0) };
       }
       return Response.json(body);
     }
