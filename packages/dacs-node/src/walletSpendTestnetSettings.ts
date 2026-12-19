@@ -143,6 +143,18 @@ function rpcUrl(value: string, reasonCode: string, setting: string): string {
   return value;
 }
 
+/**
+ * The Demos node address under the start check's endpoint rule: https, and nothing after the origin but
+ * the root path, so no user, password, path, query or fragment, not even an empty `?` or `#`.
+ */
+function demosRpcUrl(value: string): string {
+  const url = parsedUrl(value, "demos-rpc-url-refused", DEMOS_RPC_SETTING);
+  if (url.protocol !== "https:" || url.href !== `${url.origin}/`) {
+    refuse("demos-rpc-url-refused", DEMOS_RPC_SETTING);
+  }
+  return value;
+}
+
 /** A data directory path, resolved; not opened here. */
 function dataDirectoryPath(value: string, setting: string): string {
   return value.includes("\0") ? refuse("setting-invalid", setting) : resolve(value);
@@ -281,9 +293,11 @@ async function loadPayDemLane(
       (isWithin(x402DataDirectory, dataDirectory) || isWithin(dataDirectory, x402DataDirectory))) {
     refuse("setting-invalid", DEM_DATA_SETTING);
   }
-  const demosRpcUrl = rpcUrl(required(environment, DEMOS_RPC_SETTING), "demos-rpc-url-refused", DEMOS_RPC_SETTING);
+  const nodeUrl = demosRpcUrl(required(environment, DEMOS_RPC_SETTING));
   const policy = await loadPolicy(required(environment, DEM_POLICY_SETTING), DEM_POLICY_SETTING, DEM_POLICY_RULE);
-  return Object.freeze({ dataDirectory, demosRpcUrl, policy, policyHash: dacsWalletSpendPolicyHashV1(policy) });
+  return Object.freeze({
+    dataDirectory, demosRpcUrl: nodeUrl, policy, policyHash: dacsWalletSpendPolicyHashV1(policy),
+  });
 }
 
 /** Derives the witness public key and zeroes the seed when it differs from the pinned key. */
