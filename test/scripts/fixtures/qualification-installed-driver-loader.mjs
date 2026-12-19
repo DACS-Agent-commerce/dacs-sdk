@@ -56,6 +56,11 @@ export function install(loader) {
   function observe(reader) {
     const readOnly = Object.isFrozen(reader) && !Object.keys(reader).some(key => /send|write|broadcast/i.test(key));
     assert.ok(readOnly && reader.rpcOrigin && reader.observer && reader.evidenceMode);
+    // The RPC only quotes whole DEM. Exercise single-OS boundaries on its public reader.
+    if (!readers.length && control?.startsWith("fee-")) {
+      const fee = BigInt(control.slice(4));
+      reader = Object.freeze({ ...reader, getTransactionFees: async () => fee });
+    }
     readers.push(reader);
     trace("reader", { network: reader.network, readOnly });
     return reader;
@@ -124,6 +129,7 @@ export function install(loader) {
           fields.same = typeof options.sellerOrigin === "string" && options.sellerOrigin === launch.sellerOrigin && options.chain === readers[1];
           break;
       }
+      if (name === "createProtocolPurchases" || name === "createPurchaseService") fields.feeCeilingOs = options.feeCeilingOs;
       trace(name, fields);
       let result;
       try { result = real(options); }
@@ -182,6 +188,7 @@ export function install(loader) {
         let result;
         try { result = await method(...args); }
         catch (error) {
+          if (error.code === "write-fee-cap") trace("fee-refused", { code: error.code });
           if (name === "prepare" && error.code === "listing_not_transactable") {
             await event("held", error.details.checks.some(row => !row.ok && /rail/i.test(row.detail)));
           }
