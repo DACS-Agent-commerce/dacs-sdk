@@ -208,8 +208,10 @@ test('corrupt duplicate or missing journal evidence refuses recovery without a s
     ['lane row only', (w, p) => w.sendRecorded(p, { hash: A, laneOnly: true })],
     ['signed history only', (w, p) => historyRecord(w, p, transferBytes(w, p))],
     ['malformed signed history', (w, p) => historyRecord(w, p, 'TEST-not-a-transaction')],
-    ...['{}', 'null', '{"content":null}', '{"content":"x"}', '[]'].map((json) => [`signed history of valid JSON ${json}`, (w, p) => historyRecord(w, p, Buffer.from(json).toString('base64'))]),
+    ...['{}', 'null', '{"content":null}', '{"content":"x"}', '{"content":[]}', '[]'].map((json) => [`signed history of valid JSON ${json}`, (w, p) => historyRecord(w, p, Buffer.from(json).toString('base64'))]),
     ['intent row with no transaction content', (w) => w.durable.put(`devnet/native-transfer/${A}`, { stage: 'broadcast-accepted', hash: A, signedTransaction: { hash: A, content: null } })],
+    ['intent row with an array as transaction content', (w) => w.durable.put(`devnet/native-transfer/${A}`, { stage: 'broadcast-accepted', hash: A, signedTransaction: { hash: A, content: [] } })],
+    ['payer lane row with an array as transaction content', (w) => w.durable.put(nativeWalletLaneKey(w.native.source.pins, w.wallet.address), { stage: 'broadcast-accepted', hash: A, signedTransaction: { hash: A, content: [] } })],
     ['payer lane row with no transaction content', (w) => w.durable.put(nativeWalletLaneKey(w.native.source.pins, w.wallet.address), { stage: 'broadcast-accepted', hash: A, signedTransaction: { hash: A } })],
     ['other pin version', async (w, p) => {
       const row = await w.sendRecorded(p, { hash: A });
