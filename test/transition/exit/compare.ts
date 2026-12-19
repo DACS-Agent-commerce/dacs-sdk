@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalize } from "../../../src/canonical/jcs.js";
+import { deepFreeze } from "../../../src/internal/deepFreeze.js";
 import { decode } from "../../../packages/contracts/src/recovery/v1/decode.js";
 import { encode, TRANSITIONS_DIGEST } from "../../../packages/contracts/src/recovery/v1/encode.js";
 import table from "../../../packages/contracts/src/recovery/v1/transitions.json" with { type: "json" };
@@ -200,8 +201,8 @@ export function loadCase(caseId: string, corpusRoot: string) {
   const prior = { state, exposure };
   const purchaseExpected: Expected = { ...lookup, revision: 2, prior };
   const recoveryBytes = encode({ ...base, revision: 2, prior, event: eventFor(current, source, prior) });
-  const binding = { operationId, subject: { ...subject }, revision: 2, request, source, ...coordinates };
-  const expected = { operationId, accountId: subject.accountId, jobId: subject.jobId, journalId, lane: laneKey, ...coordinates };
+  const binding = deepFreeze({ operationId, subject: { ...subject }, revision: 2, request, source, ...coordinates });
+  const expected = deepFreeze({ operationId, accountId: subject.accountId, jobId: subject.jobId, journalId, lane: laneKey, ...coordinates });
   const input: Candidate = { operationExport, journalExport, packets: [], packetExpectations: [], pointer: pointer.reportedTxHash,
     sourceEvent, retained, recoveryBytes, binding, purchaseExpected };
   return { id, rawCase, ...input, expected, provenance };
@@ -239,15 +240,18 @@ function compare(id: string, old: RawCase["expected"], model: Model, view: View,
   }
   const [, , current, status] = vector(id);
   const target = answer(current);
-  const digests = { operation: sha(input.operationExport), journal: sha(input.journalExport) };
-  const { views, trace } = expectedTrace(id, input, digests);
+  const { operationExport, journalExport, recoveryBytes, ...trusted } = input;
+  const { operationExport: sql, journalExport: journal, recoveryBytes: recovery, ...received } = candidate;
+  const clean = { operation: sha(operationExport), journal: sha(journalExport) };
+  const delivered = { operation: sha(sql), journal: sha(journal) };
+  const { views, trace } = expectedTrace(id, input, clean);
   check("outcome", "state", target.state, model.state, old.outcome);
   check("authority", "permittedCalls", target.permittedCalls, model.permittedCalls, old.permittedCalls);
   check("authority", "exposure", target.exposure, model.exposure);
   check("proof", "proofRequests", [], model.proofRequests);
   check("effect", "counts", { sends: 0, claims: 0, enrollments: 0 }, model.counts);
   for (const field of ["operation", "journal"] as const) {
-    check("other", "rawDigests." + field, digests[field], view.rawDigests?.[field]);
+    check("other", "rawDigests." + field, delivered[field], view.rawDigests?.[field]);
   }
   const { exposure, payment, delivery, audit } = view;
   check("authority", "view.exposure", model.exposure, exposure);
@@ -261,10 +265,8 @@ function compare(id: string, old: RawCase["expected"], model: Model, view: View,
     check("authority", "view.permittedCalls", model.permittedCalls, summary?.permittedCalls, old.permittedCalls);
     check("proof", "view.proofRequests", model.proofRequests, summary?.proofRequests);
   }
-  const { operationExport, journalExport, recoveryBytes, ...trusted } = input;
-  const { operationExport: sql, journalExport: journal, recoveryBytes: recovery, ...received } = candidate;
-  check("authority", "operationExport", sha(operationExport), sha(sql));
-  check("authority", "journalExport", sha(journalExport), sha(journal));
+  check("authority", "operationExport", clean.operation, delivered.operation);
+  check("authority", "journalExport", clean.journal, delivered.journal);
   check("authority", "recoveryBytes", sha(recoveryBytes), sha(recovery));
   check("authority", "bindings", trusted, received);
   const authorityDifference = differences.length > 0;

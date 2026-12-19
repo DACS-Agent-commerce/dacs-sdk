@@ -12,6 +12,7 @@ import { canonicalize } from "../../../src/canonical/jcs.js";
 import { traceDigest } from "../../../packages/testkit/recovery/v1/trace.js";
 import { TRANSITIONS_DIGEST } from "../../../packages/contracts/src/recovery/v1/encode.js";
 import schedules from "../crash/schedules.json" with { type: "json" };
+import { loadCase } from "./compare.js";
 
 const root = process.cwd(), corpus = resolve("test/transition/cases/v1");
 const consumer = "test/transition/exit/consumer.mjs", compiled = "test/transition/exit/compare.js";
@@ -282,6 +283,15 @@ function inspect(id: string, variant: Variant = {}) {
     const records = read(join(dir, "calls")).trimEnd().split("\n").map(row => JSON.parse(row));
     assert.deepEqual(records, calls);
     assert.deepEqual(actual.view, digest ? { ...view, rawDigests: { ...rawDigests, [digest]: "f".repeat(64) } } : view);
+    const differences = actual.discrepancies.differences;
+    assert.deepEqual(differences.filter(item => item.field.startsWith("rawDigests.")), digest ? [
+      { category: "other", field: "rawDigests." + digest, old: null, model: rawDigests[digest], new: "f".repeat(64) },
+    ] : []);
+    for (const [field, delivered] of [["operationExport", operationExport], ["journalExport", journalExport]] as const) {
+      assert.deepEqual(differences.filter(item => item.field === field), delivered === input[field] ? [] : [
+        { category: "authority", field, old: null, model: sha(input[field]), new: sha(delivered) },
+      ]);
+    }
     assert.equal(actual.id, id);
     assert.deepEqual(actual.model, model);
     assert.equal(actual.oldOutcome, old.outcome);
@@ -296,6 +306,11 @@ function inspect(id: string, variant: Variant = {}) {
   });
 }
 
+function inspectChangedExport(digest: "operation" | "journal", variant: Variant) {
+  inspect(match, variant);
+  inspect(match, { ...variant, digest });
+}
+
 function without(value: object, key: string) {
   assert(Object.hasOwn(value, key));
   return Object.fromEntries(Object.entries(value).filter(([field]) => field !== key));
@@ -306,6 +321,15 @@ function capture() {
   for (const [id] of cases) if (!ordinary.has(id)) ordinary.set(id, result(clean, id));
   return [...ordinary.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
+
+test("Each case freezes the independent binding and expected tuple", () => {
+  for (const id of ids) {
+    const { binding, expected } = loadCase(id, corpus);
+    for (const [name, value] of Object.entries({ binding, subject: binding.subject, source: binding.source, expected })) {
+      assert(Object.isFrozen(value), `${id} has a writable ${name}`);
+    }
+  }
+});
 
 test("Each saved case keeps its evidence", () => {
   for (const row of capture()) {
@@ -354,7 +378,7 @@ test("A bad copy stops at the intended check", () => {
   for (const key of ["request_hash", "state"]) {
     const sql = JSON.parse(operationExport);
     delete sql.operation[key];
-    inspect(match, { statement: `const sql = JSON.parse(new TextDecoder().decode(candidate.operationExport));
+    inspectChangedExport("operation", { statement: `const sql = JSON.parse(new TextDecoder().decode(candidate.operationExport));
       delete sql.operation.${key}; candidate.operationExport = bytes(sql);`,
       patch: { operationExport: canonicalize(sql) }, stop: "readPurchaseExport", reason: "invalid_operation" });
   }
@@ -369,7 +393,7 @@ test("Conflicting evidence cannot grant permission", () => {
   inspect(match, { ...history, statement: 'candidate.retained.laneKey = "other";', patch: { retained: { laneKey: "other", hash: issued } } });
   const original = JSON.parse(input.journalExport);
   const entry = original.journal.entries[0];
-  const change = (statement: string, journal: object, reason: string, selected?: object) => inspect(match, {
+  const change = (statement: string, journal: object, reason: string, selected?: object) => inspectChangedExport("journal", {
     statement: `const copy = JSON.parse(new TextDecoder().decode(candidate.journalExport));
       ${statement} candidate.journalExport = bytes(copy);`,
     patch: { journalExport: canonicalize({ ...original, journal }) }, reason, selected,
@@ -407,7 +431,7 @@ test("The consumer uses only the public entry", () => {
   const imports = [...read(path).matchAll(/from "([^"]+)"/g)].map(([, specifier]) => specifier)
     .filter((name): name is string => !!name && !name.startsWith("node:")).map(name => resolve(dirname(path), name));
   const allowed = [modules.encode, modules.decode, modules.expectView, modules.reconcile,
-    "packages/testkit/recovery/v1/trace.js", recovery + "transitions.json", "src/canonical/jcs.js"];
+    "packages/testkit/recovery/v1/trace.js", recovery + "transitions.json", "src/canonical/jcs.js", "src/internal/deepFreeze.js"];
   assert.deepEqual(imports.sort(), allowed.map(file => join(clean, file)).sort());
   for (const file of imports) assert(existsSync(file));
   for (const hang of [false, true]) {
