@@ -14,7 +14,7 @@ const isFixtureLabel = value => typeof value === 'string' && value.startsWith('T
  * Returns an opaque capability for delegated seller commands. The expiry policy,
  * endpoint proof resolver and effect boundary are required. The endpoint proof
  * resolver is accepted but not read for delegated purchases. An optional
- * `delegatedCommandsFor(operation)` returns the seller endpoint. A purchase with
+ * `delegatedCommandsFor(operation)` returns `{ endpoint, approval }` with synchronous `readBeginState` and `read` methods on `approval`. A purchase with
  * no delegated endpoint refuses before a seller request is signed or sent.
  * `authority` is a `TEST-` label or a token admitted for `binding`.
  * Throws `session_signer_unsupported` if a session signer is supplied, before

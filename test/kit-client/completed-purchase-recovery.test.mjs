@@ -94,6 +94,7 @@ async function assertRecoveredByReadback(run, world) {
   assert.deepEqual({ status: resumed.status, paymentHash: resumed.paymentHash, recoverySource: resumed.recoverySource },
     { status: 'settled_verified', paymentHash: transfer.hash, recoverySource: RETAINED });
   assert.ok(run.node.applied.has(transfer.hash), 'the attached hash is the applied transfer');
+  assert.ok(deliveredVerified(savedOperation(world, run.operationId)), 'the reopened buyer verified delivery for the recovered payment');
   const { payment, paymentRecovery } = protocolStatus(world, requestOf(run));
   assert.deepEqual({ payment: payment.txHash, recovery: paymentRecovery.txHash, source: paymentRecovery.source }, { payment: transfer.hash, recovery: transfer.hash, source: RETAINED });
   assertOneNativeSend(run.node.broadcasts);

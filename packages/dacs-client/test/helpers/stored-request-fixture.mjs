@@ -49,7 +49,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
     sessionDelegation: w.delegation, sessionBegin: { scope: { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin: w.pin,
       contextScopeHash: 'c'.repeat(64), agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } } } : {};
   const p = await purchase(t, w, { status, paid, configureTerms, signedListing: paid ? made.listing : undefined,
-    ...(delegated ? { delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }) } : {}),
+    ...(delegated ? { delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }) } : {}),
     protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true }, ...delegatedPatch } });
   const bytes = value => Buffer.from(canonicalize(value));
   const evidence = async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) });

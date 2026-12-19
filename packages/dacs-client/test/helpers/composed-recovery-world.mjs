@@ -1,3 +1,4 @@
+import { fixtureApproval } from './approval-reader.mjs';
 // The client's public protocol factory and purchase service buying from the kit's composed seller host, through delivery, on one
 // loopback chain both parties write to and read back from. Nothing is fabricated for either party: the Agreement, the seller's
 // commitment, the native transfer and the delivery records are the parties' own signed writes. The stand-ins are the chain itself
@@ -623,7 +624,7 @@ export async function composedWorld(t, { commitOnSignature }) {
   };
   world.sessionKey = testWallet(SESSION_KEY_TAG);
   const proof = await kitEndpointProof({ binding, local: TEST_CONNECTION, listingPin: host.listingPin, ready: true, now: NOW });
-  const sellerTransport = client.createSourceDemoSellerTransport({ authority: 'TEST-wire', delegatedCommandsFor: () => ({ endpoint: FIXTURE_ENDPOINT }),
+  const sellerTransport = client.createSourceDemoSellerTransport({ authority: 'TEST-wire', delegatedCommandsFor: () => ({ endpoint: FIXTURE_ENDPOINT, approval: current.reader }),
     endpointProofFor: () => proof, sessionPolicyFor: () => ({ expiresAt: world.clock() + DELEGATION_LIFETIME_MS }), effectBoundary: requestBoundary(t, world.admission).boundary });
   const support = kit.purchaseSupport(f.config.listing);
   world.seller = seller;
@@ -660,7 +661,7 @@ export async function composedWorld(t, { commitOnSignature }) {
     const service = client.createPurchaseService({ admission: world.admission, db, ops, coordinates, store, protocol, chain, challenges, now, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS,
       accounts: { listWallets: () => [{ address: buyer.address }] }, verifier: listingVerifier, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE },
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, purchaseLimits: WORLD_PURCHASE_LIMITS } });
-    return { db, journal, ops, coordinates, protocol, service };
+    return { db, journal, ops, coordinates, protocol, service, reader: fixtureApproval({ db, binding: world.admission.binding }) };
   };
   current = open('create');
   current.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(NOW).toISOString());
