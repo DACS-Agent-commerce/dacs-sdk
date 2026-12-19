@@ -1,6 +1,27 @@
 import { describe, expect, it } from "vitest";
 
-import { snapshotWireJsonRead } from "../../src/canonical/snapshot.js";
+import {
+  snapshotCanonicalJson,
+  snapshotCanonicalJsonObject,
+  snapshotWireJsonRead,
+} from "../../src/canonical/snapshot.js";
+import { DacsError, isDacsErrorCode } from "../../src/errors.js";
+
+function thrownBy(action: () => unknown): DacsError {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof DacsError) return error;
+    throw error;
+  }
+  throw new Error("expected the action to throw");
+}
+
+function expectCatalogCode(error: DacsError, code: string): void {
+  expect(error.code).toBe(code);
+  expect(isDacsErrorCode(error.code ?? "")).toBe(true);
+  expect(error.category).toBe("permanent");
+}
 
 describe("snapshotWireJsonRead", () => {
   it("owns frozen wire JSON without sorting keys or normalising strings", () => {
@@ -47,5 +68,55 @@ describe("snapshotWireJsonRead", () => {
   ])("rejects %s input", (_label, value) => {
     expect(() => snapshotWireJsonRead(value, "signed transaction"))
       .toThrow(/signed transaction is not stable wire JSON/);
+    const error = thrownBy(() =>
+      snapshotWireJsonRead(value, "signed transaction"),
+    );
+    expectCatalogCode(error, "canonical.wire_json_unstable");
+  });
+});
+
+describe("snapshotCanonicalJson", () => {
+  it.each([
+    ["undefined", undefined],
+    ["accessor", Object.defineProperty({}, "value", {
+      enumerable: true,
+      get: () => 1,
+    })],
+    ["proxy", new Proxy({ value: 1 }, {})],
+  ])("rejects %s input with a catalog code", (_label, value) => {
+    const error = thrownBy(() => snapshotCanonicalJson(value, "artifact"));
+    expect(error.message).toMatch(/artifact is not stable canonical JSON/);
+    expectCatalogCode(error, "canonical.json_unstable");
+  });
+});
+
+describe("snapshotCanonicalJsonObject", () => {
+  it.each([
+    ["array", []],
+    ["null", null],
+    ["number", 1],
+    ["string", "text"],
+  ])("rejects %s input as a non-object document", (_label, value) => {
+    const error = thrownBy(() =>
+      snapshotCanonicalJsonObject(
+        value as unknown as Record<string, unknown>,
+        "document",
+      ),
+    );
+    expect(error.message).toMatch(
+      /document must be a JSON object in canonical form/,
+    );
+    expectCatalogCode(error, "canonical.object_required");
+  });
+
+  it("rejects undefined input as unstable canonical JSON", () => {
+    const error = thrownBy(() =>
+      snapshotCanonicalJsonObject(
+        undefined as unknown as Record<string, unknown>,
+        "document",
+      ),
+    );
+    expect(error.message).toMatch(/document is not stable canonical JSON/);
+    expectCatalogCode(error, "canonical.json_unstable");
   });
 });
