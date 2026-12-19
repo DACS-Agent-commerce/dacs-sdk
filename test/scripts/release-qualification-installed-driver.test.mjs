@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { assertCheckedPurchase, assertCompletedPurchase, checked, event, launchDriver, refusal,
+import { assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, checked, event, launchDriver, refusal,
   restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
@@ -206,11 +206,13 @@ caseTest("the purchase runner requires the verified Listing and all nine argumen
   }
 });
 
-for (const feeOs of ["18000000000", "18000000001"]) caseTest("both purchase factories apply the fee ceiling at " + feeOs + " OS", async t => {
-  const w = await setup(t, { trace: true, control: "fee-" + feeOs });
+for (const fee of [18, 19]) caseTest("both purchase factories apply the fee ceiling at " + fee + " DEM", async t => {
+  const w = await setup(t, { trace: true });
+  w.node.networkFee = fee - 2; // The node also charges one DEM each for gas and RPC.
   const result = await w.run();
   for (const name of ["createProtocolPurchases", "createPurchaseService"]) assert.equal(event(w, name).feeCeilingOs, "18000000000");
-  if (feeOs === "18000000000") await completed(result);
+  assert.equal(w.node.feeQuotes.purchase, fee - 2);
+  if (fee === 18) await completed(result, "18000000000");
   else {
     assert.equal(result.exitCode, 1);
     assert.equal(event(w, "fee-refused").code, "write-fee-cap");
@@ -585,10 +587,11 @@ caseTest("the entry accepts both fee formats and rejects incomplete or inconsist
 });
 
 caseTest("the checker refuses the numeric fees reported above the ceiling after both writes", async t => {
-  const w = await setup(t, { feeForm: "numbers", control: "readback-18000000001" });
-  w.node.readbackFees = { network_fee: 16_000_000_000, rpc_fee: 1_000_000_000, additional_fee: 1 };
+  const w = await setup(t, { feeForm: "numbers" });
+  w.node.readbackNetworkFee = 17;
   const result = await w.run();
-  await completed(result, "18000000001");
+  assert.equal(w.node.feeQuotes.readback, 17);
+  await completed(result, "19000000000");
   await assert.rejects(checked(result.lines), { code: "fee_total_over_ceiling" });
 });
 
@@ -737,11 +740,13 @@ caseTest("a missing or invalid trusted node pin fails before storage or enrollme
   }
 });
 
+caseTest("the loader returns the original frozen enrollment", assertEnrollmentIdentity);
+
 caseTest("enrollment precedes host inputs and the wallet uses the same authority", async t => {
   const w = await setup(t, { trace: true });
   await completed(await w.run());
   const names = ["openBuyerEnrollment", "createBuyerHostInputs", "createNodeTransportOwner", "openKeystoreWalletSession",
-    "wallet-opened", "createBuyerProtocolInputs"];
+    "wallet-opened", "createBuyerProtocolInputs", "enrollment-closed"];
   assert.deepEqual(w.trace().map(row => row.name).filter(name => names.includes(name)), names);
   assert.equal(event(w, "createBuyerHostInputs").same, true);
   const bad = await setup(t, { trace: true, control: "wrongAuthority" });

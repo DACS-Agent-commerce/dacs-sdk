@@ -53,16 +53,9 @@ export function install(loader) {
   };
   const stops = new WeakMap(), readers = [], endpoints = new WeakSet();
   let next = 0, enrollment, authority, session, inputs, admission, verifier, receipts, delivery, capability, ops, operationId;
-  let readingFees = false;
   function observe(reader) {
     const readOnly = Object.isFrozen(reader) && !Object.keys(reader).some(key => /send|write|broadcast/i.test(key));
     assert.ok(readOnly && reader.rpcOrigin && reader.observer && reader.evidenceMode);
-    // The RPC only quotes whole DEM. Exercise single-OS boundaries on its public reader.
-    if (!readers.length && /^(fee|readback)-/.test(control)) {
-      const [phase, amount] = control.split("-"), { getTransactionFees } = reader;
-      reader = Object.freeze({ ...reader, getTransactionFees: async () =>
-        phase === "fee" || readingFees ? BigInt(amount) : getTransactionFees() });
-    }
     readers.push(reader);
     trace("reader", { network: reader.network, readOnly });
     return reader;
@@ -136,9 +129,7 @@ export function install(loader) {
       let result;
       try { result = real(options); }
       catch (error) { trace("refused", { factory: name, type: error.name }); throw error; }
-      if (name === "openBuyerEnrollment") return result.then(value => enrollment = Object.freeze({
-        ...value, close() { value.close(); trace("enrollment-closed"); },
-      }));
+      if (name === "openBuyerEnrollment") return result.then(value => enrollment = value);
       if (name === "openKeystoreWalletSession") return result.then(value => { trace("wallet-opened"); return session = value; });
       if (name === "createBuyerHostInputs") {
         endpoints.add(result.endpointProofFor);
@@ -207,9 +198,8 @@ export function install(loader) {
       return answer;
     } });
   }
-  globalThis.purchaseFixture = { wrap, send, observe, instrument, async fees() {
-    await event("fees");
-    readingFees = true;
+  globalThis.purchaseFixture = { wrap, send, observe, instrument, fees: () => event("fees"), closed(resource) {
+    if (resource === enrollment) trace("enrollment-closed");
   }, async callbacks() {
     if (control !== "callbacks") return;
     const { delivery: saved, chainReadback } = ops.getByHandoff(operationId, ops.handoffTokenFor(operationId)).state.protocol;
@@ -241,6 +231,7 @@ export function install(loader) {
     if (url === driver) {
       let source = wrapImports(readFileSync(new URL(url), "utf8"), loader);
       source = source.replace("return Object.freeze(wrapper);", "return fixture.observe(Object.freeze(wrapper));")
+        .replace("() => resource.close()", "async () => { await resource.close(); fixture.closed(resource); }")
         .replace("const completed = await", "fixture.instrument(purchase); const completed = await")
         .replace("await report(completed", "await fixture.callbacks(); await fixture.fees(); await report(completed");
       return { format: "module", source, shortCircuit: true };

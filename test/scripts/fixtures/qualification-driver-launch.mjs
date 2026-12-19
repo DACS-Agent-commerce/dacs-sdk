@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { closeSync, openSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -117,4 +117,16 @@ export async function assertCheckedPurchase(lines) {
   }
   await assert.rejects(checked([lines[0], { ...lines[1], hash: lines[2].hash }, ...lines.slice(2)]));
   await assert.rejects(checked([...lines.slice(0, 3), { outcome: lines[3].outcome, jobId: passed.jobId }]));
+}
+
+/** Probe the loader in a separate process so its fetch and module hooks stay local. */
+export function assertEnrollmentIdentity() {
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { install } from "./qualification-installed-driver-loader.mjs";
+    install({});
+    const original = Object.freeze({ close() {} });
+    const open = globalThis.purchaseFixture.wrap("openBuyerEnrollment", async () => original);
+    assert.equal(await open({}), original);
+  `], { cwd: import.meta.dirname, timeout: 10000 });
 }
