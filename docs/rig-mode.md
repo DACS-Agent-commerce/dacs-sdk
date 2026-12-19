@@ -1,12 +1,12 @@
 # Private Demos rig
 
-Use this profile for repeatable purchases with valueless coins on the private four-node host3 network. **Rig output is not testnet evidence.** It says nothing about the deployed TP-1 build, its operators, its stewards, mainnet, or the value of an asset.
+Use this profile for repeatable purchases with valueless coins on the private four-node rig network. **Rig output is not testnet evidence.** It says nothing about the deployed TP-1 build, its operators, its stewards, mainnet, or the value of an asset.
 
 With no selector, the seller and buy driver use the SDK's approved TP-1 pins. There is no environment switch. Each selected process writes a warning with the canonical file's SHA-256 to stderr. The buy driver captures its child seller's stderr in the run directory.
 
-## All services on host3
+## All services on one machine
 
-Run the four private nodes, a dedicated Directory, the seller and the buyer on host3. The example uses these origins. Substitute the actual listener ports consistently.
+Run the four private nodes, a dedicated Directory, the seller and the buyer on the same machine. The example uses these origins. Substitute the actual listener ports consistently.
 
 | Role | Example origin | Use |
 | --- | --- | --- |
@@ -19,11 +19,11 @@ Provide a Directory configured for this rig's chain and private Listing endpoint
 
 ## Before the first run
 
-Use an isolated checkout on host3 with Node 22.22.2 or newer in the 22 line, or Node 24.15 or newer in the 24 line. Use dedicated seller and buyer identities, a new seller directory and a separate keystore funded only on the rig. Never reuse TP-1 state, secrets or evidence. Keep the entire run directory outside Git.
+Use an isolated checkout on the rig machine with Node 22.22.2 or newer in the 22 line, or Node 24.15 or newer in the 24 line. Use dedicated seller and buyer identities, a new seller directory and a separate keystore funded only on the rig. Never reuse TP-1 state, secrets or evidence. Keep the entire run directory outside Git.
 
 Start the private nodes from the intended node build. Wait for two confirmed blocks. Obtain the actual deployed artifact and the node's enrollment attestation **public** key file from the operator. The file contains the raw 32-byte public key encoded as unpadded base64url. The signing key stays on the node. Confirm the genesis, build and node operator independently before trusting the file. The generator observes one node and cannot authenticate an HTTP peer or prove the binary it runs.
 
-From the SDK root, set `RIG` to an absolute, private location. Set `RPC_PORT` to the actual host3 node port, `NODE_ARTIFACT` to the deployed artifact path and `STAMP_PUBLIC_FILE` to the attestation public file. Run the following in Bash.
+From the SDK root, set `RIG` to an absolute, private location. Set `RPC_PORT` to the rig node's RPC port, `NODE_ARTIFACT` to the deployed artifact path and `STAMP_PUBLIC_FILE` to the attestation public file. Run the following in Bash.
 
 ```bash
 umask 077
@@ -182,4 +182,4 @@ node scripts/run-kit-client-tests.mjs test/kit-client/rig-paid-replay.test.mjs
 
 The Node 22 CI job also runs all eight replay scenarios through `npm run kit-client:test`.
 
-The first command uses the recorded host3 Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. The slow run holds each proposal and commitment call open for at least 21 seconds. Other runs lose the proposal, commitment or payment answer, interrupt confirmation, or stop after transfer and before reporting. The confirmation cases check exact reuse, an expired reference and a consumed nonce. They restart both parties, check the original job and count the writes. Later restarts advance the clock by 70 seconds and the chain by seven blocks. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.
+The first command uses the rig's recorded Listing and Directory observation through the unsigned session begin request. It also checks slow approvals for both paid writes. The second runs the delegated seller on loopback. The slow run holds each proposal and commitment call open for at least 21 seconds. Other runs lose the proposal, commitment or payment answer, interrupt confirmation, or stop after transfer and before reporting. The confirmation cases check exact reuse, an expired reference and a consumed nonce. They restart both parties, check the original job and count the writes. Later restarts advance the clock by 70 seconds and the chain by seven blocks. It runs `listing publish` from a fixed-text seller.json using the captured offering, signs a new Listing with a test identity and checks its size against the canonical report. It then verifies enrollment and exercises policy approval, payment, delivery and readback against the fixture chain. The terminal answers and transaction inclusion are simulated. Neither command needs a running node, seller, Directory or funded wallet.

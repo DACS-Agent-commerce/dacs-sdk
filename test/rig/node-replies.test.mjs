@@ -593,9 +593,9 @@ test('rig signature checks refuse a bare hash, another domain and string-only ID
   assert.ok(signsTransactionHash(Buffer.from(hash), hash));
 });
 
-// The Listing, seller signature and Directory observation are the host3 bytes.
-// The replay operator and wallet are ephemeral. No host3 signer is available.
-test('host3 Listing passes the purchase reader, price, delegated endpoint registration and prepare', async t => {
+// The Listing, seller signature and Directory observation use the exact bytes recorded on the rig.
+// The replay operator and wallet are ephemeral. No signer from the original rig is available.
+test('Recorded rig Listing passes the purchase reader, price, delegated endpoint registration and prepare', async t => {
   const { addressOfFixture, keystoreDir, PASSPHRASE } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
   const { composeTestnetBuyer } = await import('../../scripts/testnet-buy/buyer.mjs');
   const { createRunLatch, validatePurchasePolicy, openPurchasePolicy, assertListingWithinLimit } = await import('../../scripts/testnet-buy/limits.mjs');

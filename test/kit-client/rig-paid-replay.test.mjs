@@ -57,7 +57,7 @@ for (const lost of ['payment-confirm', 'payment-expired', 'nonce-consumed', comm
     const { network, chainIdentity, pinVersion } = rig.record;
     const pins = { network, chainIdentity, pinVersion, endpoint, transportAuthority: 'dacs-seller-tp1-node' };
     const source = JSON.parse(capture.nodeReplies.find(row => row.message === 'getStorageProgram').raw).response;
-    // Keep host3's declaration shape, rebinding a fresh test signature and
+    // Keep the recorded declaration shape, rebinding a fresh test signature and
     // policy seller to this replay's operator, origins and enrollment signer.
     const binding = { ...source.metadata.networkBinding, ...pins, bindingId: demosNetworkBindingId(pins),
       ...sellerPublications(sellerPublicationAuthority()) };
@@ -148,7 +148,7 @@ for (const lost of ['payment-confirm', 'payment-expired', 'nonce-consumed', comm
               value.response.data.transaction.attrs = { reference_block: mismatch ? reference + 1 : reference, total_fee: '2000000000' };
             } else if (lost === 'payment-report') {
               // Also exercise a decorated CREATE through each writer. The
-              // other cases keep the exact CREATE echo inferred from host3.
+              // other cases keep the exact CREATE echo inferred from the rig capture.
               value.response.data.transaction.attrs = { reference_block: reference, total_fee: '2000000000' };
             }
           }
