@@ -13,7 +13,7 @@ import { fakeNode, operatorPin, signProfile } from './fake-node.mjs';
 
 test('literal private origins only, with exact canonical spelling', () => {
   for (const host of ['127.0.0.1', '[::1]', '10.0.1.1', '172.16.0.1', '172.31.0.1', '192.168.3.4']) assert.ok(privateRpcOrigin('https://' + host));
-  for (const value of ['http://localhost', 'https://8.8.8.8', 'http://172.32.0.1', 'http://10.1.1.1.example', 'https://127.1',
+  for (const value of ['http://localhost', 'https://192.0.2.1', 'http://172.32.0.1', 'http://10.1.1.1.example', 'https://127.1',
     'http://10.0.0.1/', 'https://u@127.0.0.1', 'ftp://127.0.0.1', 'http://127.0.0.1?', 'http://[::ffff:7f00:1]']) assert.equal(privateRpcOrigin(value), false);
 });
 
@@ -80,7 +80,7 @@ test('each origin list is canonical, mandatory, bounded, unique and included in 
     const parse = origins => parseRigProfile(signProfile({ ...original, [role]: origins }));
     for (const invalid of [null, [], options[role][0], [...options[role], ...options[role]],
       Array.from({ length: 17 }, (_, i) => 'http://10.0.0.' + i), ['https://seller.example.com'], ['http://127.1'],
-      ['https://8.8.8.8'], ['http://user@10.0.0.1'], ['http://10.0.0.1/'], ['http://10.0.0.1?'], ['http://10.0.0.1#']]) {
+      ['https://192.0.2.1'], ['http://user@10.0.0.1'], ['http://10.0.0.1/'], ['http://10.0.0.1?'], ['http://10.0.0.1#']]) {
       assert.throws(() => parse(invalid), /rig_profile_invalid/);
     }
     const valid = parse(['https://172.16.0.1', 'http://[::1]:8000']);

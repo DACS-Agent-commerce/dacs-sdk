@@ -30,10 +30,10 @@
     },
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
-      "preparationManifestSha256": "5c87ee6c63f7532b029b760631a8e1eeb045f72a063fa47d63bc5f3e04f24149",
+      "preparationManifestSha256": "50289a51bb7615700fc6a181f0572f0aaf25a3dc8fbdb881ebf46749953e1f9a",
       "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
         "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
-        "./effect-sources", "./host/verified-enrollment-reader"],
+        "./effect-sources", "./host/verified-enrollment-reader", "./host/buyer-protocol-inputs"],
       "exactExports": true,
       "node20ImportRejections": ["./wallet/durable-journal"],
       "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]

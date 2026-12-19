@@ -56,7 +56,8 @@ const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { createDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { anchorWriteMessage } = await import('../src/dacs/fixture-anchors.mjs');
-const { EFFECT_ANSWER, JOB_ID, LISTING_WALLET, PUBLISHED, evidenceAt, executeCounts, finalPauseSubcases, inventory, killedDirectory, passOver, railAuthority, settled, stoppingListing } = await import('./helpers/effect-path-controls.mjs');
+const { pauseGate } = await import('./helpers/composed-vet-host.mjs');
+const { EFFECT_ANSWER, JOB_ID, LISTING_WALLET, PUBLISHED, evidenceAt, executeCounts, finalPauseSubcases, heldBefore, inventory, killedDirectory, passOver, railAuthority, settled, stoppingListing } = await import('./helpers/effect-path-controls.mjs');
 
 const LISTING_ADDRESS = 'dacs1:listing:fixture-report:1';
 const PASS = Object.freeze({ operationClass: 'job-create', currentAuthorization: () => true });
@@ -560,26 +561,26 @@ test('the Listing signature and the identity presentation are retained by signPa
   assert.equal(heldListing.counts.signs, 1, 'after an explicit resume the retry reused the held signature');
 
   const late = manualClock(), timing = testEffectBoundary({ clock: late });
-  // Journal I/O can take arbitrarily many event-loop turns. Advance the manual
-  // clock only when the signer enters, failing if publication ends first.
-  const called = Promise.withResolvers();
-  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called.resolve(true); return new Promise(() => {}); } });
+  let called = false, notifyCall;
+  const signerCalled = new Promise((resolve) => { notifyCall = resolve; });
+  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called = true; notifyCall(); return new Promise(() => {}); } });
   const timedOut = settled(silent.publish(silent.draft));
-  assert.equal(await Promise.race([called.promise, timedOut]), true, 'the signer was called');
+  await Promise.race([signerCalled, timedOut]);
+  assert.equal(called, true, 'the signer was called');
   late.advance(10_000);
   assert.ok((await timedOut).codes.includes('eb_sign_timeout'), `refused eb_sign_timeout: ${(await timedOut).codes}`);
   assert.deepEqual(listingLanes(timing.dataDirectory).length === 0 ? [] : await statesOf(timing.dataDirectory, listingLanes(timing.dataDirectory)[0]), [], 'nothing was retained');
 
   const between = manualClock(), window = testEffectBoundary({ clock: between });
-  let lateStart = true;
-  const ready = Promise.withResolvers();
+  let lateStart = true, answer, notifyWaiting;
+  const signerWaiting = new Promise((resolve) => { notifyWaiting = resolve; });
   // The session pass starts 6 s into the kit pass window, so the signer is called inside the window and answers 5 s later, after it ends.
   const session = { ...TEST_PASS_SESSION, runInEffectPass: async (handle, work) => { if (lateStart) { lateStart = false; between.advance(6_000); } return TEST_PASS_SESSION.runInEffectPass(handle, work); } };
   const { runCreate: betweenRunCreate } = createSellerCreatePass({ effectBoundary: window.effectBoundary, session, stopped: () => false, feeCeilingOs: String(WRITE_FEE_CEILING_OS), clock: between });
-  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { ready.resolve(() => resolve(LISTING_WALLET.signBytes(bytes))); }) });
+  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { answer = () => resolve(LISTING_WALLET.signBytes(bytes)); notifyWaiting(); }) });
   const outcome = settled(slow.publish(slow.draft));
-  const answer = await Promise.race([ready.promise, outcome]);
-  assert.equal(typeof answer, 'function', 'the delayed signer was called');
+  await Promise.race([signerWaiting, outcome]);
+  assert.equal(typeof answer, 'function', 'the signer is waiting for its answer');
   between.advance(5_000);
   answer();
   assert.ok((await outcome).codes.includes('stop_check_timeout'), `refused stop_check_timeout: ${(await outcome).codes}`);
@@ -1228,6 +1229,29 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   assert.deepEqual(effectsAt(world, address), [1, 1, 0], 'one signature, one confirmation, and no broadcastTx body for the address');
   assert.equal(world.node.broadcasts.filter((transaction) => transaction.content.data[1]?.metadata?.logicalAddress === address).length, 0);
 }
+
+for (const kind of ['authority', 'stop']) {
+  test(`the final ${kind} check can pause after slow setup`, async () => {
+    const gate = pauseGate();
+    gate.pause(kind, 2);
+    const attempt = (async () => {
+      await gate.hold(kind);
+      // A fixture read can take more than 500 event-loop turns before the final check.
+      for (let turn = 0; turn < 501; turn++) await new Promise((resolve) => setImmediate(resolve));
+      await gate.hold(kind);
+    })();
+    await heldBefore(gate, attempt, kind);
+    assert.equal(gate.calls[kind], 2);
+    gate.resume();
+    await attempt;
+  });
+}
+
+test('a completed attempt cannot stand in for the final pause', async () => {
+  const gate = pauseGate();
+  gate.pause('authority', 1);
+  await assert.rejects(heldBefore(gate, Promise.resolve(), 'authority'), assert.AssertionError);
+});
 
 test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included',
   { timeout: 1_800_000 }, async (t) => {

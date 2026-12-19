@@ -11,6 +11,7 @@ import {
 } from "./produce-qualification-manifest.mjs";
 import { assertProductionMode } from "./qualification-mode-guard.mjs";
 import { recordTestRunCommand } from "./qualification-record-test-run.mjs";
+import { twoProcessCommand } from "./qualification-two-process.mjs";
 
 export { PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES };
 
@@ -140,6 +141,7 @@ export const QUALIFICATION_COMMANDS = {
     run: produceManifest,
   },
   "record-test-run": recordTestRunCommand,
+  "two-process": twoProcessCommand,
 };
 
 const writeRefusal = (context, code, message) => context.stderr.write(`${JSON.stringify({ code, message })}\n`);

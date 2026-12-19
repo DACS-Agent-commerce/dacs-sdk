@@ -36,7 +36,7 @@ test('npm pack ships every package entry point, their reviewed import closure an
     assert.ok(!files.includes(path), `${path} stays outside the buyer closure`);
   }
   for (const path of ['src/dacs/purchase-admission-state.mjs', 'src/public-admission.mjs', 'src/host-stop.mjs',
-    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/child-approval-step.mjs',
+    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/buyer-protocol-inputs.mjs', 'src/host/child-approval-step.mjs',
     'src/host/approval-channel.mjs', 'src/host/paid-send-authorizer.mjs', 'src/host/buyer-enrollment.mjs']) assert.ok(files.includes(path), `${path} ships`);
   assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
 });
@@ -67,6 +67,7 @@ test('the packed source reader and delivery options are recorded by the client r
   const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
   const client = policy.packages.find(entry => entry.name === manifest.name);
   for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs'],
+    ['./host/buyer-protocol-inputs', './src/host/buyer-protocol-inputs.mjs'],
     ['./host/verified-enrollment-reader', './src/host/verified-enrollment-reader.mjs']]) {
     assert.equal(manifest.exports[entry], target);
     assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
@@ -101,6 +102,8 @@ test('the packed client ships no session key or wire authentication module, and 
   writeFileSync(join(app, 'keyless-brands.mjs'), `
     import assert from 'node:assert/strict';
     const client = await import('@kynesyslabs/dacs-client');
+    const inputs = await import('@kynesyslabs/dacs-client/host/buyer-protocol-inputs');
+    assert.deepEqual(Object.keys(inputs), ['createBuyerProtocolInputs']);
     for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeys', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
     assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
   `);

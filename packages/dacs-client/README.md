@@ -619,6 +619,30 @@ The approval channel carries the child's approval requests to the parent over on
 
 `createPaidSendAuthorizer({approval, stopped})` returns `authorizePaidSend(wallet, request, {feeCeilingOs})`. Each call makes one `preparePaidWrite` preview on the wallet view, asks `approval(preview.content)` once, and only for the answer `true` returns that view's one-use permit from `authorizePaidWrite`. The host then sends the request once on the same view, with the permit as its paid approval. It rejects `writes_stopped` while stopped (checked before the preview and after the answer), `paid_send_declined` for any other answer or a failed ask, `TypeError(paid_send_input_invalid)` for a wallet or fee ceiling it cannot use, and the wallet's own errors. It keeps no answer or permit, so a second paid send asks again.
 
+### Buyer protocol inputs
+
+Import `createBuyerProtocolInputs` from `@kynesyslabs/dacs-client/host/buyer-protocol-inputs`.
+Call it with `{hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs}`.
+Use the frozen result of `createBuyerHostInputs`, an open keystore wallet session and the same transport owner and journal.
+The Directory origin is HTTPS without a trailing slash. The session's HTTPS node URL ends in a single root slash.
+
+The function reads the session's public address once and checks testnet admission against the node.
+It returns a promise for frozen inputs. Use the same `sourceCapability` for `walletAgreement.sourceCapability` and
+`nativeAgreementPayment`. The inputs include the authority token, native payment evidence, native seller commitment,
+delivery context and Directory client. They supply neither a proof resolver nor seller client authentication.
+Pass `buyerAccess`, `receiptFeeCeilings` and `buyerMandateCapOs` at the top level of `createProtocolPurchases`.
+
+Both receipt fees use `PAID_WRITE_FEE_CEILING_OS`. A different host ceiling rejects with `receipt_fee_ceiling_mismatch`.
+Supply the mandate cap as decimal OS text with at most 78 digits and no leading zeros except for zero itself.
+Allow for the Listing price plus both fee ceilings. The protocol checks the receipt against this cap at use.
+A missing or malformed cap rejects with `buyer_mandate_cap_required` or `buyer_mandate_cap_malformed`.
+Invalid options reject with `TypeError`, including `session_wallet_invalid` for an unreadable wallet address.
+Admission errors propagate. The synchronous `buyerAccess.assertWallet` throws `OperationError` with code
+`buyer_access_closed` for any value other than the opened wallet's normalized address.
+
+Construction signs and sends no transaction. Await the result's `close()` before closing the session.
+It releases only that result's source transport. Repeated calls return the same promise.
+
 ### Database admission
 
 Use main and TEMP only; detach all other schemas before a package transaction. Admission is checked again on every transaction, before the callback. Persistent files require WAL with synchronous FULL or EXTRA, or a rollback journal with EXTRA. Configure foreign keys and a bounded busy timeout outside the transaction.

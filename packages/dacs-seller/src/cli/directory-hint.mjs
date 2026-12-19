@@ -102,7 +102,7 @@ function readAnswer(response, fail, resolve) {
 // `signal` or a socket failure is `connection`.
 function exchange(socket, signal, { url, body }, record) {
   return new Promise((resolve, reject) => {
-    // TP-1 must reuse the admitted TLS socket (even agent:false would bypass it).
+    // TP-1 must reuse the admitted TLS socket (even agent:false would skip it).
     // Only a listed rig IP can open a direct, single-use connection here.
     const transport = url.protocol === 'http:' ? http : https;
     const connection = socket ? { hostname: url.hostname, createConnection: () => socket } :
