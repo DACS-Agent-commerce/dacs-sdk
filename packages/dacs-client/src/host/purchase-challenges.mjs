@@ -9,6 +9,7 @@ import { newId } from '../util/ids.mjs';
 
 const APPROVAL_STATEMENT = 'Approve exactly this DEM testnet purchase. Your wallet will ask separately before any transaction is sent.';
 const NONCE_BYTES = 16;
+const RESERVED_HOST_PREFIXES = ['dacs-', 'demos-web2:', 'l2ps-im:', 'l2ps-settlement:'];
 
 const iso = (time) => new Date(time).toISOString();
 const isSingleLine = (value) => typeof value === 'string' && !/[\r\n]/.test(value);
@@ -24,15 +25,15 @@ function bindingLines(binding) {
 }
 
 /** purchaseApprovalChallengeText({origin,purpose,address,binding,nonce,issuedAt,expiresAt}) returns the exact text a wallet signs for a
- * purchase approval challenge. The first line names the host, or the full origin for a host starting with the SDK's reserved `dacs-`
- * prefix. The approval statement follows, then one line per field with the binding's keys sorted.
+ * purchase approval challenge. The first line names the host, or the full origin when the host and port would start with
+ * a reserved SDK prefix. The approval statement follows, then one line per field with the binding's keys sorted.
  * It reads and writes nothing.
  * @throws {OperationError} challenge_binding_invalid when the binding is not an object or a key or value is not a single line of text.
  * @throws {TypeError} when origin is not a URL.
  */
 export function purchaseApprovalChallengeText({ origin, purpose, address, binding, nonce, issuedAt, expiresAt }) {
   const host = new URL(origin).host;
-  const requester = host.startsWith('dacs-') ? origin : host;
+  const requester = RESERVED_HOST_PREFIXES.some(prefix => host.startsWith(prefix)) ? origin : host;
   return [
     `${requester} requests a DACS wallet signature`, '', APPROVAL_STATEMENT, '',
     `origin: ${origin}`, `purpose: ${purpose}`, `address: ${address}`,

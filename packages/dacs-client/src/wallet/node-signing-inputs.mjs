@@ -20,7 +20,7 @@ export function hasTransactionHashShape(message) {
 
 // The DACS proofs this wallet can sign byte for byte inside its effect boundary.
 export function isDacsProof(message) {
-  return typeof message === 'string' && (/^dacs-(?:bundle-presentation|payee-bound-agreement|listing|evidence|verifyresult|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
+  return typeof message === 'string' && (/^dacs-(?:bundle-presentation|agreement|payee-bound-agreement|listing|evidence|verifyresult|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
     || message.startsWith('dacs-seller-http:v1:delegation:{')
     || message.startsWith('dacs-session-begin:v1:{'));
 }
