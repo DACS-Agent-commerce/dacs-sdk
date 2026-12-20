@@ -17,10 +17,12 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import coreManifest from "../../../package.json" with { type: "json" };
 import { CREATE_DACS_AGENT_VERSION, createDacsAgentProject } from "../src/index.js";
 import { parseCreateDacsAgentArguments } from "../src/cli.js";
 import { publishCompleteStagingDirectory } from "../src/publication.js";
 
+const demosdkPeer = coreManifest.peerDependencies["@kynesyslabs/demosdk"];
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
@@ -69,10 +71,7 @@ describe("create-dacs-agent", () => {
       prepack: "npm run clean && npm run build:with-core",
       prepublishOnly: "npm run clean && npm run build:with-core",
     });
-    const corePackage = JSON.parse(
-      await readFile(new URL("../../../package.json", import.meta.url), "utf8"),
-    ) as { scripts?: Record<string, string> };
-    expect(corePackage.scripts).toMatchObject({
+    expect(coreManifest.scripts).toMatchObject({
       prepack: "npm run clean && npm run build",
     });
   });
@@ -292,7 +291,7 @@ describe("create-dacs-agent", () => {
     expect(packageSource.dependencies).toEqual({
       "@kynesyslabs/dacs": "0.1.0-alpha.1",
       "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/demosdk": demosdkPeer,
       "@x402/core": "2.15.0",
       "@x402/evm": "2.15.0",
       "@x402/fetch": "2.15.0",
@@ -532,7 +531,7 @@ describe("create-dacs-agent", () => {
     expect(packageSource.dependencies).toEqual({
       "@kynesyslabs/dacs": "0.1.0-alpha.1",
       "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/demosdk": demosdkPeer,
       "better-sqlite3": "12.6.2",
     });
     const config = await readFile(join(target, "dacs.config.ts"), "utf8");
@@ -566,6 +565,8 @@ describe("create-dacs-agent", () => {
       rails: "x402",
       install: false,
     });
+    const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
+    expect(manifest.dependencies["@kynesyslabs/demosdk"]).toBe(demosdkPeer);
     const environment = await readFile(join(target, ".env.example"), "utf8");
     const compose = await readFile(join(target, "compose.yaml"), "utf8");
     for (const source of [environment, compose]) {

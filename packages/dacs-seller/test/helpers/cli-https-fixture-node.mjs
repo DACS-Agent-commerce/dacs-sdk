@@ -221,7 +221,9 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   const block = (number) => {
     const included = [...node.applied.values()].slice(0, number);
     const latest = Math.max(Math.floor(T0 / 1000), ...included.map(secondOf));
+    // The purchase ledger serves the complete block header checked during evidence readback.
     return { number, status: 'confirmed', hash: blockHash(number),
+      ...(purchaseNode ? { id: number, proposer: 'TEST-proposer', next_proposer: 'TEST-next', attrs: {} } : {}),
       content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: latest,
         ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
       validation_data: { chainIdentity: APPROVED_CHAIN } };
@@ -249,7 +251,12 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       : knownBlock(blockNumber) ? rpc(block(blockNumber)) : unscripted('getBlockByNumber'),
     getTxByHash: ({ hash }, scripted) => (node.applied.has(hash)
       ? rpc({ ...structuredClone(node.applied.get(hash)), status: 'confirmed', blockNumber: blockNumberOf(hash) }) : scripted()),
-    getTransactionStatus: ({ hash }, scripted) => (node.applied.has(hash) ? rpc({ state: 'included', blockNumber: blockNumberOf(hash) }) : scripted()),
+    getTransactionStatus: ({ hash }, scripted) => {
+      if (!node.applied.has(hash)) return scripted();
+      const blockNumber = blockNumberOf(hash), checkedThroughBlock = node.applied.size;
+      if (!purchaseNode) return rpc({ state: 'included', blockNumber });
+      return rpc({ state: 'included', blockNumber, resultCommittedInBlock: blockNumber < checkedThroughBlock ? blockNumber + 1 : null, checkedThroughBlock });
+    },
     searchStoragePrograms: (data, scripted) => data?.options?.exactMatch === false ? historyPage(data) : scripted(),
     getAddressInfo: ({ address }) => rpc({ balance: String(balances.get(address) ?? 0n) }),
     getParticipantEnrollmentProof: (data) => signFixtureEnrollmentAnswer(data),

@@ -285,9 +285,9 @@ export async function runDispositionChild(input, output) {
     async release() { releaseHeld(); await new Promise((resolve) => { setImmediate(resolve); }); return { state: purchaseState(world, drive) }; },
     async state({ operationId = drive?.operationId, token = drive?.token }) { return { state: purchaseState(world, { operationId, token }) }; },
     async requests() { return { requests: await Promise.all(recorded.map(checked)) }; },
-    async complete({ stopAfterFirstClaim }) {
+    async complete({ stopAfterFirstClaim, idempotencyKey }) {
       const from = recorded.length, onPrepared = (ids) => say({ type: 'prepared', ...ids });
-      const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim }));
+      const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim, idempotencyKey }));
       const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.route === PAYMENTS_PATH).map(checked));
       return { mode: 'completed', payments, outcome: outcome.result ?? outcome.error };
     },

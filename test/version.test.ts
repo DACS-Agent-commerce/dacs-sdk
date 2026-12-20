@@ -27,19 +27,16 @@ describe("public version metadata", () => {
     );
   });
 
-  it("tests demosdk at the floor of its published peer range", async () => {
-    // The compatibility workflow resolves its newest-in-range leg from the
-    // peer range and its locked leg from package-lock.json.
+  it("pins the demosdk peer, development dependency and lock to one exact release", async () => {
     const packageJson = await import("../package.json", { with: { type: "json" } });
     const peer = packageJson.default.peerDependencies["@kynesyslabs/demosdk"];
     const lock = await import("../package-lock.json", { with: { type: "json" } });
-    const floor = peer.match(/^\^(\d+\.\d+\.\d+)$/);
-    expect(floor).not.toBeNull();
+    expect(peer).toMatch(/^\d+\.\d+\.\d+$/);
     expect(packageJson.default.devDependencies["@kynesyslabs/demosdk"]).toBe(peer);
-    expect(lock.default.packages["node_modules/@kynesyslabs/demosdk"].version).toBe(floor?.[1]);
+    expect(lock.default.packages["node_modules/@kynesyslabs/demosdk"].version).toBe(peer);
   });
 
-  it("documents the published demosdk peer range in SECURITY.md", async () => {
+  it("documents the exact demosdk peer in SECURITY.md", async () => {
     const packageJson = await import("../package.json", { with: { type: "json" } });
     const peer = packageJson.default.peerDependencies["@kynesyslabs/demosdk"];
     const security = await readFile(new URL("../SECURITY.md", import.meta.url), "utf8");
