@@ -1,3 +1,4 @@
+import { activeRig } from '@kynesyslabs/dacs/rig';
 // The seller's production wallet-session port for startSellerHost. Stage one opens the client's transport owner, its read-only
 // authority capability and its connection reader, which the host binds through. Under the state lock the host finalizes the
 // port with its binding and effect boundary: the port checks both, loads the key, builds the seller Node wallet over its own
@@ -96,7 +97,9 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
 function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity }) {
   const approvalsEnd = new AbortController();
   const pass = createPaymentEvidencePass({ runCreate, adapter: wallet.paymentEvidenceAdapter });
-  const journal = createPaymentEvidenceWalletJournal({ path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL), ...pass, approvalSignal: approvalsEnd.signal, now: () => clock.now() });
+  const journal = createPaymentEvidenceWalletJournal({ path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL), ...pass,
+    ...(activeRig() ? { readNetworkInfo: ({ signal }) => wallet.observer.readNodeInfo('getNetworkInfo', { signal }) } : {}),
+    approvalSignal: approvalsEnd.signal, now: () => clock.now() });
   try {
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: wallet.sourceCapability.pins.endpoint, sourceCapability: wallet.sourceCapability, binding, observeIdentity,
       now: () => clock.now(), anchorEvidence: journal.anchorEvidence, readSignedProjection: journal.readSignedProjection });

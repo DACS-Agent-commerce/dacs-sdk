@@ -355,10 +355,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
   const forward = fetchAsHost({ authority: new URL(endpoint).host }), gates = new Map(), changes = new Map(), holds = new Map(), relayed = [];
-  // The host receives `content-type` and, when the buyer sent one, its explicit resume scope pointer byte for byte; no other header.
+  // Preserve the command controls through the test listener.
   const hostAnswer = async (record) => {
     const scope = record.headers[EXPLICIT_RESUME_SCOPE_HEADER];
     const headers = { 'content-type': 'application/json', ...(scope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scope }) };
+    if (record.headers['x-dacs-replay-only']) headers['x-dacs-replay-only'] = record.headers['x-dacs-replay-only'];
     const reply = await forward(`${native.host().url}${record.path}`, { method: 'POST', headers, body: record.body });
     return { status: reply.status, headers: Object.fromEntries(ANSWER_HEADERS.filter((name) => reply.headers.has(name)).map((name) => [name, reply.headers.get(name)])),
       body: Buffer.from(await reply.arrayBuffer()) };

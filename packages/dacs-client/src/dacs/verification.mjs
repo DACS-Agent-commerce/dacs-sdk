@@ -1,3 +1,4 @@
+import { activeRig } from '../util/network-selection.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
@@ -15,6 +16,18 @@ export class NotConfiguredError extends Error {
     this.code = 'not_configured';
     this.dependency = dependency;
   }
+}
+
+// Only the selected, immutable v3 profile can supply this authority. Its loader
+// checks the steward signature, the exact live v1 native rail and production=false.
+// The standard reader accepts the definition, not the signed record's availability.
+function rigRailResolution({ railRecord: { rail } }) {
+  const { railId, railVersion, phaseHandler, governance } = rail;
+  return () => ({
+    trustPhase: 'PA-1', trustPolicyAcceptsPA1: true,
+    registry: { state: 'not-used', entries: [], definitions: [] },
+    inCodeDefinitions: [{ railId, railVersion, phaseHandler, governanceAnchoring: governance.anchoring, signatureValid: true }],
+  });
 }
 
 // cacheImmutable: within one purchase, a transactable Listing's chain bytes
@@ -74,7 +87,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const { observedAt, fresh: catalogFresh } = checkCatalogObservation(summary.catalogObservedAt, checkedAt);
     add('catalog-observation-fresh', catalogFresh, catalogFresh ? undefined : 'catalog observation older than 24h, in the future or missing; revocation absence cannot be established');
     const surfaces = [{ kind: 'catalog', status: summary.status, readStatus: 'ok', ...(observedAt !== undefined ? { catalogObservedAt: observedAt } : {}), ...(summary.revocation ? { binding: summary.revocation } : {}) }];
+    const rig = activeRig();
     const standard = await validateListing(listing, {
+      ...(rig && { loadRailResolution: rigRailResolution(rig) }),
       now: () => checkedAt,
       revocationSurfaces: surfaces,
       readMarker: async (anchor) => {
@@ -115,10 +130,11 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       listing: transactable ? listing : undefined,
       evidence: {
         directoryOrigin: directory.origin,
-        directoryMode: directory.evidenceMode,
+        directoryMode: rig ? 'rig-directory-read' : directory.evidenceMode,
         chainRpcOrigin: chain.rpcOrigin,
-        chainNetwork: chain.network,
-        chainMode: chain.evidenceMode,
+        chainNetwork: rig ? 'rig' : chain.network,
+        chainMode: rig ? 'rig-chain-read' : chain.evidenceMode,
+        ...(rig && { networkProfile: rig.stamp }),
         checkedAt: new Date(checkedAt).toISOString(),
         sdk: SDK_PROVENANCE,
         note: 'Directory results are discovery hints; transactable requires the storage-program readback, seller ownership and the SDK reader to agree.',

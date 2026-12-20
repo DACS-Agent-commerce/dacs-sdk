@@ -736,7 +736,7 @@ const recordedExecuted = Object.values(recordedJson('../../../test/fixtures/demo
 const liveBlock = (ordered, content = {}) => ({ ...recordedBlockOne, number: 1, content: { ...recordedBlockOne.content, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: ordered, ...content } });
 const liveExecuted = (signed, extra = {}) => ({ ...JSON.parse(signed.signedTransaction), ed25519_signature: recordedExecuted.ed25519_signature, attrs: recordedExecuted.attrs, status: 'confirmed', blockNumber: 1, ...extra });
 const serveReadback = (w, executed, block) => {
-  const answers = { getTransactionStatus: ok({ state: 'included', blockNumber: 1 }), getTxByHash: ok(executed), getBlockByNumber: ok(block) };
+  const answers = { getTransactionStatus: ok({ state: 'included', blockNumber: 1 }), getTxByHash: ok(executed), getBlockByNumber: { ...ok(block), extra: '' } };
   w.reply = row => (Object.hasOwn(answers, messageOf(row)) && (messageOf(row) !== 'getBlockByNumber' || row.body.params[0].data.blockNumber === 1) ? responseOf(answers[messageOf(row)]) : undefined);
 };
 
@@ -972,7 +972,7 @@ const replyForms = {
 };
 const readAnswers = signed => ({ getAddressNonce: ok(0), getTransactionStatus: ok({ state: 'included', blockNumber: 1 }),
   getTxByHash: ok({ ...JSON.parse(signed.signedTransaction), status: 'confirmed', blockNumber: 1 }),
-  getBlockByNumber: ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [signed.txHash] } }) });
+  getBlockByNumber: { ...ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [signed.txHash] } }), extra: '' } });
 test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; broadcast is outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
   for (const [form, forge] of Object.entries(replyForms)) {
     for (const message of ['confirmTx', 'broadcastTx', 'getAddressNonce', 'getTransactionStatus', 'getTxByHash', 'getBlockByNumber']) {
@@ -1411,4 +1411,28 @@ test("the payment-evidence readback admits a node that omits network and chain i
 
 test("no socket or DNS lookup leaves the process in the adapter suite", () => {
   assert.deepEqual(egress.attempts, []);
+});
+
+test('the payment reader keeps the empty-extra block envelope and accepts both nonce forms', async t => {
+  const replies = recordedJson('../../../test/rig/node-replies-b4f11ef.json');
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  applyWithoutBroadcast(w, signed);
+  const nonce = JSON.parse(replies.find(row => row.message === 'getAddressNonce').raw);
+  const block = JSON.parse(replies.find(row => row.message === 'getBlockByNumber' && row.data.blockNumber === 1).raw);
+  const answers = readAnswers(signed);
+  w.reply = row => {
+    const message = messageOf(row);
+    if (message === 'getAddressNonce') return responseOf(nonce);
+    if (message === 'getBlockByNumber') return row.body.params[0].data.blockNumber === 1 ? responseOf(block) : undefined;
+    if (Object.hasOwn(answers, message)) return responseOf(answers[message]);
+  };
+  for (const extra of ['', null, {}, 'x']) {
+    nonce.extra = block.extra = extra;
+    if (extra === null || extra === '') assert.equal(await w.adapter.readAccountNonce(), 0);
+    else await assert.rejects(w.adapter.readAccountNonce(), { code: 'node_reply_invalid' });
+    // The captured block cannot list this test transaction. Only its valid envelope reaches that check.
+    const state = await w.adapter.readTransactionState(signed);
+    assert.equal(state.state, 'pending');
+    assert.equal(w.session.internalCauseOf(state).code, extra === '' ? 'readback_unverified' : 'node_reply_invalid');
+  }
 });

@@ -185,6 +185,19 @@ test('listing publish repeated after success re-reads, reports the published ver
   assert.equal(existsSync(join(w.dataDirectory, 'seller-state.lock')), false, 'the lock was released');
 });
 
+test('an unsized legacy local publication stays readable and cannot be reused or silently replaced', async t => {
+  const directory = await sellerDataDirectory(t);
+  const built = signedListing(directory.config, { alter(draft) { delete draft.offering.deliverable.expectedSizeBytes; } });
+  delete built.intent.terms.expectedSizeBytes;
+  const published = publishedCreate(built.listing);
+  const w = { ...directory, built, published, node: scriptedNode(published) };
+  installNodeFetch(t, w.node);
+  await storeLocalStages(w);
+  assert.equal((await readListingPublication(w.dataDirectory, LISTING_ID)).length, 5);
+  assert.equal((await publish(w)).error?.code, 'listing_already_published');
+  assertSentNothing(w);
+});
+
 test('listing publish refuses changed terms for a listingId that is already published', async (t) => {
   const w = await publishWorld(t);
   await storeAdopted(w);

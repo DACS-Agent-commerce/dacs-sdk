@@ -59,7 +59,7 @@ function scriptedBuyer({ retained = () => ({ accountId: ACCOUNT, operationId: RE
   const calls = [], handlers = new Map(), tokenReads = { count: 0 };
   const record = (name, args) => calls.push({ name, args });
   const service = {};
-  for (const name of METHOD_NAMES) {
+  for (const name of [...METHOD_NAMES, 'prepareHandoff', 'protocolRecheck']) {
     service[name] = async (...args) => {
       record(name, args);
       const handler = handlers.get(name);
@@ -288,7 +288,7 @@ test('the closed step table names one next call for every status, stage and comp
     }
   }
   assert.equal(resolveNextStep(operation('settled_verified', 'unexpected-stage'), 'reportWalletResult'), null);
-  assert.equal(resolveNextStep(operation('cancelled', 'identity'), 'prepare'), null);
+  assert.equal(resolveNextStep(operation('cancelled', 'identity'), 'prepare'), 'refused');
 });
 
 test('an anchored but uncommitted Agreement stops refused with agreement_commit_pending and starts no payment', async () => {
@@ -394,6 +394,35 @@ test('a bootstrap-failed purchase stops refused without a new Agreement call', a
   assert.equal(buyer.count('agreementDelegation'), 0);
   assert.equal(buyer.count('agreementPlan'), 0);
   assert.equal(record.steps.find((row) => row.step === 'agreement-identity' && row.outcome === 'refused').code, 'bootstrap_failed');
+});
+
+test('a definite Agreement refusal preserves the seller code and never prompts for payment', async () => {
+  for (const [detail, code] of [
+    [{ attempts: [{ outcome: 'rejected', reason: 'proposal-publication: unsupported Listing: inline storage delivery requires expectedSizeBytes equal to 209 or between 214 and 16384' }] }, 'unsupported_inline_delivery'],
+    [{ attempts: [{ outcome: 'rejected', reason: 'proposal-publication: seller_declined: private detail' }] }, 'seller_declined'],
+    [{ bootstrapEnd: { code: 'party_vet_non_pass' } }, 'party_vet_non_pass'],
+    [{ attempts: [{ outcome: 'rejected', causeCode: 'seller_stopped' }] }, 'seller_stopped'],
+    [{ attempts: [{ outcome: 'rejected', reason: 'unstructured private detail' }] }, 'agreement_rejected'],
+  ]) {
+    const buyer = happyBuyer();
+    buyer.on('agreementSubmit', () => ({ operation: operation('agreement_rejected', 'agreement-rejected',
+      { state: { protocol: { stage: 'agreement-rejected', ...detail } } }) }));
+    const { record } = await drive({ buyer });
+    assert.deepEqual(record.stop, { reason: 'refused', code });
+    assert.deepEqual(record.steps.find(row => row.outcome === 'refused'), { step: 'agreement-submit', outcome: 'refused', code });
+    assert.equal(buyer.count('issueApprovalChallenge'), 0);
+    assert.equal(buyer.requestCount('sendTransaction'), 0);
+  }
+});
+
+test('terminal refusals stop while uncertain or unfamiliar progress stays unknown', () => {
+  for (const status of ['payment_failed', 'payment_mismatch', 'cancelled', 'expired', 'terms_changed', 'superseded', 'agreement_rejected']) {
+    assert.equal(resolveNextStep({ status }, 'prepare'), 'refused');
+  }
+  for (const stage of ['claim-rejected', 'evidence-rejected', 'delivery-rejected', 'bundle-rejected']) {
+    assert.equal(resolveNextStep(operation('settled_verified', stage), 'verify-deal-poll'), 'refused');
+  }
+  for (const status of ['payment_uncertain', 'unrecognized']) assert.equal(resolveNextStep(operation(status, 'identity'), 'prepare'), null);
 });
 
 test('a selection missing any authenticated field is refused before any purchase call', async () => {
@@ -732,4 +761,72 @@ test('the routing table rejects malformed wildcard values and names every retain
       assert.equal(resolveNextStep(operation('broadcast_reported', stage), completed), 'poll');
     }
   }
+});
+
+test('resume starts with the stored signature, then asks only for new payment approval and payment', async () => {
+  for (const stage of ['agreement-signing', 'agreement-anchored']) {
+    const buyer = happyBuyer(), clock = testClock();
+    const retained = operation('agreement_pending', stage);
+    retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.purchaseId, RETAINED_ID);
+    assert.deepEqual(buyer.calls[0], { name: 'agreementSubmit', args: [{ operationId: RETAINED_ID, token: 'tok-retained' }] });
+    assert.equal(buyer.calls[1].name, 'issueApprovalChallenge');
+    assert.equal(buyer.requestCount('sign'), 1);
+    assert.equal(buyer.requestCount('sendTransaction'), 1);
+    assert.equal(buyer.count('prepare'), 0);
+  }
+});
+
+test('resume refuses an expired window, unsigned Agreement or mismatched stage before any active call', async () => {
+  for (const reason of ['expired', 'unsigned', 'payment']) {
+    const buyer = happyBuyer(), clock = testClock();
+    const retained = reason === 'payment' ? operation('payment_handoff', 'payment-evidenced') : operation('agreement_pending', 'agreement-signing');
+    if (reason !== 'unsigned') retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + (reason === 'expired' ? 0 : 100_000) };
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.success, false);
+    assert.deepEqual(buyer.calls, []);
+  }
+});
+
+test('resume re-enters only the remaining payment and delivery steps', async () => {
+  for (const [status, stages, first, signs, sends] of [
+    ['awaiting_approval', ['seller-committed'], 'issueApprovalChallenge', 1, 1],
+    ['approved', ['seller-committed'], 'prepareHandoff', 0, 1],
+    ['payment_handoff', ['seller-committed'], 'protocolRecheck', 0, 0],
+    ['payment_uncertain', ['seller-committed'], 'protocolRecheck', 0, 0],
+    ...['broadcast_reported', 'settled_verified'].map(status => [status, ['seller-committed', 'payment-observed',
+      'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivered'], 'verifyDeal', 0, 0]),
+  ]) for (const stage of stages) {
+    const buyer = happyBuyer(), clock = testClock(), retained = operation(status, stage);
+    retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+    buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+    buyer.on('prepareHandoff', () => ({ operation: operation('payment_handoff', 'seller-committed'), payload: {} }));
+    buyer.on('protocolRecheck', () => ({ operation: operation('broadcast_reported', 'seller-committed') }));
+    const record = createRunRecord('2026-11-01T12:00:00.000Z');
+    await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+      passiveReadback: { service: passiveService() } });
+    assert.equal(record.success, true, JSON.stringify(record.steps));
+    assert.deepEqual([buyer.calls[0].name, buyer.count('prepare'), buyer.count('agreementSubmit'),
+      buyer.requestCount('sign'), buyer.requestCount('sendTransaction')], [first, 0, 0, signs, sends], status + ' ' + stage);
+  }
+});
+
+test('a handoff with no issued payment in the journal stays unresolved without another wallet call', async () => {
+  const buyer = happyBuyer(), clock = testClock(), retained = operation('payment_handoff', 'seller-committed');
+  retained.state.protocol.signatures = { agreement: 'TEST-saved' };
+  buyer.resume = { operation: retained, tokenWindowEnd: clock.now() + 120_000 };
+  buyer.on('protocolRecheck', () => ({ operation: retained, verification: { outcome: 'no_transaction_reported' } }));
+  const record = createRunRecord('2026-11-01T12:00:00.000Z');
+  await runPurchase({ buyer, clock, selection: SELECTION, resume: true, latch: createRunLatch(), record,
+    passiveReadback: { service: passiveService() } });
+  assert.equal(record.success, false);
+  assert.deepEqual(buyer.calls.map(row => row.name), ['protocolRecheck']);
+  assert.equal(record.steps[0].code, 'payment_recovery_uncertain');
 });

@@ -1,3 +1,4 @@
+import { activeRig } from '../util/network-selection.mjs';
 // The client's production TP-1 authority reader. It reads only: the chain through the session's authority seam, and
 // local evidence (the Listing registry, saved purchases and the enrollment source), each on every call. It takes no
 // connection fence, journal lock or signer, and it keeps no state between calls.
@@ -48,7 +49,7 @@ async function observeChainIdentity(authority, record) {
   // The node's replies are read under the native transport's reviewed Node2 policy: its four-field block-zero error,
   // its block-one layout and the reviewed block-two hash.
   const reader = sourceBlockReader({ chainIdentity: record.chainIdentity, reviewedReads: {}, fallback, blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE,
-    blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH, strictEnvelope: false,
+    blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: activeRig()?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH, strictEnvelope: false,
     signal: observation.signal, context: async () => authority.context(), post: (body, _headers, { signal }) => authority.authorityRpc(body, { signal }), now });
   try {
     return (await createDemosNetworkBinder({ expected, fallback, now, timeoutMs: AUTHORITY_READ_DEADLINE_MS, reader }).bind()).chainIdentity;

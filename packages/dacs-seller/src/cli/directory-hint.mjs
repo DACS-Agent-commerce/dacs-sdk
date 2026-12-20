@@ -2,6 +2,8 @@
 // name and Listing anchor to the configured Directory, so the Listing shows up before the Directory's own chain crawl finds it.
 // The POST runs on the one admitted TLS socket withAdmittedTlsConnection hands out, bounded in both directions and under one
 // deadline from before the DNS lookup to the end of the answer. It signs nothing and stores nothing.
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import http from 'node:http';
 import https from 'node:https';
 import { RawJsonAdmissionError, admitRawJson } from '@kynesyslabs/dacs';
 import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -58,14 +60,16 @@ function shortDisplayName(displayName) {
 }
 
 // The origin's URL and the request body, rebuilt from the hint's three members. Throws input-invalid for an origin that is not an
-// exact https origin, a claim that is not canonical, a blank name or anything but one native storage address, and
+// exact rig Directory or public https origin, a claim that is not canonical, a blank name or anything but one native storage address, and
 // request-too-large for a body over the bound.
 function hintRequest(directoryOrigin, hint) {
   let url = null;
   try { url = new URL(directoryOrigin); } catch { /* refused below */ }
   const { primaryClaim, displayName, listingAnchors } = hint ?? {};
   const name = typeof displayName === 'string' ? shortDisplayName(displayName) : '';
-  if (url?.protocol !== 'https:' || url.origin !== directoryOrigin || !matches(CLAIM, primaryClaim) || name === '' || !Array.isArray(listingAnchors)
+  const rig = activeRig();
+  const admitted = rig ? rig.directoryOrigins.includes(directoryOrigin) : url?.protocol === 'https:' && url.origin === directoryOrigin;
+  if (!admitted || !matches(CLAIM, primaryClaim) || name === '' || !Array.isArray(listingAnchors)
     || listingAnchors.length !== 1 || !matches(NATIVE_ADDRESS, listingAnchors[0])) throw new DirectoryHintError('input-invalid');
   const body = Buffer.from(JSON.stringify({ primaryClaim, displayName: name, listingAnchors: [listingAnchors[0]] }));
   if (body.byteLength > DIRECTORY_HINT_MAX_BYTES) throw new DirectoryHintError('request-too-large');
@@ -98,10 +102,13 @@ function readAnswer(response, fail, resolve) {
 // `signal` or a socket failure is `connection`.
 function exchange(socket, signal, { url, body }, record) {
   return new Promise((resolve, reject) => {
-    // No `agent` option: Node ignores `createConnection` for a request with an agent, `agent: false` included, and would open its
-    // own connection instead of using the admitted socket.
-    const request = https.request({ protocol: 'https:', hostname: url.hostname, port: url.port || 443, path: DIRECTORY_HINT_PATH, method: 'POST',
-      createConnection: () => socket, headers: { host: url.host, 'content-type': 'application/json', accept: 'application/json', 'content-length': body.byteLength } });
+    // TP-1 must reuse the admitted TLS socket (even agent:false would skip it).
+    // Only a listed rig IP can open a direct, single-use connection here.
+    const transport = url.protocol === 'http:' ? http : https;
+    const connection = socket ? { hostname: url.hostname, createConnection: () => socket } :
+      { hostname: url.hostname.replace(/^\[(.*)\]$/, '$1'), agent: false, rejectUnauthorized: true };
+    const request = transport.request({ protocol: url.protocol, port: url.port || (url.protocol === 'http:' ? 80 : 443), path: DIRECTORY_HINT_PATH, method: 'POST',
+      ...connection, headers: { host: url.host, 'content-type': 'application/json', accept: 'application/json', 'content-length': body.byteLength } });
     let settled = false;
     const settle = (finish, value) => {
       if (settled) return;
@@ -159,7 +166,7 @@ function hintFailure(error, callbackFailure) {
 
 /**
  * Posts the unsigned Directory hint `hint` (`{ primaryClaim, displayName, listingAnchors: [nativeAddress] }`) to `directoryOrigin`,
- * an exact https origin, as one `POST /api/dacs/register` on the socket withAdmittedTlsConnection admits through `dependencies`
+ * as one `POST /api/dacs/register` directly to a listed rig IP or on the public TLS socket admitted through `dependencies`
  * (`{ resolveHost, connectTls }`, the production pair by default). The display name is trimmed and cut to 100 UTF-16 code units.
  * Resolves `{ outcome: 'registered', status: 200 }` or `{ outcome: 'already-registered', status: 403 }`. Throws
  * KitOperationGuardError (kit_operation_guard_off) while the guard is off, checked first and again right before the POST, and
@@ -172,6 +179,10 @@ export async function postDirectoryHint({ directoryOrigin, hint }, dependencies 
   let callbackFailure = null;
   const record = (error) => { callbackFailure ??= { error }; };
   try {
+    if (activeRig()) {
+      const signal = AbortSignal.timeout(DIRECTORY_HINT_DEADLINE_MS);
+      return interpret(await exchange(null, signal, request, record));
+    }
     return await withAdmittedTlsConnection({ origin: directoryOrigin, deadlineMs: DIRECTORY_HINT_DEADLINE_MS }, dependencies, async (socket, signal) => {
       try { return interpret(await exchange(socket, signal, request, record)); } catch (error) {
         record(error);
@@ -179,6 +190,7 @@ export async function postDirectoryHint({ directoryOrigin, hint }, dependencies 
       }
     });
   } catch (error) {
+    if (activeRig() && error instanceof DirectoryHintError) throw error;
     throw hintFailure(error, callbackFailure);
   }
 }

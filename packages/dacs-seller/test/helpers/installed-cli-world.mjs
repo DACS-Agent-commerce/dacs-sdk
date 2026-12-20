@@ -155,7 +155,7 @@ const fixtureConfig = ({ dataDirectory, rpcUrl, publicOrigin }) => ({
 // The canonical size of the report `config.service` produces as `producerClaim` under `config.listing`'s terms. Every member that
 // differs between jobs (job id, Agreement and Listing hashes, settlement id) has a fixed length, so one sample report has the size
 // of each real one: the size a Listing must declare for the seller to deliver.
-async function serviceReportSize(config, producerClaim) {
+export async function serviceReportSize(config, producerClaim) {
   const produce = await loadServiceProducer(config.service, producerClaim);
   const listing = { listingId: config.listing.listingId, listingVersion: 1, offering: { title: config.listing.title } };
   const listingRef = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };

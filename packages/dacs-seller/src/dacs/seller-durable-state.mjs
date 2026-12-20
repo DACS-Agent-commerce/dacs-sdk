@@ -1,3 +1,4 @@
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 // Opt-in host-local recovery for the SIMULATED seller adapter. This retains
 // seller-authenticated application context beside the pinned SDK stores. It
 // never obtains a buyer key or reconstructs facts from a cached HTTP answer.
@@ -179,7 +180,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   function authenticated(kind, id, body) {
-    const payload = { version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) };
+    const payload = stampEvidence({ version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) });
     const bytes = Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`);
     const signature = Buffer.from(integritySigner.sign(bytes));
     if (signature.length !== 64 || !verify(null, bytes, key, signature)) fail('seller_state_signer_invalid');
@@ -189,7 +190,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     try {
       const envelope = JSON.parse(value);
       const { payload: p, signature } = envelope;
-      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(p).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
+      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(readEvidence(p)).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
       const sig = Buffer.from(signature, 'base64url');
       if (sig.toString('base64url') !== signature || !verify(null, Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(p)}`), key, sig)) fail('seller_state_corrupt');
       return clone(p.body);

@@ -1,3 +1,4 @@
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 // `dacs-seller backup`: a copy of a stopped seller's stores in a new private directory, kept as recovery evidence. There is no
 // restore. The copy holds the seller state lock from before the first store is read until every source database has closed.
 // The walk enters only the directories the start inventory names or patterns lead to, copies only what the backup allowlist
@@ -285,7 +286,7 @@ async function publishManifest(run, manifest) {
   const temporary = `${final}.${randomBytes(8).toString('hex')}.tmp`;
   const handle = await at('manifest', () => open(temporary, NEW_FILE, PRIVATE_FILE_MODE));
   try {
-    await at('manifest', () => handle.writeFile(`${JSON.stringify(manifest)}\n`));
+    await at('manifest', () => handle.writeFile(`${JSON.stringify(stampEvidence(manifest))}\n`));
     await settleFile(handle);
   } finally { await at('manifest', () => handle.close()); }
   await assertMode(temporary, (stat) => stat.isFile(), PRIVATE_FILE_MODE);
@@ -340,6 +341,6 @@ export async function runBackup({ dataDirectory, output, stdout }) {
   }
   try { lock.release(); } catch (error) { throw uncertain({ step: 'lock-release', cause: causeOf(error) }); }
   try {
-    await writeLine(stdout, `${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
+    await writeLine(stdout, `${JSON.stringify(stampEvidence({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary }))}\n`);
   } catch (error) { throw uncertain({ step: 'response', cause: causeOf(error) }); }
 }

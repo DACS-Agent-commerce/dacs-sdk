@@ -94,9 +94,14 @@ test('the seller commitment passes the Agreement read for the completed world\'s
       const { node, world } = await completedWorld(run, { changes: { agreementAnchor } });
       const purchase = await beginCompletedPurchase(world);
       await assert.rejects(submitCompletedAgreement(world, purchase).then(() => driveRest(world, purchase)));
-      const commit = posts(world, 'commitments').at(-1);
+      // A signed refusal starts a second visibility check under the same deadline.
+      const attempts = posts(world, 'commitments');
+      const [commit, retry] = attempts;
       assert.equal(commit.status, 422);
       assert.equal(answerOf(commit).error, 'agreement_not_anchored', 'refused at the Agreement read, after the job access passed');
+      assert.equal(attempts.length, 2, 'the seller retains the first attempt for reconciliation');
+      assert.equal(retry.status, 503);
+      assert.equal(answerOf(retry).error, 'operation_uncertain');
       assert.equal(node.buyerJobs.get(purchase.jobId), world.wallet.getPublicAccount().address);
       assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'seller-committed');
       assert.deepEqual(paymentQuestions(world), []);

@@ -4,6 +4,7 @@
 // only on the complete content the keystore wallet previews, and spends that approval once inside an effect pass.
 import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { canonicalize } from '@kynesyslabs/dacs-client';
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
@@ -139,6 +140,24 @@ async function paidStep(work) {
   }
 }
 
+// A retained payment and a newly authorized write both run through the
+// keystore's connection fence and last synchronous checks at each request.
+export async function inPaidPass({ approval, session, owner, binding, ceilingOs, now }, work, synchronousChecks = []) {
+  async function refreshAuthority({ signal }) {
+    signal.throwIfAborted();
+    await assertTp1Binding(binding, owner.currentLocal());
+    signal.throwIfAborted();
+  }
+  const fence = await owner.acquireConnectionFence();
+  try {
+    const pass = session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
+      finalStop: approval.stopped, synchronousChecks, feeCeilingOs: ceilingOs, context: passContext() });
+    return await session.runInEffectPass(pass, work);
+  } finally {
+    fence.release();
+  }
+}
+
 /**
  * createPaidApprovedWalletFactory({ approval, session, owner, binding, ceilingOs, now }) returns a synchronous
  * `({ anchorJournal } = {}) => wallet` factory over a keystore wallet session. `approval` is the return of
@@ -164,26 +183,6 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     && typeof owner?.acquireConnectionFence === 'function' && typeof owner.currentLocal === 'function'
     && isDecimalOs(ceilingOs) && ceilingOs !== '0' && typeof now === 'function';
 
-  async function refreshAuthority({ signal }) {
-    signal.throwIfAborted();
-    await assertTp1Binding(binding, owner.currentLocal());
-    signal.throwIfAborted();
-  }
-
-  async function sendInPass(view, request, permit) {
-    const fenced = await paidStep(() => owner.acquireConnectionFence());
-    if (fenced.refused) return fenced.refused;
-    const fence = fenced.value;
-    try {
-      const pass = await paidStep(() => session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
-        finalStop: approval.stopped, synchronousChecks: [], feeCeilingOs: ceilingOs, context: passContext() }));
-      if (pass.refused) return pass.refused;
-      return await session.runInEffectPass(pass.value, () => view.request(request, { paidApproval: permit }));
-    } finally {
-      fence.release();
-    }
-  }
-
   async function paidRequest(request, anchorJournal, agreedAmountOs) {
     const epoch = usable ? now() : undefined;
     if (!Number.isSafeInteger(epoch) || epoch <= 0) return refusedEnvelope();
@@ -194,13 +193,20 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     const amountRefused = amountRefusal(request, agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
-    const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs: ceilingOs }));
-    if (preview.refused) return preview.refused;
-    const { content, prepared } = preview.value;
-    if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
-    const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
-    if (authorized.refused) return authorized.refused;
-    return sendInPass(view, request, authorized.value);
+    // A slow approval can outlive rc.33's ten-block window. Only retry
+    // a retired preview, never a signature, dispatch or unknown outcome.
+    for (;;) {
+      const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs: ceilingOs }));
+      if (preview.refused) return preview.refused;
+      const { content, prepared } = preview.value;
+      if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
+      const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
+      if (authorized.refused?.error.code === 'reference_block_expired' && activeRig() && !approval.stopped()) continue;
+      if (authorized.refused) return authorized.refused;
+      const sent = await paidStep(() => inPaidPass({ approval, session, owner, binding, ceilingOs, now },
+        () => view.request(request, { paidApproval: authorized.value })));
+      return sent.refused ?? sent.value;
+    }
   }
 
   return ({ anchorJournal } = {}) => {

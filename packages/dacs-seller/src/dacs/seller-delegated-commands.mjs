@@ -3,8 +3,8 @@
 // command to the host's `command` function, which may dispatch it to one mapped Base path once, through a one-use grant that only
 // this closure makes, spends and reads. The command signs the Base answer through `signCommandAnswer`, which signs only a request
 // the dispatched Base route opened, and the mount writes what the command returns.
-import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, openWireEnvelope, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -54,9 +54,9 @@ function writableAnswer(result, freshPass) {
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
  * Agreement co-signature, `answerPass`. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
- * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, explicitResumeScope) }`: the first refuses a Base path
+ * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, explicitResumeScope, replayOnly) }`: the first refuses a Base path
  * unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
- * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
+ * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope, replayOnly }` (the request's decoded scope
  * pointer, or null). `routes` (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may
  * dispatch to. Throws a TypeError for a malformed `delegatedCommands`.
  */
@@ -165,15 +165,40 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     }
   };
 
+  // A completed effect can outlive its short HTTP proof. Only on a
+  // replay-only lookup, after the route revalidated the stored sources,
+  // attest the same answer bytes again. Authenticate both archived envelopes
+  // first. Neither the session request nor any CREATE is signed again.
+  async function replayProof(body, result) {
+    const route = body.body.route;
+    if (route !== DACS_SELLER_HTTP_PATHS.commitments && route !== DACS_SELLER_HTTP_PATHS.payments) identityRequired();
+    const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url'));
+    if (request.requestId !== body.requestId || request.bodyHash !== body.bodyHash || request.route !== route) identityRequired();
+    const header = encodeEnvelope(envelope).header;
+    const scope = wire.bootstrap?.enter(header);
+    try {
+      const context = { binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(body.scope.jobId) };
+      const { payload } = await openWireEnvelope(header, 'request', { ...context, principal: body.scope.buyer, requireDelegation: true });
+      const { payload: proof } = await openWireEnvelope(result.peerHeader, 'response', { ...context, principal: wire.signer.claim });
+      const expected = { ...payload, kind: 'response', bodyHash: sha256Hex(result.text), expiresAt: proof.expiresAt,
+        requestHash: wireRequestHash(payload), status: result.status };
+      if (payload.path !== route || payload.jobId !== body.scope.jobId || payload.seller !== wire.signer.claim
+        || canonicalize(proof) !== canonicalize(expected) || canonicalize(JSON.parse(result.text).request) !== canonicalize(request)) identityRequired();
+      if (proof.expiresAt > wire.now()) return result;
+      return { ...result, peerHeader: await auth.sign(payload, result.status, result.text) };
+    } finally { scope?.end(); }
+  }
+
   // Answers one admitted command. An answer that fails the mount's checks is withheld: the connection closes with nothing written.
-  const serve = async (res, rawBody, body, explicitResumeScope) => {
+  const serve = async (res, rawBody, body, explicitResumeScope, replayOnly = false) => {
     const state = { dispatched: false, openedRequest: null, freshPass: null };
     let result;
     try {
       if (command === null) identityRequired();
       result = await command(Object.freeze({ rawBody, body, wire, agent,
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
-        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope }));
+        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope, replayOnly }));
+      if (replayOnly) result = await replayProof(body, result);
     } catch (error) {
       return await refuseUnsigned(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }

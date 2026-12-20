@@ -1,3 +1,4 @@
+import { selectedTransactionMessage } from './signature-domain.mjs';
 import { canonicalize, contentHash, finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
@@ -40,7 +41,7 @@ export function verifyAgreementCreateAuthorization(signed, agreement, logicalAdd
   const c = signed?.content, op = c?.data?.[1], owner = addressForClaim(writer);
   const programName = logicalToStorageProgramName(logicalAddress);
   if (!c || !/^[0-9a-f]{64}$/.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
-    || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: owner, message: signed.hash, signature: signed.signature.data })
+    || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: owner, message: selectedTransactionMessage(signed.hash), signature: signed.signature.data })
     || c.from !== owner || c.from_ed25519_address !== owner || c.type !== 'storageProgram'
     || !Number.isSafeInteger(c.nonce) || c.nonce < 1 || ![0, '0'].includes(c.amount)
     || c.data.length !== 2 || c.data[0] !== 'storageProgram' || op?.operation !== 'CREATE_STORAGE_PROGRAM'

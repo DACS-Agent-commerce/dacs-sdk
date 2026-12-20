@@ -1,12 +1,12 @@
+import { networkIdentityRecord, activeRig } from '../util/network-selection.mjs';
 // The read-only observer of a node transport owner's connection, and the deadline every authority or node read runs under.
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { observeWithDeadline, OutboundError } from '../util/http.mjs';
 import { createSourceObserver, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 
 const NODE_INFO_MESSAGES = Object.freeze(['getNetworkInfo', 'getNetworkParameters']);
-const OBSERVER_PROVENANCE_PREFIX = `dacs-node-observer:${TP1_APPROVED_IDENTITY_RECORD.recordId}`;
+const observerProvenancePrefix = () => `dacs-node-observer:${networkIdentityRecord().recordId}`;
 const refuse = code => { throw new OperationError(code, code); };
 
 /**
@@ -38,11 +38,11 @@ export async function withinAuthorityDeadline(read, signal) {
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
 export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
-  const nodeReplyPolicy = reviewedNodeReplies === true
-    ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH }
+  const nodeReplyPolicy = reviewedNodeReplies === true || activeRig()
+    ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: activeRig()?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH }
     : {};
-  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
-  const provenanceOf = connectionId => `${OBSERVER_PROVENANCE_PREFIX}:${connectionId}`;
+  const source = createSourceObserver({ record: networkIdentityRecord(), owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
+  const provenanceOf = connectionId => `${observerProvenancePrefix()}:${connectionId}`;
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),
     observe: ({ signal } = {}) => withinAuthorityDeadline(async ({ signal: stop }) => {

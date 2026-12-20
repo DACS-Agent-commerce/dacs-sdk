@@ -1,7 +1,7 @@
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 // The seller's complete Listing history, read from its TP-1 node without a key: the storage programs the seller's address owns
 // under the Listing's name prefix, through one bounded search page and bounded program reads. Nothing is signed or written.
 import { listingAddress, logicalToStorageProgramName } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { LISTING_HISTORY_SCAN_LIMIT, isListingBody, listingRefusal } from './listing-publication-record.mjs';
 
 const VERSION_SUFFIX = /^[1-9][0-9]*$/;
@@ -20,7 +20,7 @@ export function createListingHistoryScanner({ endpoint }) {
   return async function scanOwnedListings({ owner, prefix }) {
     // The core adapter loads the chain SDK, which a Node wallet must load first in any process that builds one, so it loads
     // only when a scan runs.
-    adapter ??= new (await import('@kynesyslabs/dacs/substrate')).DemosAdapter({ rpc: endpoint, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+    adapter ??= new (await import('@kynesyslabs/dacs/substrate')).DemosAdapter({ rpc: endpoint, chainIdentity: networkIdentityRecord().chainIdentity });
     try { await adapter.getChainIdentity(); } catch (error) { return { status: 'indeterminate', reason: `chain identity: ${error?.message ?? error}` }; }
     return adapter.scanOwnAnchorsByNamePrefix(prefix, { expectedOwner: owner, maxCandidates: LISTING_HISTORY_SCAN_LIMIT });
   };

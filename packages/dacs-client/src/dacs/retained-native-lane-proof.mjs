@@ -60,10 +60,13 @@ function retainedCreate(operation) {
 }
 
 // The approved handoff: coordinates match the terms and the handoff event, which was saved after the verified commitment.
-function assertHandoff(operation, coords, handoff) {
+export function assertHandoff(operation, coords, handoff, rig = false) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
   if (!d) throw unverified('handoff event');
-  if (!text(commitment?.signer) || !text(commitment.contentHash) || Number.isNaN(instant(commitment.committedAt))
+  // The rig's native commitment reader retains the block timestamp in Unix ms.
+  const validTime = rig ? Number.isSafeInteger(commitment?.committedAt) && commitment.committedAt >= 0
+    : !Number.isNaN(instant(commitment?.committedAt));
+  if (!text(commitment?.signer) || !text(commitment.contentHash) || !validTime
     || !(instant(commitment.verifiedAt) <= instant(handoff.at))) throw unverified('seller commitment');
   const chainMode = operation.state.preparedVerification?.evidence?.chainMode;
   if (!text(chainMode) || d.recheck !== chainMode || d.commitment !== purchaseCommitment(operation) || d.sellerCommitmentWitness !== sellerCommitmentWitness(commitment)) {

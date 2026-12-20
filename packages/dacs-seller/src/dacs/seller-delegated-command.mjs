@@ -263,7 +263,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
  * A label of this module's own state or buyer-copy rows, or a row path of theirs, throws a TypeError.
  * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
- * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }`
+ * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope, replayOnly }`
  *   (the last the request's decoded scope pointer, or null), resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
  *   fifteen-member request and `answer` the Base route's answer with its signed CREATEs as text (withSignedCreateTexts);
@@ -439,6 +439,9 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, live);
     // A suspended payment is answered its stored signed refusal again, with nothing dispatched, also while it is resumed.
     if (SUSPENSIONS.has(stored?.state)) return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
+    // A lost-answer lookup cannot reserve, sign or dispatch an effect. Only
+    // the authenticated, byte-matched answer above can satisfy it.
+    if (ctx.replayOnly) uncertain();
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();

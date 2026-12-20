@@ -1,6 +1,6 @@
 // Buyer-side HTTP transport the plugin uses to reach the seller agent.
 //
-// The client reaches one public https seller origin (`isPublicEndpoint`) through the
+// The client reaches one public HTTPS or listed rig seller origin through the
 // pinned connector (seller-https-connector.mjs), which bounds the answer and reports
 // whether any request byte was written. Calls carry a wire authentication: signed peer
 // requests and independently signed seller responses, with an optional durable intent journal.
@@ -8,6 +8,7 @@
 // exact received bytes. Only a definite refusal or failed bootstrap becomes
 // SellerRefusedError; unsigned, malformed, interrupted, ambiguous, held, suspended or
 // readback-only answers are unavailable, with their class and cause kept.
+import { activeRig } from '../util/network-selection.mjs';
 import { isIP } from 'node:net';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { settleOnAbort } from '../util/http.mjs';
@@ -105,6 +106,26 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(n
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
 ].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])),
 Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).map((path) => [path, SESSION_REQUEST_ROW]))));
+// Maximum sequential seller inclusions in each handler. Context can also
+// need interactive approval. A fixture payment additionally anchors delivery
+// evidence, which the native fixed-price seller defers.
+const writes = Object.freeze({
+  [DACS_SELLER_HTTP_PATHS.context]: 2,
+  [DACS_SELLER_HTTP_PATHS.proposals]: 2,
+  [DACS_SELLER_HTTP_PATHS.commitments]: 1,
+  [DACS_SELLER_HTTP_PATHS.commitmentSignature]: 1,
+  [DACS_SELLER_HTTP_PATHS.payments]: 3,
+  [DACS_SELLER_HTTP_PATHS.bundleCountersignature]: 1,
+});
+export const DEMOS_BLOCK_TIME_MS = 10_000;
+// Allow one block each for inclusion, confirmation and scheduling slack.
+// The network interval comes only from the local composition.
+export function sellerCommandDeadlineMs(path, blockTimeMs = DEMOS_BLOCK_TIME_MS, nativePayment = false) {
+  if (!Number.isSafeInteger(blockTimeMs) || blockTimeMs < 1) throw new TypeError('sellerBlockTimeMs must be a positive integer');
+  const count = nativePayment && path === DACS_SELLER_HTTP_PATHS.payments ? 2 : writes[path] ?? 0;
+  const base = SELLER_REQUEST_POLICY[path]?.timeoutMs ?? 15_000;
+  return Math.min(240_000, Math.max(base, 15_000 + count * 3 * blockTimeMs));
+}
 const SELLER_MAX_TIMEOUT_MS = 300000;
 const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
@@ -145,13 +166,13 @@ function answerOrError(verdict, answer, status) {
   throw unavailable;
 }
 
-/** Parses a seller endpoint: an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
+/** Parses an exact rig seller endpoint or an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
 function parsePublicEndpoint(publicEndpoint) {
   const refusal = new TypeError('seller agent endpoint must be a public https origin: no credentials, path, query, fragment or private address');
   if (!isPublicEndpoint(publicEndpoint)) throw refusal;
   const url = new URL(publicEndpoint);
   const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
-  if (isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
+  if (!activeRig() && isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
   return url;
 }
 
@@ -214,7 +235,7 @@ export function createSellerHttpsClient(options) {
 
   const routeDeadlineMs = (path) => {
     const policy = SELLER_REQUEST_POLICY[path];
-    return Math.min(SELLER_MAX_TIMEOUT_MS, Math.max(policy?.timeoutMs === 240000 ? policy.timeoutMs : 0, timeoutMs ?? policy?.timeoutMs ?? 15000));
+    return Math.min(SELLER_MAX_TIMEOUT_MS, Math.max(policy?.timeoutMs === 240000 ? policy.timeoutMs : 0, timeoutMs ?? sellerCommandDeadlineMs(path)));
   };
 
   // One send per call, under one absolute deadline that includes storage, authority reads, signing and transport.

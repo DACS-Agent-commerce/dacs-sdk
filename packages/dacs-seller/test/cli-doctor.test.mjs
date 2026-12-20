@@ -1012,6 +1012,22 @@ test('doctor treats an unpublished Listing as not yet applicable, a recorded but
   assert.deepEqual(disagreeing.listingNode.calls, []);
 });
 
+test('doctor fails a confirmed Listing with a missing or inaccurate purchased report size', async t => {
+  for (const size of [undefined, 1024]) {
+    const world = await runnerWorld(t, { listing: { alter(draft) {
+      if (size === undefined) delete draft.offering.deliverable.expectedSizeBytes;
+      else draft.offering.deliverable.expectedSizeBytes = size;
+    } } });
+    const run = await listingRun(world);
+    assert.equal(shown(run.check('listing')), 'FAIL listing_expected_size_mismatch');
+    assert.equal(doctorExitCode(run.passed), 1);
+  }
+  const changed = await runnerWorld(t, { origin: 'local-stages' });
+  changed.config.service.text += '!';
+  writeConfig(changed.dataDirectory, changed.config);
+  assert.equal(await listingShown(changed), 'FAIL listing_expected_size_mismatch');
+});
+
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing fails doctor with listing_terms_differ naming it', async (t) => {
   const changes = [
     [{ publicOrigin: 'https://other.example.test' }, 'publicEndpoint'],

@@ -1,3 +1,4 @@
+import { activeRig } from '@kynesyslabs/dacs/rig';
 // The message a Demos transaction signature covers is decided only by the node's own
 // `getNetworkInfo` answer: the bare transaction hash while the node's signature-domain
 // fork is inactive, `demos-tx:v1:<chain id>:<hash>` for a transaction included at or
@@ -41,6 +42,8 @@ export function signatureDomainFromNetworkInfo(info) {
     chainId = info.chainId;
     activationHeight = fork.activationHeight;
   }
+  const rig = activeRig();
+  if (rig && chainId !== rig.signatureChainId) throw unreadable('differs from the rig signature domain');
   const domain = Object.freeze({ chainId, activationHeight });
   readFromNode.add(domain);
   return domain;
@@ -57,8 +60,15 @@ export function signatureDomainFromNetworkInfo(info) {
 export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!readFromNode.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
   if (blockNumber !== undefined && !safeCount(blockNumber)) return null;
+  if (activeRig() && (domain.chainId !== activeRig().signatureChainId || blockNumber < domain.activationHeight)) return null;
   if (domain.chainId === null || (blockNumber !== undefined && blockNumber < domain.activationHeight)) return hash;
   return `${SIGNATURE_DOMAIN_PREFIX}:${domain.chainId}:${hash}`;
+}
+
+// Retained projections must be checked without trusting a domain supplied with the bytes.
+export function selectedTransactionMessage(hash) {
+  const rig = activeRig();
+  return rig ? `${SIGNATURE_DOMAIN_PREFIX}:${rig.signatureChainId}:${hash}` : hash;
 }
 
 /** Throws TypeError when `options` names a `signatureChainId`: the node's answer is the only source of the domain. */

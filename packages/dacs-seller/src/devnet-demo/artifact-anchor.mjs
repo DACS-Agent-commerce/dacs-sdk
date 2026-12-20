@@ -1,3 +1,5 @@
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { selectedTransactionMessage } from '../dacs/signature-domain.mjs';
 import { verifyComponent } from '../dacs/listing.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { signedListingValid } from './listing.mjs';
@@ -258,10 +260,21 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
     }
     const snapshot=nonceAnswer(response?.response);
-    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+    if(!rpcEnvelope(response,200,extra=>extra===null || extra==='') || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
+  // rc.33 signs the reference in content. Freeze the observed height in the
+  // intent before approval so the pass cannot silently move it to a new head.
+  async function createReferenceBlock() {
+    const body={method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]};
+    let answer;
+    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',body,limits),NONCE_READ_LIMITS); }
+    catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
+    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0)
+      fail('indeterminate','seller CREATE reference block is unavailable');
+    return answer.response;
+  }
   async function liveSourceRows() {
     const sourceRows=await sourceCapability.journal.entries();
     const state=publicationSnapshot(sourceRows,await journal.entries());
@@ -548,6 +561,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
       transaction.content.chainIdentity=sourceCapability.pins.chainIdentity;
+      if(activeRig()) transaction.content.reference_block=await createReferenceBlock();
       const metadata=transaction.content.data[1].metadata;
       metadata.contentHash=receiptContentHash;
       metadata.envelopeHash=exactHash(value);
@@ -743,7 +757,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(!projectionShapeAdmitted(projection)) return false;
     const text=projectionContentText(projection.content);
     return text!==null && sha256Hex(text)===projection.hash
-      && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:projection.hash,signature:projection.signature.data})
+      && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:selectedTransactionMessage(projection.hash),signature:projection.signature.data})
       && receipt.transactionRef.value===projection.hash;
   };
   async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false}) {

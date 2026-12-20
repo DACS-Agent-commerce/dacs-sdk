@@ -10,8 +10,7 @@
 // - the Listing-revocation answer: the port's own check answers `unavailable` for every Listing, because the scripted node
 //   cannot prove the revocation marker absent; the stand-in reads that one answer as an active Listing
 //   (cli-start-factory-stand-ins.mjs, the same reading as seller-session-host-world.mjs);
-// - a Listing signed with its deliverable size at the scripted node's clock and adopted as stage 5: `listing publish` signs no
-//   expectedSizeBytes, which the seller agent requires before it answers a proposal, and signs at the wall clock;
+// - a Listing signed at the scripted node's clock and adopted as stage 5;
 // - the buyer's Agreement CREATE, signed by the test buyer and served by the fixture node, which holds no buyer writes;
 // - the buyer's transfer, answered by the purchase world's node reads, which the scripted node does not hold.
 // The approvers' purchase resolver and the session builder are the real ones, recorded through the same test-only redirect.
@@ -387,7 +386,7 @@ test('start refuses a relative or missing text module, or one whose export is no
   const config = parsed(world.config);
   for (const [label, path, cause] of [['a relative path', 'TEST-module.mjs', { name: 'TypeError' }], ['a missing module', modulePath('missing.mjs'), { code: 'ERR_MODULE_NOT_FOUND' }],
     ['an export that is not a function', modulePath('not-a-function.mjs'), { name: 'TypeError' }]]) {
-    const refusal = await refusalOf(startHost(world, {}, { ...config, service: { kind: 'text-module', modulePath: path } }));
+    const refusal = await refusalOf(startHost(world, {}, { ...config, service: { kind: 'text-module', modulePath: path, expectedSizeBytes: world.listing.offering.deliverable.expectedSizeBytes } }));
     assert.deepEqual(named(refusal), { code: UNAVAILABLE, capability: 'deliverableProducer' }, label);
     for (const [key, value] of Object.entries(cause)) assert.equal(refusal.cause?.[key], value, `${label}: ${refusal.cause?.message}`);
     assert.deepEqual(journalsIn(world.dataDirectory), [], `${label}: nothing was opened`);
@@ -400,6 +399,22 @@ test('start refuses a relative or missing text module, or one whose export is no
   const text = await loadServiceProducer({ kind: 'text-module', modulePath: modulePath('text.mjs') }, seller);
   assert.equal(text(purchase).content.text, `TEST report for ${JOBS[0]}`);
   assert.equal((await loadServiceProducer(config.service, seller))(purchase).content.text, config.service.text, 'the fixed text');
+});
+
+test('start refuses a signed Listing missing the exact service size before opening the journals', async t => {
+  for (const size of [undefined, 1024]) {
+    const world = await startWorld(t, { listing(listing) {
+      if (size === undefined) delete listing.offering.deliverable.expectedSizeBytes;
+      else listing.offering.deliverable.expectedSizeBytes = size;
+      const { signature, ...draft } = listing;
+      signature.value = fixtureSeller.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url');
+    } });
+    assert.equal(signedListingValid(world.listing, fixtureSeller.claim), true);
+    const refusal = await refusalOf(startHost(world));
+    assert.equal(refusal.code, 'listing_expected_size_mismatch');
+    assert.deepEqual(sellerDiagnostic(refusal.code, refusal), { code: refusal.code });
+    assert.deepEqual(journalsIn(world.dataDirectory), []);
+  }
 });
 
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing is refused before serving', async (t) => {

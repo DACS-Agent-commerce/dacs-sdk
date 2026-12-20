@@ -1339,6 +1339,56 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     assert.deepEqual([protocolOf(b, second.p).stage, counts.baseCalls.receiveProposal, b.signatures() - signatures], ['agreement-anchored', 2, 0], 'one seller proposal run and no new wallet signature');
   });
 
+  await t.test('two ten-second Vet writes can finish before the proposal deadline without extending state reads', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const held = b.holdNext(PROPOSALS), call = p.call('agreementSubmit', signature);
+    await held.reached;
+    t.mock.timers.tick(25_000);
+    held.release();
+    await call;
+    assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+    assert.deepEqual(b.deadlines(PROPOSALS), [75_000]);
+    assert.ok(b.deadlines(STATE).length && b.deadlines(STATE).every(ms => ms === 15_000));
+  });
+
+  await t.test('state-only resume rejects another signature and mismatched or absent signed state without publishing again', async t => {
+    let options;
+    const b = await delegatedBuyerWorld(t, { configure(config) {
+      options = { ...config, proposalBlockTimeMs: 60_000 };
+      return options;
+    } });
+    const { p, signature } = await planned(b);
+    const front = b.holdNext(PROPOSALS), call = p.call('agreementSubmit', signature);
+    await front.reached;
+    const lost = b.host.holdAfterCompletion();
+    front.release();
+    await lost.reached;
+    lost.release(new Error('TEST lost proposal answer'));
+    await call;
+    await b.host.restart();
+    assert.deepEqual(b.deadlines(PROPOSALS), [240_000], 'even a slow network has a finite cap');
+    options.resumeAgreementFromState = true;
+    b.restart();
+    const before = b.sent(COMMANDS).length, signs = b.signatures();
+    await refusal(p.call('agreementSubmit', signature), 'agreement_resume_refused', 'duplicate signature');
+    assert.equal(b.sent(COMMANDS).length, before);
+    for (const replace of [() => ({ proposal: null, contribution: null }),
+      answer => ({ ...answer, proposal: { ...answer.proposal, proposalHash: '0'.repeat(64) } })]) {
+      b.changeNext(STATE, resignedAnswer(b, replace));
+      await p.call('agreementSubmit');
+      assert.equal(b.stored(p.id).status, 'agreement_pending');
+      assert.equal(protocolOf(b, p).agreementBinding, undefined);
+      assert.equal(protocolOf(b, p).walletAnchor, undefined);
+      assert.equal(b.signatures(), signs);
+    }
+    await p.call('agreementSubmit');
+    assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+    assert.ok(commandLog(b, before).every(([route]) => route === STATE));
+    assert.equal(routeIds(b, PROPOSALS).length, 1);
+    assert.equal(handoffsOn(b, p, PROPOSALS)[0][1].stage, 'pending', 'the lost answer was never fabricated');
+  });
+
   await t.test('a delegated proposal whose answer was lost is recovered under a new request ID that carries the Agreement hash', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), { counts } = b.host;
     const c0 = { log: b.sent(COMMANDS).length, runs: counts.baseCalls.receiveProposal, signatures: sellerSignatures(b) };
@@ -1575,6 +1625,7 @@ test('the paid drive runs identity, context challenge, context, proposal, bindin
     const b = await delegatedBuyerWorld(t, { paid: true }), { p, h } = await paidPurchase(b);
     await reportPayment(b, p);
     assert.deepEqual(routesOf(b.commandSends()).filter((route) => route !== STATE), [CHALLENGE, CONTEXT, PROPOSALS, COMMITMENTS, PAYMENTS]);
+    assert.deepEqual([b.deadlines(COMMITMENTS), b.deadlines(PAYMENTS)], [[45_000], [75_000]]);
     const { receiveProposal, commit, submitDelegatedPayment } = b.host.counts.baseCalls;
     assert.deepEqual([receiveProposal, commit, submitDelegatedPayment], [1, 1, 1], 'one proposal, commitment and payment effect');
     assert.equal(protocolOf(b, p).agreementBinding.agreementHash, h, 'the binding was saved from the proposal answer');
@@ -1958,6 +2009,59 @@ test('a repeated signature commitment answers from its saved entry, and one with
     const [[, answered]] = handoffsOn(b, p, SIGNATURE);
     assert.deepEqual([answered.stage, answered.answer.result.answer.status, b.host.counts.signatureCommitments - commitments], ['answered', 'commitment-held', 1]);
   }); });
+});
+
+test('resume after signing but before the first proposal only publishes the first exchange', async t => {
+  let options;
+  const b = await delegatedBuyerWorld(t, { paid: true, configure(config) { options = config; return config; } });
+  const { p, signature } = await planned(b);
+  b.failWrites(({ event }) => event === 'protocol_agreement_identity_kept');
+  await p.call('agreementSubmit', signature).catch(error => assert.match(error.message, /TEST the process stops/));
+  b.failWrites(null);
+  assert.equal(protocolOf(b, p).stage, 'agreement-signing');
+  assert.equal(b.commandSends(PROPOSALS).length, 0);
+  const signs = b.signatures();
+  options.resumeAgreementFromState = true;
+  b.restart();
+  await p.call('agreementSubmit');
+  assert.equal(protocolOf(b, p).stage, 'seller-committed');
+  assert.equal(b.signatures(), signs);
+  assert.equal(b.commandSends(PROPOSALS).length, 1);
+  assert.equal(b.commandSends(COMMITMENTS).length, 1);
+});
+
+test('the first signed agreement_not_anchored 422 waits and retries only the commitment inside one deadline', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await planned(b);
+  b.native.hideNextAgreementRead();
+  const signs = b.signatures(), start = performance.now();
+  await p.call('agreementSubmit', signature);
+  const [first, second] = commandsTo(b, COMMITMENTS).map(bodyOf);
+  const entry = protocolOf(b, p).delegatedCommandHandoffs[first.requestId];
+  assert.deepEqual([entry.refusal?.status, entry.refusal?.error], [422, 'agreement_not_anchored']);
+  assert.ok(performance.now() - start >= 5_000);
+  assert.notEqual(first.requestId, second.requestId);
+  assert.deepEqual(first.body, second.body);
+  const deadlines = b.deadlines(COMMITMENTS);
+  assert.equal(deadlines[0], 45_000);
+  assert.ok(deadlines[1] > 0 && deadlines[1] <= 40_000);
+  assert.equal(protocolOf(b, p).stage, 'seller-committed');
+  assert.equal(b.signatures(), signs);
+  assert.equal(b.events(p.id).filter(e => e.type === 'protocol_wallet_anchor_intent').length, 1);
+  assert.equal(b.commandSends(PROPOSALS).length, 1);
+});
+
+test('resume with a commitment request that never reached the seller cannot dispatch its first CREATE', async t => {
+  let options;
+  const b = await delegatedBuyerWorld(t, { paid: true, configure(config) { options = config; return config; } });
+  const { p, signature } = await planned(b);
+  b.gate(COMMITMENTS, 'lose-request');
+  await p.call('agreementSubmit', signature);
+  options.resumeAgreementFromState = true;
+  b.restart();
+  await p.call('agreementSubmit');
+  assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+  assert.equal(b.host.counts.baseCalls.commit ?? 0, 0);
+  assert.equal(b.commandSends(PROPOSALS).length, 1);
 });
 
 test('ordinary delegated commitments retain the signed CREATE text through dispatch and restart', async (t) => {

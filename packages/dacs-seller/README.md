@@ -159,6 +159,22 @@ the price for the payment receipt and for the anchor receipt. There is no defaul
 `start` refuses a missing one (`seller_config_incomplete`) before it takes the data
 directory's lock, opens the key or listens.
 
+For `fixed-text`, the CLI computes `offering.deliverable.expectedSizeBytes`
+from the complete canonical UTF-8 report. Keep `seller.json` as shown above.
+The size includes JSON escaping, the Listing ID, version, title, fixed-width
+purchase identifiers and the text. The entire report must fit in 16384 bytes.
+For `text-module`, supply `service.expectedSizeBytes` alongside `kind` and
+`modulePath`. Declare the exact complete report size for every purchase.
+Validation checks the envelope and storage bounds without running your code.
+The producer must always return text that yields that size. Delivery checks
+the actual bytes. Only fixed text is eligible for TP-1 signed discovery.
+
+A published Listing with a missing or incorrect size fails `doctor` and
+`start` with `listing_expected_size_mismatch`. Give `listing.listingId` a new
+unused value and run `dacs-seller listing publish` again. The command keeps
+the existing publication under its old ID and starts the new ID at version 1.
+Check the new publication with `doctor` and use its new pin for purchases.
+
 8. Publish the Listing. For the key of step 5, `listing publish` finds its
 Listing on testnet, checks that its terms are those of `seller.json`, reads it
 back authenticated and records it as adopted; it signs and sends nothing and asks
@@ -648,7 +664,7 @@ An `indeterminate` verdict retains its reason and holds preparation for retry,
 including after restart, without consuming the delivery permit. An `invalid`
 verdict remains a preparation failure. This kit prepares inline public storage
 payloads only. The native host requires an explicit `expectedSizeBytes` in the
-signed Listing before any Agreement is signed. Pass it to `buildListingDraft`;
+signed Listing before either party Vet is written. Pass it to `buildListingDraft`;
 it is the exact UTF-8 byte length of the canonical JSON payload, not an estimate
 or an upper bound. It must fit the report's job/Agreement/settlement bindings
 and must not exceed 16384 bytes (`MAX_STORAGE_ARTIFACT_BYTES`, the capacity of

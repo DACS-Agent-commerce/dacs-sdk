@@ -70,10 +70,11 @@ export function signedListing(config, { version = 1, signer = seller, presentedA
   const presentationSignature = signer.signBytes(Buffer.from(unsigned.message)).toString('base64url');
   const identityBundle = attachIdentityPresentation(unsigned, presentationSignature);
   const terms = { ...config.listing, ...changes };
-  const draft = buildListingDraft({ ...terms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
+  const publishedTerms = listingTermsFromConfig({ ...config, listing: terms }, signer.claim, version);
+  const draft = buildListingDraft({ ...publishedTerms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
   alter(draft);
   const listing = attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
-  const intent = { listingVersion: version, terms: listingTermsFromConfig({ ...config, listing: terms }, signer.claim),
+  const intent = { listingVersion: version, terms: publishedTerms,
     presentedAt, notBefore, notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash, message: unsigned.message };
   return { intent, presentationSignature, draft, signature: listing.signature, listing };
 }
@@ -138,8 +139,8 @@ export function scriptedNode(published) {
 }
 
 /** Stage 5's fields for `listing` adopted from `node`, read once through the production passive reader the way an adoption does. */
-export async function adoptedStageFields(node, listing) {
-  const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: node.fetch });
+export async function adoptedStageFields(node, listing, endpoint = RPC_URL) {
+  const reader = createPassiveListingReader({ endpoint, fetchImpl: node.fetch });
   try {
     const logicalAddress = listingAddress(listing.seller.identity.presentedBy, listing.listingId, listing.listingVersion);
     const { receipt } = await reader.readPublishedListing({ logicalAddress, writer: listing.seller.identity.presentedBy });

@@ -31,6 +31,7 @@ import {
 } from "../identity/index.js";
 import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.js";
 import { AnchorWaitError } from "./AnchorWaitError.js";
+import { isDemosChainId } from "../internal/demosChainId.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
 import {
@@ -1052,7 +1053,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (this.chainIdentity) return this.chainIdentity;
     const node = await readDemosChainCall(this.config.rpc, "getChainIdentity");
     if (node !== undefined && (!isJsonObject(node) ||
-        !(node.chainId === null || typeof node.chainId === "string") ||
+        !isDemosChainId(node.chainId) ||
         typeof node.genesisHash !== "string" || !node.genesisHash.trim() ||
         typeof node.genesisDataHash !== "string" || !node.genesisDataHash.trim())) {
       throw new DemosChainIdentityError("chain_identity_invalid");
@@ -1062,7 +1063,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const genesisHash = await this.readGenesisHash();
     const identity: DemosChainIdentity = {
-      chainId: isJsonObject(node) ? node.chainId as string | null : null,
+      chainId: isJsonObject(node) ? node.chainId as DemosChainIdentity["chainId"] : null,
       genesisHash,
       genesisDataHash: isJsonObject(node) ? (node.genesisDataHash as string).trim().toLowerCase() : null,
       source: node === undefined ? "genesis-read" : "node-call",
