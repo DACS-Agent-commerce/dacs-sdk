@@ -9,7 +9,7 @@
 //                                 address, `signCreate` first reads the chain for those bytes and consumes them if they executed.
 //   approval request, no bytes    `signer_reservation_uncertain`: an earlier call stopped while its approval could still be
 //                                 prepared. Startup recovery retires it.
-//   a fresh claim                 reads the fees, stores the approval request, prepares the approval, binds its id, signs
+//   a fresh claim                 reads the fees and head, stores the approval request, prepares the approval, binds its id, signs
 //                                 with the final content check, stores the signed bytes and returns them.
 // A failure before the signed bytes are stored retires the reservation, which releases its approval and keeps the nonce for
 // the next call; a signature that arrives after it is dropped. Two failures keep the reservation and throw
@@ -20,7 +20,7 @@
 // the same checks before it reserves and right before it asks (wallet lock, purchase hold, the ledger's `revocationGeneration()`,
 // one synchronous `stopped()` read), it claims and plans as a fresh claim does, asks `prepare`, binds the answer and resolves a
 // hold for those exact bytes (`approval-hold.mjs`). `signCreate(input, {approval})` uses it once in the caller's pass: only this
-// adapter's hold is taken, the input, reservation, open authorization, chain nonce and fee reads must be the approved ones, and
+// adapter's hold is taken, the input, reservation, open authorization, chain nonce, fees and head must match the approval, and
 // the gate's last synchronous run checks that the hold is current right before the planned bytes are signed. An unused or failed
 // hold retires the reservation as above, after a grant the operator gave alone is settled `released` by its token. Until then
 // the signer stays reserved, and other writes of it are refused `signer_lane_busy`.
@@ -78,7 +78,7 @@ const NODE_ADDRESS_PREFIX = 'did:demos:agent:';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const FINISHED_LANE_STAGES = ['observed', 'failed'];
 const INPUT_FIELDS = ['logicalAddress', 'artifact', 'writer', 'artifactKind', 'jobId', 'receiptContentHash'];
-const BUILT_CONTENT_MEMBERS = ['type', 'from', 'to', 'data', 'nonce', 'timestamp', 'network', 'chainIdentity'];
+const BUILT_CONTENT_MEMBERS = ['type', 'from', 'to', 'data', 'nonce', 'timestamp', 'network', 'chainIdentity', 'reference_block'];
 const FINAL_CONTENT_KEYS = [...BUILT_CONTENT_MEMBERS, 'amount', 'from_ed25519_address', 'transaction_fee', 'gcr_edits'].sort().join();
 
 const refuse = (code, cause) => new OperationError(code, code, undefined, cause === undefined ? undefined : { cause });
@@ -119,11 +119,11 @@ function debitOf(operation, networkFeeDem, rpcFeeDem) {
 // The CREATE as the journal checks it, its approval request, and the closure that compares the SDK's finalized content with both.
 // Like the SR-2 adapter's source writes, the CREATE names the pinned network and chain in its content and the source's transport
 // binding in its metadata, which the seller host's readback requires.
-function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked }) {
+function planCreate(request, { signer, nonce, timestamp, referenceBlock, postFork, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked }) {
   const storageAddress = deriveStorageAddress(signer, request.programName, nonce, '');
   const transaction = buildStorageProgramCreatePayload({ from: signer, storageAddress, programName: request.programName,
     logicalAddress: request.logicalAddress, signedListing: request.artifact, nonce, timestamp });
-  Object.assign(transaction.content, { network: pins.network, chainIdentity: pins.chainIdentity });
+  Object.assign(transaction.content, { network: pins.network, chainIdentity: pins.chainIdentity, reference_block: referenceBlock });
   const operation = transaction.content.data[1], envelopeHash = sha256Hex(canonicalize(request.artifact));
   operation.metadata = { logicalAddress: request.logicalAddress, artifactKind: request.artifactKind, contentHash: request.receiptContentHash, envelopeHash, networkBinding };
   const amountOf = dem => (postFork ? String(dem * OS_PER_DEM) : Number(dem));
@@ -143,9 +143,9 @@ function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem
     content: { kind: 'payment-evidence-storage-create', action: 'immutable DACS storage anchor CREATE', artifactKind: request.artifactKind,
       jobId: request.jobId, owner: request.writer, wallet: signer, logicalAddress: request.logicalAddress, storageAddress,
       programName: request.programName, contentHash: request.receiptContentHash, envelopeHash, exactCreate: JSON.stringify(operation),
-      nonce, timestamp, network: pins.network, chainIdentity: pins.chainIdentity, debit } };
+      nonce, timestamp, referenceBlock, network: pins.network, chainIdentity: pins.chainIdentity, debit } };
   const built = transaction.content;
-  // Runs at the inner signature, after the SDK's own awaits: a wallet locked by then signs nothing.
+  // The SDK overwrites reference_block on its copy. Compare it with the plan at the inner signature.
   function finalContent(content) {
     assertUnlocked();
     const unchanged = isObject(content) && Object.keys(content).sort().join() === FINAL_CONTENT_KEYS
@@ -226,13 +226,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return observeWithDeadline(({ signal: stop }) => settleOnAbort(demos.nodeCall('getAddressNonce', { address: signer }), stop),
       { timeoutMs: AUTHORITY_READ_DEADLINE_MS, signal });
   }
-  // The fee inputs are approved and signed over, so they are read only from a node whose chain is the pinned one.
+  // The approved fees and reference block come from the pinned chain.
   async function readDebitInputs(signal) {
     await observer.observe({ signal });
     const info = await observer.readNodeInfo('getNetworkInfo', { signal }), parameters = await observer.readNodeInfo('getNetworkParameters', { signal });
     const postFork = info?.forks?.osDenomination?.activated;
     if (typeof postFork !== 'boolean' || !isWholeDem(parameters?.networkFee) || !isWholeDem(parameters?.rpcFee)) throw refuse('node_reply_invalid');
-    return { postFork, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee) };
+    const head = await post({ method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] }, {}, signal);
+    if (head?.result !== 200 || !Number.isSafeInteger(head.response) || head.response < 0) throw refuse('node_reply_invalid');
+    return { postFork, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee), referenceBlock: head.response };
   }
 
   // Asks the ledger once and returns `{ledgerId, requestText}`. A refusal or failure is user_rejected, an answer that ended
@@ -257,7 +259,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function retireUnlessUncertain(held, error) {
     if (error?.code !== UNCERTAIN) await reservations.retireUnsigned(held);
   }
-  // Reads the fees, plans the CREATE at `nonce` and stores its exact approval request on the reservation.
+  // Reads the fees and head, plans the CREATE at `nonce` and stores its exact approval request on the reservation.
   async function planFresh(request, reservation, nonce, signal) {
     const debitInputs = await readDebitInputs(signal);
     const plan = planCreate(request, { signer, nonce, timestamp: clock.now(), pins, networkBinding: JSON.parse(bindingText), assertUnlocked, ...debitInputs });
@@ -383,7 +385,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // The approved request must describe these very bytes.
   function assertApprovalCovers(requestText, content) {
     const asked = JSON.parse(requestText).content;
-    if (asked?.exactCreate !== JSON.stringify(content.data[1]) || asked.wallet !== signer || asked.nonce !== content.nonce || asked.timestamp !== content.timestamp) {
+    if (asked?.exactCreate !== JSON.stringify(content.data[1]) || asked.wallet !== signer || asked.nonce !== content.nonce || asked.timestamp !== content.timestamp
+      || !Number.isSafeInteger(asked.referenceBlock) || asked.referenceBlock < 0 || asked.referenceBlock !== content.reference_block) {
       throw refuse('approval_required', refuse('approval_mismatch'));
     }
   }
@@ -669,13 +672,14 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (approvalIntent !== binding.requestText || approvalId !== binding.ledgerId) throw refuse('approval_required', new Error('the reservation no longer holds the approved authorization; nothing was sent'));
     return assertAuthorizationOpen(binding, signal);
   }
-  // The chain's next nonce and the fee reads must still be the ones the approved bytes were planned from.
+  // The chain's next nonce, fees and head must still match the approved plan.
   async function assertPlannedInputs(attempt, current, signal) {
     const chain = await readChainNonce({ signal });
     if (!Number.isSafeInteger(chain) || chain < 0) throw refuse('invalid_nonce');
     if (Math.max(chain + 1, current.floor) !== attempt.nonce) throw refuse('approval_mismatch');
-    const { postFork, networkFeeDem, rpcFeeDem } = await readDebitInputs(signal), planned = attempt.debitInputs;
-    if (postFork !== planned.postFork || networkFeeDem !== planned.networkFeeDem || rpcFeeDem !== planned.rpcFeeDem) throw refuse('approval_mismatch');
+    const { postFork, networkFeeDem, rpcFeeDem, referenceBlock } = await readDebitInputs(signal), planned = attempt.debitInputs;
+    if (postFork !== planned.postFork || networkFeeDem !== planned.networkFeeDem || rpcFeeDem !== planned.rpcFeeDem
+      || referenceBlock !== planned.referenceBlock) throw refuse('approval_mismatch');
   }
   const ownsSignAttempt = attempt => attempt.kind === 'sign' && liveAttempts.has(attempt);
   // Uses this adapter's current hold once, in the caller's pass; a refusal before the bytes are stored retires the attempt.

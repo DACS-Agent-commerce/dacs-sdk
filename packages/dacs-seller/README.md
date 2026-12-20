@@ -1264,14 +1264,16 @@ must send the public `Host`, or it is answered 421.
   readAccountNonce, readTransactionState, readNetworkInfo })` gives both functions from the
   operator's wallet primitives. `signCreate(input)` signs, and does not send,
   the storage CREATE (`{ signedTransaction, txHash, nonce }`).
-  `signedTransaction` is the JSON of exactly the public signed projection
-  `{ hash, content, signature: { type, data } }` of the Demos signed
-  transaction: of demosdk 4.0.18's `demosclass.js` `sign()` result, only those three members (its
-  `status`, `blockNumber` and `ed25519_signature` are left out; node 61b8e75
-  refuses a truthy `status`, which the signature does not cover). Before it is
-  kept, the journal checks it is what the node executes and the SR-2 readback
-  reads back as this evidence: `hash` is `txHash` and the SHA-256 of
-  `JSON.stringify(content)`, its nonce is `nonce`, and it is the
+  For `signedTransaction`, encode only `{ hash, content, signature: { type, data } }`
+  from the demosdk 4.0.34 `sign()` result as JSON. Keep `content` unchanged. The SDK
+  writes the latest block height to `content.reference_block` before hashing.
+  The journal checks that this height, when present, is a nonnegative safe
+  integer. Omit the top-level `status`, `blockNumber` and `ed25519_signature`.
+  The node refuses a truthy `status`, which the signature does not cover.
+  Before saving the transaction, the journal checks the fields the node uses
+  for execution and the SR-2 reader uses to identify this evidence. The `hash` equals
+  both `txHash` and the SHA-256 of `JSON.stringify(content)`. The nonce matches
+  `nonce`, and the operation is the
   `CREATE_STORAGE_PROGRAM` of exactly this evidence (salt `''`, encoding
   `json`, metadata `logicalAddress`, `artifactKind`, `contentHash` =
   `receiptContentHash` and `envelopeHash` = the SHA-256 of the canonical

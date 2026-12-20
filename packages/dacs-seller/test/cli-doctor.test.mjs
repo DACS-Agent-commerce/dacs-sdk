@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { chmodSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -286,7 +286,9 @@ test('doctor projects unverified, drift and timeout qualification failures disti
     t.after(() => rmSync(copy, { recursive: true, force: true }));
     for (const name of ['src', 'vectors', 'package.json']) cpSync(join(PACKAGE_DIRECTORY, name), join(copy, name), { recursive: true });
     const linked = new Set();
-    for (const modules of [join(PACKAGE_DIRECTORY, 'node_modules'), join(PACKAGE_DIRECTORY, '..', '..', 'node_modules')]) {
+    const local = join(PACKAGE_DIRECTORY, 'node_modules');
+    const workspace = join(PACKAGE_DIRECTORY, '..', '..', 'node_modules');
+    for (const modules of existsSync(local) ? [local, workspace] : [workspace]) {
       for (const scope of readdirSync(modules)) {
         const names = scope.startsWith('@') ? readdirSync(join(modules, scope)).map((name) => join(scope, name)) : [scope];
         for (const name of names.filter((entry) => !linked.has(entry) && !entry.startsWith('.'))) {

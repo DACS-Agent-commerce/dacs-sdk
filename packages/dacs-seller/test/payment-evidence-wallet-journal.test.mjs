@@ -489,6 +489,7 @@ for (const [label, sign, extra] of [
   assert.equal(status, 'submitted');
   const kept = await journal.readSignedProjection(w.input(extra));
   assert.equal(JSON.stringify(kept), w.calls.broadcast[0], 'the exact signed projection is broadcast');
+  assert.equal(kept.content.reference_block, 1, 'the signed projection keeps the SDK reference height');
   assert.equal(kept.content.amount, sign.postFork ? '0' : 0);
   assert.equal(await sdkRegeneratesSignedCreate(kept.content), true, 'the SDK regenerates its edits and bytes');
   assert.equal((await journal.reconcilePaymentEvidence(w.input(extra))).txHash, txHash);
