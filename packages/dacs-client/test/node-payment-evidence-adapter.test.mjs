@@ -590,7 +590,7 @@ test("readTransactionState answers applied only for authenticated successful exe
   assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
 });
 
-test("included evidence accepts legacy status, pre-fork status and a commitment in the next block", async t => {
+test("included evidence trusts the pinned node when commitment is omitted and requires the next block when reported", async t => {
   for (const fields of [
     {}, { checkedThroughBlock: 1 },
     { resultCommittedInBlock: 2, checkedThroughBlock: 2 },
@@ -601,6 +601,20 @@ test("included evidence accepts legacy status, pre-fork status and a commitment 
     replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
     assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', JSON.stringify(fields));
     assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+  }
+});
+
+test("a null result stays pending even when the node has checked through the next block", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  for (const checkedThroughBlock of [2, 9]) {
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, resultCommittedInBlock: null, checkedThroughBlock })));
+    const pending = await w.adapter.readTransactionState(signed);
+    assert.equal(pending.state, 'pending');
+    assert.equal(w.session.internalCauseOf(pending).code, 'readback_unverified');
+    await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'readback_unverified');
+    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+    assert.deepEqual(spentIds(w), []);
   }
 });
 

@@ -507,8 +507,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // Current nodes always report the search height. Genesis and pre-fork blocks omit the commitment.
-  // Otherwise only the next block commits the result, and null means the search has yet to reach it.
+  // For inclusion in block m, nodes predating result commitments return only state and blockNumber.
+  // Nodes that add only checkedThroughBlock do so for genesis or when the fork is inactive at m+1.
+  // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
+  // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
   function requireCommittedInclusion(status) {
     if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
     if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
