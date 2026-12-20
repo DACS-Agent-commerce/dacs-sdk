@@ -590,8 +590,12 @@ test("readTransactionState answers applied only for authenticated successful exe
   assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
 });
 
-test("included evidence accepts legacy status and each documented result and height field independently", async t => {
-  for (const fields of [{}, { checkedThroughBlock: 1 }, { resultCommittedInBlock: 2 }, { resultCommittedInBlock: 2, checkedThroughBlock: 9 }]) {
+test("included evidence accepts legacy status, pre-fork status and a commitment in the next block", async t => {
+  for (const fields of [
+    {}, { checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 2 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 9 },
+  ]) {
     const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
     applyWithoutBroadcast(w, signed);
     replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
@@ -604,15 +608,21 @@ test("malformed inclusion or an uncommitted result keeps the signer reserved unt
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
   applyWithoutBroadcast(w, signed);
   const serve = fields => replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+  const invalidHeights = ['2', 2.5, Number.MAX_SAFE_INTEGER + 1, 0, null];
   for (const fields of [
     { extra: true, resultCommittedInBlock: 2, checkedThroughBlock: 9 }, { blockNumber: '1' }, { state: 'failed' },
-    { resultCommittedInBlock: '2' }, { resultCommittedInBlock: 1.5 }, { resultCommittedInBlock: Number.MAX_SAFE_INTEGER + 1 },
-    { resultCommittedInBlock: 0 }, { checkedThroughBlock: '2' }, { checkedThroughBlock: null }, { checkedThroughBlock: 0 },
-    { checkedThroughBlock: 1.5 }, { checkedThroughBlock: Number.MAX_SAFE_INTEGER + 1 }, { resultCommittedInBlock: 2, checkedThroughBlock: 1 },
+    { blockNumber: 0, resultCommittedInBlock: 1, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 1, checkedThroughBlock: 9 }, { resultCommittedInBlock: 3, checkedThroughBlock: 9 },
+    { resultCommittedInBlock: 2 }, { resultCommittedInBlock: 2, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: null },
+    ...invalidHeights.map(resultCommittedInBlock => ({ resultCommittedInBlock, checkedThroughBlock: 2 })),
+    ...invalidHeights.map(checkedThroughBlock => ({ checkedThroughBlock })),
+    ...invalidHeights.map(checkedThroughBlock => ({ resultCommittedInBlock: 2, checkedThroughBlock })),
   ]) {
     serve(fields);
     const answer = await w.adapter.readTransactionState(signed);
     assert.equal(answer.state, 'pending', JSON.stringify(fields));
+    assert.equal(w.node.calls.some(row => messageOf(row) === 'getTxByHash'), false, JSON.stringify(fields));
     assert.deepEqual(spentIds(w), []);
   }
   serve({ resultCommittedInBlock: null, checkedThroughBlock: 1 });

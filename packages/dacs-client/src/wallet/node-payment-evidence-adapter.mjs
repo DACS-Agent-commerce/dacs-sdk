@@ -507,20 +507,20 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // Before result commitments the node omits the field. A null result means the node has yet to check
-  // the committing block, so inclusion alone cannot settle the approval or allow a replacement.
+  // Current nodes always report the search height. Genesis and pre-fork blocks omit the commitment.
+  // Otherwise only the next block commits the result, and null means the search has yet to reach it.
   function requireCommittedInclusion(status) {
     if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
     if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
-    const optional = ['resultCommittedInBlock', 'checkedThroughBlock'].filter(key => Object.hasOwn(status, key));
-    if (!hasKeys(status, ['state', 'blockNumber', ...optional])) throw refuse('readback_unverified');
     const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
     if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
-    if (Object.hasOwn(status, 'checkedThroughBlock') && (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber)) throw refuse('readback_unverified');
-    if (!Object.hasOwn(status, 'resultCommittedInBlock')) return;
-    if (resultCommittedInBlock === null) throw refuse('transaction_result_pending');
-    if (!Number.isSafeInteger(resultCommittedInBlock) || resultCommittedInBlock < blockNumber
-      || (checkedThroughBlock !== undefined && resultCommittedInBlock > checkedThroughBlock)) throw refuse('readback_unverified');
+    if (hasKeys(status, ['state', 'blockNumber'])) return;
+    if (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber) throw refuse('readback_unverified');
+    if (hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock'])) return;
+    if (blockNumber === 0 || !hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock'])) throw refuse('readback_unverified');
+    const committedIn = blockNumber + 1;
+    if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) throw refuse('transaction_result_pending');
+    if (resultCommittedInBlock !== committedIn || checkedThroughBlock < committedIn) throw refuse('readback_unverified');
   }
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
