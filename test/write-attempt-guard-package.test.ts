@@ -1,5 +1,5 @@
-// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.17 and
-// the Axios 1.17.0 copy demosdk resolves can install the guard. The consumer is assembled offline from the packed
+// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.34 and
+// the Axios 1.22.0 copy demosdk resolves can install the guard. The consumer is assembled offline from the packed
 // tarball and this checkout's installed packages; demosdk is copied, not linked, so its own Axios resolution is
 // the consumer's. Nothing is fetched or published. Run `npm run build` first.
 import { spawnSync } from "node:child_process";
@@ -129,9 +129,9 @@ it("the write-attempt-guard entry and declaration are packed and release-listed"
 
 it("a packed consumer satisfying the install-time demosdk and Axios contract can install the guard", () => {
   const installed = installInConsumer();
-  expect(installed).toMatchObject({ axiosVersion: "1.17.0", axiosUnderDemosdk: false, installed: true, adapterCalls: 1, unchanged: false });
+  expect(installed).toMatchObject({ axiosVersion: "1.22.0", axiosUnderDemosdk: false, installed: true, adapterCalls: 1, unchanged: false });
 
-  // A different Axios copy nested under demosdk is the one demosdk would send through; the top-level 1.17.0 copy does not count.
+  // A different Axios copy nested under demosdk is the one demosdk would send through; the top-level 1.22.0 copy does not count.
   const nested = join(consumer, "node_modules", "@kynesyslabs", "demosdk", "node_modules", "axios");
   rmSync(nested, { force: true });
   cpSync(join(root, "node_modules", "axios"), nested, { recursive: true });
@@ -139,9 +139,9 @@ it("a packed consumer satisfying the install-time demosdk and Axios contract can
   writeFileSync(join(nested, "package.json"), JSON.stringify({ ...nestedManifest, version: "1.16.0" }));
   expect(installInConsumer()).toMatchObject({ axiosVersion: "1.16.0", axiosUnderDemosdk: true, installError: "write_attempt_install_invalid", adapterCalls: 0, unchanged: true });
 
-  // A separate 1.17.0 copy under demosdk is refused too: the guard can only hold the copy this package also loads.
+  // A separate 1.22.0 copy under demosdk is refused too: the guard can only hold the copy this package also loads.
   writeFileSync(join(nested, "package.json"), JSON.stringify(nestedManifest));
-  expect(installInConsumer()).toMatchObject({ axiosVersion: "1.17.0", axiosUnderDemosdk: true, installError: "write_attempt_install_invalid", adapterCalls: 0, unchanged: true });
+  expect(installInConsumer()).toMatchObject({ axiosVersion: "1.22.0", axiosUnderDemosdk: true, installError: "write_attempt_install_invalid", adapterCalls: 0, unchanged: true });
   rmSync(nested, { recursive: true, force: true });
 
   const demosdkManifest = join(consumer, "node_modules", "@kynesyslabs", "demosdk", "package.json");

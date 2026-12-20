@@ -16,6 +16,7 @@ import { networkInfo } from './helpers/network-info.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDevnetAgreementTransport, createDevnetNativeTransport, DEVNET_NATIVE_BINDING_PATH } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
+import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
 import { buildNativeTransferPayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementWalletTransport, createDevnetNativeWalletTransport, createSdkWalletSession } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 
@@ -113,7 +114,7 @@ async function world(t,{inclusionWaitMs=0,bindingRefusal=null,agreement=false,bi
   async broadcast(confirmed){calls.push('broadcast');try{broadcastAnswer=await transport.rpc({method:'execute',params:[{extra:'broadcastTx',data:confirmed}]},sdkAuth());return broadcastAnswer;}catch{return {result:500,response:'TEST transport failure'};}}
  }
  const profile=transport.profile(ORIGIN);
- const wallet=createSdkWalletSession({DemosCtor:TestDemos,recordCause:(_envelope,error)=>errors.push(error),transactionTransport:agreement?createDevnetAgreementWalletTransport(profile):createDevnetNativeWalletTransport(profile),...(agreement?{anchorJournal:journal}:{}),approve:async request=>{approvals.push(request);return true;}});
+ const wallet=createSdkWalletSession({DemosCtor:TestDemos,isDacsProof,recordCause:(_envelope,error)=>errors.push(error),transactionTransport:agreement?createDevnetAgreementWalletTransport(profile):createDevnetNativeWalletTransport(profile),...(agreement?{anchorJournal:journal}:{}),approve:async request=>{approvals.push(request);return true;}});
  await wallet.create();
  assert.equal(wallet.getPublicAccount().address,address);
  const tx=buildNativeTransferPayload({from:address,to:PAYEE,amountOs:'2500000000',nonce:1,timestamp:Date.now(),encoding:'os-string'});

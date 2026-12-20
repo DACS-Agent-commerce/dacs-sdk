@@ -160,11 +160,20 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     if (canonicalize(admission.currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the buyer connection changed since the session client was made');
   };
 
+  const checkStop = (path, route) => route === undefined ? assertNotStopped(path) : assertNotStopped(path, route);
+
   // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
   async function exchange(path, body, timeoutMs, headers = SENT_HEADERS) {
     const attempt = requestRecords.start(path, body);
-    if (attempt.replay) return { answer: attempt.replay, attempt, replayed: true };
+    const command = path === DACS_SELLER_SESSION_PATHS.commands;
+    const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
+    if (command && (typeof route !== 'string' || !route)) {
+      if (!attempt.replay) attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
+      throw commandRefused();
+    }
+
+    if (attempt.replay) return { answer: attempt.replay, attempt, route, replayed: true };
     const policy = SELLER_REQUEST_POLICY[path];
     if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
       attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
@@ -172,21 +181,25 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     }
     let guardRefusal = null;
     const beforeTransmit = () => {
-      try { assertNotStopped(path); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
+      try { checkStop(path, route); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
     };
     try {
       const answer = await connector.send({ origin: endpoint, path, method: policy.method, headers, body: Buffer.from(attempt.text),
         deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit });
-      return { answer, attempt, replayed: false };
+      return { answer, attempt, route, replayed: false };
     } catch (error) {
-      if (error?.dispatched === false) attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
+      if (error?.dispatched === false) {
+        if (guardRefusal) guardRefusal.dispatched = false;
+        try { attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT); }
+        catch (cause) { throw guardRefusal ?? cause; }
+      }
       throw guardRefusal ?? error;
     }
   }
 
   // The checked result: the stop and the local binding are read again after the last await, and `finish` stores this exact answer.
-  function verified(path, { answer, attempt, replayed }, members) {
-    assertNotStopped(path);
+  function verified(path, { answer, attempt, route, replayed }, members) {
+    checkStop(path, route);
     assertLocalUnchanged();
     const finish = () => { if (!replayed) attempt.finish(SELLER_ANSWER_CLASS.RESULT, { status: answer.status, headers: answer.headers, body: answer.body }); };
     return Object.freeze({ status: answer.status, ...members, replayed, finish });

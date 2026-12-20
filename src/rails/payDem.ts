@@ -2074,9 +2074,9 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       if (preparedJournal) await preparedJournal(prepared);
       if (assertCurrentBeforeBroadcast) await assertCurrentBeforeBroadcast();
 
-      // Start exactly one submission. Do not await the HTTP response: demosdk's
-      // transport has no request timeout, so the response can remain pending
-      // after the transaction has already landed. The attached handlers absorb a
+      // Start exactly one submission. Do not await the HTTP response: the pinned
+      // demosdk's 120-second per-attempt timeout cannot establish whether a
+      // transaction landed. The attached handlers absorb a
       // late fulfilment/rejection; inclusion is established independently below
       // from the pre-journaled signed hash, and ambiguity never authorises a
       // second submission.

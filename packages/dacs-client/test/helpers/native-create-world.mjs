@@ -82,6 +82,7 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
     if (message === 'getBlockByNumber' && identityAnswer) return identityAnswer(PINS.chainIdentity);
     if (message === 'getBlockByNumber') return reply({ number: 0, status: 'confirmed', hash: PINS.chainIdentity }, '');
     if (message === 'getAddressNonce') return reply(0);
+    if (message === 'getLastBlockNumber') return reply(1);
     if (message === 'getNetworkInfo') return reply(networkInfoAnswer());
     if (message === 'getTransactionStatus') return reply({ state: 'unknown' }, '');
     if (message === 'getTxByHash') return { result: 400, response: 'error', require_reply: false, extra: null };

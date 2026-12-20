@@ -23,6 +23,10 @@ function nodeReply(post: Post): unknown {
   return { result: 200, response: {} };
 }
 
+function signingNodeReply(post: Post): unknown {
+  return post.message === "getLastBlockNumber" ? { result: 200, response: 1 } : nodeReply(post);
+}
+
 /** Puts a transport double at Axios's default adapter. It records each POST body and answers with `reply`. */
 function nodeDouble(reply: Reply = nodeReply): { posts: Post[]; writes: () => Post[] } {
   const posts: Post[] = [];
@@ -141,7 +145,7 @@ afterEach(() => {
 describe("the late check before each signature", () => {
   it("a guard refusal after the last transaction preparation await prevents the first signature", async () => {
     const networkInfo = deferred<unknown>();
-    const node = nodeDouble((post) => (post.message === "getNetworkInfo" ? networkInfo.promise : nodeReply(post)));
+    const node = nodeDouble((post) => (post.message === "getNetworkInfo" ? networkInfo.promise : signingNodeReply(post)));
     const demos = await connectedWallet();
     const signatures = countSignatures(demos);
     const stop = new Error("stop marker");
@@ -526,7 +530,7 @@ describe("what the guard leaves alone and what it refuses outright", () => {
   });
 
   it("transaction builders and alias signers cannot bypass the installed guard", async () => {
-    nodeDouble();
+    nodeDouble(signingNodeReply);
     const demos = await connectedWallet();
     const signatures = countSignatures(demos);
     const sharedTransactions = demos.transactions;
