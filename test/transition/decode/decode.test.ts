@@ -351,6 +351,12 @@ it("repeated decoding freezes the plan and returns fresh read permissions", () =
   first.value.permittedCalls.pop();
   assert.deepEqual(decode(bytes, expected), { ok: true, value: { ...sample, state: "unresolved", exposure: "exposed", permittedCalls: reads } });
 });
+it("the recovery contracts workspace is private and ships no files", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../../../packages/contracts/package.json", import.meta.url), "utf8"));
+  assert.equal(manifest.private, true);
+  assert.deepEqual(manifest.files, []);
+});
+
 it("the transition digest pins the reviewed file bytes", () => {
   assert.equal(TRANSITIONS_DIGEST, sha(readFileSync(new URL("../../../packages/contracts/src/recovery/v1/transitions.json", import.meta.url))));
 });
