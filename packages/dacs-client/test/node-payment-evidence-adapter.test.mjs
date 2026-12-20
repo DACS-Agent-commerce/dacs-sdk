@@ -1,3 +1,4 @@
+import { miss, invalidStatuses, statusOk } from './helpers/transaction-status.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -501,7 +502,7 @@ test("signCreate signs the journal's three-member projection with one signature 
 
 test("after reopening the journal and the composition, a replay confirms and dispatches the same three-member projection; no second signature is made", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  await broadcastIn(w, signed); await w.restart();
+  await broadcastIn(w, signed); w.node.applied.delete(signed.txHash); await w.restart();
   await broadcastIn(w, signed);
   assert.equal(w.node.confirms.length, 2); assert.equal(w.node.broadcasts.length, 2);
   assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
@@ -556,7 +557,7 @@ test("a lost broadcast acknowledgement after the receiver recorded the bytes is 
 
 test("each explicit broadcast call re-dispatches the identical bytes once with fresh authentication headers; no second signature is made", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  await broadcastIn(w, signed); await broadcastIn(w, signed);
+  await broadcastIn(w, signed); w.node.applied.delete(signed.txHash); await broadcastIn(w, signed);
   assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
   const stamps = w.node.calls.filter(row => row.headers.identity?.startsWith('ed25519:') && ['confirmTx', 'broadcastTx'].includes(row.body.params[0].extra)).map(row => Number(row.headers.timestamp));
   assert.equal(stamps.length, 4); stamps.slice(1).forEach((stamp, index) => assert.ok(stamp > stamps[index], 'each stamp is above the last'));
@@ -567,8 +568,10 @@ test("two overlapping broadcast calls for one CREATE serialize; each dispatches 
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
   let running = 0, most = 0;
   w.reply = async () => { running += 1; most = Math.max(most, running); await settle(); running -= 1; };
-  await inPass(w, () => Promise.all([w.adapter.broadcast(signed), w.adapter.broadcast(signed)]));
-  assert.equal(most, 1, 'one request at a time'); assert.equal(w.node.broadcasts.length, 2, 'one dispatch per call');
+  const outcomes = await inPass(w, () => Promise.allSettled([w.adapter.broadcast(signed), w.adapter.broadcast(signed)]));
+  assert.equal(outcomes[0].value.status, 'accepted');
+  assert.equal(outcomes[1].reason.code, 'transaction_already_executed');
+  assert.equal(most, 1, 'one request at a time'); assert.equal(w.node.broadcasts.length, 1, 'execution precludes a second dispatch');
 });
 
 test("signCreate refuses signer_lane_busy while another evidence address's CREATE holds the reservation; after that one is applied it signs at the next nonce", async t => {
@@ -868,6 +871,7 @@ test("the inner signature and each confirm and broadcast transmission run throug
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), events = [];
   await (await openPass(w, { events })).run(() => w.adapter.broadcast(signed));
   assert.ok(events.indexOf('authority:confirmTx') < events.indexOf('authority:broadcastTx') && events.includes('authority:broadcastTx'), 'both transmissions are gated in order');
+  w.node.applied.delete(signed.txHash); // exercise the gate on unexecuted bytes
   for (const phase of ['confirmTx', 'broadcastTx']) {
     const sentBefore = w.node.broadcasts.length, confirmedBefore = w.node.confirms.length;
     const pass = await openPass(w, { pass: { synchronousChecks: [({ phase: at }) => { if (at === phase) throw new Error('TEST-gate-refused'); }] } });
@@ -937,7 +941,7 @@ test("the confirmed-write callback runs once on the validated confirmation again
 
 test("after successful confirmation and a lost broadcast answer, every replay calls the current policy again; unavailable purchase resolution, revoked payment observation or changed bound purchase data each broadcasts zero and retains the same authorization; valid evidence restored permits the exact-byte replay", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  replyFor(w, 'broadcastTx', row => { const tx = row.body.params[0].data.response.data.transaction; w.node.applied.set(tx.hash, tx); throw new Error('TEST-acknowledgement-lost'); });
+  replyFor(w, 'broadcastTx', () => { throw new Error('TEST-acknowledgement-lost'); });
   await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }); w.reply = null;
   for (const refusal of ['purchase resolution unavailable', 'payment observation revoked', 'bound purchase data changed']) {
     w.approval.confirmResult = new Error(`TEST-${refusal}`);
@@ -1411,4 +1415,51 @@ test("the payment-evidence readback admits a node that omits network and chain i
 
 test("no socket or DNS lookup leaves the process in the adapter suite", () => {
   assert.deepEqual(egress.attempts, []);
+});
+
+
+test('an open evidence approval cannot send through a pending, unreadable or malformed observation, including after approval ahead', async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  const pending = [statusOk({ state: 'queued', checkedThroughBlock: 1 }), statusOk({ state: 'pending' }),
+    statusOk({ state: 'dropped', reason: 'expired', checkedThroughBlock: 1 }),
+    statusOk({ state: 'included', blockNumber: 1, checkedThroughBlock: 1, resultCommittedInBlock: null })];
+  const responses = [...invalidStatuses, ...pending].map(answer => () => responseOf(answer));
+  for (const reply of [...responses, () => { throw new Error('lost'); },
+    () => new Response(JSON.stringify(miss(2)), { status: 404 }), () => responseOf({ ...miss(2), padding: 'x'.repeat(4096) })]) {
+    replyFor(w, 'getTransactionStatus', reply);
+    const state = await w.adapter.readTransactionState(signed);
+    assert.equal(state.state, 'pending');
+    assert.notEqual(w.session.internalCauseOf(state).code, 'transaction_not_executed');
+    await assert.rejects(broadcastIn(w, signed), { code: 'approval_required' });
+    await assert.rejects(w.adapter.approveSendAhead(signed), { code: 'approval_required' });
+  }
+  replyFor(w, 'getTransactionStatus', () => responseOf(miss(0)));
+  const { approval } = await w.adapter.approveSendAhead(signed);
+  replyFor(w, 'getTransactionStatus', () => responseOf(invalidStatuses[0]));
+  await assert.rejects(broadcastIn(w, signed, { approval }), { code: 'approval_required' });
+  assertNothingSent(w);
+  assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+  assert.equal(w.approval.prepared.length, 1);
+  assert.deepEqual(spentIds(w), []);
+});
+
+test('a current miss keeps one evidence signature across refusal, another job and authorized same-byte dispatch', async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  let refused = true;
+  w.reply = row => {
+    if (messageOf(row) === 'getTransactionStatus') return responseOf(miss(0));
+    if (messageOf(row) === 'confirmTx' && refused) return responseOf(successfulConfirmation(row.body.params[0].data, { valid: false }));
+  };
+  const state = await w.adapter.readTransactionState(signed);
+  assert.equal(state.state, 'pending');
+  assert.equal(w.session.internalCauseOf(state).code, 'transaction_not_executed');
+  await assert.rejects(broadcastIn(w, signed), { code: 'confirm_rejected' });
+  await assert.rejects(signIn(w, evidenceInput(w, 'b')), { code: 'signer_lane_busy' });
+  refused = false;
+  await broadcastIn(w, signed);
+  assert.equal(w.signsInsideSign, 1);
+  assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction]);
+  w.reply = null;
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.equal((await recordOf(w)).active, null);
 });

@@ -70,7 +70,7 @@ export function queuingFenceOwner(events = []) {
  * `gas_operation` the node confirms with. `now` is the transport's clock and `networkInfoAnswer()` what getNetworkInfo answers.
  * `referenceBlock()` gives the reference block of each confirmation (`null` leaves the field out).
  */
-export function createWorld({ journal, owner = queuingFenceOwner(), onNode = async () => {}, identityAnswer = null, answer = () => undefined, stamps, timeoutMs, boundary = writingBoundary({ owner, journal }), pinVersion = PINS.pinVersion, gas = null,
+export function createWorld({ journal, owner = queuingFenceOwner(), onNode = async () => {}, identityAnswer = null, answer = () => undefined, stamps, timeoutMs, inclusionWaitMs = 0, inclusionPollMs, sleep, boundary = writingBoundary({ owner, journal }), pinVersion = PINS.pinVersion, gas = null,
   now = () => NOW, networkInfoAnswer = () => networkInfo(), referenceBlock = () => 0, authorities = {}, authorityBinding = null }) {
   const wallet = deterministicWallet();
   const sent = { confirms: [], broadcasts: [] };
@@ -98,8 +98,11 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
     }
     throw new Error(`unexpected TEST node call ${message}`);
   };
-  const fetchImpl = async (url, init) => new Response(JSON.stringify(await answerNode(init)), { headers: { 'content-type': 'application/json' } });
-  const capability = createDevnetDemoTransport({ expected: { ...PINS, pinVersion }, transportOwner: owner, boundary, journal, fetchImpl, now, stamps, timeoutMs, inclusionWaitMs: 0,
+  const fetchImpl = async (url, init) => {
+    const data = init.body ? await answerNode(init) : await answer('storage', { url });
+    return data instanceof Response ? data : new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } });
+  };
+  const capability = createDevnetDemoTransport({ expected: { ...PINS, pinVersion }, transportOwner: owner, boundary, journal, fetchImpl, now, stamps, timeoutMs, inclusionWaitMs, inclusionPollMs, sleep,
     settlementPublication: { artifactKind: 'SettlementEvidence', authority: authorities.settlement ?? 'TEST-lock-order-settlement', phase: 'pay-dem', phaseIndex: 2, policy: DEVNET_SETTLEMENT_POLICY, railId: 'demos-native:DEM' },
     deliveryPublication: { artifactKind: 'Deliverable', authority: authorities.delivery ?? 'TEST-lock-order-delivery', phase: 'deliver-storage-program', phaseIndex: 3, policy: DEVNET_DELIVERY_POLICY },
     demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY, artifactKinds: [...DEVNET_DEMO_ARTIFACT_TYPES], authority: authorities.demo ?? DEMO_AUTHORITY }, authorityBinding });
@@ -135,9 +138,9 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
   return {
     capability, wallet, owner, sent, laneKey, reservationKey, makeCreate,
     /** Seeds the lane and intent rows of an issued `tx` as a prior run left them; with `signed` the boundary's history also holds its signed bytes. */
-    async retain(tx, stage, { signed = false } = {}) {
+    async retain(tx, stage, { signed = false, reference = signed ? 0 : null } = {}) {
       const row = { hash: tx.hash, nonce: tx.content.nonce, stage, signedTransaction: structuredClone(tx), networkBinding: await binding(),
-        storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null };
+        storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, ...(reference === null ? {} : { storageWriteReferenceBlock: reference }), storageWriteGas: null };
       await journal.put(laneKey, row);
       await journal.put(`devnet/native-transfer/${tx.hash}`, row);
       // Recovery resends only what the boundary's history holds as signed; without `signed` it reads back only.

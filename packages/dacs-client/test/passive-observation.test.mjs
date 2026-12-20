@@ -9,7 +9,7 @@ import { fetchBoundedJson, observeWithDeadline } from '../src/util/http.mjs';
 import { passiveNativeWorld, HASH, INTENT, NOW, PAYEE } from './helpers/passive-native-world.mjs';
 
 const OTHER = '0x' + 'e'.repeat(64);
-const json = (response, init = {}) => new Response(JSON.stringify({ result: 200, response }), { ...init, headers: { 'content-type': 'application/json', ...init.headers } });
+const json = (response, init = {}) => new Response(JSON.stringify({ result: 200, response, require_reply: false, extra: '' }), { ...init, headers: { 'content-type': 'application/json', ...init.headers } });
 const flush = async (turns = 20) => { for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve)); };
 const settledWithin = async (promise, turns = 20) => Promise.race([promise.then(value => ({ value }), error => ({ error })), flush(turns).then(() => 'stalled')]);
 // Tick mocked timers in steps until the promise settles.
@@ -199,7 +199,7 @@ for (const initial of ['pending', 'body error']) {
     } });
     const before = await w.journal.entries();
     await assertReadOnlyAttempt(w, before, async () => assert.equal((await passive(w)).status, initial === 'pending' ? 'pending' : 'unavailable'), initial === 'pending' ? 0 : 1);
-    w.statusAnswer.state = 'included'; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
+    w.statusAnswer = { state: 'included', blockNumber: 7 }; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
     await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
   });
 }

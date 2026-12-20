@@ -65,7 +65,7 @@ export function inclusionAnswers(hash,content,{tx=()=>{},block=()=>{},status=nul
   const transaction={hash,status:'confirmed',blockNumber:BLOCK_NUMBER,content};tx(transaction);
   const inclusion={number:BLOCK_NUMBER,status:'confirmed',hash:BLOCK_HASH,content:{ordered_transactions:[hash],timestamp:BLOCK_TIME}};block(inclusion);
   const txAnswer={result:200,response:transaction};
-  return {getTransactionStatus:{result:200,response:status??{state:'included',blockNumber:BLOCK_NUMBER}},
+  return {getTransactionStatus:{result:200,require_reply:false,extra:'',response:status??{state:'included',blockNumber:BLOCK_NUMBER}},
     getTxByHash:raw?()=>json(raw(JSON.stringify(txAnswer))):txAnswer,
     [BLOCK_NUMBER]:{result:200,response:inclusion}};
 }

@@ -1,4 +1,5 @@
 import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
+import { TRANSACTION_STATUS_MAX_BYTES, passiveTransactionStatus } from './storage-write-recovery.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
@@ -53,7 +54,8 @@ export async function observeTransferReadOnly({sourceCapability,hash}) {
     return answer.response;
   };
   return observePayDemTransferCore(hash,{
-    getTransactionStatus:(value)=>node('getTransactionStatus',{hash:value}),
+    getTransactionStatus:async value=>passiveTransactionStatus(await sourceCapability.readRpc('/',
+      {method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash:value}}]},{maxBytes:TRANSACTION_STATUS_MAX_BYTES})),
     getTxByHash:(value)=>node('getTxByHash',{hash:value}),
     getBlockByNumber:(blockNumber)=>node('getBlockByNumber',{blockNumber})});
 }

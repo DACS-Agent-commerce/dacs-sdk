@@ -60,19 +60,67 @@ export function classifyStorageWriteSubmission(answer, hash) {
     && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
 }
 
-// `referenceBlock` is the reference block R of the write's kept confirmation. The
-// node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so a current node's not-found answer proves absence only once it
-// has searched through R+2. An older relay node's not-found answer names no block. A
-// failed lookup never proves absence.
-export function storageWriteAbsent(status, transaction, referenceBlock) {
-  const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
-    || (transaction?.response===null && rpcEnvelope(transaction,404,extra=>
-      exactFields(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found'
-      && blockNumber(extra.checkedThroughBlock) && blockNumber(referenceBlock)
-      && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && extra.checkedThroughBlock>=referenceBlock+2));
-  return rpcEnvelope(status,200,'') && status.response?.state==='unknown'
-    && Object.keys(status.response).length===1 && notFound;
+export const TRANSACTION_STATUS_MAX_BYTES = 4096;
+
+// Read only the bounded raw answer to getTransactionStatus for the requested hash.
+// null means unusable. Never infer absence from an HTTP error or a 200 with a height.
+// Older nodes used both null and the empty string for unused success metadata.
+export function decodeTransactionStatus(answer) {
+  const value = answer?.response;
+  if (rpcEnvelope(answer, 404, extra => exactFields(extra, ['reason']) && extra.reason === 'not_found')) {
+    return exactFields(value, ['state', 'checkedThroughBlock']) && value.state === 'unknown'
+      && blockNumber(value.checkedThroughBlock) ? value : null;
+  }
+  if (!rpcEnvelope(answer, 200, extra => extra === '' || extra === null)) return null;
+  const fields = (...names) => exactFields(value, ['state', ...names]);
+  const through = value?.checkedThroughBlock;
+  switch (value?.state) {
+    case 'unknown': return fields() ? value : null;
+    case 'queued':
+    case 'pending': return fields() || (fields('checkedThroughBlock') && blockNumber(through)) ? value : null;
+    case 'dropped':
+      return (fields('reason') || (fields('reason', 'checkedThroughBlock') && blockNumber(through)))
+        && typeof value.reason === 'string' && value.reason.length > 0 && value.reason.length <= 256 ? value : null;
+    case 'failed':
+      if (fields()) return value;
+      break;
+    case 'included': break;
+    default: return null;
+  }
+  const m = value.blockNumber;
+  if (!blockNumber(m)) return null;
+  if (fields('blockNumber')) return value;
+  if (!blockNumber(through) || through < m) return null;
+  if (fields('blockNumber', 'checkedThroughBlock')) return value;
+  if (!fields('blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock')
+    || m === 0 || !blockNumber(m + 1)) return null;
+  // A null commitment is a positive observation, still awaiting the next block.
+  if (value.resultCommittedInBlock === null) return through === m ? value : null;
+  return value.resultCommittedInBlock === m + 1 && through >= m + 1 ? value : null;
+}
+
+// The passive transfer observer understands lifecycle states but has no result-block
+// concept. Do not hand it an inclusion or failure before its commitment.
+export function passiveTransactionStatus(answer) {
+  const status = decodeTransactionStatus(answer);
+  return status?.resultCommittedInBlock === null ? { state: 'pending' } : status;
+}
+
+// A current status cannot be combined with a heightless transaction miss.
+// Keep the historical relay pair separate. Neither lookup replaces the nonce check.
+export function storageWriteAbsent(status, transaction, referenceBlock, snapshotHeight = null) {
+  const observed = decodeTransactionStatus(status);
+  if (observed?.state !== 'unknown') return false;
+  const legacy = observed.checkedThroughBlock === undefined;
+  if (legacy && status.extra !== '') return false;
+  if (legacy && snapshotHeight === null && rpcEnvelope(transaction, 400, null) && transaction.response === 'error') return true;
+  if (!blockNumber(referenceBlock) || !blockNumber(referenceBlock + 2)
+    || (snapshotHeight !== null && (!blockNumber(snapshotHeight) || snapshotHeight < referenceBlock + 2))) return false;
+  const required = snapshotHeight ?? referenceBlock + 2;
+  return (legacy ? snapshotHeight === null : observed.checkedThroughBlock >= required)
+    && transaction?.response === null && rpcEnvelope(transaction, 404, extra =>
+      exactFields(extra, ['reason', 'checkedThroughBlock']) && extra.reason === 'not_found'
+      && blockNumber(extra.checkedThroughBlock) && extra.checkedThroughBlock >= required);
 }
 
 export function storageWriteAccountNonce(value) {

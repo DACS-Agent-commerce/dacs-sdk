@@ -2,6 +2,7 @@
 // validator, and its not-found lookup that names the block it searched through (endpointExecution.ts and
 // transactionHandlers.ts there). The classifiers run directly, then through the real transport, boundary and durable
 // journal against a scripted TEST node. No network, chain or funds.
+import { miss, invalidStatuses, statusOk } from './helpers/transaction-status.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { classifyStorageWriteSubmission, storageWriteAbsent } from '../src/devnet-demo/storage-write-recovery.mjs';
@@ -108,4 +109,147 @@ test('a not-found lookup is no absence proof for a write whose confirmation carr
   c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: Number.MAX_SAFE_INTEGER }) : undefined);
   assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+
+const included = { state: 'included', blockNumber: R + 1, checkedThroughBlock: R + 2, resultCommittedInBlock: R + 2 };
+const pendingResult = { ...included, checkedThroughBlock: R + 1, resultCommittedInBlock: null };
+const through = checkedThroughBlock => notFound({ reason: 'not_found', checkedThroughBlock });
+
+test('recovery requires two independent current searches through expiry and the nonce snapshot before one same-byte resend', async t => {
+  const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));
+  const at = R + 4;
+  let status = miss(at), transaction = through(at), account = { nonce: 0, blockHeight: at };
+  c.answer = (message, call) => {
+    if (message === 'getAddressNonce') return statusOkNonce(account);
+    if (message === 'getTransactionStatus') return status;
+    if (message === 'getTxByHash') return transaction;
+    if (message === 'broadcastTx') {
+      assert.deepEqual(call.data.response.data.transaction, tx);
+      return mempoolReply(tx.hash);
+    }
+  };
+  function statusOkNonce(response) { return { ...statusOk(response), extra: null }; }
+  const held = async () => {
+    await c.world.recover(tx);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  };
+  for (status of [...invalidStatuses, miss(0), miss(R + 1), miss(at - 1), unknownStatus,
+    statusOk({ state: 'pending' }), statusOk(pendingResult)]) await held();
+  status = miss(at);
+  for (transaction of [through(R + 1), through(at - 1), { ...statusOkNonce('error'), result: 400 }]) await held();
+  transaction = through(at);
+  for (account of [{ nonce: 1, blockHeight: at }, { nonce: 0, blockHeight: R + 1 }, { nonce: 0, blockHeight: at + 1 },
+    { nonce: 0, blockHeight: null }, { nonce: 0, blockHeight: at, extra: true }]) await held();
+  account = { nonce: 0, blockHeight: at };
+  await c.world.recover(tx);
+  await c.world.recover(tx);
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
+});
+
+async function inclusionWorld(t, sequence, options = {}) {
+  const c = await boundedCreateWorld(t, { inclusionWaitMs: 10000, inclusionPollMs: 1000, sleep: async () => {}, ...options });
+  c.referenceBlock = R;
+  let signed;
+  const searches = [], proofs = [];
+  c.answer = (message, call) => {
+    if (message === 'broadcastTx') {
+      signed = call.data.response.data.transaction;
+      return mempoolReply(signed.hash);
+    }
+    if (message === 'getTransactionStatus') {
+      searches.push(call.data.hash);
+      const next = sequence.shift();
+      return typeof next === 'function' ? next() : next ?? miss(R);
+    }
+    if (message === 'getTxByHash') {
+      proofs.push(searches.length);
+      return statusOk({ ...signed, status: 'confirmed', blockNumber: R + 1 });
+    }
+    if (message === 'getBlockByNumber' && call.data.blockNumber === R + 1)
+      return statusOk({ number: R + 1, hash: HASH, status: 'confirmed', content: { ordered_transactions: [signed.hash] } });
+    if (message === 'storage') {
+      const { content } = signed, { data, metadata, programName } = content.data[1];
+      return { success: true, owner: content.from, storageAddress: content.to, data, metadata, programName };
+    }
+  };
+  return { c, searches, proofs };
+}
+
+test('accepted CREATE waits through current misses, queue and a null result, then rechecks the same hash even with a proof', async t => {
+  const { c, searches, proofs } = await inclusionWorld(t, [miss(0), miss(R), unknownStatus, statusOk({ state: 'queued', checkedThroughBlock: R }),
+    statusOk({ state: 'pending' }), statusOk(pendingResult), statusOk(included), miss(R), statusOk(included)]);
+  const { tx, answer } = await c.send(JOB_IDS[0], 1);
+  assert.equal(answer.writeProof?.receipt.hash, tx.hash);
+  assert.deepEqual(proofs, [7]);
+  const read = () => c.world.capability.binding({ phase: 'readback', address: tx.content.from, hash: tx.hash, writeProof: answer.writeProof });
+  assert.deepEqual(await read(), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: R });
+  assert.equal((await read()).disposition, 'included');
+  assert.deepEqual(searches, Array(9).fill(tx.hash));
+  assert.equal((await c.journal.get(c.world.laneKey)).stage, 'observed');
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+test('exhausting the poll count retains the signed CREATE and never turns malformed or failed reads into misses', async t => {
+  const sequence = [];
+  const { c, searches } = await inclusionWorld(t, sequence);
+  const { tx, answer } = await c.send(JOB_IDS[0], 1);
+  assert.equal(answer.writeProof, undefined);
+  assert.deepEqual(searches, Array(10).fill(tx.hash));
+  for (const bad of [...invalidStatuses, statusOk({ ...pendingResult, checkedThroughBlock: R + 2 }),
+    statusOk({ ...included, resultCommittedInBlock: R }), statusOk({ ...included, checkedThroughBlock: R }),
+    () => new Response(JSON.stringify(miss(R)), { status: 404 }), () => { throw new Error('lost'); }]) {
+    sequence.push(bad);
+    await assert.rejects(c.world.readback(tx.hash));
+  }
+  for (const row of await rows(c, tx)) assert.equal(row.stage, 'broadcast-accepted');
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+test('closing the transport cancels a pending poll delay and preserves the accepted hash', async t => {
+  let started;
+  const sleeping = new Promise(resolve => { started = resolve; });
+  const { c, searches } = await inclusionWorld(t, [], { sleep: () => { started(); return new Promise(() => {}); } });
+  const sending = c.send(JOB_IDS[0], 1);
+  await sleeping;
+  const closing = c.world.capability.close();
+  const { tx } = await sending;
+  await closing;
+  assert.deepEqual(searches, [tx.hash]);
+  assert.equal((await c.journal.get(c.world.laneKey)).stage, 'broadcast-accepted');
+});
+
+test('after commitment an altered projection, block or program cannot complete the retained CREATE', async t => {
+  const sequence = [], { c } = await inclusionWorld(t, sequence, { inclusionWaitMs: 0 });
+  const { tx } = await c.send(JOB_IDS[0], 1), original = c.answer;
+  for (const [site, change] of [
+    ['getTxByHash', value => { value.response.hash = HASH; }],
+    ['getTxByHash', value => { value.response.content.nonce++; }],
+    ['getBlockByNumber', value => { value.response.content.ordered_transactions = []; }],
+    ['getBlockByNumber', value => { value.response.status = 'pending'; }],
+    ['storage', value => { value.programName += 'other'; }],
+    ['storage', value => { value.metadata.contentHash = HASH; }],
+  ]) {
+    sequence.push(statusOk(included));
+    c.answer = (message, call) => {
+      const answer = structuredClone(original(message, call));
+      if (message === site && answer !== undefined) change(answer);
+      return answer;
+    };
+    await assert.rejects(c.world.readback(tx.hash), { code: 'readback_unverified' }, site);
+    assert.equal((await c.journal.get(c.world.laneKey)).stage, 'broadcast-accepted');
+  }
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+test('RPC failures, HTTP errors and transport loss end the wait without a proof or a second dispatch', async t => {
+  for (const bad of [invalidStatuses[0], invalidStatuses[1], () => new Response(JSON.stringify(miss(R)), { status: 404 }),
+    () => { throw new Error('transport loss'); }]) {
+    const { c, searches } = await inclusionWorld(t, [bad, statusOk(included)]);
+    const { tx, answer } = await c.send(JOB_IDS[0], 1);
+    assert.equal(answer.writeProof, undefined);
+    assert.deepEqual(searches, [tx.hash]);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    assert.equal((await c.journal.get(c.world.laneKey)).stage, 'broadcast-accepted');
+  }
 });

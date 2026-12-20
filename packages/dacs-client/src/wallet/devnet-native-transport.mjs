@@ -4,7 +4,7 @@
 // and an existing durable public journal. Tests may supply labelled TEST
 // authority; that is not provided live authority or independent validation.
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
-import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
+import { TRANSACTION_STATUS_MAX_BYTES, passiveTransactionStatus, decodeTransactionStatus, classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
 import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -89,6 +89,20 @@ const SOURCE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const IDENTITY_MAX_AGE_MS = 60000;
 // The node calls a source read may make: preparation and inclusion reads, and the storage-proof and finalized-head reads of the
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
+// A close also releases the timer when a poll would otherwise outlive the transport.
+function pollDelay(ms, signal) {
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
   'searchStoragePrograms', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
 // What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
@@ -349,7 +363,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
 }
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
-  leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = pollDelay,
   settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null,
   networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
   const relayOptions = [networkFeeCeilingOnly, noRepeatUnknownConfirm];
@@ -410,13 +424,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (c?.network !== pinned?.network || c?.endpoint !== pinned?.endpoint || c?.transportAuthority !== pinned?.transportAuthority) fail('transport_mismatch', 'actual egress differs from the supplied trusted binding');
     return c;
   };
-  const post = (body, headers, signal) => fetchBoundedJson(pinned.endpoint, { method:'POST', body, headers, fetchImpl,
-    timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(pinned.endpoint).origin });
+  const post = (body, headers, signal, maxBytes = SOURCE_READ_MAX_BYTES) => fetchBoundedJson(pinned.endpoint, { method:'POST', body, headers, fetchImpl,
+    timeoutMs, signal, maxBytes, expectedOrigin:new URL(pinned.endpoint).origin });
   // A read: no effect boundary check, nothing it sends changes state.
-  const raw = async (body, headers = {}, { signal } = {}) => {
+  const raw = async (body, headers = {}, { signal, maxBytes } = {}) => {
     signal?.throwIfAborted();
     await context();
-    return post(body, headers, signal);
+    return post(body, headers, signal, maxBytes);
   };
   // The one request of an effectful call (confirmation, broadcast, recovery's confirmation and resend).
   // Every await, the transport context included, finishes first. Then `final` (the effect boundary's last
@@ -456,6 +470,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     return answer.response;
   };
+  // The HTTP layer rejects non-OK responses. Only this exact pinned RPC can report a synced miss.
+  const statusEnvelope = (hash, signal) => raw({ method:'nodeCall', params:[{ message:'getTransactionStatus', data:{hash} }] },
+    {}, { signal, maxBytes:TRANSACTION_STATUS_MAX_BYTES });
+  const transactionStatus = async (hash, signal) => {
+    const status = decodeTransactionStatus(await statusEnvelope(hash, signal));
+    signal?.throwIfAborted();
+    if (!status) fail('upstream_unavailable','the pinned node did not return a usable transaction status');
+    return status;
+  };
+  const committed = status => status.state === 'included' && status.resultCommittedInBlock !== null;
   const reviewedReads = {};
   const makeBinder = (strictEnvelope=false, signal, bindTimeoutMs=timeoutMs) => createDemosNetworkBinder({ expected:pinned, fallback, stabilisedGenesis, now, timeoutMs:bindTimeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS, exclusive:true,
     reader:sourceBlockReader({ chainIdentity:pinned.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope, signal, context, post:raw, now }) });
@@ -1096,14 +1120,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return demosTransactionContentMatches(expected,comparison,hash);
   }
   const includedInBlock=(block,hash,blockNumber)=>block?.number===blockNumber&&block.status==='confirmed'&&Array.isArray(block.content?.ordered_transactions)&&block.content.ordered_transactions.includes(hash);
-  async function inclusionReceipt(address,hash,r,binding,status,body) {
-    const tx=body === undefined ? await node('getTxByHash',{ hash }) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber });
+  async function inclusionReceipt(address,hash,r,binding,status,body,signal) {
+    const tx=body === undefined ? await node('getTxByHash',{ hash },{signal}) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber },{signal});
     const create=r.signedTransaction.content.type==='storageProgram';
     const included=tx?.hash===hash&&tx.status==='confirmed'&&tx.blockNumber===status.blockNumber&&includedInBlock(block,hash,status.blockNumber);
     if (!included || !(create?storageExecutionMatches(tx.content,r.signedTransaction.content,hash,binding):executedMatches(tx.content,r.signedTransaction.content,hash))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
     if(create){
       const c=r.signedTransaction.content,op=c.data[1];
-      const native=await fetchBoundedJson(`${new URL(pinned.endpoint).origin}/storage-program/${c.to}`,{fetchImpl,timeoutMs,maxBytes:1024*1024,expectedOrigin:new URL(pinned.endpoint).origin});
+      const native=await fetchBoundedJson(`${new URL(pinned.endpoint).origin}/storage-program/${c.to}`,{fetchImpl,timeoutMs,signal,maxBytes:1024*1024,expectedOrigin:new URL(pinned.endpoint).origin});
       // Node2's public storage-object projection may omit both transaction
       // provenance fields. This is accepted only as a pair after the
       // admitted status/tx/block/full signed CREATE checks above. A rich
@@ -1163,19 +1187,25 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
         const binding=await binder.recover(r.networkBinding);
         if(consumedByHash!==undefined){
-          const status=await node('getTransactionStatus',{hash:consumedByHash});
+          const status=await transactionStatus(consumedByHash);
           const tx=await node('getTxByHash',{hash:consumedByHash});
           const c=tx?.content;
-          if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
+          if(!committed(status) || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
             || c?.type!=='native' || (c.from_ed25519_address??c.from)!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
           const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
           if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
-          // Nonce owner as settlement reads it; an alternate signing key's body also needs the bound account nonce consumed.
-          if(c.from!==address && !(nonceFromNode(await node('getAddressNonce',{address}))>=r.nonce))fail('readback_unverified','the bound sender nonce is not yet consumed');
-          // Nonce first, then r's status: r cannot land once the nonce is consumed, so the node's absent answer for r proves another transfer consumed it.
-          // Only exactly {state:'unknown'} is absent; pending, unavailable or any other answer is refused and retried later.
-          if(c.from!==address){const own=await node('getTransactionStatus',{hash});if(own?.state!=='unknown' || Object.keys(own).length!==1)fail('readback_unverified','the retained native transfer may itself have consumed the bound sender nonce');}
+          // With an alternate signing key, prove nonce consumption first, then search for our
+          // own hash at least through the competing block and any supplied account snapshot.
+          if(c.from!==address){
+            const account=await node('getAddressNonce',{address});
+            const snapshot=account?.blockHeight;
+            if(nonceFromNode(account)<r.nonce || (snapshot!==undefined && (!Number.isSafeInteger(snapshot) || snapshot<status.blockNumber)))
+              fail('readback_unverified','the bound sender nonce is not yet consumed');
+            const own=await transactionStatus(hash);
+            const covered=own.checkedThroughBlock!==undefined && own.checkedThroughBlock>=(snapshot ?? status.blockNumber);
+            if(own.state!=='unknown' || !covered)fail('readback_unverified','the retained native transfer may itself have consumed the bound sender nonce');
+          }
           writeProofs.delete(hash);
           const failed={...r,stage:'failed',failure:{supersededByHash:consumedByHash,blockNumber:status.blockNumber},networkBinding:binding};
           // Intent first; retrying the same proof also repairs an interrupted lane write.
@@ -1183,13 +1213,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(latest?.hash===hash)await retain(lane(address),failed);
           return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,consumedByHash};
         }
-        const status=await node('getTransactionStatus',{ hash });
+        const status=await transactionStatus(hash);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
-        if (storageWrite && status?.state==='failed') {
+        if (storageWrite && status.state==='failed' && status.resultCommittedInBlock!==null) {
           const tx=await node('getTxByHash',{hash});
           if(tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx);
         }
-        if (status?.state !== 'included' || !Number.isSafeInteger(status.blockNumber)) {
+        if (!committed(status)) {
           // A broadcast withheld at its last check was never sent: it is finished, and an interrupted lane write is repaired.
           if (!withheldBroadcast(r)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r) };
           if (latest?.hash === hash && latest.stage !== 'failed') await retain(lane(address),r);
@@ -1287,16 +1317,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         || (r.storageWriteResends ?? 0)!==0 || !Object.hasOwn(r,'storageWriteGas')) return pending;
         let binding;
         const originalContext=await context();
-        const readNonce=async()=>{
-          const answer=await raw({method:'nodeCall',params:[{message:'getAddressNonce',data:{address}}]});
-          return rpcEnvelope(answer,200,null)?storageWriteAccountNonce(answer.response):null;
-        };
         const absent=async()=>{
-          const status=await raw({method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash}}]});
+          const reference=r.storageWriteReferenceBlock;
+          if(!Number.isSafeInteger(reference) || reference<0 || !Number.isSafeInteger(reference+2)) return false;
+          const answer=await raw({method:'nodeCall',params:[{message:'getAddressNonce',data:{address}}]});
+          if(!rpcEnvelope(answer,200,null)) return false;
+          const account=answer.response, snapshot=account!==null && typeof account==='object';
+          if(snapshot && (Array.isArray(account) || Object.keys(account).length!==2
+            || !Number.isSafeInteger(account.nonce) || !Number.isSafeInteger(account.blockHeight))) return false;
+          const nonce=storageWriteAccountNonce(snapshot?account.nonce:account);
+          if(nonce===null || nonce!==storageWriteAccountNonce(r.nonce)-1) return false;
+          const status=await statusEnvelope(hash);
           const found=await raw({method:'nodeCall',params:[{message:'getTxByHash',data:{hash}}]});
-          const nonce=await readNonce();
-          return storageWriteAbsent(status,found,r.storageWriteReferenceBlock) && nonce===storageWriteAccountNonce(r.nonce)-1
-            && storageWriteAccountNonce(r.nonce)>0;
+          return storageWriteAbsent(status,found,reference,snapshot?account.blockHeight:null);
         };
         try {
           // The chain and the absence of the write are read here, before the confirmation. Between the confirmation and
@@ -1574,13 +1607,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         });
         if (accepted?.result === 200) {
           const started=monotonicNow(),deadline=started+inclusionWaitMs;
-          for (let polls = Math.ceil(inclusionWaitMs / inclusionPollMs); !closed && polls > 0 && monotonicNow()<deadline; polls--) {
+          const stop=AbortSignal.any([closing.signal,AbortSignal.timeout(inclusionWaitMs)]);
+          for (let polls = Math.ceil(inclusionWaitMs / inclusionPollMs); !stop.aborted && !closed && polls > 0 && monotonicNow()<deadline; polls--) {
             let status;
             try {
               if (!sameContext(await context(),l.fence.context)) break;
-              status = await node('getTransactionStatus',{ hash:tx.hash });
+              status = await transactionStatus(tx.hash,stop);
             } catch { break; }
-            if (status?.state === 'included' && Number.isSafeInteger(status.blockNumber)) {
+            if (committed(status)) {
               step(tx,'inclusion','complete',started);
               try {
                 // Bind the proof to the connection it is read on: capture the
@@ -1589,8 +1623,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 const observedContext=await context();
                 if(!sameContext(observedContext,l.fence.context)) fail('connection_changed','the fenced connection changed before the inclusion proof');
                 const proofStarted=monotonicNow(),issued=await journal.get(intent(tx.hash));
-                const binding=await binder.recover(issued.networkBinding);
-                const receipt=await inclusionReceipt(tx.content.from,tx.hash,issued,binding,status);
+                const binding=await makeBinder(false,stop).recover(issued.networkBinding);
+                const receipt=await inclusionReceipt(tx.content.from,tx.hash,issued,binding,status,undefined,stop);
+                stop.throwIfAborted();
                 if(!sameContext(await context(),observedContext)) fail('connection_changed','the connection changed while the inclusion proof was read');
                 step(tx,'readback-verified','complete',proofStarted);
                 if(writeProofs.size>=256)writeProofs.delete(writeProofs.keys().next().value);
@@ -1599,8 +1634,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               } catch { /* accepted hash remains readback-only if proof is unavailable */ }
               break;
             }
+            if(status.state==='dropped' || (status.state==='failed' && status.resultCommittedInBlock!==null)) break;
             const remaining=deadline-monotonicNow();
-            if(remaining>0)await sleep(Math.min(inclusionPollMs,remaining));
+            if(remaining>0 && polls>1){
+              try { await settleOnAbort(sleep(Math.min(inclusionPollMs,remaining),stop),stop); }
+              catch { break; }
+            }
           }
         }
       } finally { await stopLease(l,true); } // the lane journal holds whatever was sent
@@ -1658,7 +1697,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(message!=='getTxByHash' && value && Object.hasOwn(value,'response')) { nestedEnvelope=true; refuseEnvelope(); }
       return value;
     }); reads.push(answer); return answer; };
-    const client={ getTransactionStatus:(h)=>read('getTransactionStatus',{hash:h}), getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
+    const client={ getTransactionStatus:async h=>{
+      const answer=await statusEnvelope(h,signal);
+      if(answer?.response && Object.hasOwn(answer.response,'response')) { nestedEnvelope=true; refuseEnvelope(); }
+      return passiveTransactionStatus(answer);
+    }, getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
       getTxByHash:async(h)=>{ const tx=await read('getTxByHash',{hash:h}); body=clone(tx); return tx; } };
     const result=await lockUnlessAborted(signal,'devnet/source-read/'+declaration.bindingId,()=>fenced(async()=>{
       signal.throwIfAborted();

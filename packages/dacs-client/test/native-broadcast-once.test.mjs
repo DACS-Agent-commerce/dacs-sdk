@@ -5,6 +5,7 @@
 // The real native transport, embedded wallet and durable journal run in this
 // process against a scripted TEST node. A TEST stand-in for the injected Demos
 // SDK class signs with a real Ed25519 key. No network, chain, funds or app.
+import { miss, statusOk } from './helpers/transaction-status.mjs';
 import { BOUND_PIN_VERSION, writingBoundary } from './helpers/transport-boundary.mjs'; // first: it installs the purchase-admission hook before any source module loads
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
@@ -40,7 +41,7 @@ function testNode() {
    else if(message==='getAddressNonce')answer=ok(node.nonce);
    else if(message==='getNetworkInfo')answer=ok(networkInfo());
    else if(message==='getNetworkParameters')answer=ok({networkFee:1,rpcFee:1,additionalFee:0});
-   else if(message==='getTransactionStatus')answer=ok(node.status??(node.applied.has(data.hash)?{state:'included',blockNumber:1}:{state:'unknown'}));
+   else if(message==='getTransactionStatus')answer=node.statusFor?.(data.hash)??ok(node.status??(node.applied.has(data.hash)?{state:'included',blockNumber:1}:{state:'unknown'}));
    else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx({...structuredClone(node.applied.get(data.hash)),status:'confirmed',blockNumber:1})):{result:400,response:'error',require_reply:false,extra:null};
    else throw new Error(`unexpected TEST node read ${message}`);
    answer=node.tamper.read(answer);
@@ -122,7 +123,7 @@ async function world(t,{inclusionWaitMs=0,bindingRefusal=null,agreement=false,bi
   validity:()=>validity,broadcastAnswer:()=>broadcastAnswer,transport:()=>transport,
   lane:async()=>(await journal.entries()).find(([key])=>key.startsWith('devnet/native-wallet/'))?.[1],
   count:name=>calls.filter(c=>c===name).length,
-  restart:async()=>{await transport.close();journal.close();journal=openDurableWalletJournal({path,mode:'open'});start();}};
+  restart:async({asAgreement=agreement}={})=>{agreement=asAgreement;await transport.close();journal.close();journal=openDurableWalletJournal({path,mode:'open'});start();}};
 }
 
 test('an accepted native send is broadcast once; its lane stays readback-only across a restart',async t=>{
@@ -410,3 +411,31 @@ for (const [name,body,code,message] of [
   assert.deepEqual(w.node.broadcasts,[]);
  });
 }
+
+
+test('a competing transfer under an alternate key needs a separate search for our hash through the nonce snapshot', async t=>{
+ const w=await world(t),sent=await w.send(),hash=sent.data.hash;
+ await w.restart({asAgreement:true});
+ const competing='c'.repeat(64), tx=structuredClone(w.node.applied.get(hash));
+ tx.hash=competing;
+ tx.content.from_ed25519_address=w.address;
+ tx.content.from='0x'+'d'.repeat(64);
+ w.node.applied.delete(hash);
+ w.node.applied.set(competing,tx);
+ w.node.nonce={nonce:tx.content.nonce,blockHeight:3};
+ let ours,other=statusOk({state:'included',blockNumber:1,checkedThroughBlock:2,resultCommittedInBlock:2});
+ w.node.statusFor=id=>id===competing?other:ours;
+ const prove=()=>w.transport().binding({phase:'readback',address:w.address,hash,consumedByHash:competing});
+ for(ours of [miss(0),miss(2),statusOk({state:'unknown'}),statusOk({state:'pending'}),{...miss(3),result:503}]){
+  await assert.rejects(prove());
+  assert.equal((await w.lane()).stage,'broadcast-accepted');
+ }
+ ours=miss(3);
+ const valid=other;
+ other=statusOk({state:'included',blockNumber:1,checkedThroughBlock:1,resultCommittedInBlock:null});
+ await assert.rejects(prove());
+ other=valid;
+ assert.equal((await prove()).consumedByHash,competing);
+ assert.equal((await w.lane()).stage,'failed');
+ assert.deepEqual(w.node.broadcasts,[hash]);
+});

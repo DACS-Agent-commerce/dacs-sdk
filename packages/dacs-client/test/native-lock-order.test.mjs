@@ -112,7 +112,7 @@ async function boundedOverlap(t, { name, arrival, change = () => {} }) {
   if (name === 'readback') await c.world.retain(retained, 'observed');
   if (name === 'recovery') { const first = await c.world.lease(); await c.world.confirm(retained); await c.world.release(first); }
   const lease = await c.world.lease();
-  if (name === 'recovery' && arrival === 'confirmation') await c.world.retain(retained, 'broadcast-accepted');
+  if (name === 'recovery' && arrival === 'confirmation') await c.world.retain(retained, 'broadcast-accepted', { reference: 0 });
   let other;
   const outsideLocks = AsyncLocalStorage.snapshot();
   const trigger = arrival === 'confirmation' ? 'confirmTx' : 'broadcastTx';
