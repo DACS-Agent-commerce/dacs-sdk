@@ -314,6 +314,25 @@ it("revision, request, wallet, identity and prior are checked in order", () => {
   refuse("wrong_prior", canonical({ ...sample, prior }));
   refuse("wrong_prior", canonical({ ...sample, prior: { ...clear, state: "blocked" } }));
 });
+const alternate = identity(1);
+it.each<[string, Partial<Expected>, Problem]>([
+  ["operation ID", { operationId: alternate.operationId }, "wrong_identity"],
+  ["role", { subject: { ...expected.subject, role: "seller" } }, "wrong_identity"],
+  ["account ID", { subject: { ...expected.subject, accountId: alternate.subject.accountId } }, "wrong_identity"],
+  ["job ID", { subject: { ...expected.subject, jobId: alternate.subject.jobId } }, "wrong_identity"],
+  ["profile ID", { subject: { ...expected.subject, profileId: "other" } }, "wrong_identity"],
+  ["revision floor", { revision: expected.revision + 1 }, "stale_revision"],
+  ["request digest", { request: alternate.request }, "changed_request"],
+  ["journal ID", { journalId: alternate.journalId }, "different_wallet"],
+  ["lane key", { laneKey: 'devnet/native-wallet/["devnet","cc","bb"]' }, "wrong_identity"],
+  ["entry key", { entryKey: "devnet/native-transfer/" + other }, "wrong_identity"],
+  ["prior state", { prior: { ...clear, state: "blocked" } }, "wrong_prior"],
+  ["prior exposure", { prior: { ...clear, exposure: "possible" } }, "wrong_prior"],
+])("rejects unchanged bytes when the trusted %s changes", (_field, change, problem) => {
+  const bytes = encode(sample);
+  assert(decode(bytes, expected).ok);
+  refuse(problem, bytes, { ...expected, ...change });
+});
 it("canonical bytes preserve array order and reject duplicate keys and alternate spellings", () => {
   const plan = { ...sample.plan, resources: ["second", laneKey] };
   const bytes = encode({ ...sample, plan });
