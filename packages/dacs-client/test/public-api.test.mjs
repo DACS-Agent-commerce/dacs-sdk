@@ -303,7 +303,7 @@ test('unqualified node reader and held transport constructors are outside the pu
   // The one public chain reader is the testnet-pinned, read-only projection, offered only on its own subpath.
   assert.equal(client.createDemosPublicChainReader, undefined);
   const demos = await import('@kynesyslabs/dacs-client/substrate/demos');
-  assert.deepEqual(Object.keys(demos), ['createDemosPublicChainReader']);
+  assert.deepEqual(Object.keys(demos), ['createDemosPublicChainReader', 'decodeTransactionStatus', 'storageWriteAbsent']);
 });
 
 test('the complete public protocol method set refuses actions before host effects', async () => {

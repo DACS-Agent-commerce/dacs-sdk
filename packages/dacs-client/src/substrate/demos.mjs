@@ -12,6 +12,9 @@
 import { createDemosChainReader } from '../dacs/chain.mjs';
 import { OperationError } from '../client-errors.mjs';
 
+// Pure RPC checks shared with the seller's retained-write and exclusion readers.
+export { decodeTransactionStatus, storageWriteAbsent } from '../devnet-demo/storage-write-recovery.mjs';
+
 const TESTNET = 'testnet';
 const PUBLIC_MODE = 'public-chain-read';
 const NO_SOURCE_REASON = 'native source evidence unavailable from public reader';

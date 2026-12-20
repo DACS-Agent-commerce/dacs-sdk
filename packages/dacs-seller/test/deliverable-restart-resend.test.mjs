@@ -18,17 +18,17 @@ const countedCheck=(answer)=>{const check=()=>{check.calls++;if(answer instanceo
 
 // The wallet signs and keeps the CREATE and the node accepts it, then the process
 // dies before the first readback. `resendLands`: whether a resend makes it appear.
-async function crashedBeforeReadback({resendLands=true}={}){
- const w=await anchorFixture({artifactKinds:['Deliverable'],signRpc:async()=> 'TEST rpc authentication'});
+async function crashedBeforeReadback({resendLands=true,permanentMiss=false}={}){
+ const w=await anchorFixture({artifactKinds:['Deliverable'],sleep:async()=>{},signRpc:async()=> 'TEST rpc authentication'});
  const listing=fixtureListing(seller),listingRef={listingId:listing.listingId,version:listing.listingVersion,contentHash:core.contentHash(listing)},agreement={jobId:JOB,listingRef};
  const report=createDevnetPurchasedReportProducer({producer:w.seller,produce:()=>'Bound purchased content'})({agreement,listing,settlementId:'settlement-1'});
  const logicalAddress=`dacs4:deliverable:${JOB}`,receiptContentHash=core.contentHash(report);
  const deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:JOB,phase:'deliver-storage-program',phaseIndex:0,listing:listingRef,
   agreementHash:report.agreementHash,fulfilmentId:'fulfilment-1',purchaseAmount:{currency:'DEM',amount:'2.5'},payloadHash:receiptContentHash};
  const input={jobId:JOB,logicalAddress,report,receiptContentHash,deliveryBinding};
- const included=new Set(),resends=[];let crashed=true;
+ const included=new Set(),resends=[];let crashed=!permanentMiss,reads=0;
  w.source.observeBinding=async()=>{};
- w.source.binding=async({hash})=>{if(crashed)throw new Error('TEST process died before the readback');return {disposition:included.has(hash)?'included':'pending'};};
+ w.source.binding=async({hash})=>{reads++;if(crashed)throw new Error('TEST process died before the readback');return {disposition:included.has(hash)?'included':'pending'};};
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);if(resendLands)included.add(signedTransaction.hash);};
  w.controls.reader.read=async()=>({status:'present',artifact:report,receipt:{contentHash:receiptContentHash,transactionRef:{value:'a'.repeat(64)},writer:w.seller},demosEvidence:{}});
  w.controls.reader.verifyReceipt=async()=> 'valid';
@@ -39,7 +39,18 @@ async function crashedBeforeReadback({resendLands=true}={}){
   return {success:true,data:{hash}};
  };
  const capability=()=>createDevnetDemoDeliveryCapability({authority:'TEST-local',anchor:{...w.open(),authority:'TEST-local'}});
- await assert.rejects(submitNativeDemDelivery(capability(),input,()=>true),/died before the readback/);
+ const submit=submitNativeDemDelivery(capability(),input,()=>true);
+ const signedHash=async()=> (await w.journal.get('demo/wallet/lane')).hash;
+ if(permanentMiss){
+  const held=await submit;
+  assert.deepEqual(held,{status:'indeterminate',reason:'delivery_inclusion_unverified',reconciliationId:await signedHash()});
+  assert.equal(reads,2,'one authorized passive follow-up after the transport wait');
+ }else{
+  const failure=await submit.catch(error=>error);
+  assert.match(failure.message,/died before the readback/);
+  assert.equal(failure.deliveryCause,'delivery_readback_unavailable');
+  assert.equal(failure.reconciliationId,await signedHash());
+ }
  crashed=false;
  assert.equal(w.captured.length,1,'signed once');
  return {w,input,capability,resends,included};
@@ -81,4 +92,30 @@ test('a resend with no authorization check is refused and sends nothing',async()
  const {input,capability,resends}=await crashedBeforeReadback();
  const answer=await readNativeDemDelivery(capability(),input,{resend:true});
  assert.equal(answer.status,'rejected');assert.deepEqual(resends,[]);
+});
+
+test('an exhausted report wait keeps the signed hash for passive reconciliation without a second send',async()=>{
+ const {w,input,capability,resends}=await crashedBeforeReadback({permanentMiss:true});
+ assert.equal((await readNativeDemDelivery(capability(),input)).status,'indeterminate');
+ assert.deepEqual(resends,[]);
+ assert.equal(w.captured.length,1);
+});
+
+test('a stalled reference lookup cannot hold a failed report submission open',async t=>{
+ const {w,input,capability,resends}=await crashedBeforeReadback();
+ const before=await w.journal.entries(),entered=Promise.withResolvers(),resume=Promise.withResolvers();
+ const failure=new Error('TEST journal unavailable');
+ const anchor=capability();
+ w.journal.withWalletLock=async()=>{throw failure;};
+ w.journal.get=key=>{entered.resolve();return resume.promise.then(()=>w.journal.rows.get(key));};
+ t.mock.timers.enable({apis:['setTimeout']});
+ const submitted=submitNativeDemDelivery(anchor,input,()=>true);
+ await entered.promise;
+ t.mock.timers.tick(10_000);
+ await assert.rejects(submitted,error=>error===failure);
+ resume.resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(await w.journal.entries(),before);
+ assert.deepEqual(resends,[]);
+ assert.equal(w.captured.length,1);
 });

@@ -1,4 +1,5 @@
 // Rehosted native recovery assertions; no portal/browser or live wallet needed.
+import { createWriteExclusionRule } from '../src/devnet-demo/write-exclusion.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
@@ -475,4 +476,63 @@ test('native passive read and readRetained never recover a pending accepted CREA
  const active=w.open();
  for(let reads=0;reads<2;reads++)await active.readRetained(w.retainedInput,{resend:true,authorizeResend:async()=>true});
  assert.deepEqual([w.counts.recoveries,w.resends[0]],[1,w.signed.signedTransaction]);
+});
+
+
+const syncedMiss = checkedThroughBlock => ({ result: 404, require_reply: false,
+  response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+test('both current searches must cover the last inclusion block and the account snapshot independently', () => {
+  const R = 10, tx = checkedThroughBlock => ({ ...syncedMiss(0), response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+  for (const height of [0, R + 1, R + 2, R + 3, R + 4]) {
+    assert.equal(storageWriteAbsent(syncedMiss(height), tx(R + 4), R), height >= R + 2);
+    assert.equal(storageWriteAbsent(syncedMiss(R + 4), tx(height), R), height >= R + 2);
+    assert.equal(storageWriteAbsent(syncedMiss(height), tx(R + 4), R, R + 3), height >= R + 3);
+    assert.equal(storageWriteAbsent(syncedMiss(R + 4), tx(height), R, R + 3), height >= R + 3);
+  }
+  assert.equal(storageWriteAbsent(syncedMiss(R + 2), { result: 400, response: 'error', extra: null, require_reply: false }, R), false);
+});
+
+test('exclusion reads status last and remembers either occupied block, execution, failure or a spent nonce', async () => {
+  const R = 10, hash = 'a'.repeat(64), pending = { hash, referenceBlock: R }, reads = [];
+  let status = syncedMiss(14), account = { nonce: 0, blockHeight: 14 }, occupied;
+  const make = () => createWriteExclusionRule({ hash, nonce: 1,
+    readAccountNonce: async () => { reads.push('nonce'); return account; },
+    readRpc: async (_, body, bounds) => {
+      const { message, data } = body.params[0];
+      if (message === 'getTransactionStatus') {
+        reads.push(data.hash);
+        if (bounds.maxBytes !== 4096) throw new Error('unbounded');
+        if (status instanceof Error) throw status;
+        return status;
+      }
+      reads.push(data.blockNumber);
+      return { result: 200, response: { number: data.blockNumber, status: 'confirmed',
+        content: { ordered_transactions: occupied === data.blockNumber ? [hash] : [] } } };
+    } });
+  const check = make();
+  assert.ok(await check(pending));
+  assert.deepEqual(reads, [12, 11, 'nonce', hash]);
+  const ok = syncedMiss(14);
+  for (status of [new Error('lost'), new DOMException('aborted', 'AbortError'), null, { result: 404 },
+    { ...ok, result: 503, extra: { reason: 'node_not_synced' } }, { ...ok, result: 500, extra: { reason: 'lookup_failed' } },
+    { ...ok, require_reply: true }, { ...ok, extra: {} }, { ...ok, extra: { reason: 'other' } }, { ...ok, extraKey: true },
+    { ...ok, response: { state: 'unknown' } }, { ...ok, response: { ...ok.response, extra: true } },
+    { ...ok, result: 200, response: { state: 'unknown' }, extra: '' },
+    ...[null, -1, 0, 1.5, '14', Number.MAX_SAFE_INTEGER + 1, 11, 12, 13].map(syncedMiss)])
+    assert.equal(await check(pending), null);
+  status = ok;
+  for (const blockHeight of [R + 1, 15, '14', -1]) {
+    account = { nonce: 0, blockHeight };
+    assert.equal(await check(pending), null);
+  }
+  for (const conflict of [11, 12, 'spent', 'included', 'failed']) {
+    const rule = make();
+    occupied = conflict;
+    account = { nonce: conflict === 'spent' ? 1 : 0, blockHeight: 14 };
+    status = { result: 200, response: { state: conflict, blockNumber: 12, checkedThroughBlock: 14 }, require_reply: false, extra: '' };
+    assert.equal(await rule(pending), null);
+    occupied = undefined; account = { nonce: 0, blockHeight: 14 }; status = ok;
+    assert.equal(await rule(pending), null);
+  }
+  assert.ok(await check(pending));
 });

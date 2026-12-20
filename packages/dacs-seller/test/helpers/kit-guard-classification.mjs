@@ -202,6 +202,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/testnet-listing-admission.mjs': { effect: {  }, pure: ['createTestnetListingAdmission', 'createTestnetListingAdmissionLog', 'readTestnetListingAdmission'] },
   'src/devnet-demo/storage-write-recovery.mjs': { effect: { storageWriteRpcSigner: ['storageWriteRpcSigner'] }, pure: ['classifyStorageWriteSubmission', 'rpcEnvelope', 'storageWriteAbsent', 'storageWriteAccountNonce', 'storageWriteConfirmationMatches', 'storageWriteIdentityMatches'] },
   'src/devnet-demo/wallet-signature-pass.mjs': { effect: { signInPass: ['effectBoundary'], signRetainedInPass: ['effectBoundary'] }, pure: [] },
+  'src/devnet-demo/delivery-submission.mjs': { effect: {}, pure: ['reportSubmissionHold'] },
   'src/devnet-demo/write-exclusion.mjs': { effect: {  }, pure: ['createWriteExclusionRule'] },
   // Discovery signs only through the read-only role, which enforces the guard for a ready document itself.
   'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },

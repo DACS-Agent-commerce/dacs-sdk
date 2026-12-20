@@ -28,7 +28,7 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
  * `referenceBlock` is the reference block the node's next confirmation carries (`null`: none) and `elapsedMs` moves the
  * transport's clock ahead of `now()` (by default the world's fixed `NOW`).
  */
-export async function boundedCreateWorld(t, { feeCeilingOs = '50000000000', gas = null, journalOptions = {}, wrap = journal => journal, events = [], now, networkInfoAnswer } = {}) {
+export async function boundedCreateWorld(t, { feeCeilingOs = '50000000000', gas = null, journalOptions = {}, wrap = journal => journal, events = [], now, networkInfoAnswer, inclusionWaitMs, inclusionPollMs, sleep } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const bound = await bindFixture();
   const directory = mkdtempSync(join(tmpdir(), 'native-create-boundary-')), path = join(directory, 'journal.sqlite');
@@ -45,7 +45,7 @@ export async function boundedCreateWorld(t, { feeCeilingOs = '50000000000', gas 
     const faulty = { get: (key) => journal.get(key), entries: () => journal.entries(), withWalletLock: (key, work) => journal.withWalletLock(key, work),
       put: (key, value) => { if (w.putFault?.(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); } };
     w.owner = owner;
-    w.world = createWorld({ journal: faulty, owner, boundary: w.boundary, pinVersion: bound.binding.profile.pinVersion, gas, networkInfoAnswer,
+    w.world = createWorld({ journal: faulty, owner, boundary: w.boundary, pinVersion: bound.binding.profile.pinVersion, gas, networkInfoAnswer, inclusionWaitMs, inclusionPollMs, sleep,
       referenceBlock: () => w.referenceBlock, answer: (message, call) => w.answer?.(message, call), now: () => (now ? now() : NOW) + w.elapsedMs,
       onNode: async (message, call) => { if (message in w.calls) w.calls[message]++; await w.nodeHook?.(message, call); } });
     return w.world;

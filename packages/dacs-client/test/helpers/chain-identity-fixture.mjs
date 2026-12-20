@@ -90,6 +90,7 @@ export function native(t, { stabilised = false } = {}) {
       assert.equal(body.method, 'nodeCall', 'identity tests must never execute');
       messages.push(call.message);
       const key = call.message === 'getChainIdentity' ? 'chainIdentity' : call.data?.blockNumber;
+      if (call.message === 'getAddressNonce') return Response.json({ ...envelope(0), extra: null });
       if (call.message !== 'getBlockByNumber' && key !== 'chainIdentity') return new Response(JSON.stringify(envelope({ state: 'included' })), { headers: { 'content-type': 'application/json' } });
       heights.push(key);
       const answer = replies.get(key);
@@ -100,7 +101,7 @@ export function native(t, { stabilised = false } = {}) {
   t.after(async () => { await transport.close(); stored.close(); rmSync(directory, { recursive: true, force: true }); });
   const recover = async binding => {
     const tx = { hash: hash('TEST-retained-storage-create'), content: { type: 'storageProgram', from: `0x${hash('TEST-storage-writer')}`, nonce: 1, data: ['storageProgram', { metadata: { artifactKind: 'SettlementEvidence' }, data: { phase: 'pay-dem' } }] } };
-    const retained = { hash: tx.hash, signedTransaction: tx, nonce: 1, stage: 'broadcast-accepted', storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: 'hash-or-validator-relay/v3', storageWriteResends: 0, storageWriteGas: null, networkBinding: binding };
+    const retained = { hash: tx.hash, signedTransaction: tx, nonce: 1, stage: 'broadcast-accepted', storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: 'hash-or-validator-relay/v3', storageWriteResends: 0, storageWriteReferenceBlock: 0, storageWriteGas: null, networkBinding: binding };
     const lane = `devnet/native-wallet/${JSON.stringify([expected.network, expected.chainIdentity, tx.content.from])}`;
     await stored.put(`devnet/native-transfer/${tx.hash}`, retained);
     await stored.put(lane, retained);

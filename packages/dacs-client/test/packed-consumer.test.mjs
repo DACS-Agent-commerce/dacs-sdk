@@ -34,7 +34,7 @@ test('the installed ./substrate/demos entry exports one testnet-pinned reader th
     import * as demos from '@kynesyslabs/dacs-client/substrate/demos';
     import * as client from '@kynesyslabs/dacs-client';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-    assert.deepEqual(Object.keys(demos), ['createDemosPublicChainReader']);
+    assert.deepEqual(Object.keys(demos), ['createDemosPublicChainReader', 'decodeTransactionStatus', 'storageWriteAbsent']);
     for (const name of ['createDemosChainReader', 'createDemosPublicChainReader', 'createDemosSr2WalletBridge', 'isDevnetAgreementTransport', 'isDevnetNativeTransport']) {
       assert.equal(client[name], undefined, name);
     }

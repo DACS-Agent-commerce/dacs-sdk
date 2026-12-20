@@ -208,6 +208,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     return json(successEnvelope(signResponse(unsigned, ENROLLMENT_KEY)));
   };
   // The block of an applied transaction is its place in the order the node applied them, from one; 0 when it is not applied.
+  const statusReads = new Map();
+  let delayReports = false;
   const blockNumberOf = (hash) => [...node.applied.keys()].indexOf(hash) + 1;
   const blockHash = (number) => (number === 1 ? BLOCK_ONE_HASH : sha256Hex(`TEST https fixture block ${number}`));
   // The whole second a transaction's block is stamped with. A held transaction's is the second its timestamp falls in. A broadcast
@@ -253,8 +255,19 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       ? rpc({ ...structuredClone(node.applied.get(hash)), status: 'confirmed', blockNumber: blockNumberOf(hash) }) : scripted()),
     getTransactionStatus: ({ hash }, scripted) => {
       if (!node.applied.has(hash)) return scripted();
-      const blockNumber = blockNumberOf(hash), checkedThroughBlock = node.applied.size;
+      const blockNumber = blockNumberOf(hash);
       if (!purchaseNode) return rpc({ state: 'included', blockNumber });
+      const read = (statusReads.get(hash) ?? 0) + 1;
+      statusReads.set(hash, read);
+      const metadata = node.applied.get(hash).content.data?.[1]?.metadata;
+      const report = delayReports && metadata?.artifactKind === 'Deliverable';
+      if (report && (read <= 2 || read === 7)) return json({ result: 404, require_reply: false,
+        response: { state: 'unknown', checkedThroughBlock: blockNumber - 1 }, extra: { reason: 'not_found' } });
+      if (report && read <= 4) return rpc({ state: read === 3 ? 'queued' : 'pending', checkedThroughBlock: blockNumber - 1 });
+      // Simulate an empty result block on the next poll. Evidence waits for the next purchase
+      // to advance the ledger, so the two-job reservation test still exercises that boundary.
+      const evidence = metadata?.artifactKind === 'SettlementEvidence';
+      const checkedThroughBlock = !evidence && read > (report ? 5 : 1) ? Math.max(blockNumber + 1, node.applied.size) : node.applied.size;
       return rpc({ state: 'included', blockNumber, resultCommittedInBlock: blockNumber < checkedThroughBlock ? blockNumber + 1 : null, checkedThroughBlock });
     },
     searchStoragePrograms: (data, scripted) => data?.options?.exactMatch === false ? historyPage(data) : scripted(),
@@ -333,6 +346,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       assertHeld('transfer', () => heldTransferMismatch(signedTransaction));
       return hold('transfer', signedTransaction);
     },
+    delayReportInclusion() { delayReports = true; },
+    statusReadCount: hash => statusReads.get(hash) ?? 0,
     chainWrites: () => writeRecords.length,
     writeRecords: () => structuredClone(writeRecords),
     reads: () => [...reads],

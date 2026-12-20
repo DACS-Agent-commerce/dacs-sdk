@@ -207,3 +207,87 @@ test('the optional host callback waits after the production payment observation 
     assert.deepEqual([world.settlementRows().length, world.counts(job.jobId).evidenceRows, world.deliveries(job.jobId)], [1, 1, 1]);
   });
 });
+
+// Keep every non-report request on the ordinary production-session fixture.
+const rpcStatus = (state, fields = {}, result = 200, extra = '') => Response.json({
+  result, response: { state, ...fields }, require_reply: false, extra,
+});
+const missing = () => rpcStatus('unknown', { checkedThroughBlock: 0 }, 404, { reason: 'not_found' });
+const unavailable = () => rpcStatus('unknown', { checkedThroughBlock: 1 }, 503, { reason: 'node_not_synced' });
+const scriptReport = (world, job, answer) => {
+  const ordinary = world.node.reply, hashes = [];
+  world.node.reply = async row => {
+    const reply = await ordinary(row), call = row.body?.params?.[0];
+    if (call?.message !== 'getTransactionStatus') return reply;
+    const tx = world.node.applied.get(call.data.hash);
+    if (tx?.content.data?.[1]?.metadata?.logicalAddress !== `dacs4:deliverable:${job.jobId}`) return reply;
+    hashes.push(tx.hash);
+    return answer(hashes.length) ?? reply;
+  };
+  return hashes;
+};
+function oneReport(world, job, hashes) {
+  const counts = world.createCounts(`dacs4:deliverable:${job.jobId}`);
+  assert.equal(world.evidenceRows(job.jobId).length, 1);
+  assert.deepEqual([counts.transactionSignatures, counts.broadcasts, counts.resends], [1, 1, 0]);
+  assert.equal(new Set(hashes).size, 1);
+}
+
+test('early report misses, queued, pending and uncommitted reads followed by a post-proof miss still deliver once', { timeout: ROW_TIMEOUT_MS }, async t => {
+  const world = await paymentEvidenceHostWorld(t, { live: null });
+  const [job] = world.jobs, payment = await job.pay();
+  const hashes = scriptReport(world, job, n => {
+    if (n <= 2 || n === 7) return missing();
+    if (n <= 4) return rpcStatus(n === 3 ? 'queued' : 'pending', { checkedThroughBlock: 0 });
+    return rpcStatus('included', { blockNumber: 1, checkedThroughBlock: n === 5 ? 1 : 2, resultCommittedInBlock: n === 5 ? null : 2 });
+  });
+  deliveredClaim(await job.claim(payment));
+  assert.ok(hashes.length >= 8);
+  oneReport(world, job, hashes);
+});
+
+test('a report read outage keeps the original hash across passive restart, a live lease and a fresh signed claim', { timeout: ROW_TIMEOUT_MS }, async t => {
+  const world = await paymentEvidenceHostWorld(t, { live: null });
+  const [job] = world.jobs, payment = await job.pay();
+  let outage = true;
+  const hashes = scriptReport(world, job, () => outage ? unavailable() : undefined);
+  const initial = await job.claimOnWire(payment, { delegated: true, lifetimeMs: 30000, delegationEndsAt: world.clock() + 45000 });
+  assert.equal(initial.status, 503);
+  const { result } = world.deliveryHold(job);
+  assert.equal(result.code, 'delivery-submission-ambiguous');
+  assert.equal(result.safeToRetryDelivery, false);
+  assert.deepEqual(result.recovery, { action: 'reconcile-delivery', reconciliationId: hashes[0] });
+  assert.deepEqual(result.reasons, ['delivery_readback_unavailable']);
+  const before = hashes.length;
+  outage = false;
+  await world.reopen();
+  assert.equal(hashes.length, before, 'startup is passive');
+  const held = await job.send(payment, { lapse: false });
+  assert.notEqual(held.status, 200);
+  assert.equal(hashes.length, before);
+  world.advanceHost(300001);
+  const expired = await initial.resend();
+  assert.deepEqual([expired.status, expired.code], [408, 'peer_expired']);
+  assert.equal(hashes.length, before, 'the expired delegation and request never read or write the report');
+  assert.deepEqual(world.deliveryHold(job).result.recovery, result.recovery);
+  const recovered = await job.send(payment);
+  assert.equal(recovered.status, 200);
+  deliveredClaim(recovered.body);
+  oneReport(world, job, hashes);
+});
+
+test('an unavailable report nonce leaves no signature or invented reference', { timeout: ROW_TIMEOUT_MS }, async t => {
+  const world = await paymentEvidenceHostWorld(t, { live: null });
+  const [job] = world.jobs, payment = await job.pay(), ordinary = world.node.reply;
+  world.node.reply = async row => {
+    const reply = await ordinary(row);
+    if (row.body?.params?.[0]?.message === 'getAddressNonce' && world.counts(job.jobId).broadcasts > 0) return unavailable();
+    return reply;
+  };
+  assert.equal((await job.send(payment)).status, 503);
+  const { result } = world.deliveryHold(job);
+  assert.equal(result.safeToRetryDelivery, false);
+  assert.deepEqual(result.recovery, { action: 'reconcile-delivery' });
+  assert.deepEqual(result.reasons, ['delivery_nonce_unavailable']);
+  assert.equal(world.createCounts(`dacs4:deliverable:${job.jobId}`).transactionSignatures, 0);
+});

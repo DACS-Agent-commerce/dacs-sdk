@@ -19,6 +19,7 @@ test('one installed seller with delegated sessions delivers two successive purch
   const closers = [];
   t.after(() => disposeInReverse(closers));
   const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) });
+  world.node.delayReportInclusion();
   const { dataDirectory } = world.install, keyPath = join(dataDirectory, SELLER_SESSION_KEY_FILE);
   // seller.json on disk names the key file; the key file is a private regular file of this user.
   const onDisk = JSON.parse(readFileSync(join(dataDirectory, SELLER_CONFIG_FILE), 'utf8'));
@@ -31,8 +32,15 @@ test('one installed seller with delegated sessions delivers two successive purch
   const opened = await world.buyer.call({ type: 'open', access: 'installed' });
   assert.equal(opened.buyerAddress, world.buyerIdentity.address);
   const { result, approved } = await world.approving(() => world.buyer.call({ type: 'complete' }));
-  assert.equal(result.outcome.checkpoint, 'delivery-ready', 'the purchase resolved a verified Deliverable');
+  assert.equal(result.outcome.checkpoint, 'delivery-ready', result.outcome.message ?? 'the purchase resolved a verified Deliverable');
   assert.ok(approved.every((approval) => approval.status === 0), 'every held write was approved');
+
+  const first = world.node.snapshot(), reports = first.creates.filter(row => row.artifactKind === 'Deliverable');
+  assert.equal(first.payments.length, 1);
+  assert.equal(first.creates.filter(row => row.artifactKind === 'SettlementEvidence').length, 1);
+  assert.equal(reports.length, 1);
+  assert.ok(world.node.statusReadCount(reports[0].hash) >= 8, 'two early misses and one post-proof miss were read back');
+  assert.equal(world.node.writeRecords().filter(row => row.txHash === reports[0].hash).length, 1);
 
   // The next agreement and payment advance the node past the first evidence CREATE's result block.
   const second = await world.approving(() => world.buyer.call({ type: 'complete', idempotencyKey: 'TEST-second-purchase' }));

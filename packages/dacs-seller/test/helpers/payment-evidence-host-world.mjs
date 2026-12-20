@@ -363,6 +363,8 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       artifactAnchor: () => currentPort.artifactAnchor,
       work: (job) => fixture.work(job),
       // The job's `nativeEvidenceWork` as the seller state holds it, read on a read-only handle while the host runs, so no restart.
+      deliveryHold: (job) => readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) =>
+        JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job.jobId).value).payload.body.session.deliveryHold),
       storedWork: (job) => readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) =>
         JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job.jobId).value).payload.body.session.nativeEvidenceWork),
       settlementRows: () => readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) => db.prepare('SELECT id, job, value FROM seller_settlements ORDER BY id').all()),

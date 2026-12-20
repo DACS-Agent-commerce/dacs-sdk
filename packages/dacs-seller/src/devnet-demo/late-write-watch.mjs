@@ -22,9 +22,9 @@ async function stillAuthorized(authorize) {
  * answers true, or 30 minutes have passed since `issuedAt`. Returns the last readback or the exclusion; a throw from
  * `readBack` or `sleep` reaches the caller.
  */
-export async function watchLateWrite({ first, readBack, issuedAt, now, sleep, authorize, excluded }) {
+export async function watchLateWrite({ first, readBack, issuedAt, now, sleep, authorize, excluded, maxPolls = Infinity }) {
   let readback = first;
-  while (readback.disposition === 'pending') {
+  while (readback.disposition === 'pending' && maxPolls-- > 0) {
     const reason = await excluded(readback);
     if (reason !== null) return { disposition: 'excluded', reason };
     const left = issuedAt + LATE_WRITE_WATCH_MS - now();

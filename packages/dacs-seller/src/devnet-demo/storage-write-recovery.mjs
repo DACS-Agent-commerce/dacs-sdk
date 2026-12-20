@@ -62,20 +62,7 @@ export function classifyStorageWriteSubmission(answer, hash) {
     && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
 }
 
-// `referenceBlock` is the reference block R of the write's kept confirmation. The
-// node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so a current node's not-found answer proves absence only once it
-// has searched through R+2. An older relay node's not-found answer names no block. A
-// failed lookup never proves absence.
-export function storageWriteAbsent(status, transaction, referenceBlock) {
-  const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
-    || (transaction?.response===null && rpcEnvelope(transaction,404,extra=>
-      exactFields(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found'
-      && blockNumber(extra.checkedThroughBlock) && blockNumber(referenceBlock)
-      && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && extra.checkedThroughBlock>=referenceBlock+2));
-  return rpcEnvelope(status,200,'') && status.response?.state==='unknown'
-    && Object.keys(status.response).length===1 && notFound;
-}
+export { storageWriteAbsent } from '@kynesyslabs/dacs-client/substrate/demos';
 
 export function storageWriteAccountNonce(value) {
   return Number.isSafeInteger(value) && value>=0 ? value

@@ -196,7 +196,7 @@ async function startWorldChain({ clock, directory }) {
     switch (call.message) {
       case 'getTransactionStatus': {
         const number = accepted().some((tx) => tx.hash === call.data.hash) ? numberFor(call.data.hash) : undefined;
-        return envelope(number === undefined ? { state: 'not-found' } : { state: 'included', blockNumber: number });
+        return envelope(number === undefined ? { state: 'unknown' } : { state: 'included', blockNumber: number });
       }
       case 'getTxByHash': return transactionRead(call.data.hash);
       case 'getBlockByNumber': {

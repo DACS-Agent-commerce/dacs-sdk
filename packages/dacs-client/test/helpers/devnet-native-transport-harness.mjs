@@ -29,7 +29,7 @@ export async function startDevnetNativeTransportHarness({ enabled=true,beforeNat
     try{
       if(parsed?.method==='execute' && parsed?.params?.[0]?.extra==='broadcastTx') await beforeNativeBroadcast?.();
       if(parsed?.method==='nodeCall') await beforeNodeCall?.(parsed.params?.[0]?.message);
-      if(parsed?.params?.[0]?.message==='getTransactionStatus' && pendingStatusLeft>0){pendingStatusLeft--;res.writeHead(200,{'content-type':'application/json',connection:'close'});return res.end(JSON.stringify({result:200,response:{state:'pending'}}));}
+      if(parsed?.params?.[0]?.message==='getTransactionStatus' && pendingStatusLeft>0){pendingStatusLeft--;res.writeHead(200,{'content-type':'application/json',connection:'close'});return res.end(JSON.stringify({result:200,require_reply:false,extra:'',response:{state:'pending'}}));}
       const r=await fetch(`${chain.url}${req.url}`,{method:req.method,headers:{'content-type':'application/json',...(req.headers.identity?{identity:req.headers.identity,signature:req.headers.signature,timestamp:req.headers.timestamp}:{})},...(body?{body}:{})});
       const data=await r.json();
       // Deliberately NO simulation header. Native SDK network preparation also

@@ -63,8 +63,11 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
     assertKitOperationAdmitted('createDevnetDemoDeliveryCapability.submit');
     if(!expected(input)) return {status:'rejected',reason:'native purchased report scope differs'};
     const value=await anchor.publish({logicalAddress:input.logicalAddress,artifact:input.report,artifactKind:'Deliverable',deliveryBinding:input.deliveryBinding,operationClass:'job-create',
-      ...(authorize?{authorize:()=>authorize('intent'),authorizeSigning:()=>authorize('signing'),currentAuthorization:()=>authorize('signing')}:{})});
-    return value.status==='present' ? {status:'accepted',reconciliationId:value.receipt.transactionRef.value} : {status:value.status==='rejected'?'rejected':'indeterminate',reason:value.reason};
+      ...(authorize?{awaitInclusion:true,authorize:()=>authorize('intent'),authorizeSigning:()=>authorize('signing'),currentAuthorization:()=>authorize('signing')}:{})});
+    if(value.status==='present') return {status:'accepted',reconciliationId:value.receipt.transactionRef.value};
+    if(value.status==='rejected') return {status:'rejected',reason:value.reason};
+    return {status:'indeterminate',reason:value.reason,
+      ...(DIGEST.test(value.reconciliationId ?? '')?{reconciliationId:value.reconciliationId}:{})};
   };
   const capability=createNativeDemDeliveryCapability({authority,binding,submit:(input)=>submit(input),submitAuthorized:submit,
     reconcile:async(input)=>{
