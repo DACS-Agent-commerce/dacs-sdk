@@ -1698,6 +1698,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${String(error?.message ?? error).slice(0, 180)}` };
       read = { status: 'absent' };
     }
+    const original = result.recovery.reconciliationId ?? session.deliveryAdapter?.reconciliationId;
+    if (original && read?.status === 'absent') return { status: 'held', reason: 'delivery_reference_unresolved' };
     if (mayPublishAgain(read)) return { status: 'askable' };
     if (read?.status === 'absent' && deliverableJournal) {
       const asked = await resumeDeliverableJournal(session, work, result.fulfilmentId);
@@ -1705,6 +1707,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
     if (read?.status !== 'present') return { status: 'held', reason: read?.reason ?? 'original native Deliverable CREATE is not authenticated on fresh readback' };
     const reconciliationId = read.receipt?.transactionRef?.value;
+    if (original && original !== reconciliationId) return { status: 'held', reason: 'delivery_reference_mismatch' };
     if (typeof reconciliationId !== 'string' || !reconciliationId) {
       return { status: 'held', reason: 'a present native Deliverable readback has no authenticated transaction reference' };
     }
@@ -1823,9 +1826,22 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too; the admission is the seller's own, of the call running now.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
           ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
+        catch(error){
+          const reason=['delivery_nonce_unavailable','delivery_readback_unavailable'].includes(error?.deliveryCause)
+            ? error.deliveryCause : 'delivery_submission_unavailable';
+          answer={status:'indeterminate',reason,reconciliationId:error?.reconciliationId};
+        }
         finally{release?.();}
         if(answer.status==='rejected')return {status:'indeterminate',reason:`native delivery refused: ${String(answer.reason ?? 'no reason').slice(0,160)}`};
-        if(answer.status!=='accepted')return answer;
+        if(answer.status!=='accepted'){
+          const id=answer.reconciliationId;
+          if(typeof id==='string' && /^[0-9a-f]{64}$/.test(id)){
+            session.deliveryAdapter.reconciliationId=id;
+            persist(session);
+          }
+          return {status:'indeterminate',reason:typeof answer.reason==='string'&&answer.reason?answer.reason.slice(0,240):'delivery_submission_unavailable',
+            ...(session.deliveryAdapter.reconciliationId?{reconciliationId:session.deliveryAdapter.reconciliationId}:{})};
+        }
         session.deliveryAdapter={fulfilmentId:input.fulfilmentId,artifactHash:input.artifactHash,deliveryBinding:binding,reconciliationId:answer.reconciliationId,substrate:'source-native-delivery'};
         persist(session);return answer;
       },

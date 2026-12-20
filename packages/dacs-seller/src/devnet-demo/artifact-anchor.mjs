@@ -4,6 +4,7 @@ import { signedListingValid } from './listing.mjs';
 import { boundedResolutionValue, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 import { reportNativeRefusal } from '../dacs/native-observation-evidence.mjs';
+import { reportSubmissionHold } from './delivery-submission.mjs';
 import { lateWriteWatchOpen, watchLateWrite } from './late-write-watch.mjs';
 import { createWriteExclusionRule } from './write-exclusion.mjs';
 // Application-owned native publication for the real demo composition. Every
@@ -255,10 +256,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       response=boundedResolutionValue(await resolveWithDeadline(limits=>sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getAddressNonce',data:{address:owner}}]},limits),NONCE_READ_LIMITS),
         {...NONCE_READ_LIMITS,maxValues:64,maxDepth:8,maxListEntries:16});
     } catch(cause) {
-      throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
+      throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate',deliveryCause:'delivery_nonce_unavailable'});
     }
     const snapshot=nonceAnswer(response?.response);
-    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null)
+      throw Object.assign(new Error('seller nonce is unavailable'),{code:'indeterminate',deliveryCause:'delivery_nonce_unavailable'});
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
@@ -501,7 +503,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const value=clone(artifact), jobId=value.jobId ?? `listing:${value.listingId}`, receiptContentHash=contentHash(value);
     if((artifactKind==='Deliverable')!==Boolean(deliveryBinding) || (deliveryBinding && !deliveryBindingValid(deliveryBinding,value,logicalAddress,receiptContentHash))) fail('invalid','demo Deliverable is not bound to the exact Agreement, Listing, fulfilment, amount and payload');
     const input={logicalAddress,artifact:value,artifactKind,writer,receiptContentHash,...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
-    const resendOptions={resend:authorize!==undefined,authorizeResend:authorize,currentAuthorization};
+    // A report submission only observes its original hash. Any later authorized recovery
+    // is a separate operation with its own proof, fence and resend limit.
+    const delivery=artifactKind==='Deliverable';
+    const resendOptions={resend:!delivery&&authorize!==undefined,authorizeResend:authorize,currentAuthorization};
+    const watchIssued=issuedAt=>lateWriteWatch(issuedAt,authorize,delivery?1:undefined);
+    let issuedHash;
     // The wallet's request for the prepared CREATE: a new copy for the approval and for the pass.
     const createWalletRequest=(transaction)=>({method:'sendTransaction',params:[{kind:DEVNET_DEMO_ARTIFACT_KIND,profile:DEVNET_AGREEMENT_PROFILE,network,owner:writer,
       artifactKind,jobId,logicalAddress,contentHash:receiptContentHash,envelopeHash:exactHash(value),transaction:structuredClone(transaction)}]});
@@ -530,7 +537,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           if(!sameInput&&!restampedOnly(retained.input,input)) scopeConflict(logicalAddress,retained,input);
           const deadHash=await deadRefusedCreateHash(input,retained);
           if(deadHash) supersedes={hash:deadHash,transaction:clone(retained.transaction)};
-          else if(sameInput) return {answer:await observe(input,retained,undefined,awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now())?{watch:lateWriteWatch(retained.issuedAt,authorize)}:resendOptions)};
+          else if(sameInput) return {answer:await observe(input,retained,undefined,awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now())?{watch:watchIssued(retained.issuedAt)}:resendOptions)};
           else scopeConflict(logicalAddress,retained,input);
         }
       }
@@ -629,23 +636,36 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         await journal.put(keyFor(logicalAddress),{...intent,stage:'issued',error:'wallet-answer-unbound'});
         return {status:'indeterminate',reason:'wallet answer has no matching retained signed CREATE',noResend:true};
       }
+      issuedHash=hash;
       const issued={...intent,stage:'issued',hash,issuedAt:now()};
       await journal.put(keyFor(logicalAddress),issued);
-      return observe(input,issued,answer.data.writeProof,{...resendOptions,...(awaitInclusion?{watch:lateWriteWatch(issued.issuedAt,authorize)}:{})});
+      return observe(input,issued,answer.data.writeProof,{...resendOptions,...(awaitInclusion?{watch:watchIssued(issued.issuedAt)}:{})});
     };
     // The operator may take minutes to answer, so no lock is held while the approval is asked: the intent is prepared and
     // stored under the locks, which are taken again for the issue, whose checks find any change made meanwhile.
-    const prepared=await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,prepare));
-    if(Object.hasOwn(prepared,'answer')) return prepared.answer;
-    const ahead=await runAheadOperation({operationId:keyFor(logicalAddress),operationClass,currentAuthorization},
-      ()=>wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined));
-    try { return await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,()=>issue(ahead,prepared))); }
-    finally { await ahead.approval?.release(); }
+    const submit=async()=>{
+      const prepared=await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,prepare));
+      if(Object.hasOwn(prepared,'answer')) return prepared.answer;
+      const ahead=await runAheadOperation({operationId:keyFor(logicalAddress),operationClass,currentAuthorization},
+        ()=>wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined));
+      try { return await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,()=>issue(ahead,prepared))); }
+      finally { await ahead.approval?.release(); }
+    };
+    if(!delivery) return submit();
+    const result=await submit().then(answer=>({answer}),failure=>({failure}));
+    if(result.answer && result.answer.status!=='indeterminate') return result.answer;
+    if(!issuedHash) {
+      try {
+        const kept=await journal.get(keyFor(logicalAddress));
+        if(kept?.inputHash===exactHash(input)) issuedHash=await retainedHash(input,kept);
+      } catch { /* an unreadable journal provides no transaction reference */ }
+    }
+    return reportSubmissionHold(result,issuedHash);
   }
   // observe's watch for a CREATE the wallet answered for at issuedAt: its late-write wait, judged by the exclusion rule
   // of that exact signed CREATE.
-  function lateWriteWatch(issuedAt,authorize) {
-    return (first,hash,projection,readBack)=>watchLateWrite({first,readBack,issuedAt,now,sleep,authorize,
+  function lateWriteWatch(issuedAt,authorize,maxPolls) {
+    return (first,hash,projection,readBack)=>watchLateWrite({first,readBack,issuedAt,now,sleep,authorize,maxPolls,
       excluded:createWriteExclusionRule({hash,nonce:projection.content.nonce,readRpc:(path,body,limits)=>sourceCapability.readRpc(path,body,limits),readAccountNonce:accountNonceSnapshot})});
   }
   // options.resend (default false): a read is passive. It reads the chain back and

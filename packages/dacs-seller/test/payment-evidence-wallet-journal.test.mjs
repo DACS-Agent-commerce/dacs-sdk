@@ -1425,3 +1425,26 @@ test('concurrent owner-checked handles reuse the CREATE prepared under the signi
  const input={...w.input(),expectedJournalId:first.journalId,attempt:{outcome:'unknown'}},one=first.ensureEvidence(input);await entered;const two=second.ensureEvidence(input);release();
  const [a,b]=await Promise.all([one,two]);assert.equal(a.txHash,b.txHash);assert.equal(signs+w.calls.sign,1);assert.equal(w.chain.applied.length,1);assert.equal(new Set(w.calls.broadcast).size,1);
 });
+
+test('a delayed evidence index and a refused confirmation retain the same sent attempt across restart', async t => {
+  const w = wallet(t);
+  let journal = w.open();
+  w.faults.broadcast.push('drop');
+  const first = await journal.anchorEvidence(w.input());
+  const request = { ...w.input(), expectedJournalId: journal.journalId, attempt: { outcome: 'sent', answer: first } };
+  journal.close();
+  let refused = true;
+  journal = w.open({ broadcast: async ({ signedTransaction }) => {
+    assert.equal(signedTransaction, w.calls.broadcast[0]);
+    if (refused) throw Object.assign(new Error('confirmation refused'), { code: 'confirm_rejected' });
+  } });
+  t.after(() => journal.close());
+  await assert.rejects(journal.ensureEvidence(request), { code: 'confirm_rejected' });
+  refused = false;
+  assert.equal((await journal.ensureEvidence(request)).txHash, first.txHash);
+  assert.equal(w.calls.sign, 1);
+  const db = new DatabaseSync(w.path);
+  try {
+    assert.deepEqual(db.prepare('SELECT tx_hash FROM evidence_creates WHERE superseded_at IS NULL').all().map(row => row.tx_hash), [first.txHash]);
+  } finally { db.close(); }
+});
