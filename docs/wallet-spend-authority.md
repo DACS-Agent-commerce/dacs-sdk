@@ -190,8 +190,10 @@ runtime user that owns the secret files:
 7. The x402 lane counts a payment only when the chain shows the purchase's
    authorization nonce used in a final transaction that moves exactly the
    agreed amount to the agreed payee. Holds for one job phase on different
-   rails share that nonce, so a payment counts for one of them only: it is
-   refused while another rail's hold for the job phase is held or settled.
+   rails share that nonce, so a payment counts for one of them only: a new
+   settlement of a hold is refused while another rail's hold for the same job
+   phase is held or settled. A retry of the hold that already settled is not
+   refused; it is answered `existing` from its record.
    When it records a hold, it sets the
    authorization's `validBefore` from the chain's time, at most 24 hours later;
    the generated buyer asks for 120 seconds. An interrupted purchase keeps its
