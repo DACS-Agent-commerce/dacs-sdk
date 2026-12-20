@@ -446,13 +446,15 @@ it("a used ticket refuses a second enrollment", () => {
   assert.deepEqual(runGuardScenario(input, "repeat-enrollment"), { outcome: "accepted", writes: 0, enrollments: 1 });
   assert.equal(runGuardScenario({ ...input, uses: 0 }).enrollments, 1);
 });
-it("file and view pins detect changes to the contract and every answer", () => {
-  const kit = (file: string) => sha(read("../../../packages/testkit/recovery/v1/" + file));
-  assert.deepEqual(manifest.model, { "model.ts": kit("model.ts"), "trace.ts": kit("trace.ts") });
+it("the manifest pins the bytes of every recovery contract file", () => {
   assert.deepEqual(manifest.contract, { transitions: TRANSITIONS_DIGEST, "types.ts": sha(contract("types.ts")),
     "encode.ts": sha(contract("encode.ts")), "decode.ts": sha(contract("decode.ts")) });
   table();
   assert.throws(() => table(Buffer.concat([contract("transitions.json"), Buffer.from(" ")])), /transition digest/);
+});
+it("the manifest pins the model, cases and recovery views", () => {
+  const kit = (file: string) => sha(read("../../../packages/testkit/recovery/v1/" + file));
+  assert.deepEqual(manifest.model, { "model.ts": kit("model.ts"), "trace.ts": kit("trace.ts") });
   assert.throws(() => loadCorpus(inventory, "0".repeat(64), readCase), /inventory digest/);
   assert.deepEqual(Object.keys(manifest.views), [...ids]);
   for (const { id, sample } of loadCorpus(inventory, manifest.cases, readCase)) {

@@ -213,6 +213,44 @@ it("only a complete plain caller binding is accepted before reading bytes", () =
     // @ts-expect-error Malformed caller bindings are rejected at runtime.
     refuse("invalid_expected", Buffer.of(255), binding);
 });
+it.each(["root", "subject", "prior"] as const)("rejects a proxy at the binding %s before reflection or parsing", (field) => {
+  const traps = { get: vi.fn(Reflect.get), getPrototypeOf: vi.fn(Reflect.getPrototypeOf), ownKeys: vi.fn(Reflect.ownKeys) };
+  const binding = field === "root"
+    ? new Proxy<Expected>(expected, traps)
+    : { ...expected, [field]: new Proxy(expected[field], traps) };
+  for (const bytes of [canonical(sample), Buffer.of(255), Buffer.alloc(16_385)]) {
+    refuse("invalid_expected", bytes, binding);
+  }
+  for (const trap of Object.values(traps)) assert.equal(trap.mock.calls.length, 0);
+});
+
+function proxy<T extends object>(value: T): T {
+  return new Proxy(value, {});
+}
+function observed(observation: Observation) {
+  return envelope(0, observation, "exposed");
+}
+it.each<[string, RecoveryInput]>([
+  ["envelope", proxy(sample)],
+  ["subject", { ...sample, subject: proxy(sample.subject) }],
+  ["prior", { ...sample, prior: proxy(sample.prior) }],
+  ["plan", { ...sample, plan: proxy(sample.plan) }],
+  ["key", { ...sample, plan: { ...sample.plan, key: proxy(key) } }],
+  ["resources", { ...sample, plan: { ...sample.plan, resources: proxy(sample.plan.resources) } }],
+  ["event", { ...sample, event: proxy(sample.event) }],
+  ["unknown", observed(proxy({ kind: "unknown", why: "no-handoff" }))],
+  ["withheld", observed(proxy({ kind: "withheld", source, artifacts: [] }))],
+  ["conflict", observed(proxy({ kind: "conflict", why: "mismatch", source, artifacts: [] }))],
+  ["issued", observed(proxy(issued))],
+  ["recorded", observed(proxy({ ...issued, kind: "recorded" }))],
+  ["source", observed({ ...issued, source: proxy(source) })],
+  ["artifacts", observed({ ...issued, artifacts: proxy(issued.artifacts) })],
+  ["transfer", observed({ ...issued, artifacts: [proxy(transfer)] })],
+  ["proof", observed({ ...issued, artifacts: [transfer, proxy({ kind: "proof", digest: hash })] })],
+])("rejects a proxy in the recovery %s before encoding", (_, input) => {
+  assert.throws(() => encode(input), TypeError);
+});
+
 it("invalid or incomplete bytes return only the first parsing problem", () => {
   // @ts-expect-error Non-byte input at the wire boundary.
   refuse("invalid_bytes", "text");
@@ -275,6 +313,25 @@ it("revision, request, wallet, identity and prior are checked in order", () => {
   assert(decode(encode({ ...sample, revision: 2 }), expected).ok);
   refuse("wrong_prior", canonical({ ...sample, prior }));
   refuse("wrong_prior", canonical({ ...sample, prior: { ...clear, state: "blocked" } }));
+});
+const alternate = identity(1);
+it.each<[string, Partial<Expected>, Problem]>([
+  ["operation ID", { operationId: alternate.operationId }, "wrong_identity"],
+  ["role", { subject: { ...expected.subject, role: "seller" } }, "wrong_identity"],
+  ["account ID", { subject: { ...expected.subject, accountId: alternate.subject.accountId } }, "wrong_identity"],
+  ["job ID", { subject: { ...expected.subject, jobId: alternate.subject.jobId } }, "wrong_identity"],
+  ["profile ID", { subject: { ...expected.subject, profileId: "other" } }, "wrong_identity"],
+  ["revision floor", { revision: expected.revision + 1 }, "stale_revision"],
+  ["request digest", { request: alternate.request }, "changed_request"],
+  ["journal ID", { journalId: alternate.journalId }, "different_wallet"],
+  ["lane key", { laneKey: 'devnet/native-wallet/["devnet","cc","bb"]' }, "wrong_identity"],
+  ["entry key", { entryKey: "devnet/native-transfer/" + other }, "wrong_identity"],
+  ["prior state", { prior: { ...clear, state: "blocked" } }, "wrong_prior"],
+  ["prior exposure", { prior: { ...clear, exposure: "possible" } }, "wrong_prior"],
+])("rejects unchanged bytes when the trusted %s changes", (_field, change, problem) => {
+  const bytes = encode(sample);
+  assert(decode(bytes, expected).ok);
+  refuse(problem, bytes, { ...expected, ...change });
 });
 it("canonical bytes preserve array order and reject duplicate keys and alternate spellings", () => {
   const plan = { ...sample.plan, resources: ["second", laneKey] };
