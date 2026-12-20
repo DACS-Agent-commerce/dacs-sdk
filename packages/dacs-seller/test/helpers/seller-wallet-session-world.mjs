@@ -79,7 +79,7 @@ export const allZero = (value) => (value instanceof ArrayBuffer ? new Uint8Array
 export async function portOptions(node, loadKeyRecord, overrides = {}) {
   const clock = overrides.clock ?? { now: () => T0 };
   const options = { endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: await mnemonicSigner(), loadKeyRecord, approve: sellerApproval(),
-    approvalMode: 'policy', journalMode: 'create', publications: sellerPublications(), clock, readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock }), ...overrides };
+    approvalMode: 'policy', journalMode: 'create', publications: sellerPublications(), clock, readDeploymentEvidence: shippedEvidenceReader({ endpoint: overrides.endpoint ?? ENDPOINT, clock }), ...overrides };
   for (const [name, value] of Object.entries(options)) if (value === undefined) delete options[name];
   return options;
 }
