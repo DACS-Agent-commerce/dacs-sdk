@@ -286,6 +286,23 @@ for (const site of ['poll context', 'status context', 'getTransactionStatus', 'p
   });
 }
 
+test('close also ends a stalled context read during later binding readback', async t => {
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const { c, searches } = await inclusionWorld(t, [statusOk(included)], { inclusionWaitMs: 0 });
+  const { tx } = await c.send(JOB_IDS[0], 1), before = await rows(c, tx);
+  const getContext = c.owner.getContext;
+  c.owner.getContext = () => { entered.resolve(); return resume.promise; };
+  const reading = c.world.readback(tx.hash);
+  await entered.promise;
+  await Promise.all([assert.rejects(reading, { code: 'transport_closed' }), c.world.capability.close()]);
+  assert.equal(c.owner.isHeld(), false);
+  resume.resolve(getContext());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(searches, []);
+  assert.deepEqual(await rows(c, tx), before);
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
 test('a close from the verification listener prevents proof retention', async t => {
   const { c } = await inclusionWorld(t, [statusOk(included)]);
   let closing;

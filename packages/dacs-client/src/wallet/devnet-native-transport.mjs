@@ -338,6 +338,13 @@ export function sourceBlockReader({ chainIdentity, reviewedReads, fallback, bloc
     },
   };
 }
+// An injected owner can return a promise and need not support cancellation itself.
+function ownerContext(owner, signal) {
+  signal?.throwIfAborted();
+  const pending = owner.getContext();
+  return signal ? settleOnAbort(pending, signal) : pending;
+}
+
 /**
  * Returns the fence-free, read-only identity observer for the SDK-approved `record` over an
  * unopened transport `owner`: `bind({signal})` resolves a fresh network binding and
@@ -358,7 +365,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
     timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(endpoint).origin });
   const reviewedReads = {};
   const bind = ({ signal } = {}) => createDemosNetworkBinder({ expected, fallback, stabilisedGenesis, now, timeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS,
-    reader:sourceBlockReader({ chainIdentity:expected.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope:false, signal, context:async () => owner.getContext(), post, now }) }).bind();
+    reader:sourceBlockReader({ chainIdentity:expected.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope:false, signal, context:() => ownerContext(owner,signal), post, now }) }).bind();
   return Object.freeze({ bind, post });
 }
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
@@ -419,11 +426,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const publications = { ...(publication?{settlementPublication:publication}:{}),...(deliveryDeclaration?{deliveryPublication:deliveryDeclaration}:{}),...(demoDeclaration?{demoArtifactPublication:demoDeclaration}:{}) };
   const declaration = agreement ? transportDeclaration(pinned, publications) : null;
   const context = async signal => {
-    signal?.throwIfAborted();
     if (closed) fail('transport_closed', 'the native transport is closed');
-    const pending = transportOwner.getContext();
-    const c = await (signal ? settleOnAbort(pending, signal) : pending);
-    signal?.throwIfAborted();
+    const stop = signal ? AbortSignal.any([closing.signal,signal]) : closing.signal;
+    const c = await ownerContext(transportOwner, stop);
+    stop.throwIfAborted();
     if (c?.network !== pinned?.network || c?.endpoint !== pinned?.endpoint || c?.transportAuthority !== pinned?.transportAuthority) fail('transport_mismatch', 'actual egress differs from the supplied trusted binding');
     return c;
   };
@@ -454,7 +460,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const sourceRead = (signal, work) => {
     const locked = tracked(() => journal.withWalletLock('devnet/source-read/'+declaration?.bindingId,()=>{
       signal?.throwIfAborted();
-      return fenced(async()=>{ signal?.throwIfAborted(); return work(); });
+      return fenced(async()=>{ signal?.throwIfAborted(); return work(); },undefined,{signal});
     }));
     return signal ? settleOnAbort(locked, signal) : locked;
   };
@@ -881,12 +887,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // The caller already has the abort reason; a failed release has no one to report to.
       Promise.resolve().then(() => f?.release?.()).catch(() => {});
     }));
-  async function fenced(work, address, signal) {
+  async function fenced(work, address, {signal, abortAcquisition=false}={}) {
     await releaseExpiredLeases();
-    const f = await (signal ? fenceUnlessAborted(signal, address) : transportOwner.acquireConnectionFence({ address }));
+    // Source reads track the grant through release even when their caller has already stopped waiting.
+    const f = await (abortAcquisition ? fenceUnlessAborted(signal, address) : transportOwner.acquireConnectionFence({ address }));
     if (!f || typeof f.release !== 'function') fail('invalid_transport_owner','actual connection fence acquisition failed');
     try {
-      if (!sameContext(await context(),f.context)) fail('connection_changed','the acquired connection differs from actual egress');
+      if (!sameContext(await context(signal),f.context)) fail('connection_changed','the acquired connection differs from actual egress');
       return await work();
     } finally { await f.release(); }
   }
@@ -1693,7 +1700,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
   }
   async function passiveRead(hash, signal, allowUnretained) {
-    const issued=await journal.get(intent(hash));
+    const issued=await settleOnAbort(journal.get(intent(hash)),signal);
     const retained=Boolean(issued?.hash===hash && issued.signedTransaction?.hash===hash && issued.signedTransaction.content?.type==='native' && issued.networkBinding);
     const reads=[]; let body, nestedEnvelope=false;
     const refuseEnvelope=()=>fail('readback_unverified','the passive observation has an additional response envelope');
@@ -1709,14 +1716,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       getTxByHash:async(h)=>{ const tx=await read('getTxByHash',{hash:h}); body=clone(tx); return tx; } };
     const result=await lockUnlessAborted(signal,'devnet/source-read/'+declaration.bindingId,()=>fenced(async()=>{
       signal.throwIfAborted();
-      const c=await context(), binder=makeBinder(false,signal);
+      const c=await context(signal), binder=makeBinder(false,signal);
       await (retained ? binder.recover(issued.networkBinding) : binder.bind());
       // The core reads body and block together; the fence is held until both settle.
       const observation=await observePayDemTransferCore(hash,client).finally(()=>Promise.allSettled(reads));
       signal.throwIfAborted();
-      if(!sameContext(await context(),c)) fail('connection_changed','the connection changed during passive observation');
+      if(!sameContext(await context(signal),c)) fail('connection_changed','the connection changed during passive observation');
       return observation;
-    },undefined,signal));
+    },undefined,{signal,abortAcquisition:true}));
     // The core converts read errors to observations; keep this boundary's refusal after draining reads.
     if(nestedEnvelope) refuseEnvelope();
     if(result.status!=='included') return result;

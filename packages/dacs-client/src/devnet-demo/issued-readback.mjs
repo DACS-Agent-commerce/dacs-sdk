@@ -1,5 +1,6 @@
 import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
 import { TRANSACTION_STATUS_MAX_BYTES, passiveTransactionStatus } from './storage-write-recovery.mjs';
+import { observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
@@ -48,14 +49,16 @@ export async function readIssuedWallet({sourceCapability,address,hash,nativeOnly
 // source chainReader, it never runs the persisting binding readback of a
 // retained native intent, whoever's transfer the hash names.
 export async function observeTransferReadOnly({sourceCapability,hash}) {
+  const read=(message,data,limits)=>observeWithDeadline(({signal})=>settleOnAbort(
+    sourceCapability.readRpc('/',{method:'nodeCall',params:[{message,data}]},{...limits,signal}),signal),
+    {timeoutMs:10_000});
   const node=async(message,data)=>{
-    const answer=await sourceCapability.readRpc('/',{method:'nodeCall',params:[{message,data}]});
+    const answer=await read(message,data);
     if(answer?.result!==200)throw new Error('issued payment observation is unavailable');
     return answer.response;
   };
   return observePayDemTransferCore(hash,{
-    getTransactionStatus:async value=>passiveTransactionStatus(await sourceCapability.readRpc('/',
-      {method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash:value}}]},{maxBytes:TRANSACTION_STATUS_MAX_BYTES})),
+    getTransactionStatus:async value=>passiveTransactionStatus(await read('getTransactionStatus',{hash:value},{maxBytes:TRANSACTION_STATUS_MAX_BYTES})),
     getTxByHash:(value)=>node('getTxByHash',{hash:value}),
     getBlockByNumber:(blockNumber)=>node('getBlockByNumber',{blockNumber})});
 }

@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createDemosChainReader } from '../src/dacs/chain.mjs';
 import { fetchBoundedJson, observeWithDeadline } from '../src/util/http.mjs';
+import { observeTransferReadOnly } from '../src/devnet-demo/issued-readback.mjs';
 import { passiveNativeWorld, HASH, INTENT, NOW, PAYEE } from './helpers/passive-native-world.mjs';
+import { statusOk } from './helpers/transaction-status.mjs';
 
 const OTHER = '0x' + 'e'.repeat(64);
 const json = (response, init = {}) => new Response(JSON.stringify({ result: 200, response, require_reply: false, extra: '' }), { ...init, headers: { 'content-type': 'application/json', ...init.headers } });
@@ -453,6 +455,46 @@ test('a passive read aborted just as the connection fence is granted releases th
     await w.source.close();
   }
 });
+test('issued payment status expires even when the source ignores its signal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = Promise.withResolvers(), requests = [];
+  const sourceCapability = { readRpc(_path, body, { signal }) {
+    requests.push({ message: body.params[0].message, signal });
+    return pending.promise;
+  } };
+  const reading = observeTransferReadOnly({ sourceCapability, hash: HASH });
+  await flush();
+  t.mock.timers.tick(10_000);
+  assert.equal((await settledWithin(reading)).value?.status, 'unavailable');
+  assert.equal(requests[0].signal.aborted, true);
+  pending.resolve(statusOk({ state: 'included', blockNumber: 7 }));
+  await flush();
+  assert.deepEqual(requests.map(r => r.message), ['getTransactionStatus']);
+});
+
+for (const site of ['intent', 'fence context', 'final context']) {
+  test(`a passive observation abort releases a stalled ${site} read without changing the intent`, async t => {
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const w = await memoryWorld(t), before = await w.journal.entries();
+    const hold = () => { entered.resolve(); return resume.promise; };
+    if (site === 'intent') w.journal.get = hold;
+    else w.getContext = () => {
+      const readBoth = w.calls.includes('getTxByHash') && w.calls.filter(m => m === 'getBlockByNumber').length > 1;
+      if (site === 'fence context' || readBoth) return hold();
+    };
+    const controller = new AbortController(), reason = new Error('TEST-stop');
+    const reading = passive(w, HASH, { signal: controller.signal });
+    try {
+      await entered.promise;
+      controller.abort(reason);
+      assert.equal((await settledWithin(reading)).error, reason);
+      await assertUnchanged(w, before);
+    } finally { resume.resolve(); }
+    await flush();
+    await assertUnchanged(w, before);
+  });
+}
+
 test('close settles a passive read that is still waiting for the source-read lock', async t => {
   const { w, outcome, free } = await readBehind(t, 'source-read lock');
   assert.notEqual(await settledWithin(w.source.close()), 'stalled');

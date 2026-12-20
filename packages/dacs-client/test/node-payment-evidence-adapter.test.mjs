@@ -867,6 +867,38 @@ test("readAccountNonce and readTransactionState honour the received signal: afte
   assert.deepEqual(w.approval.settlements, []); assert.notEqual((await recordOf(w)).active, null);
 });
 
+for (const site of ['reservation', 'identity context', 'RPC context']) {
+  test(`aborting a stalled ${site} read keeps the signed evidence and its open approval`, async t => {
+    let active = false, reads = 0;
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const hold = value => { entered.resolve(); return resume.promise.then(() => value); };
+    const w = await replayWorld(t, { journalWrap: journal => ({ ...journal, get(key) {
+      const value = journal.get(key);
+      // The first read finds the holding reservation. The open approval checks its bytes again.
+      if (active && site === 'reservation' && key.startsWith(RECORD_KEY_PREFIX) && ++reads === 2) return hold(value);
+      return value;
+    } }) });
+    const signed = await signIn(w, evidenceInput(w)), before = await recordOf(w);
+    const owner = w.currentOwner(), getContext = owner.getContext;
+    if (site !== 'reservation') owner.getContext = () => hold(getContext());
+    const controller = new AbortController(), options = { signal: controller.signal };
+    active = true;
+    const reading = site === 'RPC context' ? w.adapter.readAccountNonce(options) : w.adapter.approveSendAhead(signed, options);
+    try {
+      await entered.promise;
+      controller.abort(new Error('TEST-deadline'));
+      await assert.rejects(Promise.race([reading, settle()]), /TEST-deadline/);
+    } finally {
+      owner.getContext = getContext;
+      resume.resolve();
+    }
+    await settle();
+    assert.deepEqual(await recordOf(w), before);
+    assert.deepEqual(w.approval.settlements, []);
+    assertNothingSent(w);
+  });
+}
+
 test("the inner signature and each confirm and broadcast transmission run through the effect gate; a gate refusal after signing keeps the bytes, records no transmission and transmits 0", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), events = [];
   await (await openPass(w, { events })).run(() => w.adapter.broadcast(signed));

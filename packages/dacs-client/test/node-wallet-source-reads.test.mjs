@@ -162,6 +162,21 @@ test('cancellation between the block-one and block-two reads of the reviewed lay
   assert.deepEqual(w.node.calls.map(heightOf), [0, '0', 1], 'block two was never requested');
 });
 
+test('close ends a source context wait even with an independent caller signal', { timeout: TEST_TIMEOUT_MS }, async t => {
+  for (const [name, call] of Object.entries(callers)) {
+    const w = sourceReadWorld(t), started = deferred(), stalled = deferred(), getContext = w.owner.getContext;
+    w.owner.getContext = () => { started.resolve(); return stalled.promise; };
+    const pending = call(w, { signal: new AbortController().signal });
+    await started.promise;
+    await Promise.all([assert.rejects(pending, { code: 'transport_closed' }), w.transport.close()]);
+    assert.equal(w.owner.held(), false, name);
+    assert.deepEqual(w.journal.inspectLocks(), []);
+    stalled.resolve(getContext());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(w.node.calls, []);
+  }
+});
+
 test('with a fetch that ignores abort, readRpc and observeBinding aborted mid-flight reject the caller, then release the journal lock and the fence (close() settles, held() is false) and discard the late reply', { timeout: TEST_TIMEOUT_MS }, async t => {
   for (const [name, call] of Object.entries(callers)) {
     const w = sourceReadWorld(t), stalled = deferred(), started = deferred(), reason = new Error(`TEST-abort-ignored-${name}`), stop = cancellation(reason);

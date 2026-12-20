@@ -309,8 +309,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return tx;
   }
   // The reservation that holds the signed bytes of this hash, or null when none does. Other text under that hash is refused.
-  async function reservationHolding({ signedTransaction, txHash }) {
-    const held = await reservations.current(signer), signed = held?.active?.signed;
+  async function reservationHolding({ signedTransaction, txHash }, signal) {
+    signal.throwIfAborted();
+    const held = await settleOnAbort(reservations.current(signer), signal), signed = held?.active?.signed;
     if (signed?.txHash !== txHash) return null;
     if (held.active.operation !== OPERATION || signed.projectionText !== signedTransaction) throw refuse(RETAINED_INVALID);
     return held;
@@ -371,7 +372,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     try {
       // An open grant only needs a dispatch check. If a journal read timed out, do not
       // settle it here. Its next authenticated execution read still owns settlement.
-      if (open) await verifyExecution(parseRetained(await retainedFor({ txHash })), signal);
+      if (open) await verifyExecution(parseRetained(await retainedFor({ txHash }, signal)), signal);
       else await endIfExecuted({ txHash }, signal);
     } catch (cause) {
       if (cause?.code === NOT_EXECUTED) return;
@@ -398,7 +399,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // reaches the composition's `fetchImpl` as its third argument, which runs it in the gate's last synchronous run before the send.
   async function fetchPinned(url, options, signal, finalCheck) {
     signal.throwIfAborted();
-    const context = await owner.getContext();
+    const context = await observeWithDeadline(({ signal: stop }) => settleOnAbort(owner.getContext(), stop),
+      { timeoutMs: AUTHORITY_READ_DEADLINE_MS, signal });
     if (context.network !== pins.network || context.endpoint !== pins.endpoint || context.transportAuthority !== pins.transportAuthority) throw refuse('transport_mismatch');
     signal.throwIfAborted();
     const send = finalCheck ? (input, init) => fetchImpl(input, init, { finalCheck }) : fetchImpl;
@@ -439,7 +441,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function replay(retained, signal, { hold = null, attempt = null } = {}) {
     assertUnlocked();
     signal.throwIfAborted();
-    const tx = parseRetained(retained), held = await reservationHolding(retained);
+    const tx = parseRetained(retained), held = await reservationHolding(retained, signal);
     if (held === null) throw refuse(RETAINED_INVALID);
     const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, signal);
     assertApprovalCovers(binding.requestText, tx.content);
@@ -466,7 +468,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       throw new EmbeddedWalletError('approval_required', 'the approval held for this send is no longer current; nothing was sent');
     } : undefined;
     return journal.withWalletLock(signerReservationKey(pins, signer), async () => {
-      if (await reservationHolding(retained) === null) throw refuse(RETAINED_INVALID);
+      if (await reservationHolding(retained, signal) === null) throw refuse(RETAINED_INVALID);
       signal.throwIfAborted();
       try {
         const answer = await execute('broadcastTx', validity, signal, finalCheck);
@@ -527,9 +529,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     await verifyStorageProgram(tx, signal);
   }
   // A caller that names only the hash gets the bytes and nonce of the reservation holding it; no reservation holds them otherwise.
-  async function retainedFor({ txHash, signedTransaction, nonce }) {
+  async function retainedFor({ txHash, signedTransaction, nonce }, signal) {
     if (signedTransaction !== undefined) return { txHash, signedTransaction, nonce };
-    const { active } = (await reservations.current(signer)) ?? {};
+    signal.throwIfAborted();
+    const { active } = (await settleOnAbort(reservations.current(signer), signal)) ?? {};
     if (active?.operation !== OPERATION || active.signed?.txHash !== txHash) throw refuse(RETAINED_INVALID);
     return { txHash, signedTransaction: active.signed.projectionText, nonce: active.nonce };
   }
@@ -547,7 +550,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // throws the cause otherwise.
   async function endIfExecuted(asked, signal) {
     signal.throwIfAborted();
-    const retained = await retainedFor(asked), tx = parseRetained(retained), held = await reservationHolding(retained);
+    const retained = await retainedFor(asked, signal), tx = parseRetained(retained), held = await reservationHolding(retained, signal);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
     await verifyExecution(tx, signal);
     signal.throwIfAborted();
@@ -707,7 +710,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // replacement's `prepare` runs outside it, right after the checks run again. Signs and sends nothing.
   async function approveSend(retained, tx, signal) {
     const { held, open } = await inQueue(signal, async () => {
-      const holding = await reservationHolding(retained);
+      const holding = await reservationHolding(retained, signal);
       if (holding === null) throw refuse(RETAINED_INVALID);
       return { held: holding, open: await replayApproval(holding, signal, { ask: false }) };
     });
