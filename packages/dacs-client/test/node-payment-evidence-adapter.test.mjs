@@ -590,6 +590,42 @@ test("readTransactionState answers applied only for authenticated successful exe
   assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
 });
 
+test("included evidence accepts legacy status and each documented result and height field independently", async t => {
+  for (const fields of [{}, { checkedThroughBlock: 1 }, { resultCommittedInBlock: 2 }, { resultCommittedInBlock: 2, checkedThroughBlock: 9 }]) {
+    const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+    applyWithoutBroadcast(w, signed);
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+    assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+  }
+});
+
+test("malformed inclusion or an uncommitted result keeps the signer reserved until a verified result is available", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  const serve = fields => replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+  for (const fields of [
+    { extra: true, resultCommittedInBlock: 2, checkedThroughBlock: 9 }, { blockNumber: '1' }, { state: 'failed' },
+    { resultCommittedInBlock: '2' }, { resultCommittedInBlock: 1.5 }, { resultCommittedInBlock: Number.MAX_SAFE_INTEGER + 1 },
+    { resultCommittedInBlock: 0 }, { checkedThroughBlock: '2' }, { checkedThroughBlock: null }, { checkedThroughBlock: 0 },
+    { checkedThroughBlock: 1.5 }, { checkedThroughBlock: Number.MAX_SAFE_INTEGER + 1 }, { resultCommittedInBlock: 2, checkedThroughBlock: 1 },
+  ]) {
+    serve(fields);
+    const answer = await w.adapter.readTransactionState(signed);
+    assert.equal(answer.state, 'pending', JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), []);
+  }
+  serve({ resultCommittedInBlock: null, checkedThroughBlock: 1 });
+  const pending = await w.adapter.readTransactionState(signed);
+  assert.equal(pending.state, 'pending');
+  assert.equal(w.session.internalCauseOf(pending).code, 'transaction_result_pending');
+  await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'transaction_result_pending');
+  assert.deepEqual(spentIds(w), []);
+  serve({ resultCommittedInBlock: 2, checkedThroughBlock: 2 });
+  assert.equal((await signIn(w, next)).nonce, signed.nonce + 1);
+  assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+});
+
 // The kit journal over the real adapter: the journal asks the adapter for the state of a kept CREATE with the bytes and nonce it keeps.
 function wiredJournal(t, w, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'payment-evidence-adapter-'));
