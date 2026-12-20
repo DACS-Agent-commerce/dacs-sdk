@@ -1270,7 +1270,7 @@ function requestShapeValid(request,policy,{listing=false}={}){
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
     &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
     &&c.network===policy.sourceBinding.network&&c.chainIdentity===policy.sourceBinding.chainIdentity
-    &&(adapter?c.artifactKind==='SettlementEvidence'
+    &&(adapter?c.artifactKind==='SettlementEvidence'&&Number.isSafeInteger(c.referenceBlock)&&c.referenceBlock>=0
       :c.contentHashProfile===CONTENT_HASH_PROFILE&&typeof c.evidence==='string'&&typeof c.sending==='string'&&same(c.networkBinding,policy.sourceBinding));
 }
 
@@ -1457,8 +1457,8 @@ export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
-  // Retained CREATEs signed before 4.0.34 have no reference block.
   const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
+  if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
   if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
   if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity
@@ -1532,7 +1532,7 @@ const REQUEST_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wall
 
 // The members of the payment-evidence adapter's request content and of its debit (OS strings).
 const PAYMENT_EVIDENCE_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wallet','logicalAddress','storageAddress','programName','contentHash','envelopeHash',
-  'exactCreate','nonce','timestamp','network','chainIdentity','debit'];
+  'exactCreate','nonce','timestamp','referenceBlock','network','chainIdentity','debit'];
 const PAYMENT_EVIDENCE_DEBIT_KEYS=['storageFeeOs','gasOs','networkFeeOs','rpcFeeOs','additionalFeeOs','totalOs'];
 
 // Exact pay-dem and delivery SettlementEvidence members, as the packaged wallet admits them.

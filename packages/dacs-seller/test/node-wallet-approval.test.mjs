@@ -533,6 +533,8 @@ test('the ledger refuses a payment-evidence-storage-create request whose values 
     'a program name that is not the logical address\'s': inContent({ programName: 'TEST-program' }),
     'a nonce of zero': inContent({ nonce: 0 }),
     'a timestamp that is text': inContent({ timestamp: '7' }),
+    'a negative reference block': inContent({ referenceBlock: -1 }),
+    'a reference block that is text': inContent({ referenceBlock: '1' }),
     'another network': inContent({ network: 'TEST-network' }),
     'another chain identity': inContent({ chainIdentity: '1'.repeat(64) }),
     'another content hash': inContent({ contentHash: '1'.repeat(64) }),
@@ -735,11 +737,12 @@ test('policy mode refuses a missing buyer binding', async t => {
   await assertPurchaseRefused(t, paid => ({ ...paid, sourceBinding: null }));
 });
 
-test('policy confirmation of a payment-evidence CREATE checks network and chain identity', async t => {
+test('policy confirmation of a payment-evidence CREATE checks the reference block, network and chain identity', async t => {
   const world = await ledgerWorld(t), request = await adapterRequest(world), [signed] = world.node.confirms;
   const confirmed = content => ({ result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: { ...signed, content } } } });
   assert.equal(confirmedWriteOs(confirmed(signed.content), request), BigInt(request.content.debit.storageFeeOs) + BigInt(request.content.debit.gasOs));
   for (const [label, content] of [['no network', without(signed.content, 'network')], ['no chain identity', without(signed.content, 'chainIdentity')],
+    ['no reference block', without(signed.content, 'reference_block')], ['another reference block', { ...signed.content, reference_block: 2 }],
     ['another network', { ...signed.content, network: 'TEST-network' }], ['another chain identity', { ...signed.content, chainIdentity: 'f'.repeat(64) }]]) {
     assert.equal(confirmedWriteOs(confirmed(content), request), null, label);
   }

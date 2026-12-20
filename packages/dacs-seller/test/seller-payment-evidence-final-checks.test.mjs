@@ -5,9 +5,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { evidenceInput, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { evidenceInput, jsonResponse, ok, privateDataDirectory, replyTo, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
-import { causeCodes, holdableStop, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
+import { causeCodes, holdableStop, journalOverPass, manualSellerApproval } from './helpers/payment-evidence-test-journals.mjs';
 
 const { createSignedCreateJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
 const { OperationError } = await import('../src/operations.mjs');
@@ -27,6 +27,47 @@ async function keepUnsent(node, call) {
   replyTo(node, 'broadcastTx', REFUSED_BROADCAST);
   await settled(call());
   node.reply = null;
+}
+
+for (const [advance, refusal] of [[null, null], ['at approval', 'approval_mismatch'], ['after the recheck', 'payload_mismatch']]) {
+  test(`a payment-evidence CREATE ${advance ? `requires fresh approval when the head moves ${advance}` : 'signs once at the approved block'}`, async t => {
+    const counted = await innerTransactionSignatures(t), directory = privateDataDirectory(t), requests = [];
+    let height = 41;
+    const operator = request => {
+      requests.push(structuredClone(request));
+      if (advance === 'at approval') height = 42;
+      return true;
+    };
+    const approve = manualSellerApproval({ directory, operator, t });
+    const world = await sellerWalletWorld(t, { directory, options: { approvalMode: 'manual', approve } });
+    const { journal } = journalOverPass(world), input = evidenceInput(world);
+    replyTo(world.node, 'getLastBlockNumber', () => {
+      const answer = jsonResponse(ok(height));
+      if (advance === 'after the recheck' && requests.length) height = 42;
+      return answer;
+    });
+    const effects = () => [counted.signatures, world.node.confirms.length, world.node.broadcasts.length];
+    if (advance) {
+      await assert.rejects(ensure(journal, input), error => causeCodes(error).includes(refusal));
+      assert.deepEqual(requests.map(r => r.content.referenceBlock), [41]);
+      assert.deepEqual(effects(), [0, 0, 0]);
+      assert.equal(await journal.readSignedProjection(input), null);
+    }
+    const result = await ensure(journal, input);
+    assert.equal(result.status, 'submitted');
+    assert.deepEqual(requests.map(r => r.content.referenceBlock), advance ? [41, 42] : [41]);
+    const approved = requests.at(-1).content, signed = await journal.readSignedProjection(input);
+    assert.equal(approved.kind, 'payment-evidence-storage-create');
+    assert.equal(approved.nonce, requests[0].content.nonce);
+    assert.equal(signed.content.reference_block, approved.referenceBlock);
+    assert.equal(JSON.stringify(signed.content.data[1]), approved.exactCreate);
+    assert.deepEqual(world.node.confirms, [signed]);
+    assert.deepEqual(world.node.broadcasts, [signed]);
+    height++;
+    assert.deepEqual(await ensure(journal, input), { status: 'applied', txHash: result.txHash });
+    assert.equal(requests.length, advance ? 2 : 1);
+    assert.deepEqual(effects(), [1, 1, 1]);
+  });
 }
 
 test('the payment-evidence pass refuses a collision during a held send before transmission, and a pass call without the private check is withheld before any approval, signature or send', async (t) => {

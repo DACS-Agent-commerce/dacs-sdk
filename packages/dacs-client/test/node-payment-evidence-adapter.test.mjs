@@ -135,6 +135,8 @@ test("the approval request is stored before prepare, the returned id before the 
   const [request] = w.approval.prepared, { requestText } = w.approval.entries[0], content = JSON.parse(signed.signedTransaction).content;
   assert.equal(requestText, JSON.stringify(request), 'the kit compares the exact text unchanged');
   assert.equal(request.content.exactCreate, JSON.stringify(content.data[1]), 'the exact CREATE is shown');
+  assert.equal(request.content.referenceBlock, 1);
+  assert.equal(content.reference_block, 1);
   assert.deepEqual([request.content.wallet, request.content.nonce, request.content.timestamp, request.content.debit.totalOs], [content.from, signed.nonce, content.timestamp, FULL_DEBIT_OS]);
   assert.deepEqual([snapshots.atPrepare.approvalIntent, snapshots.atPrepare.approvalId], [requestText, null], 'the request text is stored before prepare returns');
   assert.deepEqual([snapshots.atSign.approvalId, snapshots.atSign.signed], ['TEST-ledger-1', null], 'the returned id is bound before signing');
@@ -214,13 +216,27 @@ test("a failed store of the signed bytes returns nothing: a read-back that prove
   assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
 });
 
-test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
+test('a malformed reference block cannot reach payment-evidence approval', async t => {
+  const w = await adapterWorld(t);
+  for (const height of [-1, 0.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+    sdkMessage(w, 'getLastBlockNumber', () => answerWith(height));
+    const code = height > Number.MAX_SAFE_INTEGER ? 'NUMBER-OUTSIDE-DACS-MAGNITUDE' : 'node_reply_invalid';
+    await assert.rejects(signIn(w, evidenceInput(w)), { code });
+    assert.equal((await recordOf(w)).active, null);
+  }
+  assert.deepEqual(w.approval.prepared, []);
+  assert.equal(w.innerSigns.length, 0);
+  assertNothingSent(w);
+});
+
+test("a block, fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
-    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }]]) {
+    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }], ['getLastBlockNumber', 2]]) {
     const w = await adapterWorld(t); let reads = 0;
     sdkMessage(w, message, () => (++reads > 1 ? answerWith(answer) : undefined));
     await assert.rejects(signIn(w, evidenceInput(w)), error => codes(error).includes('payload_mismatch'), message);
     assert.equal(w.signsInsideSign, 0, `${message}: inner signatures 0`); assert.equal((await recordOf(w)).active, null);
+    assertNothingSent(w);
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
   const preFork = await adapterWorld(t);
@@ -229,6 +245,7 @@ test("a fee, storage-edit or denomination change at a barrier inside the SDK's p
   assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
   t.mock.method(w.nodeDemosPrototype, 'sign', async function captureSign(rawTx, options) {
+    assert.equal(rawTx.content.reference_block, 1, 'the planned transaction already contains the approved height');
     const result = await Reflect.apply(original, this, [rawTx, options]);
     captured.push({ finalContent: options.finalContent, content: result.content });
     return result;
@@ -1242,7 +1259,7 @@ test("a broadcast that reaches its send while another holder has the signer lock
 
 const withoutMembers = (record, ...names) => Object.fromEntries(Object.entries(record).filter(([key]) => !names.includes(key)));
 const APPROVAL_CONTENT_KEYS = ['kind', 'action', 'artifactKind', 'jobId', 'owner', 'wallet', 'logicalAddress', 'storageAddress', 'programName', 'contentHash', 'envelopeHash',
-  'exactCreate', 'nonce', 'timestamp', 'network', 'chainIdentity', 'debit'];
+  'exactCreate', 'nonce', 'timestamp', 'referenceBlock', 'network', 'chainIdentity', 'debit'];
 
 test("the payment-evidence CREATE metadata carries the session's networkBinding", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w), binding = w.session.transport.transportBinding;
