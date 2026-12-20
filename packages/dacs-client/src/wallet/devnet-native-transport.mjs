@@ -384,7 +384,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     for(const listener of stepListeners) { try { listener(fields); } catch { /* telemetry cannot authorize or interrupt a write */ } }
   };
   let closed = false;
-  // close() aborts the cancellable reads it drains (observePassiveTransfer).
+  // close() aborts passive observations and accepted-broadcast inclusion waits before draining them.
   const closing = new AbortController();
   // The protected binder validates the exact source-supplied HTTPS pin schema.
   // There is no observed-node pin admission or default fallback here.
@@ -418,9 +418,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // not invent a different observed network.
   const publications = { ...(publication?{settlementPublication:publication}:{}),...(deliveryDeclaration?{deliveryPublication:deliveryDeclaration}:{}),...(demoDeclaration?{demoArtifactPublication:demoDeclaration}:{}) };
   const declaration = agreement ? transportDeclaration(pinned, publications) : null;
-  const context = async () => {
+  const context = async signal => {
+    signal?.throwIfAborted();
     if (closed) fail('transport_closed', 'the native transport is closed');
-    const c = await transportOwner.getContext();
+    const pending = transportOwner.getContext();
+    const c = await (signal ? settleOnAbort(pending, signal) : pending);
+    signal?.throwIfAborted();
     if (c?.network !== pinned?.network || c?.endpoint !== pinned?.endpoint || c?.transportAuthority !== pinned?.transportAuthority) fail('transport_mismatch', 'actual egress differs from the supplied trusted binding');
     return c;
   };
@@ -428,8 +431,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     timeoutMs, signal, maxBytes, expectedOrigin:new URL(pinned.endpoint).origin });
   // A read: no effect boundary check, nothing it sends changes state.
   const raw = async (body, headers = {}, { signal, maxBytes } = {}) => {
-    signal?.throwIfAborted();
-    await context();
+    await context(signal);
     return post(body, headers, signal, maxBytes);
   };
   // The one request of an effectful call (confirmation, broadcast, recovery's confirmation and resend).
@@ -482,7 +484,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const committed = status => status.state === 'included' && status.resultCommittedInBlock !== null;
   const reviewedReads = {};
   const makeBinder = (strictEnvelope=false, signal, bindTimeoutMs=timeoutMs) => createDemosNetworkBinder({ expected:pinned, fallback, stabilisedGenesis, now, timeoutMs:bindTimeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS, exclusive:true,
-    reader:sourceBlockReader({ chainIdentity:pinned.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope, signal, context, post:raw, now }) });
+    reader:sourceBlockReader({ chainIdentity:pinned.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope, signal, context:() => context(signal), post:raw, now }) });
   const binder = makeBinder(),storageRecoveryBinder = makeBinder(true);
   const lane = (address) => nativeWalletLaneKey(pinned, address);
   // The wallet's lane for a readback, a CREATE recovery or a broadcast claim: continued when this context already holds it (a caller's nonce lane), else acquired.
@@ -1611,8 +1613,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           for (let polls = Math.ceil(inclusionWaitMs / inclusionPollMs); !stop.aborted && !closed && polls > 0 && monotonicNow()<deadline; polls--) {
             let status;
             try {
-              if (!sameContext(await context(),l.fence.context)) break;
+              if (!sameContext(await context(stop),l.fence.context)) break;
               status = await transactionStatus(tx.hash,stop);
+              stop.throwIfAborted();
             } catch { break; }
             if (committed(status)) {
               step(tx,'inclusion','complete',started);
@@ -1620,14 +1623,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 // Bind the proof to the connection it is read on: capture the
                 // context before the reads (still the lease's fenced one) and
                 // keep the proof only if that connection is current after them.
-                const observedContext=await context();
+                const observedContext=await context(stop);
                 if(!sameContext(observedContext,l.fence.context)) fail('connection_changed','the fenced connection changed before the inclusion proof');
-                const proofStarted=monotonicNow(),issued=await journal.get(intent(tx.hash));
+                const proofStarted=monotonicNow(),issued=await settleOnAbort(journal.get(intent(tx.hash)),stop);
                 const binding=await makeBinder(false,stop).recover(issued.networkBinding);
                 const receipt=await inclusionReceipt(tx.content.from,tx.hash,issued,binding,status,undefined,stop);
+                if(!sameContext(await context(stop),observedContext)) fail('connection_changed','the connection changed while the inclusion proof was read');
                 stop.throwIfAborted();
-                if(!sameContext(await context(),observedContext)) fail('connection_changed','the connection changed while the inclusion proof was read');
                 step(tx,'readback-verified','complete',proofStarted);
+                stop.throwIfAborted(); // A step listener can synchronously close the transport.
                 if(writeProofs.size>=256)writeProofs.delete(writeProofs.keys().next().value);
                 writeProofs.set(tx.hash,{receipt:clone(receipt),context:clone(observedContext),signed:JSON.stringify(tx)});
                 accepted={...accepted,writeProof:{disposition:'included',receipt,noResend:true}};

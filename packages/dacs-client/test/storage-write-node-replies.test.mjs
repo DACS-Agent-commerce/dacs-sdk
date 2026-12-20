@@ -219,6 +219,86 @@ test('closing the transport cancels a pending poll delay and preserves the accep
   assert.equal((await c.journal.get(c.world.laneKey)).stage, 'broadcast-accepted');
 });
 
+// Hold a single read after acceptance. Even the last context read must be
+// cancellable while a valid proof is waiting to be cached.
+for (const site of ['poll context', 'status context', 'getTransactionStatus', 'proof context', 'intent',
+  'binding context', 'getTxByHash', 'getBlockByNumber', 'storage', 'final context']) {
+  for (const stop of ['deadline', 'close']) test(`${stop} keeps the accepted CREATE pending during ${site}`, async t => {
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers(), events = [];
+    let phase, held = false;
+    const read = async (name, value) => {
+      events.push(name);
+      if (!held && name === site) {
+        held = true;
+        entered.resolve();
+        await resume.promise;
+      }
+      return value;
+    };
+    const sequence = [statusOk(included)];
+    const { c } = await inclusionWorld(t, sequence, {
+      inclusionWaitMs: stop === 'deadline' ? 100 : 10000,
+      wrap: journal => ({ ...journal, get(key) {
+        const row = journal.get(key);
+        if (phase !== 'intent') return row;
+        phase = 'binding context';
+        return read('intent', row);
+      } }),
+    });
+    const getContext = c.owner.getContext, answerNode = c.answer;
+    c.owner.getContext = () => {
+      const current = phase;
+      if (current === 'poll context') phase = 'status context';
+      if (current === 'proof context') phase = 'intent';
+      return current ? read(current, getContext()) : getContext();
+    };
+    c.answer = (message, call) => {
+      const reply = answerNode(message, call);
+      if (message === 'broadcastTx') phase = 'poll context';
+      if (message === 'getTransactionStatus') phase = 'proof context';
+      if (message === 'storage') phase = 'final context';
+      return phase && reply !== undefined ? read(message, reply) : reply;
+    };
+    c.world.capability.onPurchaseStep(({ step }) => events.push(step));
+    const sending = c.send(JOB_IDS[0], 1);
+    const stopping = entered.promise.then(() => stop === 'close' ? c.world.capability.close() : undefined);
+    // Keep the event loop alive for the unref'ed inclusion timer and bound a regression.
+    const guard = Promise.withResolvers();
+    const timer = setTimeout(() => guard.reject(new Error('inclusion did not settle')), 3000);
+    t.after(() => { clearTimeout(timer); resume.resolve(); });
+    const [{ tx, answer }] = await Promise.race([Promise.all([sending, stopping]), guard.promise]);
+    assert.deepEqual(answer, { ...mempoolReply(tx.hash), referenceBlock: R });
+    assert.equal(c.owner.isHeld(), false);
+    const kept = await rows(c, tx), before = [...events];
+    for (const row of kept) {
+      assert.deepEqual([row.stage, row.hash, row.nonce, row.storageWriteReferenceBlock], ['broadcast-accepted', tx.hash, 1, R]);
+    }
+    assert.ok(!events.includes('readback-verified'));
+    if (stop === 'close' && site === 'status context') resume.reject(new Error('late context failure'));
+    else resume.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, before);
+    assert.deepEqual(await rows(c, tx), kept);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    if (stop === 'close') c.restart();
+    sequence.unshift(miss(R));
+    assert.deepEqual(await c.world.readback(tx.hash), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: R });
+  });
+}
+
+test('a close from the verification listener prevents proof retention', async t => {
+  const { c } = await inclusionWorld(t, [statusOk(included)]);
+  let closing;
+  c.world.capability.onPurchaseStep(({ step }) => {
+    if (step === 'readback-verified') closing = c.world.capability.close();
+  });
+  const { tx, answer } = await c.send(JOB_IDS[0], 1);
+  assert.ok(closing);
+  await closing;
+  assert.deepEqual(answer, { ...mempoolReply(tx.hash), referenceBlock: R });
+  for (const row of await rows(c, tx)) assert.equal(row.stage, 'broadcast-accepted');
+});
+
 test('after commitment an altered projection, block or program cannot complete the retained CREATE', async t => {
   const sequence = [], { c } = await inclusionWorld(t, sequence, { inclusionWaitMs: 0 });
   const { tx } = await c.send(JOB_IDS[0], 1), original = c.answer;
