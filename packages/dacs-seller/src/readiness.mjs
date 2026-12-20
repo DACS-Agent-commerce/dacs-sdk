@@ -5,12 +5,11 @@
 const CAUSES = Object.freeze(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch',
   'kit_capacity_drain', 'kit_operation_guard_off']);
 
-// Whether a provider holds its cause: only an answer of exactly `false` lets it go. A throw, a promise (its rejection handled) or any
-// other value holds it, so an unknown answer is "not ready".
+// Whether a provider holds its cause: only an answer of exactly `false` lets it go. A throw or any other value holds it, so an
+// unknown answer is "not ready".
 function holds(providers, cause) {
   let answer;
   try { answer = providers[cause](); } catch { return true; }
-  if (typeof answer?.then === 'function') Promise.resolve(answer).then(undefined, () => {});
   return answer !== false;
 }
 
