@@ -72,7 +72,7 @@ it("documents pre-Agreement admission: both routes, live delegation, no readback
 });
 
 // The TP-1 declaration, register, static profile wording and plain page, and the Node-path wording selected from the recorded results.
-const read = (path: string) => readFileSync(resolve(path), "utf8");
+const read = (path: string) => readFileSync(resolve(root, path), "utf8");
 const DECLARATION = "docs/testnet-profile-tp1.md", PAGE = "docs/about-the-testnet-release.md", REGISTER = "conformance/tp1-register.json";
 const RESULTS = "test/wire/tp1-gate-results.json";
 const G3 = "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1.";
@@ -122,8 +122,8 @@ const sellerFlipped = (results: Recorded): Recorded =>
 
 const temporary: string[] = [];
 afterEach(() => { for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true }); });
-function copyInto(root: string, files: readonly string[]): void {
-  for (const file of files) { mkdirSync(dirname(join(root, file)), { recursive: true }); writeFileSync(join(root, file), readFileSync(resolve(file))); }
+function copyInto(destination: string, files: readonly string[]): void {
+  for (const file of files) { mkdirSync(dirname(join(destination, file)), { recursive: true }); writeFileSync(join(destination, file), readFileSync(resolve(root, file))); }
 }
 // A temporary root holding byte copies of the four files that hold places.
 function placeCopy(): string {
@@ -258,8 +258,8 @@ describe("TP-1 declaration, register and plain page", () => {
 
   it("the client fee guard and its public-path tests limit the network fee only", () => {
     const tests = "packages/dacs-client/test/fee-ceiling.test.mjs";
-    expect(declares(".", tests, "the exported ceiling passes a network fee of exactly 18 DEM and refuses one OS more, whatever the price")).toBe(true);
-    expect(declares(".", tests, "a payment handoff whose price is above the ceiling proceeds when the network fee is equal to the ceiling")).toBe(true);
+    expect(declares(root, tests, "the exported ceiling passes a network fee of exactly 18 DEM and refuses one OS more, whatever the price")).toBe(true);
+    expect(declares(root, tests, "a payment handoff whose price is above the ceiling proceeds when the network fee is equal to the ceiling")).toBe(true);
     expect(read("packages/dacs-client/test/public-api.test.mjs")).toContain("assert.equal(PAID_WRITE_FEE_CEILING_OS, '18000000000');");
   });
 });
@@ -268,7 +268,7 @@ describe("TP-1 Node-path wording selected from the recorded results", () => {
   it("each Node path's check IDs resolve to existing test declarations; a checked path runs every mapped declaration and guard-revert count probe at its recorded source commit, while a Blocked path carries no checked or passed claim", { timeout: 43_200_000 }, () => {
     const keys = Object.values(wording.PATH_KEYS).flat();
     expect(Object.keys(inputs.map).sort()).toEqual([...keys].sort());
-    for (const key of keys) for (const { file, title } of inputs.map[key] ?? []) expect(declares(".", file, title), `${key}: ${file}: ${title}`).toBe(true);
+    for (const key of keys) for (const { file, title } of inputs.map[key] ?? []) expect(declares(root, file, title), `${key}: ${file}: ${title}`).toBe(true);
     const composition = register().network.composition;
     for (const plugin of ["chatgptBrowser", "stdio"]) expect(composition[plugin]).toEqual({ state: wording.PLUGIN });
     expect(JSON.stringify(composition)).not.toMatch(/passed/i);
@@ -277,7 +277,7 @@ describe("TP-1 Node-path wording selected from the recorded results", () => {
     for (const path of ["sellerNode", "clientNode"] as const) {
       const evidence = results[path].evidence;
       if (states[path] === "checked" && evidence !== undefined) {
-        runCheckedPathGate({ root: resolve("."), commit: evidence.commit, rows: evidence.rows, probes: PROBES });
+        runCheckedPathGate({ root, commit: evidence.commit, rows: evidence.rows, probes: PROBES });
         continue;
       }
       expect(composition[path]?.state).toBe(wording.BLOCKED);
@@ -327,7 +327,7 @@ describe("TP-1 Node-path wording selected from the recorded results", () => {
 
   it("every place that states a Node path carries the wording the recorded result selects for it: declaration Blocked section, register composition, static profile wording and plain page", () => {
     const results = recorded(), { seller, client } = wording.nodeWording(results);
-    expect(wording.writeWording({ root: resolve("."), results, check: true })).toEqual([]);
+    expect(wording.writeWording({ root, results, check: true })).toEqual([]);
     expect(register().network.composition).toEqual(wording.registerComposition(seller, client));
     expect(TESTNET_PROFILE_TP1.network.composition).toBe(wording.profileComposition(seller, client));
     const declaration = read(DECLARATION).split("\n");
@@ -575,7 +575,7 @@ describe("the checked-path gate", { timeout: 60_000 }, () => {
     const same = (a: EvidenceRow, b: EvidenceRow) => a.key === b.key && a.file === b.file && a.title === b.title;
     for (const probe of PROBES) {
       expect(rowsOf.some(entry => same(entry, probe)), `${probe.key}: ${probe.title}`).toBe(true);
-      expect(probeProblem(".", probe), `${probe.key}: ${probe.title}`).toBeNull();
+      expect(probeProblem(root, probe), `${probe.key}: ${probe.title}`).toBeNull();
     }
     const outcomes = PROBES.filter(probe => probe.outcome === true);
     expect(outcomes.map(probe => probe.assertion)).toEqual(["assert.equal(sent.error, undefined, 'the unchanged control is sent');"]);
