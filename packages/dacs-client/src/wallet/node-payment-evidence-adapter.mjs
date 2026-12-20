@@ -507,12 +507,27 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // Only the exact answer `{state: 'unknown'}` says the chain has not seen the hash (`transaction_not_executed`); it is still not applied.
+  // For inclusion in block m, nodes predating result commitments return only state and blockNumber.
+  // Nodes that add only checkedThroughBlock do so for genesis or when the fork is inactive at m+1.
+  // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
+  // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
+  function requireCommittedInclusion(status) {
+    if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
+    if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
+    const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
+    if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
+    if (hasKeys(status, ['state', 'blockNumber'])) return;
+    if (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber) throw refuse('readback_unverified');
+    if (hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock'])) return;
+    if (blockNumber === 0 || !hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock'])) throw refuse('readback_unverified');
+    const committedIn = blockNumber + 1;
+    if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) throw refuse('transaction_result_pending');
+    if (resultCommittedInBlock !== committedIn || checkedThroughBlock < committedIn) throw refuse('readback_unverified');
+  }
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
     const status = await nodeRead('getTransactionStatus', { hash: tx.hash }, signal);
-    if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
-    if (!hasKeys(status, ['state', 'blockNumber']) || status.state !== 'included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber < 0) throw refuse('readback_unverified');
+    requireCommittedInclusion(status);
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
     if (!executedMatches(executed, tx, status.blockNumber)) throw refuse('readback_unverified');
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse('readback_unverified');
@@ -562,15 +577,20 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function freeSignerIfExecuted(logicalAddress, signal) {
     const { active } = (await reservations.current(signer)) ?? {};
     if (active?.signed == null || active.operationKey === logicalAddress) return;
-    await transactionState({ txHash: active.signed.txHash }, signal);
+    const pendingCause = await endIfExecuted({ txHash: active.signed.txHash }, signal).catch(cause => cause);
     signal.throwIfAborted();
+    return pendingCause;
   }
   // Claims the signer for the input: `{answer}` (its stored bytes) or `{reservation, nonce}`. A stored request without bytes is
   // uncertain, or busy while this adapter's own ahead approval for it is in progress.
   async function claimFor(request, signal) {
-    await freeSignerIfExecuted(request.logicalAddress, signal);
+    const pendingCause = await freeSignerIfExecuted(request.logicalAddress, signal);
     // The lane is checked under the signer's lock, the lock the native transport holds to issue a write, so no write is issued between this check and the claim.
-    const { reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, readChainNonce, signal, beforeClaim: assertNativeLaneIdle });
+    const { reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, readChainNonce, signal, beforeClaim: assertNativeLaneIdle })
+      .catch(error => {
+        if (error?.code === 'signer_lane_busy' && pendingCause !== undefined) throw refuse(error.code, pendingCause);
+        throw error;
+      });
     const { signed, approvalIntent, attemptId } = reservation.active;
     if (signed !== null) {
       if (signed.inputDigest !== request.inputDigest) throw refuse('signer_lane_busy');

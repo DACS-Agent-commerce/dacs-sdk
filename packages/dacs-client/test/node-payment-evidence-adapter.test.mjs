@@ -590,6 +590,66 @@ test("readTransactionState answers applied only for authenticated successful exe
   assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
 });
 
+test("included evidence trusts the pinned node when commitment is omitted and requires the next block when reported", async t => {
+  for (const fields of [
+    {}, { checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 2 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 9 },
+  ]) {
+    const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+    applyWithoutBroadcast(w, signed);
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+    assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+  }
+});
+
+test("a null result stays pending even when the node has checked through the next block", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  for (const checkedThroughBlock of [2, 9]) {
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, resultCommittedInBlock: null, checkedThroughBlock })));
+    const pending = await w.adapter.readTransactionState(signed);
+    assert.equal(pending.state, 'pending');
+    assert.equal(w.session.internalCauseOf(pending).code, 'readback_unverified');
+    await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'readback_unverified');
+    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+    assert.deepEqual(spentIds(w), []);
+  }
+});
+
+test("malformed inclusion or an uncommitted result keeps the signer reserved until a verified result is available", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  const serve = fields => replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+  const invalidHeights = ['2', 2.5, Number.MAX_SAFE_INTEGER + 1, 0, null];
+  for (const fields of [
+    { extra: true, resultCommittedInBlock: 2, checkedThroughBlock: 9 }, { blockNumber: '1' }, { state: 'failed' },
+    { blockNumber: 0, resultCommittedInBlock: 1, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 1, checkedThroughBlock: 9 }, { resultCommittedInBlock: 3, checkedThroughBlock: 9 },
+    { resultCommittedInBlock: 2 }, { resultCommittedInBlock: 2, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: null },
+    ...invalidHeights.map(resultCommittedInBlock => ({ resultCommittedInBlock, checkedThroughBlock: 2 })),
+    ...invalidHeights.map(checkedThroughBlock => ({ checkedThroughBlock })),
+    ...invalidHeights.map(checkedThroughBlock => ({ resultCommittedInBlock: 2, checkedThroughBlock })),
+  ]) {
+    serve(fields);
+    const answer = await w.adapter.readTransactionState(signed);
+    assert.equal(answer.state, 'pending', JSON.stringify(fields));
+    assert.equal(w.node.calls.some(row => messageOf(row) === 'getTxByHash'), false, JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), []);
+  }
+  serve({ resultCommittedInBlock: null, checkedThroughBlock: 1 });
+  const pending = await w.adapter.readTransactionState(signed);
+  assert.equal(pending.state, 'pending');
+  assert.equal(w.session.internalCauseOf(pending).code, 'transaction_result_pending');
+  await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'transaction_result_pending');
+  assert.deepEqual(spentIds(w), []);
+  serve({ resultCommittedInBlock: 2, checkedThroughBlock: 2 });
+  assert.equal((await signIn(w, next)).nonce, signed.nonce + 1);
+  assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+});
+
 // The kit journal over the real adapter: the journal asks the adapter for the state of a kept CREATE with the bytes and nonce it keeps.
 function wiredJournal(t, w, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'payment-evidence-adapter-'));
