@@ -391,7 +391,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     for(const listener of stepListeners) { try { listener(fields); } catch { /* telemetry cannot authorize or interrupt a write */ } }
   };
   let closed = false;
-  // close() aborts passive observations and accepted-broadcast inclusion waits before draining them.
+  // close() cancels fence waits, passive observations and accepted-broadcast inclusion waits.
   const closing = new AbortController();
   // The protected binder validates the exact source-supplied HTTPS pin schema.
   // There is no observed-node pin admission or default fallback here.
@@ -453,21 +453,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const transmitWithoutWriteProof = async (body, headers, send) => withoutNodeWriteProof(await transmit(body, headers, send));
   // The pinned observer reads transaction and block facts concurrently.
   // Serialize their actual connection fences; this creates no write permit.
-  // The work runs under the journal lock and the connection fence. An abort rejects the caller
-  // at once, even while it still waits for either; the locked work then starts no request, and
-  // a request in flight is abandoned at the abort, so both are released then. close() still
-  // waits for the locked work, which is the tracked promise.
+  // Cancel a queued fence on caller abort or close. Once a request has been
+  // sent, only its caller can cancel it. Close drains the tracked lock through release.
   const sourceRead = (signal, work) => {
-    const locked = tracked(() => journal.withWalletLock('devnet/source-read/'+declaration?.bindingId,()=>{
-      signal?.throwIfAborted();
-      return fenced(async()=>{ signal?.throwIfAborted(); return work(); },undefined,{signal});
-    }));
+    const stop = signal ? AbortSignal.any([closing.signal,signal]) : closing.signal;
+    const locked = tracked(() => journal.withWalletLock('devnet/source-read/'+declaration?.bindingId,
+      () => fenced(work,undefined,stop)));
     return signal ? settleOnAbort(locked, signal) : locked;
   };
   const observe = async (path,body,{signal,maxBytes=SOURCE_READ_MAX_BYTES}={}) => {
     if(!Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>SOURCE_READ_MAX_BYTES) fail('invalid_params','a read byte limit is an integer from 1 to 4 MiB');
     return sourceRead(signal,async()=>{
       await makeBinder(false,signal).bind();
+      closing.signal.throwIfAborted();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
       if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || !SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
       return fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
@@ -887,13 +885,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // The caller already has the abort reason; a failed release has no one to report to.
       Promise.resolve().then(() => f?.release?.()).catch(() => {});
     }));
-  async function fenced(work, address, {signal, abortAcquisition=false}={}) {
+  async function fenced(work, address, signal=closing.signal) {
+    signal.throwIfAborted();
     await releaseExpiredLeases();
-    // Source reads track the grant through release even when their caller has already stopped waiting.
-    const f = await (abortAcquisition ? fenceUnlessAborted(signal, address) : transportOwner.acquireConnectionFence({ address }));
+    // Only the wait can be abandoned. Once granted, this frame owns release
+    // even if cancellation arrives before the context check or during work.
+    const f = await fenceUnlessAborted(signal, address);
     if (!f || typeof f.release !== 'function') fail('invalid_transport_owner','actual connection fence acquisition failed');
     try {
       if (!sameContext(await context(signal),f.context)) fail('connection_changed','the acquired connection differs from actual egress');
+      signal.throwIfAborted();
       return await work();
     } finally { await f.release(); }
   }
@@ -1715,7 +1716,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     }, getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
       getTxByHash:async(h)=>{ const tx=await read('getTxByHash',{hash:h}); body=clone(tx); return tx; } };
     const result=await lockUnlessAborted(signal,'devnet/source-read/'+declaration.bindingId,()=>fenced(async()=>{
-      signal.throwIfAborted();
       const c=await context(signal), binder=makeBinder(false,signal);
       await (retained ? binder.recover(issued.networkBinding) : binder.bind());
       // The core reads body and block together; the fence is held until both settle.
@@ -1723,7 +1723,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       signal.throwIfAborted();
       if(!sameContext(await context(signal),c)) fail('connection_changed','the connection changed during passive observation');
       return observation;
-    },undefined,{signal,abortAcquisition:true}));
+    },undefined,signal));
     // The core converts read errors to observations; keep this boundary's refusal after draining reads.
     if(nestedEnvelope) refuseEnvelope();
     if(result.status!=='included') return result;

@@ -85,7 +85,52 @@ test('observeBinding refuses a deadline that is not an integer from 1 to the tra
   assert.equal((await w.transport.observeBinding({ timeoutMs: DEFAULT_TRANSPORT_TIMEOUT_MS / 2 })).chainIdentity, CHAIN);
 });
 
-test('readRpc and observeBinding cancelled while queued for the journal lock or the fence, inside identity acquisition, or between block one and the fallback read start no later request', { timeout: TEST_TIMEOUT_MS }, async t => {
+// The queued owner and journal settle in microtasks. Keep the first fence held
+// through close, then give the abandoned grant a turn to reach its cleanup.
+async function checkQueuedFence(t, start, stop) {
+  const w = sourceReadWorld(t), held = await w.owner.acquireConnectionFence();
+  try {
+    const pending = start(w);
+    await w.owner.queued();
+    const rejected = assert.rejects(pending, stop ? error => error === stop.signal.reason : { code: 'transport_closed' });
+    if (stop) {
+      stop.abort();
+      await rejected;
+      await flushLateWork();
+      assert.deepEqual(w.journal.inspectLocks(), [], 'caller abort alone must release the journal lock');
+    }
+    const drained = Promise.all([w.transport.close(), rejected]).then(() => true);
+    assert.equal(await Promise.race([drained, flushLateWork().then(() => false)]), true, 'close waited for the held fence');
+    assert.deepEqual(w.journal.inspectLocks(), []);
+    assert.equal(w.owner.releases(), 0);
+    assert.equal(w.owner.held(), true);
+  } finally {
+    held.release();
+    await flushLateWork();
+  }
+  assert.equal(w.owner.acquisitions(), 2);
+  assert.equal(w.owner.releases(), 2);
+  assert.equal(w.owner.held(), false);
+  assert.deepEqual(w.node.calls, []);
+}
+
+for (const [name, call] of Object.entries(callers)) {
+  test(`${name} abort drains before a queued fence is granted and releases it once`, async t => {
+    const stop = cancellation(new Error('cancel queued read'));
+    await checkQueuedFence(t, w => call(w, { signal: stop.signal }), stop);
+  });
+  test(`close alone ends the ${name} fence wait with or without a caller signal`, async t => {
+    for (const signal of [undefined, new AbortController().signal]) await checkQueuedFence(t, w => call(w, { signal }));
+  });
+}
+
+for (const phase of ['bind', 'readback']) {
+  test(`close ends a queued wallet ${phase} before the fence is granted`, async t => {
+    await checkQueuedFence(t, w => w.transport.binding({ phase, address: `0x${'1'.repeat(64)}`, hash: 'a'.repeat(64) }));
+  });
+}
+
+test('readRpc and observeBinding cancelled while queued for the journal lock, inside identity acquisition, or between block one and the fallback read start no later request', { timeout: TEST_TIMEOUT_MS }, async t => {
   for (const [name, call] of Object.entries(callers)) {
     const reason = new Error(`TEST-cancelled-${name}`);
     const lockWorld = sourceReadWorld(t), lockHeld = deferred(), stopAtLock = cancellation(reason);
@@ -96,15 +141,6 @@ test('readRpc and observeBinding cancelled while queued for the journal lock or 
     lockHeld.resolve(); await holder; await lockWorld.transport.close();
     assert.equal(lockWorld.node.calls.length, 0, `${name} started a request after its lock wait was cancelled`);
     assert.equal(lockWorld.owner.acquisitions(), 0, `${name} took the fence after its lock wait was cancelled`);
-
-    const fenceWorld = sourceReadWorld(t), heldFence = await fenceWorld.owner.acquireConnectionFence(), stopAtFence = cancellation(reason);
-    const waitingForFence = call(fenceWorld, { signal: stopAtFence.signal });
-    await fenceWorld.owner.queued();
-    stopAtFence.abort();
-    await assert.rejects(waitingForFence, error => error === reason, `${name} released while queued for the fence`);
-    heldFence.release(); await fenceWorld.transport.close();
-    assert.equal(fenceWorld.node.calls.length, 0, `${name} started a request after its fence wait was cancelled`);
-    assert.equal(fenceWorld.owner.held(), false, `${name} left the fence held`);
 
     const identityWorld = sourceReadWorld(t), identityStalled = deferred(), identityStarted = deferred(), stopInIdentity = cancellation(reason);
     identityWorld.node.intercept = () => { identityStarted.resolve(); return identityStalled.promise; };
@@ -177,6 +213,25 @@ test('close ends a source context wait even with an independent caller signal', 
   }
 });
 
+test('close drains an RPC already sent under a granted fence', async t => {
+  const w = sourceReadWorld(t), started = deferred(), reply = deferred();
+  w.node.intercept = row => {
+    if (messageOf(row) === 'getBlockByNumber') return jsonResponse(JSON.stringify(ok(blockZero)));
+    started.resolve();
+    return reply.promise;
+  };
+  const pending = callers.readRpc(w, { signal: new AbortController().signal });
+  await started.promise;
+  const closing = w.transport.close();
+  await flushLateWork();
+  assert.equal(w.owner.held(), true);
+  reply.resolve(jsonResponse(JSON.stringify(ok('done'))));
+  assert.deepEqual(await pending, ok('done'));
+  await closing;
+  assert.equal(w.owner.releases(), 1);
+  assert.deepEqual(w.journal.inspectLocks(), []);
+});
+
 test('with a fetch that ignores abort, readRpc and observeBinding aborted mid-flight reject the caller, then release the journal lock and the fence (close() settles, held() is false) and discard the late reply', { timeout: TEST_TIMEOUT_MS }, async t => {
   for (const [name, call] of Object.entries(callers)) {
     const w = sourceReadWorld(t), stalled = deferred(), started = deferred(), reason = new Error(`TEST-abort-ignored-${name}`), stop = cancellation(reason);
@@ -187,6 +242,7 @@ test('with a fetch that ignores abort, readRpc and observeBinding aborted mid-fl
     await assert.rejects(pending, error => error === reason, `${name} rejects at the abort`);
     await w.transport.close();
     assert.equal(w.owner.held(), false, `${name} still holds the fence`);
+    assert.equal(w.owner.releases(), 1, name);
     assert.deepEqual(w.journal.inspectLocks(), [], `${name} still holds the journal lock`);
     let lateBodyCancelled = false;
     stalled.resolve(new Response(new ReadableStream({ cancel() { lateBodyCancelled = true; } }), { headers: { 'content-type': 'application/json' } }));

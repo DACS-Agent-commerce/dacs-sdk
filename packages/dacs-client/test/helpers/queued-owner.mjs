@@ -6,10 +6,10 @@ import { createNodeTransportOwner } from '../../src/wallet/node-wallet-session.m
 export const OWNER_ENDPOINT = 'https://rpc.example.invalid/';
 export const OWNER_AUTHORITY = 'vector-authority';
 
-/** Returns the owner's own members plus acquisitions(), held(), queued() (resolves once an acquirer waits) and replaceConnection(). */
+/** queued() resolves once an acquirer waits. releases() counts even duplicate calls to an idempotent lease. */
 export function queuedOwner({ fetchImpl }) {
   const open = () => createNodeTransportOwner({ endpoint: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY, fetchImpl });
-  let inner = open(), acquisitions = 0, waiting = 0;
+  let inner = open(), acquisitions = 0, releases = 0, waiting = 0;
   const live = new Set(), watchers = [];
   return {
     get local() { return inner.local; },
@@ -21,9 +21,10 @@ export function queuedOwner({ fetchImpl }) {
       for (const wake of watchers.splice(0)) wake();
       const lease = await inner.acquireConnectionFence(...args);
       waiting -= 1; live.add(lease);
-      return Object.freeze({ context: lease.context, release() { live.delete(lease); lease.release(); } });
+      return Object.freeze({ context: lease.context, release() { releases += 1; live.delete(lease); lease.release(); } });
     },
     acquisitions: () => acquisitions,
+    releases: () => releases,
     held: () => live.size > 0,
     queued: () => (waiting > 0 ? Promise.resolve() : new Promise(resolve => watchers.push(resolve))),
     replaceConnection() { inner = open(); },
