@@ -100,3 +100,22 @@ test('an exhausted report wait keeps the signed hash for passive reconciliation 
  assert.deepEqual(resends,[]);
  assert.equal(w.captured.length,1);
 });
+
+test('a stalled reference lookup cannot hold a failed report submission open',async t=>{
+ const {w,input,capability,resends}=await crashedBeforeReadback();
+ const before=await w.journal.entries(),entered=Promise.withResolvers(),resume=Promise.withResolvers();
+ const failure=new Error('TEST journal unavailable');
+ const anchor=capability();
+ w.journal.withWalletLock=async()=>{throw failure;};
+ w.journal.get=key=>{entered.resolve();return resume.promise.then(()=>w.journal.rows.get(key));};
+ t.mock.timers.enable({apis:['setTimeout']});
+ const submitted=submitNativeDemDelivery(anchor,input,()=>true);
+ await entered.promise;
+ t.mock.timers.tick(10_000);
+ await assert.rejects(submitted,error=>error===failure);
+ resume.resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(await w.journal.entries(),before);
+ assert.deepEqual(resends,[]);
+ assert.equal(w.captured.length,1);
+});

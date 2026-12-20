@@ -656,8 +656,13 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(result.answer && result.answer.status!=='indeterminate') return result.answer;
     if(!issuedHash) {
       try {
-        const kept=await journal.get(keyFor(logicalAddress));
-        if(kept?.inputHash===exactHash(input)) issuedHash=await retainedHash(input,kept);
+        // Only the optional lookup of a missing reference may be abandoned.
+        // The submission and its approval release have already settled.
+        issuedHash=await resolveWithDeadline(async ({signal})=>{
+          const kept=await journal.get(keyFor(logicalAddress));
+          signal.throwIfAborted();
+          if(kept?.inputHash===exactHash(input)) return retainedHash(input,kept);
+        },{timeoutMs:10_000});
       } catch { /* an unreadable journal provides no transaction reference */ }
     }
     return reportSubmissionHold(result,issuedHash);
