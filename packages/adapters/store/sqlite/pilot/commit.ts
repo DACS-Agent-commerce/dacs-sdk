@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 
 // The workspace targets Node versions that predate the built-in SQLite types.
 type Row = Record<string, unknown>;
-type Value = string | number;
+type Value = string | number | Uint8Array;
 interface Database {
   close(): void;
   exec(sql: string): void;
@@ -41,10 +41,10 @@ function checkStrings(...values: unknown[]) {
   }
 }
 
-// SQLite binds text as UTF-8. Escape lone surrogates and the first code point
-// after their range so distinct strings keep their order under binary collation.
-function encode(value: string): string {
-  return value.replace(/[\ud800-\ue000]/gu, unit => "\ue000" + unit.charCodeAt(0).toString(16));
+// Keep Unicode text literal. Only strings with lone surrogates need a blob
+// because binding them as UTF-8 would replace those code units with U+FFFD.
+function encode(value: string): string | Uint8Array {
+  return /[\ud800-\udfff]/u.test(value) ? Buffer.from(value, "utf16le") : value;
 }
 
 function publish(counter: string, seq: number) {
@@ -141,15 +141,30 @@ export function seedTicket(db: Database, ticket: string): void {
 }
 
 // Read text as bytes because SQLite's Node text conversion can stop at an embedded NUL.
-function decode(value: unknown): string {
+function decode(value: unknown, storage: unknown): string {
   if (!(value instanceof Uint8Array)) throw new TypeError("invalid stored text");
-  return Buffer.from(value).toString().replace(/\ue000([a-f0-9]{4})/gu,
-    (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  return Buffer.from(value).toString(storage === "blob" ? "utf16le" : "utf8");
+}
+
+// SQLite groups blobs after text. Order recovered strings by code point
+// to retain the binary UTF-8 ordering across both storage classes.
+function compareText(left: string, right: string): number {
+  let index = 0;
+  while (index < left.length && index < right.length) {
+    const a = left.codePointAt(index)!;
+    const b = right.codePointAt(index)!;
+    if (a !== b) return a - b;
+    index += a > 0xffff ? 2 : 1;
+  }
+  return left.length - right.length;
 }
 
 function slot(db: Database, resource: string): Slot | null {
-  const row = db.prepare("SELECT rev, CAST(holder AS BLOB) AS holder, generation FROM resources WHERE resource=?").get(encode(resource));
-  return row ? { rev: revision(row.rev), holder: decode(row.holder), generation: revision(row.generation) } : null;
+  const row = db.prepare(`SELECT rev, CAST(holder AS BLOB) AS holder, typeof(holder) AS holderType, generation
+    FROM resources WHERE resource=?`).get(encode(resource));
+  return row ? {
+    rev: revision(row.rev), holder: decode(row.holder, row.holderType), generation: revision(row.generation),
+  } : null;
 }
 
 class Right {
@@ -235,12 +250,18 @@ export function take(db: Database, tx: Claim): Result {
 export function readRecovery(db: Database, resource: string) {
   checkStrings(resource);
   return locked(db, highWater => {
-    const head = db.prepare(`SELECT CAST(stream AS BLOB) AS name, rev, CAST(tail AS BLOB) AS tail
-      FROM heads ORDER BY stream`)
-      .all().map(row => ({ stream: decode(row.name), rev: revision(row.rev), tail: decode(row.tail) }));
-    const observations = db.prepare(`SELECT generation, CAST(id AS BLOB) AS entry, CAST(body AS BLOB) AS body
-      FROM observations WHERE resource=? ORDER BY generation, id`).all(encode(resource))
-      .map(row => ({ generation: revision(row.generation), id: decode(row.entry), body: decode(row.body) }));
+    const head = db.prepare(`SELECT CAST(stream AS BLOB) AS name, typeof(stream) AS streamType, rev,
+      CAST(tail AS BLOB) AS tail, typeof(tail) AS tailType FROM heads`).all()
+      .map(row => ({
+        stream: decode(row.name, row.streamType), rev: revision(row.rev), tail: decode(row.tail, row.tailType),
+      }))
+      .sort((a, b) => compareText(a.stream, b.stream));
+    const observations = db.prepare(`SELECT generation, CAST(id AS BLOB) AS entry, typeof(id) AS idType,
+      CAST(body AS BLOB) AS body, typeof(body) AS bodyType FROM observations WHERE resource=?`).all(encode(resource))
+      .map(row => ({
+        generation: revision(row.generation), id: decode(row.entry, row.idType), body: decode(row.body, row.bodyType),
+      }))
+      .sort((a, b) => a.generation - b.generation || compareText(a.id, b.id));
     return { kind: "ok", resource: slot(db, resource), head, observations, highWater };
   });
 }

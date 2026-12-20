@@ -440,3 +440,74 @@ test("observation rights, unique IDs and ordered bodies preserve exact strings",
   file.close();
   assert.deepEqual(readRecovery(file.open(), slot).observations, rows);
 });
+
+for (const [field, table, column] of [
+  ["requestKey", "requests", "key"], ["inputDigest", "requests", "input_digest"],
+  ["stream", "heads", "stream"], ["headTail", "heads", "tail"],
+  ["ticket", "tickets", "ticket"], ["resource", "resources", "resource"],
+  ["newHolder", "resources", "holder"],
+] as const) {
+  test(`a fresh claim stores literal Unicode in ${table}.${column}`, ({ file }) => {
+    const value = a[field] + "\ue000";
+    const tx = { ...a, [field]: value };
+    file.setup(tx.ticket);
+    assert.equal(commit(file.open(), tx).kind, "fresh");
+    file.close();
+    const db = file.open();
+    assert.equal(db.prepare(`SELECT ${column} FROM ${table}`).get()?.[column], value);
+    assert.ok(db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(value));
+    assert.deepEqual(commit(db, tx), { kind: "duplicate" });
+    assert.equal(readRecovery(db, tx.resource).resource?.holder, tx.newHolder);
+  });
+}
+
+for (const [field, table, column] of [
+  ["newHolder", "resources", "holder"], ["headTail", "heads", "tail"],
+] as const) {
+  test(`a transfer stores literal Unicode in ${table}.${column}`, ({ file }) => {
+    const holder = "A\ue000d800";
+    const stream = "s\ue000";
+    const value = b[field] + "\ue000dc00😀";
+    file.setup("t1", "t2");
+    assert.equal(commit(file.open(), { ...a, stream, newHolder: holder }).kind, "fresh");
+    file.close();
+    const db = file.open();
+    const tx = { ...b, stream, expectedResource: { ...owner, holder }, [field]: value };
+    assert.deepEqual(take(db, { ...tx, expectedResource: { ...owner, holder: "A\ud800" } }), fenced);
+    assert.equal(take(db, tx).kind, "fresh");
+    assert.equal(db.prepare(`SELECT ${column} FROM ${table}`).get()?.[column], value);
+    const recovery = readRecovery(db, resource);
+    assert.equal(recovery.resource?.holder, tx.newHolder);
+    assert.equal(recovery.head[0]?.tail, tx.headTail);
+  });
+}
+
+for (const field of ["resource", "id", "body"] as const) {
+  test(`observations store literal Unicode in ${field}`, ({ file }) => {
+    const value = observation[field] + "\ue000dfff";
+    const entry = { ...observation, [field]: value };
+    file.setup("t1");
+    const db = file.open();
+    const result = commit(db, { ...a, resource: entry.resource });
+    assert(result.kind === "fresh");
+    assert.deepEqual(appendObservation(db, { ...entry, right: result.right }), { kind: "observed" });
+    file.close();
+    const reopenedDb = file.open();
+    assert.equal(reopenedDb.prepare(`SELECT ${field} FROM observations`).get()?.[field], value);
+    assert.deepEqual(readRecovery(reopenedDb, entry.resource).observations,
+      [{ generation: 1, id: entry.id, body: entry.body }]);
+  });
+}
+
+test("recovery orders literal streams and lone surrogates together by code point", ({ file }) => {
+  const streams = ["😀", "😀\0", "😀\ud7ff", "😀\ud800", "😀\ue000d800", "😀\ufffd", "😀😀"] as const;
+  file.setup(...streams);
+  const db = file.open();
+  for (const stream of [...streams].reverse()) {
+    const tx = { ...a, stream, ticket: stream, requestKey: stream, resource: stream, headTail: stream };
+    assert.equal(commit(db, tx).kind, "fresh");
+  }
+  file.close();
+  const recovery = readRecovery(file.open(), streams[0]);
+  assert.deepEqual(recovery.head, streams.map(stream => ({ stream, rev: 1, tail: stream })));
+});

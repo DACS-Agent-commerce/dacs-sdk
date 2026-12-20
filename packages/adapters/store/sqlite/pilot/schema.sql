@@ -1,31 +1,31 @@
 CREATE TABLE requests (
-  key TEXT PRIMARY KEY,
-  input_digest TEXT NOT NULL
+  key ANY PRIMARY KEY CHECK (typeof(key) IN ('text', 'blob')),
+  input_digest ANY NOT NULL CHECK (typeof(input_digest) IN ('text', 'blob'))
 ) STRICT;
 
 CREATE TABLE heads (
-  stream TEXT PRIMARY KEY,
+  stream ANY PRIMARY KEY CHECK (typeof(stream) IN ('text', 'blob')),
   rev INTEGER NOT NULL CHECK (rev BETWEEN 1 AND 9007199254740991),
-  tail TEXT NOT NULL
+  tail ANY NOT NULL CHECK (typeof(tail) IN ('text', 'blob'))
 ) STRICT;
 
 CREATE TABLE resources (
-  resource TEXT PRIMARY KEY,
+  resource ANY PRIMARY KEY CHECK (typeof(resource) IN ('text', 'blob')),
   rev INTEGER NOT NULL CHECK (rev BETWEEN 1 AND 9007199254740991),
-  holder TEXT NOT NULL,
+  holder ANY NOT NULL CHECK (typeof(holder) IN ('text', 'blob')),
   generation INTEGER NOT NULL CHECK (generation BETWEEN 1 AND 9007199254740991)
 ) STRICT;
 
 CREATE TABLE tickets (
-  ticket TEXT PRIMARY KEY,
+  ticket ANY PRIMARY KEY CHECK (typeof(ticket) IN ('text', 'blob')),
   consumed_at INTEGER CHECK (consumed_at > 0)
 ) STRICT;
 
 CREATE TABLE observations (
-  resource TEXT NOT NULL,
+  resource ANY NOT NULL CHECK (typeof(resource) IN ('text', 'blob')),
   generation INTEGER NOT NULL,
-  id TEXT NOT NULL,
-  body TEXT NOT NULL,
+  id ANY NOT NULL CHECK (typeof(id) IN ('text', 'blob')),
+  body ANY NOT NULL CHECK (typeof(body) IN ('text', 'blob')),
   PRIMARY KEY (resource, generation, id)
 ) STRICT;
 
