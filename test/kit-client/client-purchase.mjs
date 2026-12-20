@@ -699,11 +699,11 @@ export const signAsBuyer = (world, text) => signedText(privateOf(world).signer, 
  * context commands), and the plan. `onPrepared({ operationId, token })`, when given, is called right after prepare. Resolves `{ operationId, token,
  * accountId, jobId, agreementHash, planned }`; throws the first step's refusal.
  */
-export async function beginCompletedPurchase(world, { onPrepared } = {}) {
+export async function beginCompletedPurchase(world, { onPrepared, idempotencyKey = PURCHASE_KEY } = {}) {
   const own = privateOf(world);
   const { service, ops } = world, { address, fixture } = own;
   const { operation } = await service.prepare({ accountId: own.accountId, listingId: fixture.listing.listingId, version: fixture.listing.listingVersion, seller: fixture.sellerClaim,
-    idempotencyKey: PURCHASE_KEY, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
+    idempotencyKey, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   const operationId = operation.id, token = ops.handoffTokenFor(operationId), request = { operationId, token };
   onPrepared?.({ operationId, token });
   const begin = await service.agreementBeginRequest({ ...request, address });
@@ -791,7 +791,7 @@ function checkDriveOptions({ until, stopAfterFirstClaim }) {
 export async function driveCompletedPurchase(world, options = {}) {
   checkDriveOptions(options);
   const { onPrepared, hooks, until, stopAfterFirstClaim = false } = options;
-  const purchase = await beginCompletedPurchase(world, { onPrepared });
+  const purchase = await beginCompletedPurchase(world, { onPrepared, idempotencyKey: options.idempotencyKey });
   await submitCompletedAgreement(world, purchase);
   const { operationId, token, accountId, jobId, agreementHash } = purchase, request = { operationId, token };
   const { handoff, preIssueStatus, preIssueStage } = await issueCompletedPayment(world, purchase);

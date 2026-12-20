@@ -12,7 +12,7 @@ import { openRejectionWorld } from './disposition-world.mjs';
 
 const INSTALLED_TEST_TIMEOUT_MS = 900_000;
 
-test('an installed seller started from its packed unit with delegated sessions turned on in seller.json sells to a delegated buyer through to a verified Deliverable', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+test('one installed seller with delegated sessions delivers two successive purchases with deferred result commitments', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const closers = [];
   t.after(() => disposeInReverse(closers));
   const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) });
@@ -30,6 +30,12 @@ test('an installed seller started from its packed unit with delegated sessions t
   const { result, approved } = await world.approving(() => world.buyer.call({ type: 'complete' }));
   assert.equal(result.outcome.checkpoint, 'delivery-ready', 'the purchase resolved a verified Deliverable');
   assert.ok(approved.every((approval) => approval.status === 0), 'every held write was approved');
+
+  // The next agreement and payment advance the node past the first evidence CREATE's result block.
+  const second = await world.approving(() => world.buyer.call({ type: 'complete', idempotencyKey: 'TEST-second-purchase' }));
+  assert.equal(second.result.outcome.checkpoint, 'delivery-ready', second.result.outcome.message);
+  assert.notEqual(second.result.outcome.jobId, result.outcome.jobId);
+  assert.equal(world.node.snapshot().creates.filter(({ artifactKind }) => artifactKind === 'SettlementEvidence').length, 2);
 
   // Discovery reads can recur as the buyer refreshes its proof; every other exchange uses a session route, and a begin answered 200.
   const { requests } = await world.buyer.call({ type: 'requests' });
