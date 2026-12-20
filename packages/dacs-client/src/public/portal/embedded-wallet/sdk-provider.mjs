@@ -3,15 +3,15 @@
 // actual host/live checks.
 //
 // Contract (docs/EMBEDDED-WALLET-SDK.md):
-//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.16 `Demos` class (the
+//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.34 `Demos` class (the
 //    browser build is ./demos-runtime.mjs). Its local wallet primitives are
 //    used for every session: newMnemonic, connectWallet(…, {algorithm:"ed25519"}),
 //    getAddress, signMessage, disconnect. Creating, importing and signing
 //    messages never contact a node.
 //  - validateMnemonic must be the SDK's own check (demos-runtime.mjs exports
-//    it). connectWallet treats a string that fails it as a BIP-39 passphrase
-//    and silently derives a different identity, so import refuses such input
-//    and fails closed when no validator was injected.
+//    it). Import checks the normalized phrase before calling connectWallet
+//    and fails closed when no validator was injected. The pinned SDK also
+//    rejects recovery phrases with an invalid BIP-39 checksum.
 //  - request() answers the existing provider envelope {success, data, error}.
 //    It never returns the mnemonic or key material. exportMnemonicForUser is a
 //    separate local UI-only function and is not reachable through request().

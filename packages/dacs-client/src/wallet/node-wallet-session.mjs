@@ -513,7 +513,10 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
           const authHash = createHash('sha256').update(`${stamped.identity}:${stamped.timestamp}`).digest('hex');
           stamped.signature = (await this.signMessage(authHash, { raw: true })).data;
         }
-        return { data: await attempts.run(attempt, () => transport.rpc(request, stamped)) };
+        const data = await attempts.run(attempt, () => transport.rpc(request, stamped));
+        // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
+        if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
+        return { data };
       } catch (cause) {
         throw new NodeRpcFailure(cause, attempt.dispatched ? STAGE_DISPATCHED_NO_ACK : STAGE_NOT_DISPATCHED);
       }

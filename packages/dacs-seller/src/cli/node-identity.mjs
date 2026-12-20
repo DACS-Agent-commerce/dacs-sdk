@@ -29,9 +29,8 @@ export async function generateWalletMnemonic() {
 
 /**
  * Derives `{ address, claim, privateKey }` from a mnemonic: the address is the Ed25519 public key demosdk reports (`0x` and
- * 64 lowercase hex), the claim is `did:demos:agent:<hex>`. Only a string that passes `validateMnemonic` reaches `connectWallet`,
- * which would otherwise take any other string as a passphrase and return another identity. The caller owns `privateKey`, a
- * fresh `Uint8Array`, and zero-fills it. Rejects `wallet_mnemonic_invalid` for any other input.
+ * 64 lowercase hex), the claim is `did:demos:agent:<hex>`. Inputs that fail `validateMnemonic` are rejected with
+ * `wallet_mnemonic_invalid` before `connectWallet` is called. The caller owns `privateKey`, a fresh `Uint8Array`, and zero-fills it.
  */
 export async function deriveWalletIdentity(mnemonic) {
   if (!validateMnemonic(mnemonic)) throw Object.assign(new Error('wallet_mnemonic_invalid'), { code: 'wallet_mnemonic_invalid' });
