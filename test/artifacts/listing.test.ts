@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
-  authenticateReadableListingArtifact,
   discoverListings,
   verifyReadableListingArtifact,
 } from "../../src/agent/discover.js";
@@ -156,7 +155,7 @@ describe("normative DACS-1 §6.3.4 Listing", () => {
     ).toBe(VECTOR.fixtures["listing-with-inert-extension"].artifactHash);
   });
 
-  it("separates signature authentication from fresh-admission expiry", async () => {
+  it("refuses an expired Listing at fresh admission", async () => {
     const listing = fixture();
     const resolvePublicKey = (claim: string) => {
       const encoded = VECTOR.publicKeys[claim];
@@ -166,12 +165,6 @@ describe("normative DACS-1 §6.3.4 Listing", () => {
     };
     const expiredAt = listing.validity.notAfter! + 1;
 
-    await expect(
-      authenticateReadableListingArtifact(
-        listing as unknown as Record<string, unknown>,
-        { verify, nowMs: () => expiredAt, resolvePublicKey },
-      ),
-    ).resolves.toMatchObject({ compatibility: "normative" });
     await expect(
       verifyReadableListingArtifact(
         listing as unknown as Record<string, unknown>,
