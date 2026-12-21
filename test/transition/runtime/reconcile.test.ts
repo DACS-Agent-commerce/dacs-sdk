@@ -197,8 +197,7 @@ function inspect({ input, expected }: Case, stage: "binding" | "purchase" | "jou
 }
 
 function checkPair(id: string, before: string, after: string, savedCalls: string[], tuple: string[], calls: string[]) {
-  const sample = setup(id);
-  const { input, raw, saved, current, rejectedHashes } = sample;
+  const sample = setup(id), { input, raw, saved, current, rejectedHashes } = sample;
   const source = input.binding.source;
   const { result, tuple: actual, permittedCalls } = inspect(sample);
   const [exposure, payment] = tuple;
@@ -256,7 +255,6 @@ test("a cleared pointer keeps its rejection", () =>
   checkPair("rejected-hash", "handoff", "rejected", ["readJournal"], exposed, none));
 test("recorded payment and delivery remain unauthenticated", () =>
   checkPair(paidId, "saved-pointer", "recorded", ["readSourceEvent"], ["exposed", "unresolved", "unresolved", "unresolved"], none));
-
 test("delivery and audit evidence change only their own views", () => {
   const delivery = setup(), audit = setup(paidId);
   delivery.operation.state = delivered;
@@ -268,7 +266,6 @@ test("delivery and audit evidence change only their own views", () => {
   audit.input.operationExport = sql(audit.operation);
   assert.deepEqual(inspect(audit).tuple, ["exposed", "unresolved", "blocked", "unresolved"]);
 });
-
 test("independent identity and revision differences stop both readers", () => {
   const sample = setup();
   for (const field of Object.keys(sample.expected)) {
@@ -284,7 +281,6 @@ test("independent identity and revision differences stop both readers", () => {
     inspect({ ...sample, input: { ...input, [field]: undefined } }, "binding");
   }
 });
-
 test("purchase quarantine stops before the journal and preserves its reason", () => {
   const sample = setup(), { current, input } = sample;
   const prior: Snapshot = { state: "clear", exposure: "none" };
@@ -300,19 +296,32 @@ test("purchase quarantine stops before the journal and preserves its reason", ()
   inspect(sample, "purchase");
 });
 
-test("source, retention, handoff and rejection inconsistencies stop before journal lookup", () => {
-  const sample = setup(paidId), { input, operation } = sample;
+test.each(["no_matching_source_event", "missing_source_copy", "source_copy_mismatch",
+  "retained_lane_mismatch", "retained_hash_mismatch"] as const)("history stops at %s", reason => {
+  const sample = setup(paidId), { input, current } = sample;
   assert.ok(input.sourceEvent && input.retained);
-  for (const change of [{ pointer: otherHash }, { sourceEvent: { ...input.sourceEvent, seq: 6 } },
-    { retained: { ...input.retained, laneKey: "wrong" } }, { retained: { ...input.retained, hash: otherHash } }]) {
-    inspect({ ...sample, input: { ...input, ...change } }, "purchase");
-  }
+  const change = {
+    no_matching_source_event: { pointer: otherHash },
+    missing_source_copy: { sourceEvent: null },
+    source_copy_mismatch: { sourceEvent: { ...input.sourceEvent, seq: 6 } },
+    retained_lane_mismatch: { retained: { ...input.retained, laneKey: "wrong" } },
+    retained_hash_mismatch: { retained: { ...input.retained, hash: otherHash } },
+  }[reason];
+  const { result, tuple } = inspect({ ...sample, input: { ...input, ...change } }, "purchase");
+  assert.deepEqual(tuple, exposed);
+  const argsDigest = sha(input.operationExport);
+  assert.deepEqual(result.trace.slice(0, -1), [
+    { step: 1, call: "readPurchaseExport", argsDigest, outcome: canonical(current.event) },
+    { step: 2, call: "history", argsDigest, outcome: "inconsistent_history:" + reason },
+  ]);
+});
+test("handoff and rejection inconsistencies stop before journal lookup", () => {
+  const sample = setup(paidId), { input, operation } = sample;
   for (const event of [{ type: "payment_handoff", data: { expectedNonce: 8 } }, { type: "pointer_rejected", data: {} }]) {
     input.operationExport = sql({ ...operation, events: [...operation.events, { seq: 8, ...event }] });
-    inspect(sample, "purchase");
+    assert.equal(inspect(sample, "purchase").result.trace.at(-2)?.outcome, "inconsistent_history");
   }
 });
-
 test("journal quarantine preserves validated exposure and separate histories", () => {
   const sample = setup(paidId);
   sample.input.journalExport = bytes({ ...sample.wrapper, requestDigest: otherHash });
@@ -321,7 +330,6 @@ test("journal quarantine preserves validated exposure and separate histories", (
   assert.equal(result.trace.at(-2)?.outcome, "changed_request");
   assert.deepEqual(inspect(sample, "journal").result, result);
 });
-
 test("ordered rejections prevent classification until history and observation both agree", () => {
   const sample = setup("lost-reply"), { input, operation, current } = sample;
   const events = [otherHash, issuedHash].map((txHash, i) => ({ seq: i + 5, type: "pointer_rejected", data: { txHash } }));
@@ -335,7 +343,6 @@ test("ordered rejections prevent classification until history and observation bo
   input.recoveryBytes = encode(current);
   assert.deepEqual(inspect(sample).permittedCalls, reads);
 });
-
 test("explicit absence, withholding and contradictory selection use their own rows", () => {
   for (const kind of ["unknown", "withheld", "conflict"] as const) {
     const sample = setup("lost-reply"), { input, wrapper, current } = sample;
@@ -365,7 +372,6 @@ function withPacket(name = "final-failed") {
   sample.input.packetExpectations.push(pair.expect);
   return { ...sample, ...pair };
 }
-
 test("unproved packets cannot settle an issued transfer", () => {
   for (const name of controls) {
     const sample = withPacket(name);
@@ -381,7 +387,6 @@ test("unproved packets cannot settle an issued transfer", () => {
     assert.deepEqual(inspect(sample).result, result);
   }
 });
-
 test("incomplete or extended packet expectations fail before either reader", () => {
   const sample = withPacket(), { input, expect } = sample;
   for (const packetExpectations of [[], [expect, expect], [{ ...expect, verification: undefined }],
@@ -392,7 +397,6 @@ test("incomplete or extended packet expectations fail before either reader", () 
   input.packets.length = input.packetExpectations.length = 2;
   inspect(sample, "binding");
 });
-
 test("a malformed packet list cannot erase validated prior exposure", () => {
   const sample = withPacket();
   sample.input.purchaseExpected.prior.exposure = "exposed";
@@ -405,7 +409,6 @@ test("a foreign transaction stops the entire packet list before classification",
   sample.input.packetExpectations.push({ ...sample.expect, tx: otherHash });
   inspect(sample, "journal");
 });
-
 test("packet claims have no authority and multiple results stay in order", () => {
   const sample = withPacket();
   Object.assign(sample.packet, { verified: true, verification: { status: "verified" } });
@@ -417,7 +420,6 @@ test("packet claims have no authority and multiple results stay in order", () =>
     [sample.expect, second.expect].map(expect => [sha(bytes(expect)), "unproved"]));
   assert.equal(result.payment, "unresolved");
 });
-
 test("a proof artifact selects the row with no further reads", () => {
   for (const id of ["issued-match", paidId]) {
     const sample = setup(id), { current, input } = sample;
@@ -431,14 +433,12 @@ test("a proof artifact selects the row with no further reads", () => {
     assert.equal(result.payment, "unresolved");
   }
 });
-
 test("repeated inspection produces identical views and traces", () => {
   const sample = setup();
   const first = inspect(sample);
   inspect(setup("mismatch"));
   assert.deepEqual(inspect(sample), first);
 });
-
 test("the runtime import graph reaches only offline evidence readers and pure utilities", () => {
   // Use a fresh loader so the test runner's module cache cannot hide dependencies.
   const source = `
