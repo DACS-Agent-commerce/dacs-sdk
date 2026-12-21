@@ -99,7 +99,8 @@ function history(input: Evidence, value: RecoveryValue) {
   if (value.operationId !== operationId || !equal(value.subject, subject) || value.revision !== revision ||
       value.requestDigest !== request || value.journalId !== journalId || !equal(value.plan, plan) ||
       !equal(value.prior, purchaseExpected.prior) || ("source" in observation && !equal(observation.source, source))) return;
-  if (retained && (retained.laneKey !== laneKey || entryKey !== network + "/native-transfer/" + retained.hash)) return;
+  if (retained && retained.laneKey !== laneKey) return "retained_lane_mismatch";
+  if (retained && entryKey !== network + "/native-transfer/" + retained.hash) return "retained_hash_mismatch";
 
   // The reader has checked the SQL columns and duplicate keys in these same bytes.
   const copy: unknown = JSON.parse(new TextDecoder().decode(input.operationExport));
@@ -137,12 +138,16 @@ function history(input: Evidence, value: RecoveryValue) {
       if (first && data.txHash === pointer) recorded = true;
     }
   }
-  if (!equal(first, sourceEvent)) return;
+  if (!equal(first, sourceEvent)) {
+    if (!first) return "no_matching_source_event";
+    if (!sourceEvent) return "missing_source_copy";
+    return "source_copy_mismatch";
+  }
   return { rejectedHashes, handoff, recorded, delivery: deliveryEvidence(state, events),
     audit: audit ? "unresolved" : "blocked" } as const;
 }
 
-type History = NonNullable<ReturnType<typeof history>>;
+type History = Exclude<ReturnType<typeof history>, string | undefined>;
 
 function corroborates(input: Evidence, facts: History, selected: Observation, current: Observation) {
   const { pointer, retained, sourceEvent, binding } = input;
@@ -213,6 +218,7 @@ export function reconcile(input: Evidence, expected: Infer<typeof independent>) 
   record("readPurchaseExport", rawDigests.operation, canonicalize(value.event));
   if (value.exposure === "exposed") views.exposure = "exposed";
   const facts = history(input, value);
+  if (typeof facts === "string") return refuse("history", rawDigests.operation, "inconsistent_history:" + facts);
   if (!facts) return refuse("history", rawDigests.operation, "inconsistent_history");
   // Neither matching nor incomplete records authenticate delivery.
   views.delivery = facts.delivery === "absent" ? "blocked" : "unresolved";
