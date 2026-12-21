@@ -180,6 +180,11 @@ function sample(id: Id) {
   return { ...after, raw, sql, original: bytes(sql) };
 }
 
+test("the recovery adapters workspace is private and ships no files", () => {
+  const manifest = JSON.parse(read("../../../packages/adapters/package.json").toString());
+  expect(manifest).toMatchObject({ private: true, files: [] });
+});
+
 test("the pinned inventory binds eight distinct exports to matching independent recovery views", () => {
   expect(inventory).toMatchObject({ format: "dacs-transition-cases", version: 1,
     pins: { sdk: "20d88ce8d20d74b1ea052f7c82c313b6ebee81c5", profile: profileId } });
