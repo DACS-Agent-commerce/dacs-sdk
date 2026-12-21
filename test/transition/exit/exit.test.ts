@@ -385,12 +385,23 @@ test("A bad copy stops at the intended check", () => {
   for (const key of journalKeys) inspect(match, { omitJournal: key, stop: "readJournalExport", reason: "invalid_expected" });
 }, deadline);
 
+test("History finds no eligible event for the changed pointer", () => {
+  inspect(delivered, { stop: "history", reason: "inconsistent_history:no_matching_source_event",
+    statement: 'candidate.pointer = "b".repeat(64);', patch: { pointer: other } });
+}, deadline);
+
+test("History finds a matching event but its supplied copy is missing", () => {
+  inspect(delivered, { stop: "history", reason: "inconsistent_history:missing_source_copy",
+    statement: "candidate.sourceEvent = null;", patch: { sourceEvent: null } });
+}, deadline);
+
+test("History rejects a retained lane that differs from the binding", () => {
+  inspect(match, { stop: "history", reason: "inconsistent_history:retained_lane_mismatch",
+    statement: 'candidate.retained.laneKey = "other";', patch: { retained: { laneKey: "other", hash: issued } } });
+}, deadline);
+
 test("Conflicting evidence cannot grant permission", () => {
   const { input } = evidence(match);
-  const history = { stop: "history", reason: "inconsistent_history" } as const;
-  inspect(delivered, { ...history, statement: 'candidate.pointer = "b".repeat(64);', patch: { pointer: other } });
-  inspect(delivered, { ...history, statement: "candidate.sourceEvent = null;", patch: { sourceEvent: null } });
-  inspect(match, { ...history, statement: 'candidate.retained.laneKey = "other";', patch: { retained: { laneKey: "other", hash: issued } } });
   const original = JSON.parse(input.journalExport);
   const entry = original.journal.entries[0];
   const change = (statement: string, journal: object, reason: string, selected?: object) => inspectChangedExport("journal", {
