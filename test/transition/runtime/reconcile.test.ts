@@ -331,17 +331,17 @@ test("journal quarantine preserves validated exposure and separate histories", (
   assert.deepEqual(inspect(sample, "journal").result, result);
 });
 test("ordered rejections prevent classification until history and observation both agree", () => {
-  const sample = setup("lost-reply"), { input, operation, current } = sample;
+  const sample = withPacket("final-failed", "lost-reply"), { input, operation, current } = sample;
   const events = [otherHash, issuedHash].map((txHash, i) => ({ seq: i + 5, type: "pointer_rejected", data: { txHash } }));
-  input.operationExport = sql({ ...operation, events: [...operation.events, ...events] });
-  inspect(sample, "journal");
+  const operationExport = sql({ ...operation, events: [...operation.events, ...events] });
+  const rejected = { ...sample, input: { ...input, operationExport } };
+  assert.equal(inspect(rejected, "journal").result.trace.at(-2)?.outcome, "inconsistent_observation");
   assert.deepEqual(spies.journal.mock.calls[0]?.[1].rejectedHashes, [otherHash, issuedHash]);
   const observation: Observation = { kind: "conflict", why: "rejected", artifacts: [], source: input.binding.source };
-  input.recoveryBytes = encode({ ...current, event: { observation, nextExposure: "exposed" } });
-  assert.deepEqual(inspect(sample).permittedCalls, none);
-  input.operationExport = sql(operation);
-  input.recoveryBytes = encode(current);
+  rejected.input.recoveryBytes = encode({ ...current, event: { observation, nextExposure: "exposed" } });
+  assert.deepEqual(inspect(rejected, "journal").permittedCalls, none);
   assert.deepEqual(inspect(sample).permittedCalls, reads);
+  assert.equal(spies.classify.mock.calls.length, 1);
 });
 test("explicit absence, withholding and contradictory selection use their own rows", () => {
   for (const kind of ["unknown", "withheld", "conflict"] as const) {
@@ -364,10 +364,10 @@ test("explicit absence, withholding and contradictory selection use their own ro
 });
 
 const controls = ["final-failed", "missing content", "wrong slot", "stale state", "absent data", "wrong policy", "m+1 before m"];
-function withPacket(name = "final-failed") {
+function withPacket(name = "final-failed", id = "issued-match") {
   const pair: { packet: proof.Packet; expect: Omit<proof.Expect, "verification"> } =
     pinned("test/transition/demos/expectations.json", packetsPin)[name];
-  const sample = setup("issued-match", pair.expect.tx);
+  const sample = setup(id, pair.expect.tx);
   sample.input.packets.push(pair.packet);
   sample.input.packetExpectations.push(pair.expect);
   return { ...sample, ...pair };
