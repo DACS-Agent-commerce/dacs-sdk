@@ -108,6 +108,10 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   (see `recoveryWindows` below);
  * - `holdKitRead(phase)`: holds the next gated kit read of `phase` (`sign`, `confirmTx` or `broadcastTx`) before it reaches the
  *   port's reader, and returns `{ reached, release }`: `reached` resolves when the read is held, `release()` lets it go;
+ * - `fenceReached()`: read between event-loop turns, the fence the newest CREATE pass has asked for: `kit fence` once its
+ *   admission kit read is answered, `session fence` once it has then read the connection again, which the boundary does under
+ *   the kit fence with nothing awaited before it asks for the session's; null before those and from the next logged event on.
+ *   It logs nothing;
  * - `finalStopIndex(phase)`: in the log's last CREATE, the index among the phase's `stop` events of the last `stop` read before
  *   the phase's effect event: the gate's final stop check, except on a pass that carries an approval hold, where that last
  *   `stop` is the hold's read (see `assertCalibratedTail`);
@@ -120,9 +124,10 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  */
 export function createPublishTrace({ after = null } = {}) {
   const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), triggers = [], otherReads = new Map();
-  let held = null, barrier = null, connection = 'port';
+  let held = null, barrier = null, connection = 'port', fenceReached = null;
   // Every event source logs through here, so a trigger runs in the call that logs its event, before what that call does next.
   const record = (name, detail = null) => {
+    fenceReached = null;
     log.push(name);
     details.push(detail);
     const index = log.length - 1, operationId = passOperationId();
@@ -183,12 +188,19 @@ export function createPublishTrace({ after = null } = {}) {
     return stopped(...args);
   };
 
+  // The admission read's own `answer`, unchanged. Only promise steps are left between it and the pass's kit fence request.
+  function admissionAnswer(answer) {
+    answer.then(() => { fenceReached = 'kit fence'; }, () => {});
+    return answer;
+  }
+
   function readAuthority(connectionAuthority, args) {
     const { name, file } = testScope.getStore() === true ? { name: 'test-read', file: null } : readClassOf(stackNow());
     const operationId = passOperationId(), { phase } = phaseNow();
     if (name === 'other-read') otherReads.set(log.length, file);
     record(name, { operationId });
-    if (name !== 'kit-read' || operationId === null || held?.phase !== phase) return connectionAuthority(...args);
+    if (name === 'kit-read' && operationId === null) return admissionAnswer(connectionAuthority(...args));
+    if (name !== 'kit-read' || held?.phase !== phase) return connectionAuthority(...args);
     const { gate, reached } = held;
     held = null;
     reached.resolve();
@@ -233,7 +245,10 @@ export function createPublishTrace({ after = null } = {}) {
 
   function delegate(port) {
     connection = 'port';
-    const context = () => (connection === 'port' ? port.authority.context() : { ...port.authority.context(), connectionId: REPLACED_CONNECTION_ID });
+    const context = () => {
+      if (fenceReached === 'kit fence') fenceReached = 'session fence';
+      return connection === 'port' ? port.authority.context() : { ...port.authority.context(), connectionId: REPLACED_CONNECTION_ID };
+    };
     return Object.freeze({ authority: Object.freeze({ ...port.authority, context }), artifactAnchor: port.artifactAnchor, finalize: port.finalize,
       close: port.close, connectionAuthority: (...args) => readAuthority(port.connectionAuthority, args) });
   }
@@ -278,6 +293,7 @@ export function createPublishTrace({ after = null } = {}) {
     createWindows: (operationId, { since }) => createWindows(log, details, operationId, since),
     recoveryWindows: (operationId, { since }) => recoveryWindows(log, details, operationId, since),
     holdKitRead,
+    fenceReached: () => fenceReached,
     finalStopIndex,
     clientFinalCheckIndex,
     stopAt(phase, callback, { index }) {

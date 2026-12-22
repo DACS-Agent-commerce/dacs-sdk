@@ -79,6 +79,7 @@ export const WEIGHTS = {
     "artifact-publication.test.mjs": 0.8,
     "artifact-sdk-admission.test.mjs": 1.7,
     "bilateral-vet.test.mjs": 2.5,
+    "bin-exit.test.mjs": 1,
     "bounded-reads.test.mjs": 0.9,
     "buyer-access.test.mjs": 0.5,
     "canonical-job-boundaries.test.mjs": 0.9,

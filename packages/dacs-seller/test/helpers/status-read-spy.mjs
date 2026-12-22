@@ -1,11 +1,30 @@
 // Unshipped test helper for the status tests: a snapshot of a directory tree and a spy on what this process opens, reads, lists
-// and changes on disk. Import it before any seller module: it routes `better-sqlite3` through the counting constructor, so every
-// SQLite open of a module loaded later is recorded.
+// and changes on disk. Load modules that use better-sqlite3 or node:sqlite with a later `await import`, so both constructors are
+// counted. A static import of node:sqlite in the same graph binds the uncounted one first, for every later ESM import too.
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { databaseOpens } from './count-database-opens.mjs';
+
+// Install once, before a consumer saves the constructor or an ESM import binds it. This keeps counting
+// independent of whether a resolve hook sees require('node:sqlite'). Each spy reads its own slice of the log.
+const sqlite = createRequire(import.meta.url)('node:sqlite');
+sqlite.DatabaseSync = class DatabaseSync extends sqlite.DatabaseSync {
+  #entry;
+
+  constructor(...args) {
+    super(...args);
+    this.#entry = { path: String(args[0]), readonly: args[1]?.readOnly === true };
+    if (this.isOpen) databaseOpens.push(this.#entry);
+  }
+
+  open(...args) {
+    const result = super.open(...args);
+    databaseOpens.push(this.#entry);
+    return result;
+  }
+};
 
 // The calls that create, change or remove an entry, on node:fs and node:fs/promises.
 const CHANGES = ['appendFile', 'copyFile', 'link', 'mkdir', 'mkdtemp', 'rename', 'rm', 'rmdir', 'symlink', 'truncate', 'unlink', 'writeFile'];
@@ -32,12 +51,14 @@ export const writesWith = (flags) => (typeof flags === 'number' ? (flags & WRITE
 /**
  * Records, until `restore()`, every file open (`{ path, flags }`), every read's byte count (`{ requested, read }` for a handle
  * read, `{ read }` for a whole-file read), every directory listing through `opendir` (`{ path, entries }`, the entries handed
- * out), every call that changes an entry (`{ call, path }`) and every SQLite open (`sqliteOpens()`, `{ path, readonly }`).
+ * out), every call that changes an entry (`{ call, path }`) and SQLite opens (`sqliteOpens()`, `{ path, readonly }`).
+ * Counts better-sqlite3 constructor calls and successful node:sqlite opens through the counting constructor, including deferred opens.
  * Returns those records and `restore()`.
  */
 export function installStatusReadSpy() {
   const records = { opens: [], reads: [], listings: [], changes: [] };
   const sqliteFrom = databaseOpens.length, saved = [];
+  let sqliteTo;
   const replace = (target, name, wrapper) => { saved.push([target, name, target[name]]); target[name] = wrapper(target[name]); };
   const opened = (path, flags) => records.opens.push({ path: String(path), flags: flags ?? 'r' });
   for (const name of CHANGES) {
@@ -61,7 +82,8 @@ export function installStatusReadSpy() {
     return result;
   });
   syncBuiltinESMExports();
-  return Object.freeze({ ...records, sqliteOpens: () => databaseOpens.slice(sqliteFrom), restore() {
+  return Object.freeze({ ...records, sqliteOpens: () => databaseOpens.slice(sqliteFrom, sqliteTo), restore() {
+    sqliteTo ??= databaseOpens.length;
     for (const [target, name, real] of saved.reverse()) target[name] = real;
     saved.length = 0;
     syncBuiltinESMExports();
