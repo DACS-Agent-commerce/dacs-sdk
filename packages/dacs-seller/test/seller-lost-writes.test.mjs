@@ -15,6 +15,7 @@ const { paymentEvidenceHostWorld } = await import('./helpers/payment-evidence-ho
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
 const { deliverableAddress, deliveryEvidenceAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { createSellerDurableState } = await import('../src/dacs/seller-durable-state.mjs');
 setPurchaseAdmission('held');
 
 const ROW_TIMEOUT_MS = 120_000;
@@ -252,12 +253,32 @@ for (const { title, sends, landed = false, first = () => undefined, answer = () 
   });
 }
 
+// Saves the order's payment work as an earlier version did, without `fields`, while the host is down.
+async function saveWithout(world, jobId, fields) {
+  const { listingPin } = world.host;
+  await world.host.close();
+  const state = await createSellerDurableState({ dir: join(world.dataDirectory, 'seller'), integritySigner: world.roles.integritySigner, listingPin });
+  try {
+    await state.withJob(jobId, (session) => {
+      for (const field of fields) {
+        assert.ok(Object.hasOwn(session.nativeEvidenceWork, field), `the order names its ${field}`);
+        delete session.nativeEvidenceWork[field];
+      }
+      state.saveSession(session);
+    });
+  } finally { state.close(); }
+  await world.reopen();
+}
+
 const LOST_PAYMENT_RECORDS = [
-  { title: 'the node clearly misses it', held: null },
+  { title: 'the node clearly misses it' },
   { title: 'the new confirmation names a fee, until one names none again', held: namesFee },
+  { title: 'an older version saved the order without a journal version', missing: ['journalVersion'] },
+  { title: 'an older version saved the order without naming its wallet journal', missing: ['journalVersion', 'walletJournal'], resent: false },
 ];
-for (const { title, held } of LOST_PAYMENT_RECORDS) {
-  test(`a lost payment record is sent again once, unchanged, and the paid order is delivered when ${title}`, { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
+for (const { title, held = null, missing = null, resent = true } of LOST_PAYMENT_RECORDS) {
+  const outcome = resent ? 'sent again once, unchanged, and the paid order is delivered' : 'not sent again and the paid order stays held';
+  test(`a lost payment record is ${outcome} when ${title}`, { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
     const world = await paymentEvidenceHostWorld(t, { live: null }), { node } = world;
     const [job] = world.jobs, txHash = await job.pay(), address = world.evidenceAddress(job.jobId);
     const recordSends = () => node.broadcasts.filter((transaction) => addressOf(transaction) === address);
@@ -275,13 +296,14 @@ for (const { title, held } of LOST_PAYMENT_RECORDS) {
       }
       clear();
     }
+    if (missing !== null) await saveWithout(world, job.jobId, missing);
     for (const restart of [false, true]) {
       if (restart) await world.reopen();
       const { body } = await job.claimOnWire(txHash);
-      assert.deepEqual([body.status, body.delivery?.status], ['payment-evidenced', 'delivery-ready']);
-      assert.deepEqual(recordSends(), [lost, lost], 'the same signed record, sent once more');
+      assert.deepEqual([body.status, body.delivery?.status], resent ? ['payment-evidenced', 'delivery-ready'] : ['held', undefined]);
+      assert.deepEqual(recordSends(), resent ? [lost, lost] : [lost], 'only the same signed record, at most once more');
     }
     assert.equal(world.signedNonces(address).length, 1, 'the seller signed the record once');
-    assert.equal(world.deliveries(job.jobId), 1, 'one delivery for the payment');
+    assert.equal(world.deliveries(job.jobId), resent ? 1 : 0, 'one delivery, and only for a recorded payment');
   });
 }
