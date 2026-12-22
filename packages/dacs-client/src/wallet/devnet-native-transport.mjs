@@ -14,7 +14,7 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent, withheldBroadcast } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
@@ -61,9 +61,6 @@ const ADDRESS = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const CONTEXT = ['network', 'endpoint', 'transportAuthority', 'connectionId'];
 const sameContext = (a,b) => CONTEXT.every((k) => a?.[k] === b?.[k]);
-// A lane or intent record the broadcast finished at its last check, before anything was sent: it holds no lane and
-// its bytes may be confirmed and broadcast again.
-const withheldBroadcast = (record) => record?.stage === 'failed' && record.failure?.withheld === true;
 // RPC auth headers are fresh and single-use. Wallets stamp them with their own
 // clock in ms and sign a new set for every request (the embedded wallet for
 // bind and signature, the SDK for confirmTx and broadcastTx), so a set more

@@ -51,6 +51,34 @@ async function reportedPurchase(t, key) {
   return { w, p };
 }
 
+const laneKeyOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
+const intentKeyOf = (hash) => `devnet/native-transfer/${hash}`;
+const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+const CONFIRMED = [['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-acknowledged']];
+const WITHHELD = [['p2', 'signed'], ['p2', 'dispatch-started'], ['p2', 'dispatch-withheld']];
+
+// Appends `[passId, state]` records of one signed transaction to the payer lane's dispatch history, as the effect boundary does.
+async function recordPasses(w, p, transaction, passes) {
+  const history = createEffectHistory({ journal: w.durable }), text = JSON.stringify(transaction);
+  for (const [passId, state] of passes) {
+    await history.append({ lane: laneKeyOf(w), artifactHash: sha256Hex(text), passId, state, operationId: p.operationId, pinVersion: w.native.source.pins.pinVersion,
+      ...(state === 'signed' ? { bytes: Buffer.from(text).toString('base64') } : {}) });
+  }
+}
+
+// What the transport leaves when the last check refuses the purchase's broadcast of A: both rows finished as withheld, and a
+// dispatch history whose one dispatch pass was withheld. The node does not know A. `passes` replaces that history. Returns the
+// row as the send `started` it and as the refusal `finished` it.
+async function withholdPayment(w, p, { passes = [...CONFIRMED, ...WITHHELD] } = {}) {
+  const started = await w.sendRecorded(p, { stage: 'broadcast-started', hash: A });
+  const finished = { ...started, stage: 'failed', failure: { withheld: true } };
+  await w.durable.put(intentKeyOf(A), finished);
+  await w.durable.put(laneKeyOf(w), finished);
+  await recordPasses(w, p, finished.signedTransaction, passes);
+  w.node.set(p, { hash: A, mode: 'not-found' });
+  return { started, finished };
+}
+
 // The node's included observation and canonical body of A for the purchase's tuple, with the members `change` names replaced.
 function cannedAnswer(w, p, change = {}) {
   const { from, target, amountOs, expectedNonce } = w.coordinates.get(p.operationId);
@@ -323,5 +351,154 @@ test('a hash whose pointer the readback rejected is not attached again by recove
   assert.equal(ofType(w, p, 'broadcast_reported').length, 1);
   assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null);
   assert.equal(w.operation(p).status, 'payment_uncertain');
+  assert.equal(w.sends(), 0);
+});
+
+for (const restarts of [false, true]) {
+  test(`a payment withheld before its send can be cancelled after a recheck and then frees the next purchase, restarts between the steps: ${restarts}`, async (t) => {
+    const { w, p } = await issued(t, 'TEST-withheld', { fileBacked: true });
+    const step = async () => { if (restarts) await w.restart(); };
+    await withholdPayment(w, p);
+    await step();
+    const rows = w.rows(), journal = await w.durable.entries();
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const { operation, verification } = await w.recheck(p);
+      assert.deepEqual([operation.status, verification], ['payment_handoff', { outcome: 'no_transaction_reported' }]);
+    }
+    assert.equal(w.rows(), rows);
+    assert.deepEqual((await w.durable.entries()).filter(([key]) => key.startsWith('devnet/native-')), journal.filter(([key]) => key.startsWith('devnet/native-')));
+    await step();
+    // The recheck frees nothing by itself: the withheld payment blocks the wallet until it is cancelled.
+    await assert.rejects(w.handOff('TEST-withheld-too-early', { createNonce: p.createNonce }), code('unresolved_payment'));
+    const { from, payload } = w.coordinates.get(p.operationId);
+    const ended = await cancel(w, p);
+    assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
+    assert.equal(await w.native.source.nativeTransferCancelled(from, payload), true);
+    await step();
+    const next = await w.issue('TEST-withheld-next', { createNonce: p.expectedNonce });
+    assert.equal(w.operation(next).status, 'payment_handoff');
+    assert.equal(w.sends(), 0);
+  });
+}
+
+test('a payment withheld once and sent later is found by the recheck at every stage of that send and is never cancelled', async (t) => {
+  const resend = [['p3', 'signed'], ['p3', 'dispatch-started']];
+  const legs = [
+    ['started', 'broadcast-started', resend, 'pending'],
+    ['accepted', 'broadcast-accepted', [...resend, ['p3', 'dispatch-acknowledged']], 'pending'],
+    ['unknown', 'broadcast-started', [...resend, ['p3', 'dispatch-unknown']], 'not-found'],
+  ];
+  for (const [name, stage, passes, mode] of legs) {
+    const { w, p } = await issued(t, `TEST-resent-${name}`, { fileBacked: true });
+    const { finished } = await withholdPayment(w, p);
+    assert.equal((await w.recheck(p)).verification.outcome, 'no_transaction_reported', name);
+    await w.sendRecorded(p, { stage, hash: A });
+    await recordPasses(w, p, finished.signedTransaction, passes);
+    w.node.set(p, { hash: A, mode });
+    await w.restart();
+    const { operation, verification } = await w.recheck(p);
+    assert.deepEqual([operation.status, verification.outcome], ['broadcast_reported', 'awaiting_inclusion'], name);
+    await assert.rejects(cancel(w, p), code('invalid_state'), name);
+    await assert.rejects(w.handOff(`TEST-resent-next-${name}`, { createNonce: p.createNonce }), code('unresolved_payment'), name);
+    w.node.set(p, { hash: A, mode: 'executed' });
+    assert.equal((await w.recheck(p)).verification.outcome, 'verified', name);
+    assert.equal(w.sends(), 0, name);
+  }
+});
+
+const put = (w, key, row) => w.durable.put(key, row);
+const putBoth = async (w, row) => { await put(w, intentKeyOf(A), row); await put(w, laneKeyOf(w), row); };
+for (const [name, seed] of [
+  ['only the intent row withheld', async (w, p) => { const { started } = await withholdPayment(w, p); await put(w, laneKeyOf(w), started); }],
+  ['only the lane row withheld', async (w, p) => { const { started } = await withholdPayment(w, p); await put(w, intentKeyOf(A), started); }],
+  ['a lane row that names a later transfer', async (w, p) => { await withholdPayment(w, p); await w.sendRecorded(p, { hash: B, nonce: p.expectedNonce + 1 }); }],
+  ['rows that failed for another reason', async (w, p) => { const { finished } = await withholdPayment(w, p); await putBoth(w, { ...finished, failure: { blockNumber: 7, nonceFence: p.expectedNonce - 1 } }); }],
+  ['rows that hold a receipt', async (w, p) => { const { finished } = await withholdPayment(w, p); await putBoth(w, { ...finished, receipt: { blockNumber: 7 } }); }],
+  ['no dispatch history', (w, p) => withholdPayment(w, p, { passes: [] })],
+  ['no withheld dispatch in the history', (w, p) => withholdPayment(w, p, { passes: CONFIRMED })],
+  ['a dispatch with no recorded end', (w, p) => withholdPayment(w, p, { passes: [...CONFIRMED, ...WITHHELD.slice(0, 2)] })],
+  ['another dispatch the node answered', (w, p) => withholdPayment(w, p, { passes: [...CONFIRMED, ...WITHHELD, ['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-acknowledged']] })],
+  ['an unreadable history', async (w, p) => { await withholdPayment(w, p); await put(w, `eb/${encodeURIComponent(laneKeyOf(w))}/TEST-not-a-record`, {}); }],
+  ['other signed bytes of the same transfer', async (w, p) => { const { started } = await withholdPayment(w, p); await recordPasses(w, p, { ...started.signedTransaction, hash: B }, CONFIRMED); }],
+  ['another broadcast row of the same transfer', async (w, p) => { const { started } = await withholdPayment(w, p); await put(w, intentKeyOf(B), { ...started, stage: 'broadcast-accepted', hash: B, signedTransaction: { ...started.signedTransaction, hash: B } }); }],
+  ['the transfer pending at the node', async (w, p) => { await withholdPayment(w, p); w.node.set(p, { hash: A, mode: 'pending' }); }],
+  ['the transfer included by the node', async (w, p) => { await withholdPayment(w, p); w.node.set(p, { hash: A, mode: 'executed' }); }],
+  ['a status answer that says more than unknown', async (w, p) => { await withholdPayment(w, p); w.native.statusAnswer = { state: 'unknown', blockNumber: 7 }; }],
+  ['its nonce already used', async (w, p) => { await withholdPayment(w, p); w.chainNonce = p.expectedNonce; }],
+  ['a live claim', async (w, p) => { await withholdPayment(w, p); await w.claimRow(p); }],
+  ['a wallet error', async (w, p) => { await withholdPayment(w, p); await w.reportWalletError(p); }],
+  ['a saved hash with no stored report', async (w, p) => { await withholdPayment(w, p); assert.ok(w.coordinates.reportHash(p.operationId, A)); }],
+]) {
+  test(`a withheld payment is not answered as unsent, cancelled or free to pay again with ${name}`, async (t) => {
+    const { w, p } = await issued(t, 'TEST-doubt');
+    await seed(w, p);
+    const answer = await w.recheck(p).then(({ verification }) => verification.outcome, (error) => { assert.ok(uncertain(error), `${error.code} ${error.message}`); return error.code; });
+    assert.notEqual(answer, 'no_transaction_reported');
+    const cancelled = await cancel(w, p).then((result) => result.cancelled, (error) => { assert.equal(error.code, 'invalid_state'); return false; });
+    assert.equal(cancelled, false);
+    assert.notEqual(w.operation(p).status, 'cancelled');
+    if (w.operation(p).status !== 'settled_verified') await assert.rejects(w.handOff('TEST-doubt-next', { createNonce: w.chainNonce }), code('unresolved_payment'));
+    assert.equal(w.sends(), 0);
+  });
+}
+
+test('a claim, or an unreadable nonce or status, refuses the recheck of a withheld payment with its cause, writes nothing and leaves the next recheck to decide', async (t) => {
+  const { w, p } = await issued(t, 'TEST-withheld-ask-again');
+  await withholdPayment(w, p);
+  const rows = w.rows(), nonce = w.chainNonce;
+  w.chainNonce = 'TEST-malformed';
+  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause?.message === 'nonce response is malformed');
+  w.chainNonce = nonce;
+  const { statusAnswer } = w.native;
+  Object.defineProperty(w.native, 'statusAnswer', { configurable: true, get() { throw new Error('TEST-dropped-read'); } });
+  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause?.message === 'TEST-dropped-read');
+  Object.defineProperty(w.native, 'statusAnswer', { configurable: true, writable: true, value: null });
+  await assert.rejects(w.recheck(p), uncertain);
+  w.native.statusAnswer = {};
+  await assert.rejects(w.recheck(p), uncertain);
+  w.native.statusAnswer = statusAnswer;
+  await w.claimRow(p);
+  await assert.rejects(w.recheck(p), uncertain);
+  await w.claimRow(p, { expiresInMs: 0 });
+  assert.equal(w.rows(), rows);
+  assert.equal((await w.recheck(p)).verification.outcome, 'no_transaction_reported');
+  assert.equal(w.rows(), rows);
+  assert.equal((await cancel(w, p)).cancelled, true);
+  assert.equal(w.sends(), 0);
+});
+
+for (const [name, start] of [
+  ['a lease is claimed', (w, p) => w.claimRow(p)],
+  ['the same bytes are sent', (w, p) => w.sendRecorded(p, { hash: A })],
+]) {
+  test(`a withheld payment is not answered as unsent when ${name} during the recheck's node reads`, async (t) => {
+    const { w, p } = await issued(t, 'TEST-withheld-race');
+    await withholdPayment(w, p);
+    const rows = w.rows(), hold = w.holdNodeRead();
+    const recheck = w.recheck(p);
+    await hold.reached;
+    await start(w, p);
+    hold.release();
+    await assert.rejects(recheck, uncertain);
+    assert.equal(w.rows(), rows);
+    assert.equal(w.operation(p).status, 'payment_handoff');
+    assert.equal((await cancel(w, p)).cancelled, false);
+    assert.equal(w.sends(), 0);
+  });
+}
+
+test('a withheld payment whose hash is already attached stays refused to cancel and settles only once the same bytes are sent', async (t) => {
+  const { w, p } = await issued(t, 'TEST-withheld-attached');
+  const { finished } = await withholdPayment(w, p);
+  assert.ok(w.coordinates.reportHash(p.operationId, A));
+  w.ops.transition(p.operationId, 'payment_handoff', 'broadcast_reported', { data: { txHash: A, source: 'retained-native-journal' } });
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  await assert.rejects(cancel(w, p), code('invalid_state'));
+  await assert.rejects(w.handOff('TEST-withheld-attached-next', { createNonce: p.createNonce }), code('unresolved_payment'));
+  await w.sendRecorded(p, { hash: A });
+  await recordPasses(w, p, finished.signedTransaction, [['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-acknowledged']]);
+  w.node.set(p, { hash: A, mode: 'executed' });
+  const { operation, verification } = await w.recheck(p);
+  assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', A]);
   assert.equal(w.sends(), 0);
 });
