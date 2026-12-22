@@ -489,6 +489,42 @@ describe("DemosAdapter.anchorAndWait", () => {
     await lease.release();
   });
 
+  it.each([
+    ["unused", 8],
+    ["used", 9],
+  ])("sends no later write while a DEM transfer is recorded as failed with its nonce %s", async (_use, accountNonce) => {
+    const { adapter, raw, wallet } = await makeAdapter();
+    const txRef = "9a".repeat(32);
+    const acquire = () => writeJournal.acquire({ chainIdentity: "test-chain", wallet: wallet.toLowerCase() });
+    const first = await acquire();
+    await first.put(pendingNativeTransfer(
+      first.generation, wallet.replace(/^0x/, ""), "cd".repeat(32), txRef, 9,
+    ));
+    await first.release();
+    raw.nodeCall.mockResolvedValue({ state: "failed" });
+    raw.getTxByHash.mockResolvedValue({ hash: txRef, status: "failed", blockNumber: 44 });
+    raw.getAddressNonce.mockResolvedValue(accountNonce);
+
+    const agreement = asAnchorError(await adapter.anchorWriteOnce(
+      "dacs4:agreement:after-failed-transfer", { value: 1 }, { timeoutMs: 1_000, pollMs: 1 },
+    ).catch((error: unknown) => error));
+    expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
+    expect(agreement.code).toBe("demos-write-unresolved");
+    expect(agreement.message).toMatch(/refusing a potentially conflicting nonce/);
+
+    // The next transfer reconciles the journal under its own lease before it signs.
+    const second = await acquire();
+    const transfer = asAnchorError(await adapter.reconcileWalletJournal(second, 1_000, { pollMs: 1 })
+      .catch((error: unknown) => error));
+    expect(transfer.code).toBe("demos-write-unresolved");
+    expect(transfer.message).toContain(txRef);
+    expect(transfer.message).toContain("recorded as failed");
+    expect(transfer.message).toContain("the wallet stays blocked; nothing is resent");
+    expect(second.snapshot.records).toMatchObject([{ txRef, stage: "broadcast-intent" }]);
+    await second.release();
+    expect(raw.tx.broadcast).not.toHaveBeenCalled();
+  });
+
   it("binds a mutable create to the nonce used to derive its address", async () => {
     const { adapter, raw } = await makeAdapter();
 
