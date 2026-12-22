@@ -660,7 +660,7 @@ the two values must match rather than silently defaulting or dropping the
 configured discriminator.
 
 The inclusion wait is bounded independently of the broadcast response and never
-starts a second SDK broadcast. Demos SDK 4.0.34 sets a default deadline of
+starts a second SDK broadcast. Demos SDK 4.0.35 sets a default deadline of
 120 seconds per HTTP attempt. It can retry reads but sends `broadcastTx` only
 once. If the acknowledgement is lost, keep the marker and checkpoint and
 reconcile the original transaction hash with read-only queries. Stopping the
@@ -1107,7 +1107,7 @@ used without pulling in `demosdk`:
 | --- | --- | --- |
 | `@kynesyslabs/dacs` | optional (`createAgent` needs `demosdk`) | pure verification, or building live agents |
 | `@kynesyslabs/dacs/substrate` | optional (lazy at runtime; `initialize()`/`connect()` need `demosdk`) | Demos adapter (`DemosAdapter`); importing, constructing, and explicit-owner HTTP scans work without `demosdk`; `raw` is available after `await adapter.initialize()` or `await adapter.connect()` |
-| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.34 | a check before each signature and send of one connected demosdk wallet |
+| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.35 | a check before each signature and send of one connected demosdk wallet |
 | `@kynesyslabs/dacs/cli` | no by default | read-only doctor helpers |
 | `@kynesyslabs/dacs/rails` | no | x402 buyer settlement and seller paywall, evm-erc20, provider-injected AP2 and Solana SPL safety cores, and optional AP2 admission/provider/replay adapters |
 | `@kynesyslabs/dacs/registry` | no | resolve steward-signed rails/recipes; rail dispatch |
@@ -1171,7 +1171,7 @@ Install it right after connecting the wallet. It supports ed25519 wallets only;
 another algorithm, and the deprecated raw-key signers `tx.signWithAlgorithm`,
 `transactions.sign`/`signWithAlgorithm` and `DemosTransactions.sign`/`signWithAlgorithm`,
 refuse with `write_attempt_unsupported_signer`. The guard was reviewed against
-demosdk 4.0.34 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
+demosdk 4.0.35 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
 checks requests on that Axios copy. Install exactly those versions, with one
 Axios copy that both demosdk and `@kynesyslabs/dacs` resolve (npm's usual
 hoisted layout). With any other demosdk, a separate Axios copy under demosdk,
