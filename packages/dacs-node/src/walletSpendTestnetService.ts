@@ -235,9 +235,8 @@ function x402Lane(stores: Lane["stores"], policy: Lane["policy"], reader: Readon
 
 /**
  * The DEM lane: Demos testnet reads and its chain rule. It binds no validBefore: a signed DEM
- * transfer carries no expiry. Each new hold binds the wallet's next account nonce instead, so the
- * hold ends when the chain shows its transfer, or shows that nonce used by a transaction that pays
- * the payee nothing.
+ * transfer carries no expiry. Each new hold binds the wallet's next account nonce instead, and only a
+ * transfer with that nonce can settle it. The hold ends only when the chain shows its payment.
  */
 function payDemLane(
   stores: Lane["stores"],
