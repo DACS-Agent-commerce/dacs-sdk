@@ -519,7 +519,7 @@ The entry also re-exports the boolean capability checks `isDevnetAgreementTransp
 ## Seller transport composition
 
 `createSourceDemoSellerTransport({authority, sessionPolicyFor, endpointProofFor, effectBoundary, delegatedCommandsFor})` takes the required expiry policy, endpoint proof resolver and effect boundary. The endpoint proof resolver is accepted but not read for a delegated purchase. `delegatedCommandsFor(operation)` returns `{ endpoint, approval }` for a delegated purchase.
-The buyer supplies synchronous methods `approval.readBeginState(purchaseId)` for begin and `approval.read(purchaseId)` for subsequent requests.
+The buyer supplies synchronous methods `approval.readBeginState(purchaseId)` for begin and `approval.read(purchaseId)` for subsequent requests. `createDelegatedPurchaseApprovalReader` (see Delegated approval reader) builds both over the purchase store.
 The client checks approval before reserving a begin, before writing each request and before returning a verified answer.
 The client saves a digest of the complete admission binding alongside the begin proof. A change to the connection or authority stops the purchase with `approval_scope_changed` before payment. After the transfer is verified, a Node wallet can continue delivery on a fresh connection with the same buyer, durable journal, network profile, identity record, endpoint and transport authority. The approval reader must still return the current binding and the original signed delegation.
 A missing endpoint or reader method refuses the request with `seller_agent_unavailable`. Supplying `sessionSignerFor` refuses `session_signer_unsupported` before any other option is checked. The buyer signs no seller request. Prepare declares this transport in the terms only together with `nativeAgreementPayment` and `nativePaymentEvidence`; without all three it rejects with `seller_agent_unavailable` before anything is signed or saved.
@@ -629,6 +629,26 @@ const challenges = createPurchaseChallenges({
 - `issue` needs an account id (`challenge_account_required`). Every challenge is signed under the one `origin` the host passes at construction. An `origin` given to `issue` refuses `challenge_origin_not_accepted`. `purchaseApprovalChallengeText` rebuilds the signed text from the fields `issue` returns and that origin. The first line uses the full origin when the hostname starts with dacs- or when the hostname is demos-web2, l2ps-im or l2ps-settlement and the port is non-default. This keeps the challenge clear of the SDK's reserved message prefixes.
 - `verifyAndConsume` reads, checks and consumes a challenge in one store transaction, so a challenge is consumed at most once, and only for a signature by its own wallet.
 
+### Delegated approval reader
+
+`createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})` returns the frozen `{readBeginState, read}` of one purchase, answered from the purchase store.
+
+```js
+const delegatedCommandsFor = operation => ({
+  endpoint: operation.state.protocol.listing.seller.publicEndpoint,
+  approval: createDelegatedPurchaseApprovalReader({
+    db, accountId: operation.accountId, purchaseId: operation.id, binding: session.binding,
+  }),
+});
+```
+
+- Make a new reader at each lookup. Both methods are synchronous, run one SELECT on `db` and work inside an open store transaction. They write, ask and keep nothing, and there is nothing to close.
+- `binding` is the live session's own binding object, not a copy. After a restart, pass the new session's binding.
+- While the purchase may not ask its seller, both methods answer `{current: false, code}`. `approval_missing` is another purchase or account, or a purchase with no saved begin (for `read`, also no signed delegation). `approval_terminal` is a closed purchase; a paid one stays open until its delivery is final. `approval_withdrawn` is a row with a `withdrawn_at` value. `approval_unreadable` is saved data that cannot be read or does not match.
+- `readBeginState` answers `{current: true}` only while the Agreement is pending. `read` returns the buyer claim, the saved signed delegation and its revision, both deadlines and the binding. After the payment is approved it adds the approval's time and amount, taken only from the purchase wallet's own approval over the challenge this purchase used. It checks that signature again, and that the signed text names the saved purpose, wallet, purchase, terms and amount.
+- An answer is an observation, not a permission. Time limits stay with the client.
+- Construction throws `TypeError('approval_reader_invalid')` for a missing, extra or malformed input. On a store without the `withdrawn_at` column it throws SQLite's own error.
+
 ### Buyer host inputs and approvals
 
 These root exports serve a buyer host that runs its purchase driver as a child process and keeps the approval decision in the parent.
@@ -689,6 +709,8 @@ Use main and TEMP only; detach all other schemas before a package transaction. A
 The required schema objects are supplied by `PURCHASE_STATE_SCHEMA`; the application owns initialization and migrations.
 
 The `job_id` column of `operations` and its unique index `operations_job_id_unique` reserve each protocol purchase's job id when the host's `createIdempotent` writes it to `job_id`; keep both when extending the schema (purchases without a protocol job store NULL). `createPurchaseService` generates the id inside the create transaction and passes it to `createIdempotent` as jobId. Construction refuses with code schema_migration_required when `operations` has no `job_id` column or no unique index on `job_id` alone; a partial unique index does not count. The reservation also depends on the host's `createIdempotent` writing jobId to `job_id` in the same insert as the terms, which the package cannot check; it must throw an `OperationError` with code job_id_collision when the index refuses the id. The service then retries with a new id, at most 3 attempts, and otherwise fails with code job_id_unavailable having written nothing.
+
+The nullable `withdrawn_at` column of `operations` is NULL on every new purchase, and nothing in this package sets it. The delegated approval reader answers `approval_withdrawn` for any other value. Applying the schema again does not add the column to an existing table. Without it `createPurchaseService` refuses with code `schema_migration_required`, and `createPurchaseOperations` and `createDelegatedPurchaseApprovalReader` throw SQLite's own error. Start from a new database.
 
 | Kind | Name |
 | --- | --- |

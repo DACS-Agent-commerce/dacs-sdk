@@ -439,7 +439,8 @@ function readApproval(read, id, fields) {
   return answer;
 }
 
-function approvalDate(value) {
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
   const ms = Date.parse(value);
   if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) throw unreadable(value);
   return ms;
