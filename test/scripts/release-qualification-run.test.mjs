@@ -2106,6 +2106,8 @@ test("plugin wrapper admits an SDK dependency set equal to the reviewed manifest
   await modify({ ...withoutSdk, renamed: spec }, "sdk-set");
   await modify(withoutSdk, "sdk-set", { devDependencies: { [sdkName]: spec } });
   await modify({ shared: "1.0.0" }, "sdk-set");
+  const empty = await pluginFixture(workDirectory(t), "http-mcp", { dependencies: { shared: "1.0.0" } });
+  await refusePlugin(empty, manifestMismatch("sdk-set"), 3);
   await modify({ ...manifest.dependencies, [demoName]: "1.0.0" }, "manifest-member");
   await writeManifest(tree, { ...manifest, dependencies: { ...manifest.dependencies, [sdkName]: "^1.0.0" } });
   await passPlugin(fixture);
@@ -2326,6 +2328,7 @@ test("plugin wrapper refuses a tree, listing or file over its entry and size lim
   results[1].stdout += row(20_000);
   await refusePlugin(fixture, limit);
   results[1].stdout = listing;
+  await truncate(join(tree, file), 0);
   await truncate(join(tree, file), 16 * MEBIBYTE + 1);
   const opened = [];
   const fs = { ...nodeEvidenceFs, open(path, flags) { opened.push(path); return nodeEvidenceFs.open(path, flags); } };

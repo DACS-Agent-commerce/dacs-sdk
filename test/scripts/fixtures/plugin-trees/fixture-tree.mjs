@@ -11,9 +11,11 @@ const git = (cwd, ...args) => execFileSync("git", args, {
   cwd, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
 });
 
-function reviewedFiles(checkout, folder, tree, plugin, { buildOutput, fileBytes, suiteSize }) {
+function reviewedFiles(checkout, folder, tree, plugin, { buildOutput, fileBytes, suiteSize, dependencies }) {
   const source = join(checkout, folder);
   cpSync(join(import.meta.dirname, `${plugin}-shape`), source, { recursive: true });
+  const manifest = join(source, "package.json");
+  if (dependencies) writeFileSync(manifest, JSON.stringify({ ...json(manifest), dependencies }));
   const suitePath = join(source, "qualification-suite.json"), suite = json(suitePath);
   const [file] = suite.files;
   if (buildOutput) Object.assign(suite, { build: "build", buildOutput });
@@ -22,7 +24,7 @@ function reviewedFiles(checkout, folder, tree, plugin, { buildOutput, fileBytes,
   cpSync(source, tree, { recursive: true });
   const ids = Object.fromEntries(readdirSync(source).map(name => [name, git(source, "hash-object", "--no-filters", name).trim()]));
   const listing = Object.entries(ids).map(([name, id]) => `100644 blob ${id}\t${folder}/${name}\0`).join("");
-  return { file, suite, listing, oid: ids["package.json"], reviewed: readFileSync(join(source, "package.json"), "utf8") };
+  return { file, suite, listing, oid: ids["package.json"], reviewed: readFileSync(manifest, "utf8") };
 }
 
 function candidate(tree, archives) {

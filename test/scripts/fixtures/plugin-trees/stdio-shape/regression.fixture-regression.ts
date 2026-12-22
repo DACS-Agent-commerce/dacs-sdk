@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-test("the regression runs as a local module", () => {
+await test("the regression runs as a local module", () => {
   assert.ok(import.meta.url.startsWith("file:"));
 });
