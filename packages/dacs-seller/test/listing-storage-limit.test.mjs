@@ -23,7 +23,8 @@ const railAuthority = () => ({ trustPhase: 'PA-1', trustPolicyAcceptsPA1: true, 
   inCodeDefinitions: [{ railId: 'demos-native:DEM', railVersion: 1, phaseHandler: 'pay-dem', governanceAnchoring: 'in-code', signatureValid: true }] });
 
 function listingDraft(offering = {}) {
-  const { signature, ...draft } = fixtureListing(seller, { now: NOW });
+  const draft = { ...fixtureListing(seller, { now: NOW }) };
+  delete draft.signature;
   return { ...draft, offering: { ...draft.offering, ...offering } };
 }
 
