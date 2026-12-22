@@ -197,6 +197,29 @@ export { nativeWalletLaneKey };
 /** decodeSignedTransaction(bytes) returns the transaction a dispatch history `signed` record holds: its base64 bytes as UTF-8 JSON. Throws for bytes that are not. Package-internal. */
 export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
 
+const nativeAddress = (v) => { const m = typeof v === 'string' ? /^(?:0x)?([0-9a-fA-F]{64})$/.exec(v.trim()) : null; return m ? `0x${m[1].toLowerCase()}` : null; };
+const decimalOs = (v) => typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) > 0n ? v : null;
+const settledAmountOs = (projected, argument) => {
+  if (typeof argument === 'string') return decimalOs(argument) !== null && (decimalOs(projected) ?? (Number.isSafeInteger(projected) && projected > 0 ? String(projected) : null)) === argument ? argument : null;
+  return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
+};
+/**
+ * nativeTransferTerms(content) returns a native send's settlement terms `{ payer, nonce, to, amountOs }`, read as settlement
+ * reads them (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles on): the payer (from_ed25519_address
+ * when present, else from), the nonce (an integer, or its decimal text as a node projects it), the payee (content.to, which
+ * must equal the send's own payee argument) and the amount in OS (the send's amount argument; a decimal OS string with
+ * content.amount the same OS as a string or number, or a whole-DEM number equal to content.amount). Addresses are compared as
+ * 0x and lowercase hex. A term settlement cannot read is null; null for anything not native. Package-internal.
+ */
+export const nativeTransferTerms = (content) => {
+  if (content?.type !== 'native') return null;
+  const args = Array.isArray(content.data) && content.data[0] === 'native' && Array.isArray(content.data[1]?.args) && content.data[1].args.length === 2 ? content.data[1].args : null;
+  const nonce = nodeProjectedNonce(content.nonce);
+  const to = nativeAddress(content.to);
+  return { payer:nativeAddress(content.from_ed25519_address === undefined ? content.from : content.from_ed25519_address),nonce,
+    to:to !== null && args && nativeAddress(args[0]) === to ? to : null,amountOs:args ? settledAmountOs(content.amount,args[1]) : null };
+};
+
 // transportOwner owns the ACTUAL endpoint/connection. acquireConnectionFence()
 // returns { context, release() }, holding that connection until release; its
 // { address } argument names the wallet the fence is for, if any. The
@@ -651,29 +674,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // it was refused for (nativeTransferRefused). One entry per payload, the
   // last REFUSALS_KEPT; only the payer's own signed requests reach a gate.
   const refusedKey = (address) => `devnet/refused-transfers/${JSON.stringify([pinned.network,pinned.chainIdentity,address])}`;
-  // A native send's settlement terms, read as settlement reads them
-  // (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles
-  // on): the payer (from_ed25519_address when present, else from), the nonce
-  // (an integer, or its decimal text as a node projects it), the payee
-  // (content.to, which must equal the send's own payee argument) and the
-  // amount in OS (the send's amount argument; a decimal OS string with
-  // content.amount the same OS as a string or number, or a whole-DEM number
-  // equal to content.amount). Addresses are compared as 0x and lowercase hex.
-  // A term settlement cannot read is null; null for anything not native.
-  const nativeAddress = (v) => { const m = typeof v === 'string' ? /^(?:0x)?([0-9a-fA-F]{64})$/.exec(v.trim()) : null; return m ? `0x${m[1].toLowerCase()}` : null; };
-  const decimalOs = (v) => typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) > 0n ? v : null;
-  const settledAmountOs = (projected, argument) => {
-    if (typeof argument === 'string') return decimalOs(argument) !== null && (decimalOs(projected) ?? (Number.isSafeInteger(projected) && projected > 0 ? String(projected) : null)) === argument ? argument : null;
-    return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
-  };
-  const transferOf = (content) => {
-    if (content?.type !== 'native') return null;
-    const args = Array.isArray(content.data) && content.data[0] === 'native' && Array.isArray(content.data[1]?.args) && content.data[1].args.length === 2 ? content.data[1].args : null;
-    const nonce = nodeProjectedNonce(content.nonce);
-    const to = nativeAddress(content.to);
-    return { payer:nativeAddress(content.from_ed25519_address === undefined ? content.from : content.from_ed25519_address),nonce,
-      to:to !== null && args && nativeAddress(args[0]) === to ? to : null,amountOs:args ? settledAmountOs(content.amount,args[1]) : null };
-  };
   // Every term read, and paid by the transaction's own signer, whose lane the
   // source keeps its records and claims on.
   const readable = (transfer, from) => !!transfer && transfer.payer !== null && transfer.payer === nativeAddress(from) && transfer.nonce !== null && transfer.to !== null && transfer.amountOs !== null;
@@ -683,7 +683,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // is cancelled through (cancelNativeTransfer), so only it keeps records and
   // claims: the native-only capability names, claims and refuses nothing.
   const identityOf = async (content) => {
-    const transfer = agreement ? transferOf(content) : null;
+    const transfer = agreement ? nativeTransferTerms(content) : null;
     if (!transfer) return null;
     const { payer, ...terms } = transfer;
     return { ...terms,payloadDigest:await nativePayloadDigest(content),readable:readable(transfer,content.from) };
@@ -742,7 +742,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const transferClaimed = async (address, transfer) => {
     if ((await journal.get(claimsKey(address)))?.claims?.some((c) => sameTransfer(c,transfer) && live(c))) return 'signature-lease';
     const latest = await journal.get(lane(address));
-    return latest && !['observed','failed'].includes(latest.stage) && sameTransfer(transferOf(latest.signedTransaction?.content),transfer) ? latest.stage : null;
+    return latest && !['observed','failed'].includes(latest.stage) && sameTransfer(nativeTransferTerms(latest.signedTransaction?.content),transfer) ? latest.stage : null;
   };
   // released: the wallet released the lease, or its broadcast was claimed or
   // refused, so its claim goes. Expiry ends it at the next write (writeClaims)
@@ -1751,7 +1751,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           let read;
           try { read=r.stage==='observed' ? { disposition:'included' } : await readback(address,hash); }
           catch { pending=true; continue; }
-          if(read.disposition==='included') return { hash,sameTerms:sameTransfer(transferOf(r.signedTransaction.content),transfer) };
+          if(read.disposition==='included') return { hash,sameTerms:sameTransfer(nativeTransferTerms(r.signedTransaction.content),transfer) };
           if(read.disposition!=='failed') pending=true;
         }
         return pending ? 'pending' : null;

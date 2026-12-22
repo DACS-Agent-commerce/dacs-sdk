@@ -9,7 +9,7 @@ import '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, transferContent } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
 const { paymentReceipts } = await import('../../packages/dacs-client/src/dacs/purchase-completion.mjs');
 const { nativeWalletLaneKey } = await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
 
@@ -133,14 +133,20 @@ test('a native protocol purchase never reaches the nonce slot path and never sho
   assert.equal(await claimed.w.native.source.nativeTransferClaimed(from, payload), 'signature-lease');
   const failed = await issued(t, 'TEST-cancel-wallet-error');
   await failed.w.reportWalletError(failed.p);
-  assert.equal(failed.w.operation(failed.p).status, 'payment_uncertain');
-  for (const { w, p } of [claimed, failed]) {
+  assert.equal(failed.w.operation(failed.p).status, 'payment_handoff');
+  // Next to it, wallets whose confirmation or broadcast was started, and one a relay sends for.
+  const confirming = await issued(t, 'TEST-cancel-confirming'), sending = await issued(t, 'TEST-cancel-sending'), relayed = await issued(t, 'TEST-cancel-relayed', { ownRpc: false });
+  await confirming.w.recordPasses({ hash: A, content: transferContent(confirming.w.coordinates.get(confirming.p.operationId)) }, [['p1', 'signed'], ['p1', 'confirm-started']]);
+  confirming.w.node.set(confirming.p, { hash: A, mode: 'not-found' });
+  await sending.w.sendRecorded(sending.p, { hash: A, stage: 'broadcast-started' });
+  for (const { w, p } of [confirming, sending, relayed]) assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+  for (const { w, p } of [claimed, failed, confirming, sending, relayed]) {
     let slotReads = 0;
     const read = w.chain.findTransferAtNonce;
     w.chain.findTransferAtNonce = (...args) => { slotReads++; return read(...args); };
     const result = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
-    assert.equal(result.cancelled, false);
-    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.equal(result.cancelled, p === failed.p);
+    assert.equal(w.operation(p).status, p === failed.p ? 'cancelled' : 'payment_uncertain');
     assert.equal(slotReads, 0);
     assert.deepEqual(w.history(p).filter((event) => event.data?.source === 'nonce-slot-readback'), []);
     noReceipt(w, p);

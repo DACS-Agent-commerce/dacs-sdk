@@ -4,7 +4,7 @@ import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWriteWithinFeeCeiling } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
-import { findIssuedNativeTransfer, observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
+import { decideWalletRelease, findIssuedNativeTransfer, observeTransferReadOnly, payerWriteUnread, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { projectDiagnostic } from '../diagnostic-projection.mjs';
@@ -880,6 +880,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   if (!Number.isSafeInteger(planWaitMs) || planWaitMs < 1000 || planWaitMs > 90000) throw new TypeError('planWaitMs must be an integer from 1000 through 90000');
   const sourceCapability = walletConfig?.sourceCapability ?? null;
   if(sourceCapability && !isDevnetAgreementTransport(sourceCapability)) throw new TypeError('opaque Agreement source capability required');
+  // The host's reader of a relay that takes signed payments elsewhere (decideWalletRelease).
+  const signedLane = dacsProtocol?.signedLane;
+  if (signedLane !== undefined && typeof signedLane !== 'function') throw new TypeError('signedLane must be a function');
   const sourceTerms = (op) => Boolean(sourceCapability && canonicalize(op.terms.protocol.transportBinding) === canonicalize(sourceCapability.transportBinding));
   const walletBridge = walletConfig && !walletConfig.bridgeFor ? createDemosSr2WalletBridge({ ...walletConfig, fetchImpl, now }) : null;
   const walletAvailable = Boolean((walletBridge || typeof walletConfig?.bridgeFor === 'function') && readListingEligibility);
@@ -2718,14 +2721,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return operation;
   }
 
-  // The read-only proof that cancels a native payment: the source journal
-  // retains no transaction from the payer at or after the handoff's payment
-  // nonce and no unobserved one (a failed one is resolved). Every source
-  // broadcast is retained before it is sent.
-  const unissuedSince = (payer, expectedNonce) => async () => !(await sourceCapability.journal.entries()).some(([key, value]) =>
-    key.startsWith('devnet/native-') && value?.signedTransaction?.content?.from === payer
-    && value.stage !== 'failed'
-    && (value.stage !== 'observed' || !(Number(value.signedTransaction.content.nonce) < expectedNonce)));
+  // Asks `read`, one of the source's payment readers, over the purchase's own rows as they are now. A payer nonce it saw used is
+  // kept on the purchase, so an older answer of the node later never makes the payment look unsent again.
+  const askSource = async (read, operation, options) => {
+    try {
+      return await read({ sourceCapability, signedLane, operation, coordinates: coordinates.get(operation.id), events: ops.history(operation.id), ...options });
+    } catch (error) {
+      if (error.details?.usedNonce !== undefined) ops.record(operation.id, 'payment_nonce_used', { nonce: error.details.usedNonce });
+      throw error;
+    }
+  };
 
   const purchases = {
     available,
@@ -2742,13 +2747,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedWallet({sourceCapability,address:operation.terms.buyer.wallet,hash,nativeOnly:true});
     },
-    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal and, for one
-    // withheld before its send, the node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses
-    // dacs_protocol_unavailable without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
-    readIssuedPaymentForHandoff:async(operation,coordinates)=>{
+    // The transfer the wallet issued for a payment handoff, read from the source's journal and, for one that was only signed, the
+    // node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
+    // without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
+    readIssuedPaymentForHandoff:async(operation)=>{
       if(!nativePayment||!sourceCapability)throw unavailable();
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
-      return findIssuedNativeTransfer({sourceCapability,operation,coordinates});
+      return askSource(findIssuedNativeTransfer,operation);
     },
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,
@@ -2803,8 +2808,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         return { ...refused, consumer: bound ? await sourceCapability.nativeNonceConsumer(payer, coords.payload) : null };
       }));
     },
-    // Cancelling a declined native payment: under the same workflow/lane
-    // locks, and under the payer's source lane lock as well
+    // Cancelling a native payment that never left the wallet's process: once
+    // before the locks and once more under them, decideWalletRelease must
+    // prove it from the purchase's own rows, the source and payerNonce, the
+    // payer nonce the caller read. Cancelling then runs under the same
+    // workflow/lane locks, and under the payer's source lane lock as well
     // (devnet-native-transport.mjs cancelNativeTransfer), so cancelling and
     // sending this handoff's transfer exclude each other: { cancelled, claimed }.
     // The source records the transfer's normalized settlement terms (payer
@@ -2813,12 +2821,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // the cancelled purchase, however it was re-signed. Another purchase's
     // payment with the same terms (approved out of order) is such a transfer:
     // its handoff refuses it before signing (nativePaymentTermsCancelled), and
-    // it recovers by being cancelled and prepared again, at a new nonce. The
-    // proof is unissuedSince, above.
-    cancelNativePayment: (operation, coords) => {
+    // it recovers by being cancelled and prepared again, at a new nonce.
+    cancelNativePayment: async (operation, coords, payerNonce = null) => {
       if (!nativePayment || !sourceCapability || !usesNativeAgreementPayment(operation) || !Number.isSafeInteger(coords?.expectedNonce)) return { cancelled: false, claimed: null };
-      const payer = operation.terms.buyer.wallet;
-      return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, () => sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: unissuedSince(payer, coords.expectedNonce) })));
+      const decide = (earlier) => askSource(decideWalletRelease, operation, { payerNonce, earlier })
+        .catch((error) => { if (error.code !== 'payment_recovery_uncertain') throw error; return { doubt: error.details }; });
+      const earlier = await decide();
+      if (earlier.doubt) return { cancelled: false, claimed: earlier.doubt.claimed ?? null };
+      const unissued = async () => !(await decide(earlier)).doubt;
+      return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, () => sourceCapability.cancelNativeTransfer({ address: operation.terms.buyer.wallet, operationId: operation.id, payload: coords.payload, unissued })));
     },
     // Cancelling a native payment whose reported transfer failed: once the
     // source reads it back failed at the saved nonce fence (releasing its
@@ -2834,7 +2845,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const payer = operation.terms.buyer.wallet;
         const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence });
         if (result.disposition !== 'failed' || result.resolved !== true) return false;
-        const held = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: unissuedSince(payer, coords.expectedNonce) });
+        const held = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) });
         return held.cancelled === true;
       }));
     },
