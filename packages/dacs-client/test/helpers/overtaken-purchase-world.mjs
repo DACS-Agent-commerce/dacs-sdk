@@ -48,7 +48,7 @@ function createNode() {
   return node;
 }
 // One process. `clock.ms` is its transport's time, `writes` the journal keys it wrote, and `faults.put(key)` may refuse a write.
-async function openProcess(w, node, headers) {
+async function openProcess(w, node, headers, cleanups) {
   const { pins } = w.native.source, address = w.wallet.address, clock = { ms: NOW }, now = () => NOW, writes = [], faults = { put: () => false };
   const durable = openDurableWalletJournal({ path: w.journalPath, mode: 'open' }), db = new DatabaseSync(join(dirname(w.journalPath), 'purchases.sqlite'));
   db.exec('PRAGMA synchronous = EXTRA');
@@ -80,7 +80,9 @@ async function openProcess(w, node, headers) {
       nativeSellerCommitment: createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-retained-lane0' }), nativeAgreementPayment: source } });
   const service = client.createPurchaseService({ ...shared, protocol, verifier: w.verifier, accounts: client.createLocalPurchaseAccount({ db, store, wallet: address, now }),
     challenges: client.createPurchaseChallenges({ db, store, origin, purpose, ttlMs: 300_000, now }), purposes: { APPROVE_PURCHASE: purpose }, config: { demAmountEncoding: 'os-string', publicOrigin: origin } });
-  return { clock, writes, faults, journal, source, protocol, ops, coordinates,
+  const close = () => (closing ??= source.close().then(() => { durable.close(); db.close(); }));
+  cleanups.push(close);
+  return { clock, writes, faults, journal, source, protocol, ops, coordinates, close,
     verify: (p, txHash, options) => service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}), ...options }),
     cancel: (p) => service.cancel({ accountId: w.accountId, operationId: p.operationId }),
     reportRefused: (p) => service.reportWalletResult({ operationId: p.operationId, token: p.token, walletError: 'TEST refused', walletErrorCode: 'payment_cancelled' }),
@@ -95,8 +97,7 @@ async function openProcess(w, node, headers) {
     release: ({ leaseId }) => source.binding({ phase: 'release', address, leaseId }),
     rpc: (extra, data) => source.rpc({ method: 'execute', params: [{ extra, data }] }, headers()),
     // The source keeps a cancellation of `p`'s payment, as cancelling that purchase leaves it.
-    keepCancelled: (p) => source.cancelNativeTransfer({ address, operationId: p.operationId, payload: p.payload, unissued: async () => true }),
-    close: () => (closing ??= source.close().then(() => { durable.close(); db.close(); })) };
+    keepCancelled: (p) => source.cancelNativeTransfer({ address, operationId: p.operationId, payload: p.payload, unissued: async () => true }) };
 }
 /** The world and its node. `open()` starts a process, `reserve` hands off a purchase at NUMBER, and `retain` keeps a sent transfer's rows. */
 export async function overtakenWorld(t, standIns) {
@@ -109,11 +110,7 @@ export async function overtakenWorld(t, standIns) {
     return { identity, timestamp, signature: w.wallet.signHex(sha(`${identity}:${timestamp}`)) };
   };
   return { w, node,
-    async open() {
-      const opened = await openProcess(w, node, headers);
-      cleanups.push(opened.close);
-      return opened;
-    },
+    open: () => openProcess(w, node, headers, cleanups),
     async reserve(key, { status = 'payment_handoff', amountOs = '2500000000', nonce = NUMBER } = {}) {
       const { operationId, token } = await w.seedCommitted(key, { status: 'approved', createNonce: NUMBER - 1 });
       w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.price.amountOs', ?) WHERE id = ?").run(amountOs, operationId);

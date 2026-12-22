@@ -1,6 +1,5 @@
-// A purchase whose transaction number was used by something else ends once, and only with proof that its own payment can't arrive any
-// more; until then it stays held. An older payment reference replaces no newer one, and nothing is signed or paid under a permission
-// about to end. The service, protocol, stores, journal and transport are real; the node, the seller and the clock are stand-ins.
+// Purchases whose transaction number was used by something else, older payment references, and a permission about to end. The service,
+// protocol, stores, journal and transport are real; the node, the seller and the clock are stand-ins.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
@@ -141,11 +140,6 @@ test('a payment the wallet replaced itself is closed once when the replacement s
   await assertWalletFree(s, second);
 });
 const mayBroadcast = (s, lease, tx) => s.one.source.binding({ phase: 'broadcast', address: s.w.wallet.address, leaseId: lease.leaseId, hash: tx.hash });
-async function stillUnresolvedAt(s, ms) {
-  s.one.clock.ms = ms;
-  await s.one.verify(s.earlier);
-  await assertUnresolved(s, s.one, undefined);
-}
 for (const [label, end, held] of [
   ['the wallet gives its lease back', (s, lease) => s.one.release(lease)],
   ['its broadcast was refused', async (s, lease, tx, confirming) => {
@@ -153,12 +147,16 @@ for (const [label, end, held] of [
     await assert.rejects(s.one.rpc('broadcastTx', await confirming), code('nonce_consumed'));
   }],
   ['its lease expired', async (s, lease, tx) => {
-    await stillUnresolvedAt(s, lease.expiresAt - 1);
+    s.one.clock.ms = lease.expiresAt - 1;
+    await s.one.verify(s.earlier);
+    await assertUnresolved(s, s.one, undefined);
     s.one.clock.ms = lease.expiresAt;
     await assert.rejects(mayBroadcast(s, lease, tx), code('network_binding_required'));
   }],
   ['a confirmation that outlived its lease returned', async (s, lease, tx, confirming, letGo) => {
-    await stillUnresolvedAt(s, lease.expiresAt + 1);
+    s.one.clock.ms = lease.expiresAt + 1;
+    await s.one.verify(s.earlier);
+    await assertUnresolved(s, s.one, undefined);
     letGo();
     await confirming;
   }, true],
@@ -237,12 +235,18 @@ test('what used the number is read back only for a refused purchase of this wall
   assert.deepEqual(transferWrites(s.one), []);
 });
 test('an open page\'s older reference never replaces the corrected one, which is only read back, before and after it paid', async (t) => {
-  const s = await overtaken(t), page = await s.open();
+  const s = await overtaken(t), page = await s.open(), { observe } = s.node;
   for (const reference of [OTHER, OWN]) await s.one.verify(s.p, reference);
   for (const expected of [['broadcast_reported', 'awaiting_inclusion', OWN], ['settled_verified', 'verified', OWN], ['settled_verified', 'verified', OWN]]) {
     const { operation, verification } = await page.verify(s.p, OTHER, { attachOnly: true });
     assert.deepEqual([operation.status, verification.outcome, verification.txHash], expected);
     s.lands(OWN, s.p.content);
+    // The page's next read ends after another process settled the purchase, and sees a wrong amount.
+    s.node.observe = async (hash) => {
+      s.node.observe = observe;
+      await s.one.verify(s.p);
+      return { ...await observe(hash), amountOs: '7' };
+    };
   }
   await assert.rejects(page.verify(s.p, OTHER), code('hash_conflict'));
   assert.deepEqual([page.coordinates.get(s.p.operationId).reportedTxHash, page.events(s.p, 'reported_hash_replaced').length, page.events(s.p, 'settled_verified').length], [OWN, 1, 1]);
