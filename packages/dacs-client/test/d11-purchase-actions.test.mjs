@@ -17,11 +17,11 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 // Every public service action is classified. Held actions refuse first; open
 // actions only read, record observations or reach protocol steps through the
 // held protocol recheck.
-const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane',
+const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'retireUnsentAgreementPlan',
   'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan',
   'agreementSubmit', 'completionRequest', 'completionCountersign'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
-const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'planRequest', 'signRequest', 'submitAgreement',
+const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'planRequest', 'signRequest', 'submitAgreement', 'retireUnsentAgreementPlan',
   'recheckCommitment', 'recheck', 'withNativePaymentLane', 'readNativePaymentLane'];
 const PROTOCOL_COMPLETION_HELD = ['checkDelivery', 'countersignRequest', 'countersign'];
 const TABLES = ['operations', 'operation_events', 'challenges', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions'];
