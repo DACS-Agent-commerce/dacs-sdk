@@ -7,7 +7,7 @@ import { admitRawJson } from "@kynesyslabs/dacs";
 import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
 import {
   BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createBuyerHostInputs,
-  createCoordinateStore, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
+  createCoordinateStore, createDelegatedPurchaseApprovalReader, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
   createPaidSendAuthorizer, createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations,
   createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore, driveCompletedPublicPurchase,
   openBuyerEnrollment, openChildApprovalStep,
@@ -225,7 +225,8 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
       const endpoint = operation.state.protocol.listing?.seller?.publicEndpoint;
       if (operation.terms.seller.claim !== listing.seller || operation.terms.protocol.sellerAgent !== input.sellerOrigin ||
           endpoint !== listing.endpoint) refuse("seller_agent_changed");
-      return Object.freeze({ endpoint });
+      return Object.freeze({ endpoint, approval: createDelegatedPurchaseApprovalReader({ db, accountId: accounts.accountId,
+        purchaseId: operation.id, binding: session.binding }) });
     }
     const inputs = await createBuyerProtocolInputs({ hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs });
     if (typeof inputs.close === "function") own(inputs);
