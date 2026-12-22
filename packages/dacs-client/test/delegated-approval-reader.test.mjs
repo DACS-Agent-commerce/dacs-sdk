@@ -268,10 +268,10 @@ test('a missing, extra or malformed input is refused at construction', t => {
   const s = store(t), id = s.purchase(), inputs = { db: s.db, accountId: ACCOUNT, purchaseId: id, binding }, invalid = { name: 'TypeError', message: 'approval_reader_invalid' };
   assert.ok(createDelegatedPurchaseApprovalReader(inputs));
   for (const name of Object.keys(inputs)) {
-    const { [name]: _dropped, ...rest } = inputs;
+    const rest = Object.fromEntries(Object.entries(inputs).filter(([key]) => key !== name));
     for (const given of [rest, { ...inputs, [name]: undefined }, { ...inputs, [name]: null }, { ...inputs, [name]: 7 }, { ...inputs, [name]: '' }, { ...inputs, [name]: [] }]) assert.throws(() => createDelegatedPurchaseApprovalReader(given), invalid, name);
   }
-  for (const given of [undefined, null, [], { ...inputs, now: Date.now }, { ...inputs, purchaseId: 'TEST-id' }]) assert.throws(() => createDelegatedPurchaseApprovalReader(given), invalid);
+  for (const given of [undefined, null, [], { ...inputs, now: Date.now }, { ...inputs, signer: s.wallet }, { ...inputs, purchaseId: 'TEST-id' }]) assert.throws(() => createDelegatedPurchaseApprovalReader(given), invalid);
 });
 
 test('a store without the withdrawal column builds no operations store, service or reader, also after the schema is applied again', t => {

@@ -4,6 +4,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { createDelegatedPurchaseApprovalReader, PURCHASE_STATE_SCHEMA } from '../src/index.mjs';
 import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
 import { LOADING_MODULES, closureOf, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
 import { validateFiles } from '../../../scripts/release-checks.mjs';
@@ -108,7 +110,7 @@ test('the packed client ships no session key or wire authentication module, and 
   run(process.execPath, ['keyless-brands.mjs'], app);
 });
 
-test('the packed client ships the approval reader and the delegation revision it reads, and the reader reaches no key, signing or wire authentication module', () => {
+test('the packed client ships the approval reader and the delegation revision it reads, and the reader reaches no key, signing or wire authentication module and takes no signer', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const READER = 'src/host/delegated-approval-reader.mjs', REVISION = 'src/dacs/session-delegation-revision.mjs';
   for (const path of [READER, REVISION]) assert.ok(manifest.files.includes(path), `${path} is listed in files`);
@@ -119,6 +121,15 @@ test('the packed client ships the approval reader and the delegation revision it
   const keyed = /createPrivateKey|generateKeyPair|privateKey|secretKey|mnemonic|passphrase|import\s*\{[^}]*\bsign\b[^}]*\}\s*from\s*['"]node:crypto['"]/;
   const offending = paths => paths.filter(path => named.test(path) || keyed.test(readFileSync(join(packageDir, path), 'utf8')));
   assert.deepEqual(offending(reached), []);
+  // Two modules it reaches can call a signer their caller gives them. The reader imports neither, names no signer and takes none.
+  assert.doesNotMatch(readFileSync(join(packageDir, READER), 'utf8'), /endpoint-proof|storage-write-recovery|\b(?:signer|sign)\b/);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(PURCHASE_STATE_SCHEMA);
+  const inputs = { db, accountId: 'TEST-buyer', purchaseId: `pur_${'0'.repeat(16)}`, binding: {} };
+  const reader = createDelegatedPurchaseApprovalReader(inputs), missing = { current: false, code: 'approval_missing' };
+  assert.deepEqual([reader.readBeginState(inputs.purchaseId), reader.read(inputs.purchaseId)], [missing, missing]);
+  assert.throws(() => createDelegatedPurchaseApprovalReader({ ...inputs, signer: { sign() { assert.fail('a signer was called'); } } }), { name: 'TypeError', message: 'approval_reader_invalid' });
   // The same check finds the modules that open the wallet's key.
   const wallet = offending(closureOf(['src/wallet/node-wallet-session.mjs']));
   for (const path of ['src/wallet/node-wallet-session.mjs', 'src/wallet/keystore-file.mjs']) assert.ok(wallet.includes(path), path);
