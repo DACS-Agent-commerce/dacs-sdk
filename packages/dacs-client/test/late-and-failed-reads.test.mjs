@@ -2,11 +2,18 @@
 // meanwhile is overwritten, and a verified delivery is kept.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
-import { FAILED_READS, readsWorld } from './helpers/late-and-failed-reads-world.mjs';
+import { finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { FAILED_READS, gate, readsWorld } from './helpers/late-and-failed-reads-world.mjs';
+import { armCommitmentReadback } from './helpers/delegated-commitment-readback.mjs';
 
+// Client source loads after the world's own doubles.
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+
+const FAILS = FAILED_READS['cannot be asked for'];
 const protocolOf = (x) => x.stored().state.protocol;
 const agreementOf = (x) => fixedPriceAgreementLogicalAddress(x.p.jobId);
+const paymentEvidenceOf = (x) => paymentEvidenceAddress(x.p.jobId, 'demos-native:DEM', 2);
 
 test('an Agreement the chain does not show stops the approval and the handoff, and is paid once after it is back', async (t) => {
   let journal;
@@ -39,4 +46,110 @@ test('an Agreement the chain does not show stops the approval and the handoff, a
   assert.ok((await handOver()).payload, 'the same approval is handed over once the Agreement reads back');
   await x.report();
   assert.deepEqual([x.stored().status, payments()], ['settled_verified', 1]);
+});
+
+/** Ends the paused `late` check with `how`; the purchase saved meanwhile must stay as it is. Returns its result and the events it added. */
+async function endsLate(x, hold, late, how) {
+  const row = x.stored();
+  const history = x.events();
+  hold.release(how);
+  const result = await late.then((value) => value, (error) => ({ error: error.code }));
+  assert.deepEqual(x.stored(), row, 'the saved purchase stays as it was');
+  assert.deepEqual(x.events().slice(0, history.length), history, 'the saved history stays as it was');
+  return { result, added: x.events().slice(history.length).map(({ type }) => type) };
+}
+
+const cancelled = async ({ w }, x) => {
+  await w.service.cancel({ accountId: x.stored().accountId, operationId: x.p.id });
+  return 'cancelled';
+};
+const termsChanged = async ({ w }, x) => {
+  const { offering } = w.native.listing;
+  const { title } = offering;
+  offering.title = 'TEST changed terms';
+  await assert.rejects(x.challenge(), { code: 'terms_changed' });
+  offering.title = title;
+  return 'terms_changed';
+};
+const REFUSED = ['commitment_recheck_refused'];
+const LATE_COMMITMENT_READS = {
+  'the approval question': [['fails', 'was cancelled', cancelled, FAILS, REFUSED], ['is good', 'was cancelled', cancelled, undefined, []],
+    ['fails', 'ended on changed terms', termsChanged, FAILS, REFUSED], ['is good', 'ended on changed terms', termsChanged, undefined, []]],
+  'the handoff': [['fails', 'was cancelled', cancelled, FAILS, [...REFUSED, 'handoff_refused']], ['is good', 'was cancelled', cancelled, undefined, []]],
+};
+for (const [asker, cases] of Object.entries(LATE_COMMITMENT_READS)) {
+  test(`a commitment read for ${asker} that comes after the purchase ended changes nothing and pays nothing`, async (t) => {
+    // One wallet runs every case, so each next purchase also shows that the ended one does not block it.
+    const world = await readsWorld(t);
+    const { w, reads, next, payments } = world;
+    const handoff = asker === 'the handoff';
+    for (const [ending, reason, end, how, refusals] of cases) {
+      await t.test(`the read ${ending} after the purchase ${reason}`, async () => {
+        const x = await next();
+        await x.submit();
+        const approval = handoff ? await x.challenge() : null;
+        if (!handoff) w.restart(); // a verified commitment is reused for a short while; after a restart it is read again
+        const hold = reads.hold(finalityCommitmentAddress(x.p.jobId));
+        const late = handoff ? x.approve(approval) : x.challenge();
+        late.catch(() => {});
+        await hold.reached;
+        const status = await end(world, x);
+        const { result, added } = await endsLate(x, hold, late, how);
+        assert.deepEqual([x.stored().status, added], [status, refusals], 'only the late read\'s own refusal is noted');
+        if (handoff) assert.equal(result.payload ?? null, null, 'no payment is handed over');
+        if (result.challengeId) await assert.rejects(x.approve(result), { code: 'invalid_state' });
+        assert.deepEqual([w.coordinates(x.p.id), payments()], [null, 0], 'no transaction number is reserved and nothing is paid');
+      });
+    }
+  });
+}
+
+test('a failed commitment read that ends after a newer read saved the commitment leaves it saved', async (t) => {
+  // The wallet journal's lock keeps two such reads of one process apart; here it does not hold, so only the saved row decides.
+  const configure = (composed) => {
+    const { journal } = composed.walletAgreement;
+    return { ...composed, walletAgreement: { ...composed.walletAgreement, journal: { ...journal, withWalletLock: (_key, work) => work() } } };
+  };
+  const { w, next, payments } = await readsWorld(t, { configure });
+  const x = await next();
+  const hold = gate();
+  armCommitmentReadback(t, () => {
+    armCommitmentReadback(t, null);
+    return hold.wait();
+  });
+  const late = x.submit();
+  late.catch(() => {});
+  await hold.reached;
+  await x.recheck();
+  assert.deepEqual([x.stored().status, protocolOf(x).stage], ['awaiting_approval', 'seller-committed']);
+  const { result, added } = await endsLate(x, hold, late, { status: 'indeterminate', reason: 'TEST the node did not answer' });
+  assert.deepEqual([result, added], [{ error: 'invalid_state' }, ['protocol_commitment']], 'the late read is only noted');
+  await w.handOff(x.p);
+  await x.report();
+  assert.deepEqual([protocolOf(x).stage, payments()], ['delivered', 1], 'the purchase goes on and is paid once');
+});
+
+test('a slow recheck that ends after a newer one saved the seller\'s answer and the delivery overwrites neither', async (t) => {
+  const { w, reads, next, payments } = await readsWorld(t);
+  const cases = [['its payment evidence read fails', FAILS, null], ['its delivery read fails', undefined, FAILS], ['all its reads are good', undefined, null]];
+  for (const [index, [name, evidenceRead, deliveryRead]] of cases.entries()) {
+    await t.test(name, async () => {
+      const x = await next();
+      await x.submit();
+      await w.handOff(x.p);
+      const hold = reads.hold(paymentEvidenceOf(x));
+      const late = x.report();
+      await hold.reached;
+      assert.equal(protocolOf(x).sellerAnswer, undefined, 'the slow recheck starts before any answer is saved');
+      await x.recheck();
+      const { stage, sellerAnswer, revision } = protocolOf(x);
+      assert.deepEqual([stage, sellerAnswer.delivery.status], ['delivered', 'delivered']);
+      if (deliveryRead) reads.answer(deliverableAddress(x.p.jobId), deliveryRead);
+      const { result, added } = await endsLate(x, hold, late, evidenceRead);
+      reads.heal();
+      assert.deepEqual(result.operation.state.protocol.notSaved, { savedRevision: revision, savedStage: 'delivered' });
+      assert.deepEqual(added, ['protocol_check_not_saved'], 'the slow recheck is only noted');
+      assert.deepEqual([payments(), w.commandSends(PATHS.payments).length], [index + 1, index + 1], 'one payment and one request for each purchase');
+    });
+  }
 });
