@@ -1,0 +1,293 @@
+// A purchase whose transaction number was used by something else ends once, and only with proof that its own payment can't
+// arrive any more; until then it stays held and nothing is sent again. An older payment reference never replaces a newer one, and
+// nothing is signed or paid under a permission about to end. The purchase service, protocol, stores, wallet journal and transport
+// are the real ones, in one or two processes over the same files; the node, the seller and the clock are stand-ins.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import './helpers/wire-client-fixture.mjs';
+import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+
+const standIns = installRetainedReadbackStandIns();
+const { overtakenWorld, intentKey, NUMBER } = await import('./helpers/overtaken-purchase-world.mjs');
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
+const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world.mjs');
+const { BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
+
+const [PAID, OWN, OTHER, NEWER] = ['a1', 'b2', 'c3', 'd4'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
+const FENCED = { blockNumber: 5, nonceFence: NUMBER - 1 };
+const code = (expected) => (error) => error?.code === expected;
+const blocking = (s, one) => one.coordinates.unresolvedForSender(s.w.wallet.address, '', BLOCKS_PURCHASE).map(({ operationId }) => operationId);
+const transferWrites = (one) => one.writes.filter((key) => /^devnet\/native-(wallet|transfer)\//.test(key)).map((key) => key.split('/')[1]);
+const assertLaneHeld = (s, one) => assert.rejects(one.lease(s.p.payload), code('outcome_unknown'), 'the wallet signs nothing');
+// No purchase blocks the wallet, and its lane gives a signature for the next payment.
+async function assertWalletFree(s, one) {
+  assert.deepEqual(blocking(s, one), []);
+  await one.release(await one.lease((await s.reserve('TEST-next', { nonce: NUMBER + 1 })).payload));
+}
+
+// An earlier purchase, cancelled, and the purchase that took its number after it. The earlier payment lands at that number.
+async function overtaken(t) {
+  const s = await overtakenWorld(t, standIns);
+  s.earlier = await s.reserve('TEST-earlier', { status: 'cancelled', amountOs: '1500000000' });
+  s.p = await s.reserve('TEST-overtaken');
+  s.one = await s.open();
+  s.lands = (hash, content) => { s.node.lands(hash, content); s.node.nonce = NUMBER; };
+  return s;
+}
+// The purchase ended once and unpaid. Its own transfer, if one was sent, is closed with its signed bytes kept; nothing goes out.
+async function assertEndedOnce(s, one, failure = { supersededByHash: PAID, blockNumber: 7 }) {
+  const { observation, verifiedAt } = one.coordinates.get(s.p.operationId), row = await one.journal.get(intentKey(OWN));
+  assert.deepEqual([one.operation(s.p).status, observation.supersededBy, observation.nativeLaneResolved, verifiedAt], ['superseded', s.earlier.operationId, true, null]);
+  assert.deepEqual([one.events(s.p, 'superseded').length, one.events(s.p, 'native_supersession_resolved').length, s.node.broadcasts], [1, 1, []]);
+  if (row) assert.deepEqual([row.stage, row.failure, row.signedTransaction], ['failed', failure, { hash: OWN, content: s.p.content }]);
+}
+// Ended for the purchases, and not yet for the wallet: its lane is as it was.
+async function assertUnresolved(s, one, lane) {
+  assert.deepEqual([one.operation(s.p).status, one.coordinates.get(s.p.operationId).observation.nativeLaneResolved], ['superseded', undefined]);
+  assert.deepEqual([await one.lane(), one.events(s.p, 'native_supersession_resolved'), s.node.broadcasts], [lane, [], []]);
+}
+
+for (const [label, rows, { writes = ['native-transfer', 'native-wallet'], failure, late = false } = {}] of [
+  ['was never sent', null, { writes: [] }],
+  ['was being sent', { stage: 'broadcast-started' }],
+  ['was accepted by the node', { stage: 'broadcast-accepted' }],
+  ['was accepted by the node after the earlier one had settled', { stage: 'broadcast-accepted' }, { late: true }],
+  ['had failed with its number unused', { stage: 'failed', failure: FENCED }, { writes: [], failure: FENCED }],
+  ['had failed with its number unused, which its lane had not recorded', { stage: 'failed', lane: 'broadcast-accepted', failure: FENCED }, { writes: ['native-wallet'], failure: FENCED }],
+]) {
+  test(`a purchase whose payment ${label} ends once when an earlier payment took its number, and frees the wallet once`, async (t) => {
+    const s = await overtaken(t);
+    if (late) {
+      s.w.ops.transition(s.p.operationId, 'payment_handoff', 'cancelled');
+      s.lands(PAID, s.earlier.content);
+      await s.one.verify(s.earlier, PAID);
+      s.p = await s.reserve('TEST-late', { status: 'payment_uncertain' });
+    }
+    if (rows) await s.retain(OWN, s.p.content, rows);
+    if (writes.length > 0) await assertLaneHeld(s, s.one);
+    s.lands(PAID, s.earlier.content);
+    await s.one.verify(late ? s.p : s.earlier, PAID);
+    await assertEndedOnce(s, s.one, failure);
+    assert.deepEqual([s.one.operation(s.earlier).status, transferWrites(s.one)], ['settled_verified', writes]);
+    const second = await s.open();
+    for (const p of [s.earlier, s.p, s.earlier]) await second.verify(p);
+    await assertEndedOnce(s, second, failure);
+    assert.deepEqual(transferWrites(second), [], 'another process releases nothing again');
+    await assertWalletFree(s, second);
+  });
+}
+
+test('ending an overtaken purchase leaves a newer payment on the lane, and another chain\'s transfer, as they were', async (t) => {
+  const s = await overtaken(t), newer = await s.reserve('TEST-newer', { nonce: NUMBER + 1 });
+  await s.retain(OWN, s.p.content, { lane: null });
+  await s.retain(OTHER, s.p.content, { lane: null, chainIdentity: OTHER_CHAIN });
+  await s.retain(NEWER, newer.content);
+  const kept = async () => [await s.one.lane(), await s.one.journal.get(intentKey(NEWER)), await s.one.journal.get(intentKey(OTHER))], before = await kept();
+  s.lands(PAID, s.earlier.content);
+  await s.one.verify(s.earlier, PAID);
+  await assertEndedOnce(s, s.one);
+  assert.deepEqual([await kept(), s.one.operation(newer).status, transferWrites(s.one)], [before, 'payment_handoff', ['native-transfer']]);
+  await assertLaneHeld(s, s.one);
+});
+
+for (const [label, interrupt, repaired] of [
+  ['the node stops answering after the earlier payment was saved', (s) => s.one.ops.onTransition(({ status }) => { s.node.down ||= status === 'settled_verified'; }), ['native-transfer', 'native-wallet']],
+  ['the write that frees the lane is interrupted', (s) => { s.one.faults.put = (key) => key.startsWith('devnet/native-wallet/'); }, ['native-wallet']],
+  ['a third transaction had already closed its transfer', (s) => s.retain(OWN, s.p.content, { stage: 'failed', lane: 'broadcast-accepted', failure: { supersededByHash: OTHER, blockNumber: 5 } })],
+]) {
+  test(`when ${label}, an overtaken purchase's lane stays held ${repaired ? 'until a restarted process proves it once' : 'also after a restart'}`, async (t) => {
+    const s = await overtaken(t);
+    await s.retain(OWN, s.p.content);
+    const lane = await s.one.lane();
+    s.lands(PAID, s.earlier.content);
+    await interrupt(s);
+    await s.one.verify(s.earlier, PAID);
+    await assertUnresolved(s, s.one, lane);
+    await s.one.close();
+    s.node.down = false;
+    const restarted = await s.open();
+    await assertLaneHeld(s, restarted);
+    const reads = s.node.calls.length;
+    await restarted.verify(s.earlier);
+    if (!repaired) {
+      await assert.rejects(restarted.source.binding({ phase: 'readback', address: s.w.wallet.address, hash: OWN, consumedByHash: PAID }), code('readback_unverified'));
+      assert.deepEqual([transferWrites(s.one), transferWrites(restarted)], [[], []]);
+      return assertUnresolved(s, restarted, lane);
+    }
+    await assertEndedOnce(s, restarted);
+    assert.deepEqual([transferWrites(restarted), s.node.calls.length > reads], [repaired, repaired.length === 2], 'a saved proof is not read again');
+    await assertWalletFree(s, restarted);
+  });
+}
+
+for (const state of ['pending', 'unknown']) {
+  test(`while the earlier payment is ${state} the purchase stays held, and its own payment settles it`, async (t) => {
+    const s = await overtaken(t), readback = { phase: 'readback', address: s.w.wallet.address, hash: OWN };
+    await s.retain(OWN, s.p.content);
+    if (state === 'pending') s.node.lands(PAID, s.earlier.content, state);
+    assert.equal((await s.one.verify(s.earlier, PAID)).operation.status, 'cancelled');
+    await assert.rejects(s.one.source.binding({ ...readback, consumedByHash: PAID }), code('readback_unverified'));
+    const calls = s.node.calls.length;
+    await assert.rejects(s.one.source.walletBinding({ ...readback, consumedByHash: PAID }), code('invalid_params'), 'a wallet page may not name the proof');
+    assert.deepEqual([s.node.calls.length, s.one.operation(s.p).status, transferWrites(s.one)], [calls, 'payment_handoff', []]);
+    await assertLaneHeld(s, s.one);
+    s.lands(OWN, s.p.content);
+    assert.equal((await s.one.verify(s.p, OWN)).operation.status, 'settled_verified');
+    assert.equal((await s.one.source.binding(readback)).disposition, 'included');
+    assert.deepEqual([(await s.one.lane()).stage, s.one.operation(s.earlier).status, s.node.broadcasts], ['observed', 'cancelled', []]);
+  });
+}
+
+test('a payment the wallet replaced itself is closed once when the replacement settles the purchase, and the wallet is free', async (t) => {
+  const s = await overtaken(t);
+  await s.retain(OWN, s.p.content);
+  s.lands(OTHER, s.p.content);
+  const { operation, verification } = await s.one.verify(s.p, OTHER), second = await s.open();
+  assert.deepEqual([operation.status, verification.nativeNonceResolved, transferWrites(s.one)], ['settled_verified', true, ['native-transfer', 'native-wallet']]);
+  await second.verify(s.p);
+  assert.deepEqual([(await second.lane()).failure, transferWrites(second), s.node.broadcasts], [{ supersededByHash: OTHER, blockNumber: 7 }, [], []]);
+  await assertWalletFree(s, second);
+});
+
+const mayBroadcast = (s, lease, tx) => s.one.source.binding({ phase: 'broadcast', address: s.w.wallet.address, leaseId: lease.leaseId, hash: tx.hash });
+async function stillUnresolvedAt(s, ms) {
+  s.one.clock.ms = ms;
+  await s.one.verify(s.earlier);
+  await assertUnresolved(s, s.one, undefined);
+}
+for (const [label, end, held] of [
+  ['the wallet gives its lease back', (s, lease) => s.one.release(lease)],
+  ['its broadcast was refused', async (s, lease, tx, confirming) => {
+    await mayBroadcast(s, lease, tx);
+    await assert.rejects(s.one.rpc('broadcastTx', await confirming), code('nonce_consumed'));
+  }],
+  ['its lease expired', async (s, lease, tx) => {
+    await stillUnresolvedAt(s, lease.expiresAt - 1);
+    s.one.clock.ms = lease.expiresAt;
+    await assert.rejects(mayBroadcast(s, lease, tx), code('network_binding_required'));
+  }],
+  ['a confirmation that outlived its lease returned', async (s, lease, tx, confirming, letGo) => {
+    await stillUnresolvedAt(s, lease.expiresAt + 1);
+    letGo();
+    await confirming;
+  }, true],
+]) {
+  test(`an overtaken purchase the wallet may still sign for is not resolved until ${label}, and its payment is never sent`, async (t) => {
+    const s = await overtaken(t), lease = await s.one.lease(s.p.payload), tx = s.sign(s.p.payload);
+    let letGo;
+    const released = new Promise((resolve) => { letGo = resolve; });
+    if (held) s.node.before = (message) => (message === 'confirmTx' ? released : undefined);
+    const confirming = s.one.rpc('confirmTx', tx);
+    if (!held) await confirming;
+    s.lands(PAID, s.earlier.content);
+    const { operation, verification } = await s.one.verify(s.earlier, PAID);
+    assert.deepEqual([operation.status, verification.nativeNonceResolved], ['settled_verified', false]);
+    await assertUnresolved(s, s.one, undefined);
+    await end(s, lease, tx, confirming, letGo);
+    await s.one.verify(s.earlier);
+    await assertEndedOnce(s, s.one);
+    assert.deepEqual([await s.one.journal.get(intentKey(tx.hash)), transferWrites(s.one)], [undefined, []]);
+    await assertWalletFree(s, s.one);
+  });
+}
+
+// A purchase whose payment the wallet's source refuses, as another purchase's payment with the same terms was cancelled. The
+// refusal is met in another process, and a later cancellation prunes the record it was made for.
+async function refused(t) {
+  const s = await overtakenWorld(t, standIns), twin = await s.reserve('TEST-twin', { status: 'cancelled' });
+  s.p = await s.reserve('TEST-refused');
+  s.one = await s.open();
+  await s.one.keepCancelled(twin);
+  await assert.rejects((await s.open()).lease(s.p.payload), code('payment_cancelled'));
+  await s.one.keepCancelled(await s.reserve('TEST-later', { status: 'cancelled', amountOs: '9', nonce: NUMBER + 1 }));
+  assert.equal((await s.one.reportRefused(s.p)).operation.status, 'payment_handoff');
+  s.other = { ...s.p.content, amount: '7', data: ['native', { nativeOperation: 'send', args: [s.p.content.to, '7'] }] };
+  return s;
+}
+for (const [label, rows, cancelled, status] of [
+  ['another write that was read back', (s) => [[OTHER, s.other, {}, true]], true, 'cancelled'],
+  ['a write that was read back, beside one that was not', (s) => [[OWN, s.other, { lane: null }], [OTHER, s.other, { stage: 'observed' }]], true, 'cancelled'],
+  ['a write not read back yet', (s) => [[OTHER, s.other, {}]], false, 'payment_handoff'],
+  ['a write this source does not know, after one that failed', (s) => [[OTHER, s.other, { stage: 'failed', failure: FENCED }]], false, 'payment_uncertain'],
+  ['a write this source does not know', () => [], false, 'payment_uncertain'],
+  ['a transfer with the same terms', (s) => [[OWN, s.p.content, { lane: null }, true]], false, 'settled_verified'],
+]) {
+  test(`cancelling a refused purchase whose number was used by ${label} leaves it ${status}, and nothing is sent`, async (t) => {
+    const s = await refused(t);
+    for (const [hash, content, options, landed] of rows(s)) {
+      await s.retain(hash, content, options);
+      if (landed) s.node.lands(hash, content);
+    }
+    s.node.nonce = NUMBER;
+    assert.deepEqual((({ operation, verification }) => [operation.status, verification.outcome])(await s.one.verify(s.p)), ['payment_handoff', 'not_broadcast']);
+    const answer = await s.one.cancel(s.p), second = await s.open();
+    assert.deepEqual([answer.cancelled, answer.operation.status, s.node.broadcasts], [cancelled, status, []]);
+    if (cancelled) {
+      await assert.rejects(second.cancel(s.p), code('invalid_state'));
+      assert.deepEqual(second.events(s.p, 'cancelled').map(({ data }) => data.consumedBy), [OTHER]);
+      return assertWalletFree(s, second);
+    }
+    if (status !== 'settled_verified') {
+      assert.deepEqual(blocking(s, second), [s.p.operationId], 'it still blocks the wallet');
+      s.node.lands(OWN, s.p.content);
+      assert.equal((await second.verify(s.p, OWN)).operation.status, 'settled_verified');
+    }
+    assert.deepEqual([second.coordinates.get(s.p.operationId).reportedTxHash, second.events(s.p, 'settled_verified').length, s.node.broadcasts], [OWN, 1, []]);
+  });
+}
+
+test('what used the number is read back only for a refused purchase of this wallet\'s own network and chain', async (t) => {
+  const s = await refused(t), coords = s.one.coordinates.get(s.p.operationId), operation = s.one.operation(s.p), { terms } = operation;
+  await s.retain(OTHER, s.other);
+  for (const [change, consumer] of [[{}, 'pending'], [{ network: 'TEST-network' }, null], [{ domain: { ...terms.domain, mode: 'TEST-mode' } }, null], [{ domain: { ...terms.domain, chainIdentity: OTHER_CHAIN } }, null]]) {
+    const calls = s.node.calls.length, answer = await s.one.protocol.nativePaymentRefused({ ...operation, terms: { ...terms, ...change } }, coords, { consumer: true });
+    assert.deepEqual([answer.consumer, s.node.calls.length > calls], [consumer, consumer === 'pending']);
+  }
+  const open = s.one.coordinates.get((await s.reserve('TEST-open', { amountOs: '3000000000' })).operationId);
+  for (const options of [{}, { consumer: true }]) assert.equal(await s.one.protocol.nativePaymentRefused(operation, open, options), null);
+  assert.deepEqual(transferWrites(s.one), []);
+});
+
+test('an open page\'s older reference never replaces the corrected one, which is only read back, before and after it paid', async (t) => {
+  const s = await overtaken(t), page = await s.open();
+  for (const reference of [OTHER, OWN]) await s.one.verify(s.p, reference);
+  for (const expected of [['broadcast_reported', 'awaiting_inclusion', OWN], ['settled_verified', 'verified', OWN], ['settled_verified', 'verified', OWN]]) {
+    const { operation, verification } = await page.verify(s.p, OTHER, { attachOnly: true });
+    assert.deepEqual([operation.status, verification.outcome, verification.txHash], expected);
+    s.lands(OWN, s.p.content);
+  }
+  await assert.rejects(page.verify(s.p, OTHER), code('hash_conflict'));
+  assert.deepEqual([page.coordinates.get(s.p.operationId).reportedTxHash, page.events(s.p, 'reported_hash_replaced').length, page.events(s.p, 'settled_verified').length], [OWN, 1, 1]);
+});
+
+const MARGIN_MS = 300_000, expiring = code('seller_delegation_expiring');
+test('with less than five minutes of the permission left nothing is planned or signed, and with five minutes it still is', async (t) => {
+  const w = await delegatedBuyerWorld(t), { p, signature } = await plannedPurchase(w), stored = () => w.stored(p.id).state.protocol;
+  const agreementSignature = w.walletSign(stored().planned.agreementMessage), sends = w.commandSends().length, leave = (ms) => w.advanceBoth(stored().sessionDelegation.payload.expiresAt - ms - w.now());
+  leave(MARGIN_MS - 1);
+  await assert.rejects(p.call('agreementSubmit', { agreementSignature }), expiring);
+  w.seedProtocol(p.id, { planned: undefined, stage: 'identity' });
+  await assert.rejects(p.call('agreementPlan', { signature }), expiring);
+  assert.deepEqual([stored().planned, stored().signatures, w.commandSends().length], [undefined, undefined, sends]);
+  leave(MARGIN_MS);
+  await p.call('agreementPlan', { signature });
+  await p.call('agreementSubmit', { agreementSignature });
+  assert.deepEqual([stored().signatures.agreement, w.commandSends().length > sends], [agreementSignature, true]);
+});
+
+test('with less than five minutes of the permission left no payment is approved or handed to the wallet, and with five minutes it is', async (t) => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-expiring'), request = { operationId: p.operationId, token: p.token };
+  const leave = (ms) => w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json_object('payload', json_object('expiresAt', ?))) WHERE id = ?`).run(NOW + ms, p.operationId);
+  const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+  leave(MARGIN_MS - 1);
+  await assert.rejects(ask(), expiring);
+  assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
+  leave(MARGIN_MS);
+  const { challengeId, message } = await ask();
+  leave(MARGIN_MS - 1);
+  const refusal = await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) });
+  assert.deepEqual([refusal.refused, refusal.payload, w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], ['seller_delegation_expiring', null, 'approved', null, 0]);
+  leave(MARGIN_MS);
+  assert.equal((await w.service.prepareHandoff(request)).payload.content.nonce, NUMBER);
+});
