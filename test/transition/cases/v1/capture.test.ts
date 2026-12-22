@@ -227,7 +227,7 @@ function checkRequest(source: string, driver: string, purchase: string) {
   assert.ok(driver.includes(`await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
     walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });`));
   assert.ok(purchase.includes("async function prepare({ accountId, listingId, version, seller, idempotencyKey, walletAddress, protocol: mode })"));
-  assert.ok(purchase.includes("const request = { listingId, version, seller, wallet, ...(mode ? { protocol: mode } : {}) };"));
+  assert.ok(purchase.includes("const request = { listingId, version, seller, wallet, protocol: mode };"));
 }
 it("hashes the public purchase mode and keeps the profile on the buyer subject", () => {
   const client = (name: string) => read("../../../../packages/dacs-client/src/" + name + ".mjs").toString();
@@ -237,7 +237,7 @@ it("hashes the public purchase mode and keeps the profile on the buyer subject",
   assert.throws(() => checkRequest(source.replace(mode, profile), driver, purchase));
   assert.throws(() => checkRequest(source.replace(profile, mode), driver, purchase));
   assert.throws(() => checkRequest(source, driver.replace("protocol: OFFLINE_AGREEMENT_MODE", "protocol: OFFLINE_AGREEMENT_PROFILE"), purchase));
-  assert.throws(() => checkRequest(source, driver, purchase.replace("{ protocol: mode }", "{ protocol: profile }")));
+  assert.throws(() => checkRequest(source, driver, purchase.replace("wallet, protocol: mode };", "wallet, protocol: profile };")));
   for (const { id, listingId, digest } of rows) {
     const hash = (protocol: string) => sha(canonical({ listingId, version: 1, seller: "bb", wallet: "aa", protocol }));
     assert.equal(hash(mode), digest);

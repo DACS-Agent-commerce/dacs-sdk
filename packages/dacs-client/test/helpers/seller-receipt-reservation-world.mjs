@@ -39,7 +39,8 @@ export const osText = (value) => value.toString(10);
 
 /**
  * Builds the world. `priceOs`, `payFeeOs` and `anchorFeeOs` are the Agreement price and the buyer's configured ceilings;
- * `capOs` is the buyer's mandate cap. `receipt(agreementHash)` is the `sellerReceipt` member the seller signs into each
+ * `capOs` is the buyer's mandate cap; `feeCeilingOs` is the host's per-write fee ceiling, by default above the Agreement
+ * price plus the network fee, given to both factories. `receipt(agreementHash)` is the `sellerReceipt` member the seller signs into each
  * ordinary answer (return undefined to omit it). Returns the actions and the counted payment effects.
  */
 export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_OS, anchorFeeOs = ANCHOR_FEE_OS, capOs = MANDATE_CAP_OS,
