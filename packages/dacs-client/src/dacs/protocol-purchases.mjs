@@ -2282,6 +2282,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (createPath) await createClaim.releaseUnusedPlans(writer, operation.id).catch(() => undefined);
       if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
+    // Set when the host's yes came after the purchase had closed, so its CREATE was never issued. The caller is told that.
+    let closedBeforeYes = null;
+    const told = (cause) => (closedBeforeYes && cause?.code === 'invalid_state'
+      ? new OperationError('invalid_state', `the purchase was already ${closedBeforeYes} when the approval arrived, so nothing was sent`, { status: closedBeforeYes }, { cause }) : cause);
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
     function nativeResult(result) {
       if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'native readback is unavailable' };
@@ -2310,6 +2314,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           // A bridge code that proves no handoff was issued discards any unclaimed intent.
           // Every other pre-existing intent stays readback-only, including
           // issued/unknown handoffs and wallet rejections.
+          if (error?.code === 'create-not-claimed') {
+            const { status } = ops.get(current.accountId, current.id);
+            if (status !== 'agreement_pending') closedBeforeYes = status;
+          }
           await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
           return bridgeError(error);
         }
@@ -2339,7 +2347,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
     if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
-    if (progress.disposition !== 'anchored') return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });
+    if (progress.disposition !== 'anchored') {
+      try { return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched }); }
+      catch (cause) { throw told(cause); }
+    }
     const agreement = plainJson(progress.result.agreement);
     if (boundTermsMismatch(current, agreement)) return note(current, 'agreement', 'rejected', 'native anchored Agreement differs from prepared terms', { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     const anchored = note(current, 'agreement', 'anchored', null, { stage: 'agreement-anchored', agreement: { artifact: agreement, hash: progress.result.agreementHash,

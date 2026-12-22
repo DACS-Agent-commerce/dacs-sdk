@@ -95,7 +95,8 @@ for (const [name, close, status, why] of [
   test(`${name} during the question makes a late yes issue nothing, and frees the wallet for the next purchase`, async (t) => {
     const w = agreementCreateWorld(t), first = w.purchase();
     w.host.answer = async () => { await close(w, first); return true; };
-    await assert.rejects(w.submit(first), closedWhile(status));
+    await assert.rejects(w.submit(first), (error) => closedWhile(status)(error)
+      && error.message === `the purchase was already ${status} when the approval arrived, so nothing was sent`);
     assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
     assert.deepEqual(await unused(w, first), { status, ...RELEASED });
     assert.deepEqual(w.events(first, NOT_ISSUED).map(({ reason }) => reason), ['handoff-not-issued']);

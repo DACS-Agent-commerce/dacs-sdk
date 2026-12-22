@@ -7,6 +7,7 @@ import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
 import { join } from 'node:path';
 import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
@@ -682,7 +683,7 @@ async function cancelOpenPage(t, approve = false) {
   await p.cancel();
   const finish = async () => {
     answer.resolve();
-    await assert.rejects(submission, { code: 'invalid_state' });
+    await assert.rejects(submission, approve ? { code: 'invalid_state', message: 'the purchase was already cancelled when the approval arrived, so nothing was sent' } : { code: 'invalid_state' });
   };
   return { ...p, finish };
 }
@@ -865,7 +866,7 @@ test('a retired plan is never handed out, adopted or sent again', async t => {
   assert.equal(await p.snapshot(), before);
 });
 
-async function openRetirer(t, p, lockTimeoutMs = 0) {
+async function openRetirer(t, p, lockTimeoutMs = 0, call = undefined) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const child = fork(new URL('./helpers/unsent-plan-child.mjs', import.meta.url), [], { env, execArgv: [] });
@@ -876,11 +877,11 @@ async function openRetirer(t, p, lockTimeoutMs = 0) {
     child.once('message', value => { child.off('exit', exited); resolve(value); });
   });
   const ready = reply();
-  child.send({ path: p.w.path, dbPath: p.purchase.share.path, expected: p.config.sourceCapability.pins, lockTimeoutMs, request: p.request });
+  child.send({ path: p.w.path, dbPath: p.purchase.share.path, expected: p.config.sourceCapability.pins, lockTimeoutMs, request: p.request, call });
   assert.equal(await ready, 'ready');
   return async () => {
     const result = reply();
-    child.send('retire');
+    child.send('run');
     return await result;
   };
 }
@@ -913,6 +914,49 @@ test('a retirement and an open approval page in two processes never both win', a
     assert.equal((await p.retire(retire)).code, 'journal-busy');
   });
   assert.equal(await p.snapshot(), before);
+});
+
+test('a yes and a cancel from another process at nearly the same moment: exactly one wins', async t => {
+  // First each order on purpose, then the cancel started up to 30 ms before the yes or up to 30 ms after it.
+  const wins = { yes: 0, cancel: 0 }, gaps = [-30, -20, -12, -8, -5, -3, -2, -1, 0, 0, 1, 2, 3, 5, 8, 12, 20, 30];
+  for (const order of ['cancel first', 'yes first', ...gaps]) {
+    const entered = Promise.withResolvers(), answer = Promise.withResolvers();
+    const p = await endablePurchase(t, await paidWalletWorld(t), {
+      answer: async permit => { entered.resolve(); await answer.promise; return permit(); }, sending: { loseAnswer: true },
+    });
+    const outcome = p.submit().then(() => null, error => error);
+    await Promise.race([entered.promise, outcome.then(() => assert.fail('approval was skipped'))]);
+    const cancel = await openRetirer(t, p, 0, 'cancel');
+    let ended;
+    if (order === 'cancel first') { ended = await cancel(); answer.resolve(); }
+    else if (order === 'yes first') { answer.resolve(); await outcome; ended = await cancel(); }
+    else {
+      if (order > 0) { answer.resolve(); await setTimeout(order); }
+      const running = cancel();
+      if (order <= 0) { await setTimeout(-order); answer.resolve(); }
+      ended = await running;
+    }
+    const error = await outcome, { requests } = p.marks(), plan = await p.plan();
+    assert.equal(ended.answer?.cancelled, true, `${order}: ${ended.code} ${ended.message}`);
+    assert.equal(p.purchase.get().status, 'cancelled');
+    if (requests === 0) {
+      wins.cancel++;
+      assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT, String(order));
+      assert.equal(plan.stage, 'denied-unsigned', String(order));
+      assert.deepEqual([error.code, error.message], ['invalid_state', 'the purchase was already cancelled when the approval arrived, so nothing was sent']);
+    } else {
+      wins.yes++;
+      assert.equal(requests, 1, String(order));
+      assert.notEqual(plan.stage, 'denied-unsigned', String(order));
+      assert.doesNotMatch(error?.message ?? '', /nothing was sent/);
+      const kept = await p.snapshot();
+      assert.equal((await p.retire(await openRetirer(t, p))).code, 'agreement_handoff_issued', String(order));
+      assert.equal(await p.snapshot(), kept);
+    }
+    if (order === 'cancel first') assert.deepEqual(wins, { yes: 0, cancel: 1 });
+    if (order === 'yes first') assert.deepEqual(wins, { yes: 1, cancel: 1 });
+  }
+  t.diagnostic(`the yes won ${wins.yes} and the cancel ${wins.cancel} of ${gaps.length + 2}`);
 });
 
 test('retirement inside the purchase lock refuses re-entry without changing the plan', async t => {
