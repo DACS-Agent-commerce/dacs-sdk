@@ -80,13 +80,14 @@ const purchaseOf = (source, address) => ({ id: 'TEST-purchase', status: 'paying'
   domain: { mode: 'public-chain-read', chainIdentity: source.pins.chainIdentity },
   protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: source.transportBinding } } });
 
-// The protocol over `source`, with the seller and signing sides left as stand-ins the callbacks below never reach.
-function protocolOver(w, source) {
+// The protocol over `source`, with the seller and signing sides left as stand-ins the callbacks below never reach. `stored` is the
+// coordinates row of its one purchase, and `signedLane` the relay reader.
+function protocolOver(w, source, { stored, signedLane } = {}) {
   const commitment = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-keyless-source' });
-  return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
+  return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [], get: () => stored }, ops: { history: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
     listingVerifier: { verify() { throw new Error('TEST-not-used'); } }, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: source.pins.network, rpcUrl: source.pins.endpoint, journal: w.journal(), bridgeFor: () => ({}) },
-      nativeSellerCommitment: commitment, nativeAgreementPayment: source } });
+      nativeSellerCommitment: commitment, nativeAgreementPayment: source, ...(signedLane ? { signedLane } : {}) } });
 }
 
 test('a keyless purchase source has exactly the members the purchase flow reads and passes only the Agreement transport check', async t => {
@@ -147,12 +148,17 @@ test("the purchase flow's readers accept a keyless purchase source and read ever
   assert.equal(await protocol.nativePaymentSuperseded(purchase, { expectedNonce: 1, reportedTxHash: hash, observation: { slotConsumed: true, txHash: hash } }), true);
   const failed = { observation: { txStatus: 'failed', txHash: hash }, reportedTxHash: hash, nonceFence: 1, payload, expectedNonce: 1 };
   assert.deepEqual(await outcome(protocol.nativePaymentFailed(purchase, failed)), await outcome(keyedProtocol.nativePaymentFailed(purchase, failed)));
+  // This source does not send, so its empty history alone cancels nothing: the relay that sends must answer that nothing was signed.
   const unclaimed = prepared(address, 2), rows = JSON.stringify(await w.journal().entries());
+  const stored = { from: address, payload: unclaimed, expectedNonce: 2, nonceFence: 1 };
+  assert.deepEqual(await protocolOver(w, source, { stored }).cancelNativePayment(purchase, stored, 1), { cancelled: false, claimed: null });
+  assert.equal(await protocol.nativePaymentTermsCancelled(purchase, unclaimed), false);
+  const relayed = protocolOver(w, source, { stored, signedLane: () => 'unsigned' });
   setPurchaseAdmission('held');
-  await assert.rejects(protocol.cancelNativePayment(purchase, { payload: unclaimed, expectedNonce: 2 }), isCode('profile_not_admitted'));
+  await assert.rejects(relayed.cancelNativePayment(purchase, stored, 1), isCode('profile_not_admitted'));
   assert.equal(JSON.stringify(await w.journal().entries()), rows, 'a held cancel writes nothing');
   setPurchaseAdmission('testnet-tp1');
-  assert.deepEqual(await protocol.cancelNativePayment(purchase, { payload: unclaimed, expectedNonce: 2 }), { cancelled: true, claimed: null });
+  assert.deepEqual(await relayed.cancelNativePayment(purchase, stored, 1), { cancelled: true, claimed: null });
   assert.equal(await protocol.nativePaymentTermsCancelled(purchase, unclaimed), true);
   assert.deepEqual(posts(w), sent, 'the node saw only the keyed confirm and broadcast');
 });
