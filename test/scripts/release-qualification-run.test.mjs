@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -17,6 +17,8 @@ import {
 } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
 import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
+import { pluginFixture } from "./fixtures/plugin-trees/fixture-tree.mjs";
+import { QUALIFICATION_SUITE_MAX_BYTES } from "../../scripts/qualification-test-run.mjs";
 import { loadPolicy } from "../../scripts/release-checks.mjs";
 import { runReleaseCommand } from "../../scripts/release-command.mjs";
 import { packedArchive } from "./fixtures/publisher-harness.mjs";
@@ -1947,4 +1949,520 @@ test("a run record publication failure leaves the install evidence and no passin
   assert.equal(s.read(installKind).status, "passed");
   assert.ok(!existsSync(join(s.runDirectory, runKind + ".json")));
   assert.deepEqual(s.events.slice(-4), ["seller-exit", "close", "descriptor-close", "dispose"]);
+});
+
+const pluginModule = () => import("../../scripts/qualification-plugin.mjs");
+const pluginTreeModule = () => import("../../scripts/qualification-plugin-tree.mjs");
+const pluginArgs = options => ["plugin", ...Object.entries(options).flatMap(([key, values]) =>
+  [values].flat().flatMap(value => ["--" + key, value]))];
+const writeJson = (dir, name, value) => writeFile(join(dir, name), JSON.stringify(value));
+const writeManifest = (dir, value) => writeJson(dir, "package.json", value);
+const writeLock = (dir, value) => writeJson(dir, "package-lock.json", value);
+const graphMismatch = { code: "plugin_graph_mismatch" };
+const sourceMismatch = (reason, detail) => ({ code: "plugin_tree_source_mismatch", reason, detail });
+const manifestMismatch = detail => sourceMismatch("manifest-differs", detail);
+const sdkName = "@kynesyslabs/dacs", demoName = "@kynesyslabs/demosdk";
+const sdkLocation = "node_modules/" + sdkName;
+
+function evidenceSnapshot(directory) {
+  return readdirSync(directory, { recursive: true }).sort().map(name => {
+    const path = join(directory, name);
+    return [name, lstatSync(path).isFile() ? readFileSync(path) : null];
+  });
+}
+
+function expectedGit(fixture) {
+  const { checkout, revision, folder, oid } = fixture;
+  return [["rev-parse", "HEAD"], ["ls-tree", "-r", "-z", revision, "--", folder], ["cat-file", "blob", oid]]
+    .map(args => ["git", ["-C", checkout, ...args]]);
+}
+
+function pluginAttempt(fixture, overrides = {}) {
+  const { calls, runCommand } = createRunCommandRecorder(fixture.results);
+  const { ports, events } = fixture.portsFor(overrides.ports);
+  const stdout = capture(), stderr = capture();
+  const context = { stdout, stderr, fs: nodeEvidenceFs, env: nodeEnv, now: fixture.now, runCommand, nodePorts: ports, ...overrides.context };
+  const options = { ...fixture.options, ...overrides.options };
+  const before = evidenceSnapshot(fixture.evidence);
+  function check(reads, success) {
+    assert.deepEqual(calls.map(({ command, args }) => [command, args]), expectedGit(fixture).slice(0, reads));
+    assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
+    assert.deepEqual(stderr.chunks, []);
+    assert.deepEqual(stdout.chunks, success ? [JSON.stringify({ plugin: fixture.plugin, preflight: "checked", regression: "not-run" }) + "\n"] : []);
+  }
+  return { calls, events, context, options, check };
+}
+
+async function passPlugin(fixture, overrides) {
+  const { pluginCommand } = await pluginModule();
+  const attempt = pluginAttempt(fixture, overrides);
+  assert.equal(await pluginCommand.run(attempt.options, attempt.context), 0);
+  attempt.check(3, true);
+  assert.equal(callsOf(attempt.events, "readQualificationObservation").length, 1);
+  return attempt;
+}
+
+async function pluginControl(t, plugin = "http-mcp", settings) {
+  const fixture = await pluginFixture(workDirectory(t), plugin, settings);
+  await passPlugin(fixture);
+  return fixture;
+}
+
+async function refusePlugin(fixture, expected, reads = 2, overrides) {
+  const { pluginCommand } = await pluginModule();
+  const attempt = pluginAttempt(fixture, overrides);
+  let refusal;
+  await assert.rejects(pluginCommand.run(attempt.options, attempt.context), error => {
+    refusal = error;
+    assert.equal(error.code, expected.code, error.message);
+    const source = expected.code === "plugin_tree_source_mismatch";
+    if (expected.reason) assert.equal(source ? error.detail.reason : error.reason, expected.reason, error.message);
+    if (expected.detail) assert.equal(source ? error.detail.detail : error.detail, expected.detail);
+    return true;
+  });
+  attempt.check(reads, false);
+  if (!expected.code.startsWith("node_")) assert.deepEqual(attempt.events, []);
+  else assert.equal(callsOf(attempt.events, "close").length, 1);
+  return refusal;
+}
+
+test("a freshly built candidate tree whose lock changes one shared dependency, with the adapter revision and the five archives unchanged, refuses before the regression starts, and no passing record is written", async t => {
+  const fixture = await pluginControl(t);
+  for (const change of [{ version: "2.0.0" }, { integrity: "changed" }]) {
+    const lock = structuredClone(fixture.lock);
+    Object.assign(lock.packages["node_modules/shared"], change);
+    await writeLock(fixture.tree, lock);
+    const error = await refusePlugin(fixture, graphMismatch, 3);
+    assert.deepEqual(error.detail, { expected: fixture.graphIdentity, observed: dependencyGraphIdentity(lock, fixture.archives) });
+    assert.notEqual(error.detail.expected, error.detail.observed);
+  }
+  fixture.lock.packages[sdkLocation].resolved = "another/archive.tgz";
+  await writeLock(fixture.tree, fixture.lock);
+  await passPlugin(fixture);
+});
+
+test("plugin wrapper refuses overlapping, drifted, extra or missing candidate source before build", async t => {
+  const fixture = await pluginControl(t);
+  const { checkout, root, tree, folder, suite, file, manifest, lock } = fixture;
+  const alias = join(root, "alias");
+  await symlink(join(checkout, folder), alias);
+  for (const options of [{ tree: checkout }, { tree: join(checkout, folder) }, { tree: root }, { tree: alias },
+    { checkout: join(root, "absent") }, { checkout: join(tree, file) }, { tree: join(root, "absent") }, { tree: join(tree, file) }]) {
+    await refusePlugin(fixture, { code: "plugin_tree_not_isolated" }, 0, { options });
+  }
+  const path = join(tree, file), suitePath = join(tree, "qualification-suite.json");
+  const cause = new Error("cannot open source");
+  const fs = { ...nodeEvidenceFs, open(name, flags) {
+    if (name === path) throw cause;
+    return nodeEvidenceFs.open(name, flags);
+  } };
+  const unreadable = await refusePlugin(fixture, sourceMismatch("blob-differs"), 2, { context: { fs } });
+  assert.equal(unreadable.cause.cause, cause);
+  for (const extra of ["extra", "nested/node_modules/extra"]) {
+    await mkdir(dirname(join(tree, extra)), { recursive: true });
+    await writeFile(join(tree, extra), "");
+    await refusePlugin(fixture, sourceMismatch("untracked"));
+    await rm(join(tree, extra));
+  }
+  await writeFile(path, "changed");
+  await refusePlugin(fixture, sourceMismatch("blob-differs"));
+  await rm(path);
+  await refusePlugin(fixture, sourceMismatch("suite-file-missing"));
+  await copyFile(join(checkout, folder, file), path);
+  await rm(suitePath);
+  await refusePlugin(fixture, sourceMismatch("suite-file-missing"), 1);
+  await writeJson(tree, "qualification-suite.json", { ...suite, kind: "plugin-regression:stdio" });
+  const wrongKind = await refusePlugin(fixture, { code: "suite_invalid", detail: "kind-mismatch" }, 1);
+  assert.equal(wrongKind.reason, undefined);
+  await writeJson(tree, "qualification-suite.json", { ...suite, filter: "changed" });
+  await refusePlugin(fixture, { code: "suite_invalid" }, 1);
+  await copyFile(join(checkout, folder, "qualification-suite.json"), suitePath);
+  await writeManifest(tree, { ...manifest, scripts: { build: "changed" } });
+  await refusePlugin(fixture, manifestMismatch("manifest-member"), 3);
+  await writeManifest(tree, manifest);
+  for (const invalid of [{}, [], { packages: [] }, { packages: { broken: null } }]) {
+    await writeLock(tree, invalid);
+    await refusePlugin(fixture, graphMismatch, 1);
+  }
+  lock.packages["node_modules/shared"].name = "@scope/";
+  await writeLock(tree, lock);
+  assert.equal((await refusePlugin(fixture, graphMismatch, 3)).cause.code, "graph_entry_name_unknown");
+  delete lock.packages["node_modules/shared"].name;
+  lock.packages["node_modules/shared"].version = "1.1.0";
+  await writeLock(tree, lock);
+  await refusePlugin(fixture, graphMismatch, 3);
+});
+
+test("plugin wrapper admits an SDK dependency set equal to the reviewed manifest and refuses an extra, a missing, an empty set or an alias of one of the five packages", async t => {
+  const fixture = await pluginControl(t);
+  const { tree, manifest, lock } = fixture;
+  const { [sdkName]: spec, ...withoutSdk } = manifest.dependencies;
+  const modify = async (dependencies, detail, extra) => {
+    await writeManifest(tree, { ...manifest, dependencies, ...extra });
+    await refusePlugin(fixture, manifestMismatch(detail), 3);
+  };
+  await modify({ ...manifest.dependencies, "@kynesyslabs/dacs-node": spec }, "sdk-set");
+  await modify(withoutSdk, "sdk-set");
+  await modify({ ...withoutSdk, renamed: spec }, "sdk-set");
+  await modify(withoutSdk, "sdk-set", { devDependencies: { [sdkName]: spec } });
+  await modify({ shared: "1.0.0" }, "sdk-set");
+  await modify({ ...manifest.dependencies, [demoName]: "1.0.0" }, "manifest-member");
+  await writeManifest(tree, { ...manifest, dependencies: { ...manifest.dependencies, [sdkName]: "^1.0.0" } });
+  await passPlugin(fixture);
+  await writeManifest(tree, manifest);
+  for (const change of [{ version: "unexpected" }, { integrity: "different" }, { name: "shared" }]) {
+    const changed = structuredClone(lock);
+    Object.assign(changed.packages[sdkLocation], change);
+    await writeLock(tree, changed);
+    await refusePlugin(fixture, manifestMismatch("sdk-set"), 3);
+  }
+  lock.packages["node_modules/shared"].name = sdkName;
+  await writeLock(tree, lock);
+  await refusePlugin(fixture, manifestMismatch("sdk-alias"), 3);
+  const stdio = await pluginControl(t, "stdio");
+  for (const version of ["2.0.0", undefined]) {
+    stdio.manifest.dependencies[demoName] = version;
+    await writeManifest(stdio.tree, stdio.manifest);
+    await refusePlugin(stdio, manifestMismatch("manifest-member"), 3);
+  }
+});
+
+test("plugin wrapper refuses a checkout HEAD other than the frozen adapter revision before build or regression", async t => {
+  const fixture = await pluginControl(t);
+  for (const stdout of ["a".repeat(40) + "\n", fixture.revision, fixture.revision + "\n\n"]) {
+    fixture.results[0].stdout = stdout;
+    const error = await refusePlugin(fixture, { code: "plugin_revision_mismatch" }, 1);
+    assert.equal(error.detail.expected, fixture.revision);
+    assert.equal(error.detail.observed, stdout.replace(/\n$/, ""));
+  }
+});
+
+test("plugin wrapper refuses a qualified-node identity different from the frozen record before build or regression", async t => {
+  const fixture = await pluginControl(t);
+  fixture.observation.commit = "a".repeat(40);
+  await refusePlugin(fixture, { code: "node_observation_mismatch" }, 3);
+});
+
+test("plugin wrapper refuses a qualified-node read timeout before build or regression", async t => {
+  const fixture = await pluginControl(t);
+  const { NODE_READ_DEADLINE_MS } = await nodeModule();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = deferred(), pending = deferred();
+  const ports = { readQualificationObservation() { started.resolve(); return pending.promise; } };
+  const result = refusePlugin(fixture, { code: "node_read_timeout" }, 3, { ports });
+  await Promise.race([result, started.promise]);
+  t.mock.timers.tick(NODE_READ_DEADLINE_MS);
+  await result;
+});
+
+test("plugin wrapper refuses malformed or ambiguous Git listing paths before reading a candidate tree", async t => {
+  const fixture = await pluginControl(t);
+  await writeFile(join(fixture.tree, "extra"), "");
+  for (const bad of [Buffer.from([0xff]).toString(), "\uFFFD"]) {
+    fixture.results[1].stdout = fixture.listing + `100644 blob ${fixture.oid}\t${fixture.folder}/${bad}\0`;
+    await refusePlugin(fixture, sourceMismatch("listing-failed"));
+  }
+});
+
+test("plugin command refuses inherited hooks before evidence reads or execution", async t => {
+  const fixture = await pluginControl(t);
+  for (const [options, code] of [[{ env: { ...nodeEnv, NODE_OPTIONS: "--require=hook" } }, "production_mode_node_options"],
+    [{ execArgv: ["--import=hook"] }, "production_mode_hook"]]) {
+    const model = createEvidenceFsModel();
+    const before = evidenceSnapshot(fixture.evidence);
+    const result = await runCommand(pluginArgs(fixture.options), { fs: model.fs, env: nodeEnv, ...options });
+    assert.equal(refusalOf(result).code, code);
+    assert.deepEqual(model.operations, []);
+    assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
+  }
+});
+
+async function pluginUsage(fixture, argv, options) {
+  const model = createEvidenceFsModel();
+  const before = evidenceSnapshot(fixture.evidence);
+  const result = await runCommand(argv, { fs: model.fs, env: nodeEnv });
+  assertUsageRefusal(result, "plugin", argv.join(" "));
+  const [message, usage, end] = result.stderr.split("\n");
+  assert.match(message, /^[^{].+/);
+  assert.equal(usage, "usage: " + QUALIFICATION_COMMANDS.plugin.usage);
+  assert.equal(end, "");
+  if (options) await refusePlugin(fixture, { code: "qualification_usage" }, 0, { options, context: { fs: model.fs } });
+  assert.deepEqual(model.operations, []);
+  assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
+}
+
+test("plugin command refuses a run id outside the publisher's rule with a usage error before reading anything", async t => {
+  const fixture = await pluginControl(t);
+  for (const id of ["", ".", "..", "a".repeat(65), "a/b", "a b", "é"]) {
+    const options = { ...fixture.options, "run-id": id };
+    await pluginUsage(fixture, pluginArgs(options), options);
+  }
+  for (const id of ["a".repeat(64), "a.b-c_d"]) await passPlugin(fixture, { options: { "run-id": id } });
+});
+
+test("plugin command refuses an unknown plugin name and a malformed adapter revision option with a usage error before reading anything", async t => {
+  const fixture = await pluginControl(t);
+  const [http, stdio] = fixture.options["plugin-revision"];
+  for (const change of [{ plugin: "unknown" }, ...["http-mcp", "=value", "http-mcp=", stdio].map(value => ({ "plugin-revision": [value, stdio] }))]) {
+    const options = { ...fixture.options, ...change };
+    await pluginUsage(fixture, pluginArgs(options), options);
+  }
+  const invalid = { ...fixture.options, "plugin-revision": [http + "=extra", stdio] };
+  await refusePlugin(fixture, { code: "plugin_revision_invalid" }, 0, { options: invalid });
+});
+
+test("plugin wrapper ends after the node check with no build, test run, record or other write when everything matches", async t => {
+  const { preflightPlugin } = await pluginModule();
+  for (const plugin of PLUGIN_NAMES) {
+    const fixture = await pluginControl(t, plugin);
+    const { options, context, events, check } = pluginAttempt(fixture);
+    const checked = await preflightPlugin(options, context);
+    check(3, false);
+    assert.deepEqual(Object.keys(checked).sort(), ["checkout", "git", "graphIdentity", "identities", "node", "plugin", "roots", "suite", "suiteBytes", "tree"]);
+    assert.equal(checked.plugin, plugin);
+    assert.equal(checked.tree, fixture.tree);
+    assert.equal(checked.checkout, fixture.checkout);
+    assert.equal(typeof checked.git, "function");
+    assert.deepEqual(checked.suite, fixture.suite);
+    assert.deepEqual(checked.suiteBytes, readFileSync(join(fixture.tree, "qualification-suite.json")));
+    assert.equal(canonicalize(checked.roots), canonicalize({ manifest: fixture.manifest, lock: fixture.lock }));
+    assert.equal(checked.graphIdentity, fixture.graphIdentity);
+    assert.equal(checked.node.nodeRecordSha256, fixture.observation.evidence.digest);
+    assert.equal(checked.node.rawRecordSha256, checked.identities.nodeRecord.sha256);
+    assert.deepEqual(callsOf(events, "openDoctorNode").map(event => event.args), [[{
+      rpcUrl: nodeEnv.DACS_RELEASE_NODE_RPC_URL, sellerClaim: nodeEnv.DACS_RELEASE_SELLER_CLAIM,
+    }]]);
+    assert.equal(callsOf(events, "readQualificationObservation")[0].args[0].clock.now(), fixture.now());
+    assert.equal(callsOf(events, "close").length, 1);
+  }
+});
+
+test("plugin wrapper accepts a tree that matches a real local Git repository at the frozen revision", async t => {
+  const fixture = await pluginFixture(workDirectory(t), "stdio", { real: true });
+  const { pluginCommand } = await pluginModule();
+  const { options, context, events, check } = pluginAttempt(fixture);
+  delete context.runCommand;
+  assert.equal(await pluginCommand.run(options, context), 0);
+  check(0, true);
+  assert.equal(callsOf(events, "readQualificationObservation").length, 1);
+});
+
+test("plugin wrapper runs Git with a fixed credential-free environment, a bounded output and a named deadline", async t => {
+  const fixture = await pluginControl(t);
+  const { createGit, PLUGIN_GIT_TIMEOUT_SECONDS, PLUGIN_GIT_OUTPUT_MAX_BYTES } = await pluginModule();
+  const { checkout, root } = fixture;
+  await symlink(root, join(root, "parent"));
+  const env = { ...nodeEnv, NPM_TOKEN: "sample", GIT_DIR: "elsewhere", GIT_WORK_TREE: "elsewhere",
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.bare", GIT_CONFIG_VALUE_0: "true" };
+  const { calls } = await passPlugin(fixture, { options: { checkout: join(root, "parent", "adapter") }, context: { env } });
+  assert.equal(PLUGIN_GIT_TIMEOUT_SECONDS, 60);
+  assert.equal(PLUGIN_GIT_OUTPUT_MAX_BYTES, 8 * MEBIBYTE);
+  const direct = createRunCommandRecorder(fixture.results);
+  await createGit({ checkout, env, runCommand: direct.runCommand })(["rev-parse", "HEAD"], { maxBytes: PLUGIN_GIT_OUTPUT_MAX_BYTES });
+  assert.deepEqual(direct.calls, [calls[0]]);
+  calls.forEach(({ options }, index) => {
+    assert.equal(options.cwd, checkout);
+    assert.equal(options.seconds, PLUGIN_GIT_TIMEOUT_SECONDS);
+    assert.equal(options.maxOutputBytes, index === 2 ? PLUGIN_PACKAGE_MAX_BYTES + 1 : PLUGIN_GIT_OUTPUT_MAX_BYTES);
+    assert.deepEqual(options.env, { ...nodeEnv, NO_COLOR: "1", NODE_PATH: "", npm_config_userconfig: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+  });
+});
+
+test("plugin wrapper reports a failed, timed out or oversized Git read with its real cause and starts nothing else", async t => {
+  const fixture = await pluginControl(t);
+  const cause = new Error("spawn failed"), oversized = Object.assign(new Error("too much output"), { code: "output_oversized" });
+  for (const [index, original] of fixture.results.entries()) {
+    for (const [result, detail] of [[{ exitCode: 128 }, "exit-128"], [{ timedOut: true }, "timeout"],
+      [{ cause }, "spawn"], [{ cause: oversized }, "output-oversized"]]) {
+      fixture.results[index] = result;
+      const error = await refusePlugin(fixture, { code: "plugin_git_failed", detail }, index + 1);
+      assert.equal(error.cause, result.cause);
+    }
+    fixture.results[index] = original;
+  }
+  const rejected = async () => { throw cause; };
+  const error = await refusePlugin(fixture, { code: "plugin_git_failed", detail: "spawn" }, 0, { context: { runCommand: rejected } });
+  assert.equal(error.cause, cause);
+});
+
+test("plugin wrapper refuses symlinks, gitlinks, nested trees and unsafe paths in the Git listing and the tree", async t => {
+  const fixture = await pluginControl(t);
+  const { listing, folder, oid, tree, file, results } = fixture;
+  for (const kind of ["120000 blob", "160000 commit", "040000 tree", "100644 tree"]) {
+    results[1].stdout = listing + `${kind} ${oid}\t${folder}/other\0`;
+    await refusePlugin(fixture, sourceMismatch("not-regular"));
+  }
+  for (const path of ["elsewhere/file", folder + "/../escape", folder + "/bad\\file", folder + "/./file", folder + "//file", folder + "/" + file]) {
+    results[1].stdout = listing + `100644 blob ${oid}\t${path}\0`;
+    await refusePlugin(fixture, sourceMismatch("listing-failed"));
+  }
+  for (const malformed of ["", listing.slice(0, -1), listing + "\0", listing + "bad row\0"]) {
+    results[1].stdout = malformed;
+    await refusePlugin(fixture, sourceMismatch("listing-failed"));
+  }
+  results[1].stdout = listing;
+  await rm(join(tree, "node_modules"), { recursive: true });
+  for (const [name, target] of [["link", join(tree, file)], ["folder", tree], ["node_modules", fixture.checkout]]) {
+    await symlink(target, join(tree, name));
+    await refusePlugin(fixture, sourceMismatch("not-regular"));
+    await rm(join(tree, name));
+  }
+  const fs = { ...nodeEvidenceFs, lstat: path => path === join(tree, file) ? { isFile: () => false } : nodeEvidenceFs.lstat(path) };
+  assert.equal((await refusePlugin(fixture, sourceMismatch("not-regular"), 2, { context: { fs } })).cause.code, "evidence_unsafe");
+  const suitePath = join(tree, "qualification-suite.json");
+  await rm(suitePath);
+  await symlink(join(fixture.checkout, folder, "qualification-suite.json"), suitePath);
+  await refusePlugin(fixture, sourceMismatch("not-regular"), 1);
+});
+
+test("plugin wrapper refuses a tree, listing or file over its entry and size limits", async t => {
+  const limit = sourceMismatch("limit-exceeded");
+  const fixture = await pluginControl(t, "http-mcp", { fileBytes: Buffer.alloc(16 * MEBIBYTE), suiteSize: QUALIFICATION_SUITE_MAX_BYTES });
+  const { tree, file, listing, folder, oid, results } = fixture;
+  const row = index => `100644 blob ${oid}\t${folder}/entry-${index}\0`;
+  results[1].stdout = listing + Array.from({ length: 20_000 - listing.split("\0").length + 1 }, (_, index) => row(index)).join("");
+  await passPlugin(fixture);
+  results[1].stdout += row(20_000);
+  await refusePlugin(fixture, limit);
+  results[1].stdout = listing;
+  await truncate(join(tree, file), 16 * MEBIBYTE + 1);
+  const opened = [];
+  const fs = { ...nodeEvidenceFs, open(path, flags) { opened.push(path); return nodeEvidenceFs.open(path, flags); } };
+  await refusePlugin(fixture, limit, 2, { context: { fs } });
+  assert.ok(!opened.includes(join(tree, file)));
+  await truncate(join(tree, file), 16 * MEBIBYTE);
+  const manifestPath = join(tree, "package.json"), lockPath = join(tree, "package-lock.json");
+  await writeFile(manifestPath, JSON.stringify(fixture.manifest).padEnd(PLUGIN_PACKAGE_MAX_BYTES));
+  await passPlugin(fixture);
+  await truncate(manifestPath, PLUGIN_PACKAGE_MAX_BYTES + 1);
+  assert.equal((await refusePlugin(fixture, limit, 1)).cause.code, "evidence_oversized");
+  await writeManifest(tree, fixture.manifest);
+  await truncate(lockPath, PLUGIN_LOCK_MAX_BYTES + 1);
+  assert.equal((await refusePlugin(fixture, graphMismatch, 1)).cause.code, "evidence_oversized");
+  await truncate(lockPath, MEBIBYTE + 1);
+  assert.equal((await refusePlugin(fixture, graphMismatch, 1)).cause.code, "BYTE-LIMIT-EXCEEDED");
+  await writeLock(tree, fixture.lock);
+  for (const excess of [1, 2]) {
+    await truncate(join(tree, "qualification-suite.json"), QUALIFICATION_SUITE_MAX_BYTES + excess);
+    const error = await refusePlugin(fixture, { code: "suite_invalid", reason: "oversized" }, 1);
+    if (excess === 2) assert.equal(error.cause.code, "evidence_oversized");
+  }
+  const many = await pluginControl(t);
+  for (let index = 0; index < 20_001; index++) writeFileSync(join(many.tree, String(index)), "");
+  await refusePlugin(many, limit);
+});
+
+test("plugin wrapper takes the reviewed manifest from the Git blob and refuses bytes that do not hash to the listed id", async t => {
+  const fixture = await pluginControl(t);
+  for (const suffix of [" ", "\uFFFD"]) {
+    fixture.results[2].stdout = fixture.reviewed + suffix;
+    await refusePlugin(fixture, manifestMismatch(), 3);
+  }
+  fixture.results[1].stdout = fixture.listing.split("\0").filter(row => !row.endsWith("/package.json")).join("\0");
+  await refusePlugin(fixture, manifestMismatch());
+});
+
+test("plugin wrapper refuses a missing, oversized, malformed or mismatched recorded graph receipt", async t => {
+  const fixture = await pluginControl(t);
+  const { receipt, tree, manifest, lock } = fixture;
+  const refuses = async () => {
+    const error = await refusePlugin(fixture, graphMismatch, 3);
+    assert.ok(error.cause);
+    return error;
+  };
+  for (const [file, limit] of [["package.json", PLUGIN_PACKAGE_MAX_BYTES], ["package-lock.json", PLUGIN_LOCK_MAX_BYTES]]) {
+    const path = join(receipt, file);
+    await rm(path);
+    await refuses();
+    await symlink(join(tree, file), path);
+    await refuses();
+    await rm(path);
+    await writeFile(path, "{");
+    await refuses();
+    await truncate(path, limit + 1);
+    await refuses();
+    await copyFile(join(tree, file), path);
+  }
+  await writeManifest(receipt, { ...manifest, dependencies: {} });
+  await refuses();
+  await writeManifest(receipt, manifest);
+  for (const change of [{ link: true }, { integrity: "different" }]) {
+    const broken = structuredClone(lock);
+    Object.assign(broken.packages[sdkLocation], change);
+    await writeLock(receipt, broken);
+    await refuses();
+  }
+  await writeLock(receipt, lock);
+  for (const malformed of ['{"packages":{},"packages":{}}', "\uFEFF{}", Buffer.from([0xff])]) {
+    await writeFile(join(tree, "package-lock.json"), malformed);
+    assert.ok((await refusePlugin(fixture, graphMismatch, 1)).cause);
+  }
+  lock.packages[sdkLocation].link = true;
+  await writeLock(tree, lock);
+  await refusePlugin(fixture, graphMismatch, 1);
+});
+
+test("plugin wrapper refuses a declared build output that overlaps installed modules, a root file or tracked source, and a build-output folder that is a link", async t => {
+  const fixture = await pluginControl(t, "http-mcp", { buildOutput: ["out"] });
+  await mkdir(join(fixture.tree, "out"));
+  await writeFile(join(fixture.tree, "out", "generated"), "");
+  await passPlugin(fixture);
+  fixture.results[1].stdout += `100644 blob ${fixture.oid}\t${fixture.folder}/out/tracked\0`;
+  await refusePlugin(fixture, sourceMismatch("build-output-invalid"));
+  fixture.results[1].stdout = fixture.listing;
+  await rm(join(fixture.tree, "out"), { recursive: true });
+  await symlink(fixture.checkout, join(fixture.tree, "out"));
+  await refusePlugin(fixture, sourceMismatch("not-regular"));
+  for (const output of ["node_modules", "node_modules/inner", "package.json", "package-lock.json", "qualification-suite.json", fixture.file, fixture.file + "/inner"]) {
+    const overlap = await pluginFixture(workDirectory(t), "http-mcp", { buildOutput: [output] });
+    await refusePlugin(overlap, sourceMismatch("build-output-invalid"));
+  }
+});
+
+test("the plugin command is registered with the fixed option set and refuses an unknown option as a usage error", async t => {
+  const fixture = await pluginControl(t);
+  const { pluginCommand } = await pluginModule();
+  assert.equal(QUALIFICATION_COMMANDS.plugin, pluginCommand);
+  assert.equal(pluginCommand.usage, "plugin --evidence <dir> --run-id <id> --plugin <http-mcp|stdio> --checkout <dir> --tree <dir> "
+    + "--provenance <file> --node-record <file> --plugin-revision http-mcp=<sha> --plugin-revision stdio=<sha>");
+  assert.deepEqual(pluginCommand.options, {
+    required: ["evidence", "run-id", "plugin", "checkout", "tree", "provenance", "node-record", "plugin-revision"],
+    optional: [], repeatable: ["plugin-revision"],
+  });
+  const args = pluginArgs(fixture.options);
+  for (const argv of [[...args, "--pass", "yes"], withoutOption(args, "--tree"), [...args, "--name=value"], [...args, "--tree", "duplicate"]]) {
+    await pluginUsage(fixture, argv);
+  }
+});
+
+test("plugin source check reads the tracked files at the revision it is given and refuses a missing or malformed revision", async t => {
+  const fixture = await pluginControl(t, "stdio");
+  const { preflightPlugin, createGit } = await pluginModule();
+  const { assertSourceBound, PLUGIN_FOLDERS } = await pluginTreeModule();
+  assert.ok(Object.isFrozen(PLUGIN_FOLDERS));
+  assert.deepEqual(PLUGIN_FOLDERS, { "http-mcp": "http-mcp", stdio: "stdio-mcp" });
+  fixture.results.push(...fixture.results.slice(1));
+  const { options, context, calls } = pluginAttempt(fixture);
+  const checked = await preflightPlugin(options, context);
+  const input = { git: checked.git, fs: context.fs, tree: checked.tree, plugin: checked.plugin, suite: checked.suite, roots: checked.roots,
+    archives: checked.identities.archives, revision: checked.identities.pluginRevisions[checked.plugin] };
+  const expected = expectedGit(fixture).slice(1);
+  const before = evidenceSnapshot(fixture.evidence);
+  await assertSourceBound(input);
+  assert.deepEqual(calls.slice(3).map(({ command, args }) => [command, args]), expected);
+  const moved = createRunCommandRecorder(fixture.results.slice(1, 3));
+  const git = createGit({ checkout: checked.checkout, env: nodeEnv, runCommand: (command, args, settings) =>
+    moved.runCommand(command, args, settings).then(result => args.includes("rev-parse") ? { ...result, stdout: "a".repeat(40) + "\n" } : result) });
+  await assertSourceBound({ ...input, git });
+  assert.deepEqual(moved.calls.map(({ command, args }) => [command, args]), expected);
+  const unused = createRunCommandRecorder([]);
+  for (const revision of [undefined, "", "HEAD", "a".repeat(39), "A".repeat(40)]) {
+    const read = createGit({ checkout: checked.checkout, env: nodeEnv, runCommand: unused.runCommand });
+    await assert.rejects(assertSourceBound({ ...input, git: read, revision }), {
+      code: "plugin_tree_source_mismatch", detail: { reason: "listing-failed" }, message: /revision is not a 40-hex commit/,
+    });
+  }
+  assert.deepEqual(unused.calls, []);
+  assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
 });

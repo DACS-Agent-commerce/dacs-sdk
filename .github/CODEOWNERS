@@ -56,6 +56,8 @@
 /scripts/verify-package-lifecycle.mjs @randomblocker
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker
+/scripts/qualification-plugin.mjs @randomblocker
+/scripts/qualification-plugin-tree.mjs @randomblocker
 /package.json @randomblocker
 /package-lock.json @randomblocker
 /.github/workflows/ @randomblocker
