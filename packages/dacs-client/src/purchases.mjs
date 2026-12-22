@@ -991,7 +991,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!coordinates.get(operation.id)) throw new OperationError('invalid_state', 'nothing was handed to the wallet for this purchase');
     if (!coordinates.reportHash(operation.id, hash)) {
       if (attachOnly) return null;
-      if (!coordinates.replaceUnobservedHash(operation.id, hash)) {
+      if (!coordinates.replaceUnobservedHash(operation.id, hash)
+        && !(await readsAsOwnTransfer(operation, hash) && coordinates.replaceUnplacedHash(operation.id, hash))) {
         throw new OperationError('hash_conflict', 'a different transaction already occupies or settled this purchase');
       }
       ops.record(operation.id, 'reported_hash_replaced', { txHash: hash, source });
@@ -1010,8 +1011,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return false;
     }
   };
+  // True only when the body names the block its observation names: a missing or different number places the transaction nowhere.
+  const blockAgrees = (body, seen) => Number.isSafeInteger(body?.blockNumber) && body.blockNumber === seen.blockNumber;
   // True only when the canonical body read back for a nonce slot is that slot's own confirmed transaction: its hash is the slot's hash,
-  // its payer (settlement's reading: the account address, else the signer) is the wallet and the observed payer, and its nonce is the slot's.
+  // its block is the observed one, its payer (settlement's reading: the account address) is the wallet and the observed payer, and its
+  // nonce is the slot's. An observation that is not of a transfer (invalid) names no payer.
   function slotBodyAgrees(body, seen, { hash, wallet, nonce }) {
     let bodyHash = null;
     try {
@@ -1020,8 +1024,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return false;
     }
     const content = body?.content ?? {};
-    const payer = content.from_ed25519_address ?? content.from;
-    return bodyHash === hash && body.status === 'confirmed' && same(payer, wallet) && same(payer, seen.payer) && nodeProjectedNonce(content.nonce) === nonce;
+    return bodyHash === hash && body.status === 'confirmed' && blockAgrees(body, seen) && same(content.from_ed25519_address, wallet)
+      && (seen.status === 'invalid' || same(seen.payer, wallet)) && nodeProjectedNonce(content.nonce) === nonce;
   }
   const readableAddress = (value) => {
     try {
@@ -1261,8 +1265,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const seen = transferObservationRecord(await chain.observePassiveTransfer(hash, { signal, allowUnretained }), hash);
     if (seen.status !== 'included') return null;
     const body = await chain.getTransaction(hash, { signal });
-    if (!slotBodyAgrees(body, seen, { hash, wallet, nonce }) || !same(body.content?.to, seen.payee) || !slotBodyAmountAgrees(body.content, seen.amountOs)) return null;
-    return body.blockNumber === undefined || body.blockNumber === seen.blockNumber ? seen : null;
+    return slotBodyAgrees(body, seen, { hash, wallet, nonce }) && same(body.content.to, seen.payee) && slotBodyAmountAgrees(body.content, seen.amountOs) ? seen : null;
   }
 
   // The payment stage's decisive answer, or null. `verified` needs the reported transfer itself (a native payment also its retained signed
@@ -1311,6 +1314,33 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
+  // The chain reader's bounded observation of `hash` and, unless that already leaves the transaction open, the node's body of it.
+  async function readTransfer(operation, hash) {
+    let observation;
+    try {
+      observation = await (usesNativeAgreementPayment(operation) && chain.observePurchaseTransfer ? chain.observePurchaseTransfer(hash) : chain.observeTransfer(hash));
+    } catch (error) {
+      observation = { status: 'unavailable', reason: errorText(error) };
+    }
+    observation = transferObservationRecord(observation, hash);
+    let body = null, bodyError = null, bodyFailed = false;
+    if (!['malformed', 'unavailable', 'pending', 'not-found'].includes(observation.status)) {
+      try { body = await chain.getTransaction(hash); } catch (error) { bodyFailed = true; bodyError = error; }
+    }
+    return { observation, body, bodyError, bodyFailed };
+  }
+
+  // For a purchase whose stored used number names no block (slotBlockNumber): whether the bound network now shows `hash` as a
+  // confirmed transfer of the buyer wallet at that number. Every read failure answers false.
+  async function readsAsOwnTransfer(operation, hash) {
+    const { expectedNonce, observation: stored } = coordinates.get(operation.id);
+    if (stored?.slotConsumed !== true || Number.isSafeInteger(stored.slotBlockNumber)) return false;
+    try { await assertBoundDomain(operation); } catch { return false; }
+    const { observation, body } = await readTransfer(operation, hash);
+    return observation.status === 'included' && observation.sourceDisposition !== 'failed'
+      && slotBodyAgrees(body, observation, { hash, wallet: operation.terms.buyer.wallet, nonce: expectedNonce });
+  }
+
   async function verifySettlement(operation) {
     if (diagnostic()) return diagnosticReadback(operation);
     // Unverified readback cannot undo a nonce-proven cancellation.
@@ -1329,7 +1359,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       recordObservation(operation.id, {
         ...observation,
         ...(reconciled ? { nativeNonceResolved: true } : {}),
-        ...(consumed ? { slotConsumed: true, slotConsumedCarried: true, signedByAlternateKey: stored.signedByAlternateKey } : {}),
+        ...(consumed ? { slotConsumed: true, slotBlockNumber: stored.slotBlockNumber, slotConsumedCarried: true, signedByAlternateKey: stored.signedByAlternateKey } : {}),
       }, false);
     };
     const coords = coordinates.get(operation.id);
@@ -1347,37 +1377,34 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const hash = coords.reportedTxHash;
     const t = operation.terms;
     const scope = { ...OBSERVATION_LIMITS, rpcOrigin: chain.rpcOrigin, domain: t.domain ?? null, purchaseCommitment: { value: purchaseCommitment(operation), carriedOnChain: false } };
+    // An answer counts only for the hash its check was started with: once the purchase has another one, it is stale.
+    const overtaken = (current, retained) => (current && retained?.reportedTxHash === hash ? null : {
+      operation: current ?? operation,
+      verification: { outcome: 'stale_readback', txHash: hash, retainedTxHash: retained?.reportedTxHash ?? null },
+    });
     // Read back only from the network this purchase is bound to. Nothing was
     // observed when this check fails, so the stored observation (including
     // whether the nonce slot was already shown consumed) is left as it was.
     try {
       await assertBoundDomain(operation);
     } catch (error) {
-      const refused = { txHash: hash, observedAt: new Date(now()).toISOString(), chainMode: chain.evidenceMode, ...scope };
-      if (!(error instanceof OperationError)) return { operation, verification: { outcome: 'chain_unavailable', reason: errorText(error), ...refused } };
-      ops.record(operation.id, 'readback_refused', { txHash: hash, reason: error.code });
-      return { operation, verification: { outcome: 'network_identity_mismatch', reason: error.code, mismatches: [error.message], ...refused } };
+      return transaction(db, () => {
+        const current = ops.get(operation.accountId, operation.id), stale = overtaken(current, coordinates.get(operation.id));
+        if (stale) return stale;
+        const refused = { txHash: hash, observedAt: new Date(now()).toISOString(), chainMode: chain.evidenceMode, ...scope };
+        if (!(error instanceof OperationError)) return { operation: current, verification: { outcome: 'chain_unavailable', reason: errorText(error), ...refused } };
+        ops.record(operation.id, 'readback_refused', { txHash: hash, reason: error.code });
+        return { operation: current, verification: { outcome: 'network_identity_mismatch', reason: error.code, mismatches: [error.message], ...refused } };
+      });
     }
-    let observation;
-    try {
-      observation = await (usesNativeAgreementPayment(operation) && chain.observePurchaseTransfer ? chain.observePurchaseTransfer(hash) : chain.observeTransfer(hash));
-    } catch (error) {
-      observation = { status: 'unavailable', reason: errorText(error) };
-    }
-    observation = transferObservationRecord(observation, hash);
-    let body = null, bodyError = null, bodyFailed = false;
-    if (!['malformed', 'unavailable', 'pending', 'not-found'].includes(observation.status)) {
-      try { body = await chain.getTransaction(hash); } catch (error) { bodyFailed = true; bodyError = error; }
-    }
+    const { observation, body, bodyError, bodyFailed } = await readTransfer(operation, hash);
     const decided = transaction(db, () => {
       // BEGIN IMMEDIATE serializes the pointer check with nonce consumption,
       // observation/status changes and every other purchase's lane update.
       const current = ops.get(operation.accountId, operation.id);
       const retained = coordinates.get(operation.id);
-      if (!current || retained?.reportedTxHash !== hash) return {
-        operation: current ?? operation,
-        verification: { outcome: 'stale_readback', txHash: hash, retainedTxHash: retained?.reportedTxHash ?? null },
-      };
+      const stale = overtaken(current, retained);
+      if (stale) return stale;
       // An in-flight read of the same pointer can also predate a completed
       // decision. Keep its evidence and terminal state; cancellation alone
       // still allows the existing confirmed late-landing reconciliation.
@@ -1422,12 +1449,23 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // data, not a contradiction: the hash, status and nonce slot stay as they
       // were. Only a readable, different payer or nonce rejects the pointer.
       result.txNonce = nodeProjectedNonce(content.nonce);
-      const txPayer = content.from_ed25519_address ?? content.from;
+      const txPayer = content.from_ed25519_address;
       const walletSigned = same(content.from, t.buyer.wallet);
       if (result.txNonce === null || !readableAddress(txPayer)) {
         result.rejectedReason = result.txNonce === null ? 'canonical transaction nonce is missing or unreadable' : 'canonical transaction payer is missing or unreadable';
         recordUnverified(result);
         return { operation, verification: { outcome: 'transaction_unconfirmed', ...result } };
+      }
+      // A confirmed body counts only in the block its observation names. Until both name the same one, no number is recorded as used
+      // and the reported hash stays. A failed observation names none, and is never final on its own: a differently-signed copy at the
+      // same nonce could still have paid. The purchase stays uncertain (blocking retry) until a pointer to an included transfer at
+      // this slot is verified.
+      if (body?.status === 'confirmed' && !blockAgrees(body, observation)) {
+        const failed = observation.status === 'failed';
+        if (!failed) result.rejectedReason = 'canonical transaction block number is missing or differs from the transfer observation';
+        recordUnverified(result);
+        if (!failed) return { operation, verification: { outcome: 'invalid_observation', ...result } };
+        return { operation: moveUnverified('payment_uncertain', { reason: `chain reports this transaction ${observation.reason}` }), verification: { outcome: 'failed_unconfirmed', ...result } };
       }
       if (!same(txPayer, t.buyer.wallet) || result.txNonce !== coords.expectedNonce) {
         result.rejectedReason = !same(txPayer, t.buyer.wallet) ? 'payer is not the approved buyer wallet' : 'transaction nonce is not the pre-saved expected nonce';
@@ -1457,12 +1495,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         recordUnverified(result);
         return { operation, verification: { outcome: 'transaction_unconfirmed', ...result } };
       }
-      if (observation.status === 'included' && Object.hasOwn(body, 'blockNumber') && body.blockNumber !== observation.blockNumber) {
-        result.rejectedReason = 'canonical transaction block number differs from the transfer observation';
-        recordUnverified(result);
-        return { operation, verification: { outcome: 'invalid_observation', ...result } };
-      }
-      result.slotConsumed = true;
+      Object.assign(result, { slotConsumed: true, slotBlockNumber: body.blockNumber });
       // An alternate signing key may leave the wallet's own nonce free.
       if (!walletSigned) result.signedByAlternateKey = true;
       // The wallet's own nonce is used whichever branch follows (settlement,
@@ -1536,14 +1569,6 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         const next = moveUnverified('payment_mismatch', { mismatches });
         const mismatch = { operation: next, verification: { outcome: 'mismatch', ...result } };
         return mismatch;
-      }
-      if (observation.status === 'failed') {
-        // Never final on its own: a differently-signed copy at the same nonce
-        // could still have paid. The purchase stays uncertain (blocking retry)
-        // until a pointer to an included transfer at this slot is verified.
-        recordUnverified({ ...result, slotConsumed: false });
-        coordinates.clearRejectedPointer(operation.id, hash);
-        return { operation: moveUnverified('payment_uncertain', { reason: `chain reports this transaction ${observation.reason}` }), verification: { outcome: 'failed_unconfirmed', ...result } };
       }
       recordUnverified(result);
       return { operation: moveUnverified('payment_uncertain', { reason: observation.reason }), verification: { outcome: 'invalid_observation', ...result } };
@@ -1885,7 +1910,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               message: `Not cancelled: the wallet had already started sending this payment, so it may be on its way. ${operation.id} is read back only (get_purchase_status, verify_deal); nothing is ever resent.` };
           }
         }
-        return { operation: move(operation, 'payment_uncertain', { reason: 'issued native delivery cannot be cancelled/reissued; readback only' }), cancelled: false };
+        return { operation: move(operation, 'payment_uncertain', { reason: 'issued native delivery cannot be cancelled/reissued; readback only' }), cancelled: false,
+          message: `Not cancelled: nothing shows that this payment was never sent. ${operation.id} is read back only (get_purchase_status, verify_deal); nothing is ever resent.` };
       }
       // The confirmed nonce does not count a broadcast the node has not included
       // yet, so an unchanged nonce cannot show that a handed-off transfer was
