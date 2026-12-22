@@ -1070,10 +1070,15 @@ test('a delivery record of another purchase or request, or one that is incomplet
   for (const answer of [{ ...record, operationId: 'other' }, { ...record, delivery: { ...delivery, requestHash: 'b'.repeat(64) } },
     { ...record, complete: false }, { ...record, complete: false, delivery: null }, { ...record, complete: 1 },
     { operationId, delivery }, { operationId, complete: true }, { ...record, delivery: undefined }, { ...record, delivery: { state: 'issued' } }, { ...record, delivery: { ...delivery, state: 'stored' } },
-    { ...record, more: 1 }, { ...record, delivery: { ...delivery, more: 1 } }, undefined, null, {}, [], 'issued',
-    Promise.resolve(record), Promise.reject(failure)]) {
+    { ...record, more: 1 }, { ...record, delivery: { ...delivery, more: 1 } }, undefined, null, {}, [], 'issued']) {
     await p.refusedByRecord('agreement_delivery_unproven', p.retirer(() => answer), error => assert.equal(error.cause, undefined));
   }
+  // A Promise is refused whatever it holds, and one that rejects leaves no unhandled rejection behind.
+  for (const read of [async () => record, async () => { throw failure; }]) {
+    await p.refusedByRecord('agreement_delivery_unproven', p.retirer(read), error => assert.equal(error.cause, undefined));
+  }
+  // An unhandled rejection is reported on the next turn of the event loop, so the test is still open for it.
+  await new Promise(resolve => setImmediate(resolve));
   await p.refusedByRecord('agreement_delivery_unproven', p.retirer(() => { throw failure; }), error => assert.equal(error.cause, failure));
   assert.deepEqual(await p.retire(p.retirer()), retired);
 });
