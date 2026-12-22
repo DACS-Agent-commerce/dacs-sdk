@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementConfiguration, agreementInput, readableNode, reply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { gateWorld } from './helpers/effect-gate-world.mjs';
 import { hostDelivery } from './helpers/host-delivery.mjs';
 import { ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { installPackedPair } from './helpers/packed-install.mjs';
@@ -38,6 +39,7 @@ const { agreementRequestHash, PAID_WRITE_FEE_CEILING_OS } = await import('../src
 const { bindRequestFeeCeiling, requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 const { createEffectHistory, nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
+const { DEVNET_DELIVERY_POLICY } = await import('../src/wallet/devnet-native-transport.mjs');
 
 const bridgeCode = code => error => error instanceof DemosSr2BridgeError && error.code === code;
 const walletRequired = bridgeCode('wallet-required');
@@ -642,6 +644,22 @@ test('every other answer of the wallet keeps the handoff issued and starts no re
   assert.deepEqual(await p.left(), NOTHING_LEFT);
 });
 
+test('a refused Deliverable of a seller keeps its handoff issued until the seller retires it', async t => {
+  const w = await gateWorld(t), { transport, wallet } = w.session, journal = w.journal(), jobId = SECOND_JOB, agreementHash = 'a'.repeat(64);
+  readableNode(w.node, transport.pins.chainIdentity);
+  const listing = { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) };
+  const artifact = { reportVersion: '1', kind: 'dacs-chatgpt-plugin/fixture-test-report', jobId, agreementHash, listing, title: 'TEST-report', settlementId: 'TEST-settlement', body: ['TEST'] };
+  const input = { writer: 'did:demos:agent:' + wallet.getPublicAccount().address.slice(2), artifactKind: 'Deliverable', logicalAddress: 'dacs4:deliverable:' + jobId, jobId, artifact,
+    deliveryBinding: { version: '1', profile: DEVNET_DELIVERY_POLICY, jobId, phase: 'deliver-storage-program', phaseIndex: 3, listing, agreementHash, fulfilmentId: 'TEST-fulfilment',
+      purchaseAmount: { amount: '1', currency: 'DEM' }, payloadHash: contentHash(artifact) } };
+  const bridge = createDemosSr2WalletBridge({ rpcUrl: transport.pins.endpoint, network: transport.pins.network, journal, sourceCapability: transport,
+    walletFactory: () => ({ ...wallet, request: async () => refusalAnswer('write-fee-cap') }) });
+  assert.deepEqual(answerOf(await bridge.anchor(input)), ['rejected', 'write-fee-cap']);
+  assert.equal((await planOf({ journal }, input)).stage, 'handoff-issued');
+  await bridge.retireDenied(input);
+  assert.deepEqual((await planOf({ journal }, input)).retirement, { reason: 'explicit-wallet-denial-without-signed-record', observedAccountNonce: 0 });
+});
+
 test('a refusal whose retirement the node does not prove keeps the wallet held and is still the answer', async t => {
   const silent = message => ({ w }) => {
     const prior = w.node.intercept;
@@ -724,21 +742,23 @@ test('a refusal keeps the wallet held while the history or the permit cannot pro
 test('a refusal keeps the wallet held while the same session has signed the CREATE and not yet recorded it', async t => {
   const p = await refusingBuyer(t, REFUSALS[0]), { w, counts, host } = p, recorded = Promise.withResolvers();
   p.relent(1);
+  w.node.mode = 'confirm-lost';
   let sending;
-  // A second approved send of the same request, beside the bridge, has called the key when the bridge's own send is refused.
+  // A second approved send of the same request, beside the bridge, has called the key when the bridge's own send is refused. Its record
+  // and its unanswered confirmation come a moment later, so a proof that did not know of the key call would find nothing.
   const { bridge } = p.bridge({ respond: async (_send, request) => {
     const { prepared, content } = await w.session.wallet.preparePaidWrite(request, { feeCeilingOs: host.ceilingOs() });
     const permit = await w.session.wallet.authorizePaidWrite(prepared, content);
     counts.held = recorded.promise;
     sending = inPlainPass(w, () => w.session.wallet.request(request, { paidApproval: permit }), host.ceilingOs());
     while (counts.inSign === 0) await new Promise(setImmediate);
+    setTimeout(recorded.resolve, 200);
     return refusalAnswer('user_rejected');
   } });
   assert.deepEqual(answerOf(await bridge.anchor(p.input, CREATE_LIMIT)), ['rejected', 'user_rejected']);
   assert.equal((await p.plan()).stage, 'handoff-issued');
-  recorded.resolve();
-  assert.equal((await sending).success, true);
-  assert.equal((await p.left()).broadcasts, 1);
+  assert.equal((await sending).success, false);
+  assert.deepEqual(await p.left(), { signed: 1, effects: ['confirmTx'], broadcasts: 0, kept: 0 });
 });
 
 test('no permit kept from before a retirement reaches the key, also while the next CREATE is planned', async t => {
