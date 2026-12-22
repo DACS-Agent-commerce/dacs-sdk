@@ -352,7 +352,11 @@ test("a settled purchase with a saved delivery contradicts a stop before handoff
 const savedAfterHandoff: Record<string, unknown>[] = [{ stage: "payment-observed" }, { stage: "payment-evidenced" },
   { stage: "native-payment-evidence-held" }, { stage: "delivery-ready" }, { stage: "delivery-rejected" }, { stage: "delivered" },
   { transfer: {} }, { paymentEvidence: {} }, { nativeEvidence: {} }, { nativePaymentLaneIssued: true }, { delivery: {} },
-  { deliveryDeadline: {} }];
+  { deliveryDeadline: {} }, { sellerAnswer: {} }, { chainReadbackHeld: {} }, { chainPointerAsks: { count: 1 } },
+  { attempts: [{ step: "identity" }, { step: "native-evidence" }] }, { attempts: [{ step: "delivery" }] },
+  { attempts: [{ step: "chain-readback" }] }, { sellerSuspension: { path: "/dacs/v1/payments" } },
+  { delegatedCommandHandoffs: { r1: { route: "/dacs/v1/payments" } } }, { sellerRequests: { "/dacs/v1/payments": {} } },
+  { sellerRequests: { r1: { path: "/dacs/v1/payments" } } }];
 test.each(savedAfterHandoff)("saved protocol state %j contradicts a stop before handoff", protocol =>
   contradicts(operation => Object.assign(operation, { state: { protocol } }),
     protocol.delivery || protocol.stage === "delivered" ? "unresolved" : "blocked"));
@@ -360,7 +364,7 @@ const toldByData: [string, Record<string, unknown>][] = [["handoff_refused", { g
   ["cancelled", {}], ["commitment_recheck_refused", { stage: "handoff-reissue" }],
   ["commitment_recheck_refused", { stage: "wallet-native-lane-read" }], ["protocol_check_not_saved", { event: "protocol_delivery" }],
   ["protocol_check_not_saved", { savedStage: "payment-observed" }], ["seller_request_recorded", { path: "/dacs/v1/payments" }],
-  ["protocol_seller_command_saved", { route: "/dacs/v1/payments" }]];
+  ["protocol_seller_command_saved", { route: "/dacs/v1/payments" }], ["seller_resumed", { requestId: "r1" }]];
 test.each(toldByData)("%s with %j contradicts a stop before handoff", (type, data) =>
   contradicts(operation => add(operation, type, data)));
 test("a cancelled purchase without its cancellation event contradicts a stop before handoff", () =>
@@ -385,7 +389,10 @@ test.each([undefined, null, 7, "", "Approved"])("a wallet error with an unreadab
 });
 test("records written before a handoff do not contradict a stop before handoff", () => {
   const sample = setup("no-send"), { input, operation } = sample;
-  Object.assign(operation, { status: "cancelled", state: { protocol: { stage: "seller-committed", transfer: null, delivery: null } } });
+  Object.assign(operation, { status: "cancelled", state: { protocol: { stage: "seller-committed", transfer: null, delivery: null,
+    attempts: [{ step: "identity" }, { step: "commitment" }], sellerSuspension: { path: "/dacs/v1/commitments" },
+    sellerRequests: { "/dacs/v1/proposals": { path: "/dacs/v1/proposals" } }, delegatedCommandHandoffs: { r1: { route: "/dacs/v1/proposals" } } } } });
+  add(operation, "seller_resumed", { id: "s1" });
   add(operation, "commitment_recheck_refused", { stage: "handoff", reason: "agreement_missing" });
   add(operation, "seller_request_recorded", { path: "/dacs/v1/proposals" });
   add(operation, "handoff_refused", { reason: "payment_terms_cancelled", expectedNonce: 7 });

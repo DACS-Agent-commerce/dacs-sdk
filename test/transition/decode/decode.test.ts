@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { it, vi } from "vitest";
@@ -384,10 +385,33 @@ it("product code that names a path into the trial is refused", () => {
     "packages/dacs-client/scripts/c.mjs": `require("..\\\\..\\\\..\\\\test\\\\testkit\\\\recovery");`,
     "packages/dacs-seller/templates/d.json": `{ "run": "node ../../TEST/transition/crash/worker.mjs" }`,
     "packages/dacs-seller/src/e.mjs": `readFileSync(join(root, "test", "adapters", "store"));`,
-    "packages/create-dacs-agent/src/g.ts": `const pilot = "../../../test" + "/runtime/src/pilot";` };
+    "packages/create-dacs-agent/src/g.ts": `const pilot = "../../../test" + "/runtime/src/pilot";`,
+    "packages/dacs-seller/src/h.mjs": `await import("../../../test/" + "runtime/src/pilot/reconcile.js");`,
+    "packages/dacs-client/src/i.mjs": `join(root, "test", "./runtime");`,
+    "src/j.ts": `const pilot = "../test" + "/" + "runtime";`,
+    "scripts/k.mjs": `await import("../test/transition/crash/worker.mjs");` };
   assert.deepEqual(sourceProblems(sources), Object.keys(sources).map(path => path + ": names a path into the trial"));
   const harmless = `// See test/contracts.test.ts and test/scripts.\nimport "./runtime/adapters.js";\nfetch("https://example.org/latest/runtime");`;
-  assert.deepEqual(sourceProblems({ "src/f.ts": harmless }), []);
+  assert.deepEqual(sourceProblems({ "src/f.ts": harmless, "packages/dacs-node/README.md": "The contract tests live in test/contracts/." }), []);
+});
+it("a build or release script that names all of test is refused", () => {
+  const copies = { "packages/dacs-node/scripts/copy.mjs": `cpSync(new URL("../../../test", import.meta.url), new URL("../dist", import.meta.url));`,
+    "packages/dacs-client/scripts/glob.mjs": `globSync("../../test/*/src/**/*.ts");`, "scripts/copy.mjs": `cpSync("./test/", "dist/test");`,
+    "scripts/deep/up.mjs": `new URL('../../test', import.meta.url);` };
+  assert.deepEqual(sourceProblems(copies), Object.keys(copies).map(path => path + ": names all of test"));
+  assert.deepEqual(sourceProblems({ "packages/dacs-client/scripts/own.mjs": `new URL("../test", import.meta.url); spawn("npm", ["test"]);`,
+    "packages/dacs-client/src/k.mjs": `const link = "../../../test";`, "scripts/policy.json": `{ "forbidden": ["test/**/*"] }` }), []);
+});
+it("the search on disk reads every source file, refuses links and skips installed packages", () => {
+  const base = mkdtempSync(resolve(tmpdir(), "trial-sources-")), at = (path: string) => resolve(base, path);
+  try {
+    for (const path of ["src", "packages/x/src", "packages/x/node_modules/y", "scripts"]) mkdirSync(at(path), { recursive: true });
+    const loads = `import "../../../test/runtime/src/pilot/reconcile.js";`;
+    for (const path of ["src/ok.ts", "scripts/ok.mjs"]) writeFileSync(at(path), "export {};");
+    for (const path of ["packages/x/src/a.mjs", "packages/x/node_modules/y/a.mjs"]) writeFileSync(at(path), loads);
+    symlinkSync("../test", at("scripts/link"));
+    assert.deepEqual(sourceProblems({}, base).sort(), ["packages/x/src/a.mjs: names a path into the trial", "scripts/link: is a link"]);
+  } finally { rmSync(base, { recursive: true }); }
 });
 it("ordinary version bumps, exclusions and a new outside dependency are accepted", () => {
   const bumped = { version: "9.9.9", files: ["dist", "!**/*.map"], devDependencies: { typescript: "^9", "@types/node": "*" },
@@ -397,6 +421,15 @@ it("ordinary version bumps, exclusions and a new outside dependency are accepted
   const lock = rewritten("package-lock.json", data => ({ version: "9.9.9", packages: { ...Object(data.packages),
     "node_modules/left-pad": { version: "9.9.9", resolved: "https://registry.npmjs.org/left-pad/-/left-pad-9.9.9.tgz" } } }));
   assert.deepEqual(releaseProblems(Object.assign({}, ...changed, lock)), []);
+  assert.deepEqual(releaseProblems(rewritten("package.json", () => ({ directories: { test: "test" },
+    scripts: { test: "vitest run test", "test:trial": "vitest run test/transition test/runtime" } }))), []);
+  assert.deepEqual(releaseProblems(rewritten("package.json", () => ({ scripts: { "test:copy": "vitest run && cp -r test dist" } }))),
+    ["package.json: scripts names test"]);
+  const own = rewritten("package-lock.json", data => {
+    const packages = Object(data.packages), kit = { ...packages["packages/dacs-client"], devDependencies: { kit: "file:test/kit" } };
+    return { packages: { ...packages, "packages/dacs-client": kit } };
+  });
+  assert.deepEqual(releaseProblems(own), []);
 });
 it("the transition digest pins the reviewed file bytes", () =>
   assert.equal(TRANSITIONS_DIGEST, sha(readFileSync(new URL("../../contracts/src/recovery/v1/transitions.json", import.meta.url)))));

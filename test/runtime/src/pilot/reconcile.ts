@@ -98,12 +98,23 @@ const handoffEvidence = new Set<unknown>(["payment_handoff", "broadcast_reported
   "protocol_seller_resume_restored", "protocol_seller_resume_included", "pointer_rejected", "payment-observed",
   "payment-evidenced", "native-payment-evidence-held", "delivery-ready", "delivery-rejected", "delivered",
   "handoff-reissue", "wallet-native-lane-read", "/dacs/v1/payments"]);
-const paymentFields = ["transfer", "paymentEvidence", "nativeEvidence", "nativePaymentLaneIssued", "delivery", "deliveryDeadline"];
+const paymentFields = ["transfer", "paymentEvidence", "nativeEvidence", "nativePaymentLaneIssued", "delivery", "deliveryDeadline",
+  "sellerAnswer", "chainReadbackHeld", "chainPointerAsks"];
 
-// A refusal by the wallet's source names its gate. A cancellation saves an empty fence only if nothing was handed over.
+// The words that the saved protocol state keeps apart from its stage: seller routes, and steps named like their events.
+function savedWords({ attempts, sellerSuspension, sellerRequests, delegatedCommandHandoffs }: Record<string, unknown>) {
+  const members = (value: unknown) => typeof value === "object" && value !== null ? Object.entries(value) : [];
+  const own = (value: unknown) => isRecord(value) ? [value.path, value.route, "protocol_" + String(value.step)] : [];
+  return [...own(sellerSuspension), ...[attempts, sellerRequests, delegatedCommandHandoffs].flatMap(members)
+    .flatMap(([key, value]) => [key, ...own(value)])];
+}
+
+// A refusal by the wallet's source names its gate, and only the resume of a withheld payment names its request.
+// A cancellation saves an empty fence only if nothing was handed over.
 function eventShowsHandoff({ type, data }: HistoryEvent) {
   return [type, data.event, data.stage, data.savedStage, data.path, data.route].some(word => handoffEvidence.has(word)) ||
-    (type === "handoff_refused" && data.gate !== undefined) || (type === "cancelled" && data.nonceFence !== null);
+    (type === "handoff_refused" && data.gate !== undefined) || (type === "seller_resumed" && data.requestId !== undefined) ||
+    (type === "cancelled" && data.nonceFence !== null);
 }
 
 // A cancelled purchase can have been handed over, so without its cancellation event the answer is yes. A wallet
@@ -111,7 +122,8 @@ function eventShowsHandoff({ type, data }: HistoryEvent) {
 function mayBeHandedOver(status: unknown, protocol: Record<string, unknown>, events: HistoryEvent[]) {
   return handoffEvidence.has(status) || handoffEvidence.has(protocol.stage) ||
     paymentFields.some(name => protocol[name] != null) || events.some(eventShowsHandoff) ||
-    (status === "cancelled" && !events.some(({ type }) => type === "cancelled")) || events.some(({ type }) => type === "wallet_error");
+    savedWords(protocol).some(word => handoffEvidence.has(word)) || events.some(({ type }) => type === "wallet_error") ||
+    (status === "cancelled" && !events.some(({ type }) => type === "cancelled"));
 }
 
 function history(input: Evidence, value: RecoveryValue) {

@@ -18,7 +18,7 @@ const pathFields = ["files", "main", "module", "browser", "types", "typings", "t
   "exports", "imports", "workspaces"];
 const loadFields = ["scripts", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides"];
 const pattern = /[*?[{(]/;
-const named = new RegExp(`(?<![\\w-])test(?:[\\\\/]+(?:\\.[\\\\/]+)*|["'\`]\\s*[,+]\\s*["'\`][\\\\/]*)(?:${trialFolders.join("|")})(?![\\w.-])`, "i");
+const named = new RegExp(`(?<![\\w-])test(?:[\\\\/]+(?:\\.[\\\\/]+)*|(?:[\\\\/]*["'\`]\\s*[,+]\\s*["'\`](?:\\.?[\\\\/]+)*)+)(?:${trialFolders.join("|")})(?![\\w.-])`, "i");
 
 function load(path: string, changed: Changed): unknown {
   return JSON.parse(changed[path] ?? readFileSync(resolve(root, path), "utf8"));
@@ -51,13 +51,21 @@ function tokens(field: string, text: string) {
   return field === "files" ? parts.filter(part => !/^(!!)*!(?!!)/.test(part)) : parts;
 }
 
+/** The texts of a manifest field that may ship or load a file: neither npm's note of the test folder nor a script that only runs tests. */
+function loading(field: string, value: unknown) {
+  if (!isRecord(value)) return strings(value);
+  const inert = (name: string, text: unknown) => field === "directories" ? name === "test" :
+    field === "scripts" && /^vitest run [^;&|<>$`]*$/.test(String(text));
+  return Object.entries(value).filter(([name, text]) => !inert(name, text)).flatMap(([, text]) => strings(text));
+}
+
 function manifestProblems(folder: string, changed: Changed) {
   const path = posix.join(folder, "package.json"), manifest = load(path, changed);
   if (!isRecord(manifest)) return [path + ": not an object"];
   const problems = Array.isArray(manifest.files) ? [] : [path + ": without a files list npm packs the whole folder"];
   for (const [field, value] of Object.entries(manifest)) {
     const limit = pathFields.includes(field) ? 1 : loadFields.includes(field) ? 2 : 3;
-    const reaching = strings(value).flatMap(text => tokens(field, text)).filter(token => reach(folder, token.replace(/^(!!)+/, "")) >= limit);
+    const reaching = loading(field, value).flatMap(text => tokens(field, text)).filter(token => reach(folder, token.replace(/^(!!)+/, "")) >= limit);
     problems.push(...reaching.map(token => `${path}: ${field} names ${token}`));
   }
   return problems;
@@ -95,17 +103,31 @@ export function releaseProblems(changed: Changed = {}) {
     ...builds.flatMap(folder => buildProblems(folder, changed))];
 }
 
-/** Every file under src or packages that names a path into the trial, and every link, which could lead there. */
-export function sourceProblems(changed: Changed = {}) {
-  const problems: string[] = [], pending = ["src", "packages"];
-  const check = (path: string, text: string) => { if (named.test(text)) problems.push(path + ": names a path into the trial"); };
+// A build or release script can copy all of test. Its paths start from the package's folder or from its own,
+// which lies deeper, so more steps up lead to the same place. JSON there is data, such as the release policy's list
+// of paths that may not ship.
+function namesAllOfTest(path: string, text: string) {
+  const [, owner] = /^((?:packages\/[^/]+\/)?)scripts\//.exec(path) ?? [];
+  if (owner === undefined || path.endsWith(".json")) return false;
+  const quoted = [...text.matchAll(/(["'`])([.\w\\/*?{},-]+)\1/g)].map(([, , entry = ""]) => entry);
+  return quoted.some(entry => /[\\/]/.test(entry) && reach(owner, entry) === 2);
+}
+
+/** Every file under src, packages or scripts that names a path into the trial, and every link, which could lead there. */
+export function sourceProblems(changed: Changed = {}, base = root) {
+  const problems: string[] = [], pending = ["src", "packages", "scripts"];
+  const check = (path: string, text: string) => {
+    if (path.endsWith(".md")) return;
+    if (named.test(text)) problems.push(path + ": names a path into the trial");
+    else if (namesAllOfTest(path, text)) problems.push(path + ": names all of test");
+  };
   for (const [path, text] of Object.entries(changed)) check(path, text);
-  for (const folder of pending) for (const entry of readdirSync(resolve(root, folder), { withFileTypes: true })) {
+  for (const folder of pending) for (const entry of readdirSync(resolve(base, folder), { withFileTypes: true })) {
     const path = folder + "/" + entry.name;
     if (entry.name === "node_modules") continue;
     if (entry.isSymbolicLink()) problems.push(path + ": is a link");
     else if (entry.isDirectory()) pending.push(path);
-    else check(path, readFileSync(resolve(root, path), "utf8"));
+    else check(path, readFileSync(resolve(base, path), "utf8"));
   }
   return problems;
 }
