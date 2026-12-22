@@ -20,8 +20,9 @@ const refuse = (message) => { throw new DemosSr2BridgeError('wallet-required', m
  * issued, `anchor` hands it the frozen request it will send and returns its refusal codes
  * (`paid-write-callback-required`, `paid-write-permit-required`, `paid-write-request-changed`).
  * A `feeCeilingOs` needs a wallet that keeps it: the paid-write members, or `enforcesFeeCeiling: true`; otherwise
- * `anchor` refuses `paid-write-limit-unsupported`. `keepsFeeLimit()` says which of the two it is, so the purchase
- * service refuses with that code before the buyer signs the Agreement.
+ * `anchor` refuses `paid-write-limit-unsupported`. `keepsFeeLimit()` is true only for a wallet that keeps it. For
+ * anything else, also a host's own bridge without this member, the purchase service refuses with that code before
+ * the buyer signs the Agreement.
  * Other members of the result are ignored.
  *
  * @returns {{ keepsFeeLimit(): boolean, anchor(input: object, feeCeilingOs?: string): Promise<object>, resume(input: object): Promise<object>,

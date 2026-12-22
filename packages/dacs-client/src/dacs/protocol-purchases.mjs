@@ -1927,9 +1927,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     requireStage(operation, 'identity', 'agreement-signing');
     const p = operation.state.protocol;
-    // Such a wallet would be refused at the Agreement CREATE; refused here, the Agreement is not signed and the seller gets no proposal.
-    if (!p.signatures && bridgeOf(operation)?.keepsFeeLimit?.() === false) {
-      throw new OperationError('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; the Agreement was not signed and no proposal was sent');
+    // Refused here, before the Agreement is signed and the seller gets a proposal. A bridge that cannot answer counts as a no.
+    if (!p.signatures) {
+      const bridge = bridgeOf(operation);
+      if (typeof bridge?.keepsFeeLimit !== 'function') throw new OperationError('paid-write-limit-unsupported', 'the purchase wallet bridge has no keepsFeeLimit(), so nothing says its wallet keeps the fee limit; the Agreement was not signed and no proposal was sent');
+      if (bridge.keepsFeeLimit() !== true) throw new OperationError('paid-write-limit-unsupported', 'the wallet does not say it keeps the fee limit (enforcesFeeCeiling: true); the Agreement was not signed and no proposal was sent');
     }
     if (p.planned) return { operation, request: signRequest(operation) };
     if (!p.identity) throw new OperationError('invalid_state', 'present your wallet identity first');

@@ -648,7 +648,8 @@ export async function composedWorld(t, { commitOnSignature }) {
     const chain = world.chain.capability.chainReader();
     const shipped = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
     const challenges = { issue: (...args) => { world.counts.challengesIssued++; return shipped.issue(...args); }, verifyAndConsume: (...args) => shipped.verifyAndConsume(...args) };
-    const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal, walletFactory: world.buyerWallet.factory,
+    const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal,
+      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }),
       ...(commitOnSignature ? { onCreateAuthorized: world.buyerWallet.onCreateAuthorized } : {}) };
     const deliveryReader = clientSr2Adapter({ rpcUrl: world.chain.httpsUrl, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now, journal: clientSr2Journal() });
     const deliveryAnchor = { authority: CLIENT_AUTHORITY, writer: seller.claim,

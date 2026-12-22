@@ -129,7 +129,8 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const compose = ({ ops, accounts, challenges }, now) => {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped, chain, feeCeilingOs, ...(passiveOnly ? { passiveOnly } : {}), now, buyerAccess: buyerAccess ?? { assertWallet() { counters.buyerAccess++; } }, ...RECEIPT_LIMITS,
       listingVerifier: verifier, service: { kind: 'fixed-text' },
-      dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
+      // The stand-in bridge sends nothing, so no write of it can cost more than the limit.
+      dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({ keepsFeeLimit: () => true }) },
         nativeSellerCommitment: commitment,
         ...(unpaid ? {} : { nativeAgreementPayment: native.source, sellerTransport,
           nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }) }),

@@ -207,8 +207,18 @@ for (const commitOnSignature of MODES) {
 
     // The plan is refused before the Agreement message exists, so the buyer signs nothing and the seller gets no proposal.
     useWallet(limitless);
-    await assert.rejects(plan(world, a), { code: 'paid-write-limit-unsupported' });
-    assert.deepEqual([a.purchase.get().state.protocol.planned, world.sent(PATHS.proposals).length], [undefined, 0]);
+    const refusedPlan = async (message) => {
+      await assert.rejects(plan(world, a), { code: 'paid-write-limit-unsupported', message });
+      assert.deepEqual([a.purchase.get().state.protocol.planned, world.sent(PATHS.proposals).length], [undefined, 0]);
+    };
+    await refusedPlan(/enforcesFeeCeiling: true/);
+
+    // A host's own bridge that cannot answer counts as a no, and the refusal names the missing member.
+    const askedBridge = async () => { asked++; throw new Error('TEST the bridge was asked'); };
+    world.buyerWallet.bridgeFor = () => ({ anchor: askedBridge, resume: askedBridge, verifyReceipt: askedBridge });
+    world.restart();
+    await refusedPlan(/has no keepsFeeLimit\(\)/);
+    world.buyerWallet.bridgeFor = null;
 
     // A purchase planned with another wallet is still refused before its CREATE.
     useWallet(own);
