@@ -107,17 +107,20 @@ for (const [name, close, status, why] of [
   });
 }
 
-test('a late yes on a cancelled purchase whose CREATE was claimed before is not told that nothing was sent', async (t) => {
-  const w = agreementCreateWorld(t), id = w.purchase();
-  w.host.answer = async () => {
-    const { status, state: { protocol } } = w.row(id);
-    w.ops.transition(id, status, status, { state: { protocol: { ...protocol, walletAnchorClaimed: true } }, event: CLAIMED, data: {} });
-    await w.cancel(id);
-    return true;
-  };
-  await assert.rejects(w.submit(id), (error) => closedWhile('cancelled')(error) && !error.message.includes('nothing was sent'));
-  assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
-});
+for (const [answer, name, status] of [[true, 'yes', 'cancelled'], [true, 'yes', 'expired'], [false, 'no', 'cancelled'], [false, 'no', 'expired']]) {
+  test(`a late ${name} on a purchase that is ${status} and claimed its CREATE before is not told that nothing was sent`, async (t) => {
+    const w = agreementCreateWorld(t), id = w.purchase();
+    w.host.answer = async () => {
+      const { status: open, state: { protocol } } = w.row(id);
+      w.ops.transition(id, open, open, { state: { protocol: { ...protocol, walletAnchorClaimed: true } }, event: CLAIMED, data: {} });
+      w.ops.transition(id, open, status, { data: { reason: 'closed while the host was deciding' } });
+      return answer;
+    };
+    await assert.rejects(w.submit(id), (error) => error.code === 'invalid_state' && !error.message.includes('nothing was sent'));
+    assert.equal(w.row(id).status, status);
+    assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
+  });
+}
 
 for (const [name, close, status, movedNonce] of [
   ['a cancel', (w, id) => w.cancel(id), 'cancelled', false],
