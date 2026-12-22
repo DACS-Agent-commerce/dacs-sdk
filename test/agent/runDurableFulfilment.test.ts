@@ -1,8 +1,10 @@
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, test, vi } from "vitest";
 
 import type {
   AnchorReceipt,
@@ -62,7 +64,11 @@ import {
   createTerminalBundleSignatureContribution,
   terminalBundleSignedBytes,
 } from "../../src/agent/terminalBundleFinalization.js";
-import { createInMemoryFencedSessionStore, type FencedSessionStoreV2 } from "../../src/agent/fencedSessionStore.js";
+import {
+  createInMemoryFencedSessionStore,
+  FENCED_SESSION_STORE_VERSION,
+  type FencedSessionStoreV2,
+} from "../../src/agent/fencedSessionStore.js";
 import { createFsFencedSessionStore } from "../../src/agent/fencedSessionStoreFs.js";
 import type {
   SellerFulfilmentHandoff,
@@ -6137,6 +6143,77 @@ function checkpointStateForTest(record: { checkpoints: Array<{ key: string; stag
   return [...record.checkpoints].reverse().find((checkpoint) => checkpoint.key === key)?.stage;
 }
 
+/** Program of a process that serves one filesystem store to its parent until the parent disconnects. */
+const STORE_PROCESS = `
+  const [storeModule, dir] = process.argv.slice(1);
+  const { createFsFencedSessionStore } = await import(storeModule);
+  const store = await createFsFencedSessionStore({ dir });
+  process.on("message", ({ id, method, input }) => store[method](input).then(
+    (value) => process.send({ id, value }),
+    (error) => process.send({ id, error: String(error) }),
+  ));
+  process.send({ id: 0 });
+`;
+
+/** Open a filesystem store in a process of its own; `end` ends that process, and the store handle with it. */
+function openStoreInOwnProcess(dir: string) {
+  const child = spawn(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    "--loader",
+    fileURLToPath(new URL("../fixtures/wire-typescript-loader.mjs", import.meta.url)),
+    "--input-type=module",
+    "--eval",
+    STORE_PROCESS,
+    new URL("../../src/agent/fencedSessionStoreFs.ts", import.meta.url).href,
+    dir,
+  ], { stdio: ["ignore", "inherit", "inherit", "ipc"], serialization: "advanced" });
+  const waiting = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once("exit", (code, signal) => {
+      for (const { reject } of waiting.values()) reject(new Error(`store process ended: ${code ?? signal}`));
+      resolve({ code, signal });
+    });
+  });
+  child.on("message", (message: unknown) => {
+    if (!isRecordForTest(message) || typeof message.id !== "number") return;
+    const caller = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (typeof message.error === "string") caller?.reject(new Error(message.error));
+    else caller?.resolve(message.value);
+  });
+
+  let lastId = 0;
+  const call = <K extends Exclude<keyof FencedSessionStoreV2, "apiVersion">>(method: K) =>
+    (input: Parameters<FencedSessionStoreV2[K]>[0]) =>
+      new Promise<Awaited<ReturnType<FencedSessionStoreV2[K]>>>((resolve, reject) => {
+        lastId += 1;
+        waiting.set(lastId, { resolve, reject });
+        child.send({ id: lastId, method, input }, (error) => {
+          if (error) reject(error);
+        });
+      });
+  const opened = new Promise<unknown>((resolve, reject) => {
+    waiting.set(0, { resolve, reject });
+  });
+  const store = opened.then((): FencedSessionStoreV2 => ({
+    apiVersion: FENCED_SESSION_STORE_VERSION,
+    create: call("create"),
+    load: call("load"),
+    transition: call("transition"),
+    claimCheckpoint: call("claimCheckpoint"),
+    acquireLease: call("acquireLease"),
+    renewLease: call("renewLease"),
+    bindSessionAuthorization: call("bindSessionAuthorization"),
+    bindHash: call("bindHash"),
+    list: call("list"),
+  }));
+  const end = () => {
+    if (child.connected) child.disconnect();
+    return exited;
+  };
+  return { store, end };
+}
+
 describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
   const modes = SELLER_FULFILMENT_VET_MODES;
   const stages = [
@@ -6155,8 +6232,8 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
   const sameModeStages = [modes.counterparty, modes.tp1G3Orchestrator].flatMap((mode) =>
     stages.map((stage) => [mode, stage] as const));
 
-  const harnessIn = (vetMode: SellerFulfilmentVetMode): DurableHarness => {
-    const h = durableHarness();
+  const harnessIn = (vetMode: SellerFulfilmentVetMode, store?: FencedSessionStoreV2): DurableHarness => {
+    const h = durableHarness(undefined, { store });
     if (vetMode === modes.tp1G3Orchestrator) {
       signFulfilmentVetRecords(h.fixture, SELLER, SELLER);
       h.deps.vetMode = vetMode;
@@ -6167,18 +6244,30 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
   /** Drive a harness under its own mode to `stage`; return a recovery under any deps. */
   const reachStage = async (h: DurableHarness, stage: Stage) => {
     const { request } = h.fixture;
+    if (stage === "pending evidence") h.loseAfter.add("evidence");
+    if (stage === "pending final receipt") h.loseAfter.add("final");
+    const first = stage === "delivery-ready handle"
+      ? await runDurableFulfilmentToDeliveryReady(request, h.deps, h.durability)
+      : await runDurableFulfilmentCore(request, h.deps, h.durability);
     if (stage === "delivery-ready handle") {
-      expect((await runDurableFulfilmentToDeliveryReady(request, h.deps, h.durability)).status)
-        .toBe("delivery-ready");
+      expect(first).toMatchObject({ status: "delivery-ready" });
+    } else if (stage === "terminal replay") {
+      expect(first).toMatchObject({ decision: "completed" });
     } else {
-      if (stage === "pending evidence") h.loseAfter.add("evidence");
-      if (stage === "pending final receipt") h.loseAfter.add("final");
-      await runDurableFulfilmentCore(request, h.deps, h.durability);
+      expect(first).toMatchObject({
+        decision: "indeterminate",
+        code: stage === "pending evidence"
+          ? "delivery-evidence-publication-pending"
+          : "durable-final-session-receipt-pending",
+        consumedPaymentAuthorization: h.fixture.authorization,
+        safeToRetryDelivery: false,
+      });
     }
-    return (deps: DurableSellerFulfilmentDeps, durability: SellerFulfilmentDurability) =>
+    const recover = (deps: DurableSellerFulfilmentDeps, durability: SellerFulfilmentDurability) =>
       stage === "delivery-ready handle"
         ? resumeDeliveryFinalisation(h.fixture.authorization.jobId, request, deps, durability)
         : runDurableFulfilmentCore(request, deps, durability);
+    return { first, recover };
   };
 
   const watchEffects = (
@@ -6202,13 +6291,13 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
     reconcileEvidencePublication: vi.spyOn(durability, "reconcileEvidencePublication"),
     publishFinalSessionReceipt: vi.spyOn(durability, "publishFinalSessionReceipt"),
     reconcileFinalSessionReceipt: vi.spyOn(durability, "reconcileFinalSessionReceipt"),
-  }).map(([name, spy]) => [name, spy.mockClear()]));
+  }).map(([name, spy]) => [name, spy.mockClear()] as const));
   const expectNoCalls = (calls: ReturnType<typeof watchEffects>): void => {
     for (const [name, call] of Object.entries(calls)) expect(call, name).not.toHaveBeenCalled();
   };
 
-  const snapshot = async (h: DurableHarness) => ({
-    record: await h.store.load(h.fixture.authorization.jobId),
+  const snapshot = async (h: DurableHarness, store = h.store) => ({
+    record: await store.load(h.fixture.authorization.jobId),
     handoff: structuredClone(h.fixture.store.handoffValue),
     counts: { ...h.counts },
   });
@@ -6304,10 +6393,18 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
     expect(reason.length).toBeLessThan(200);
   });
 
+  const modeMismatch = {
+    decision: "indeterminate",
+    code: "durable-vet-mode-mismatch",
+    reasons: [expect.stringContaining("vet_mode_mismatch:")],
+    safeToRetryDelivery: false,
+  };
+
   test.each(stageDirections)(
-    "durable recovery under fresh deps and a reopened store refuses retained Vet provenance of the other mode with the code durable-vet-mode-mismatch and a reason containing vet_mode_mismatch:, before any replay, projection or effect: the store records are byte-equal before and after, and receipt, delivery, evidence, signer and transport calls are 0 (retained %s, recovering %s, stage: %s)", async (retained, recovering, stage) => {
+    "in-memory recovery refuses incompatible Vet provenance without effects (retained %s, recovering %s, stage %s)",
+    async (retained, recovering, stage) => {
       const h = harnessIn(retained);
-      const recover = await reachStage(h, stage);
+      const { recover } = await reachStage(h, stage);
       const before = await snapshot(h);
       const deps: DurableSellerFulfilmentDeps = { ...h.deps, vetMode: recovering };
       const durability = { ...h.durability, workerId: "mismatched-mode-worker" };
@@ -6315,12 +6412,7 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
 
       const refused = await recover(deps, durability);
 
-      expect(refused).toMatchObject({
-        decision: "indeterminate",
-        code: "durable-vet-mode-mismatch",
-        reasons: [expect.stringContaining("vet_mode_mismatch:")],
-        safeToRetryDelivery: false,
-      });
+      expect(refused).toMatchObject(modeMismatch);
       expectNoCalls(calls);
       expect(await snapshot(h)).toEqual(before);
     });
@@ -6420,11 +6512,258 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
   test.each(sameModeStages)(
     "durable recovery under the same Vet mode replays, projects and resumes exactly as before for both modes (mode %s, stage: %s)", async (mode, stage) => {
       const h = harnessIn(mode);
-      const recover = await reachStage(h, stage);
+      const { recover } = await reachStage(h, stage);
 
       const recovered = await recover({ ...h.deps }, { ...h.durability, workerId: "same-mode-worker" });
 
       expect(recovered.decision).toBe("completed");
       expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
     });
+
+  const filesystemSnapshot = async (h: DurableHarness, store: FencedSessionStoreV2, dir: string) => {
+    const { authorization, store: permits } = h.fixture;
+    const { record: loaded, counts, handoff } = await snapshot(h, store);
+    if (loaded.status !== "ok") throw new Error("durable session missing");
+    const bytes = (folder: string, key: string) =>
+      readFileSync(join(dir, folder, `${encodeURIComponent(key)}.json`)).toString("base64");
+    const session = bytes("sessions", authorization.jobId);
+    expect(JSON.parse(Buffer.from(session, "base64").toString("utf8"))).toStrictEqual(loaded.record);
+    return {
+      record: loaded.record,
+      counts,
+      permit: encodeDurableForTest([permits.consumed, permits.claimValue, handoff]),
+      session,
+      agreement: bytes("hashes", authorization.agreementHash),
+      settlement: bytes("settlements", authorization.settlementId),
+    };
+  };
+
+  const expectCheckpoints = (record: FencedStoreRecord, stage: Stage, resumed = false) => {
+    const deferred = stage === "delivery-ready handle";
+    const completed = resumed || stage === "terminal replay";
+    const published = completed || stage === "pending final receipt";
+    const keys = sellerFulfilmentCheckpointKey;
+    const pair = (key: string) => [[key, "intent"], [key, "outcome"]];
+
+    expect(record.lease).toBeUndefined();
+    expect(record.phase).toBe(completed ? "seller:delivery-completed:2" : "seller:evidence-pending:2");
+    expect(record.checkpoints.map(({ key, stage }) => [key, stage])).toEqual([
+      ...pair(keys.handoff(2)),
+      ...pair(keys.delivery(2)),
+      ...pair(keys.deliveryReconciliation(2)),
+      ...pair(keys.deliveryReadback(2)),
+      [keys.evidencePublication(2), "intent"],
+      ...(deferred ? pair(keys.deliveryReady(2)) : []),
+      ...(deferred && resumed ? pair(keys.deliveryFinalisationStarted(2)) : []),
+      ...(published ? [
+        [keys.evidencePublication(2), "outcome"],
+        ...pair(keys.evidenceReadback(2)),
+        [keys.finalReceipt(2), "intent"],
+      ] : []),
+      ...(completed ? [[keys.finalReceipt(2), "outcome"], ...pair(keys.result(2))] : []),
+    ]);
+  };
+
+  const milestones = {
+    "terminal replay": "fulfilment-finalised",
+    "delivery-ready handle": "delivery-ready",
+    "pending evidence": "not-ready",
+    "pending final receipt": "delivery-evidence-published",
+  };
+
+  const expectStartingState = (
+    h: DurableHarness,
+    before: Awaited<ReturnType<typeof filesystemSnapshot>>,
+    stage: Stage,
+  ) => {
+    expectCheckpoints(before.record, stage);
+    expect(h.fixture.store.consumed).toBe(true);
+    expect(h.fixture.store.handoffValue).toBeDefined();
+    const handoff = before.record.checkpoints.find(
+      ({ key }) => key === sellerFulfilmentCheckpointKey.handoff(2),
+    );
+    expect(handoff?.data?.handoff).toBe(encodeDurableForTest(h.fixture.store.handoffValue));
+    expect(h.loseAfter.size).toBe(0);
+    expect(before.counts).toEqual({
+      payload: 0,
+      delivery: 1,
+      evidence: stage === "delivery-ready handle" ? 0 : 1,
+      final: stage === "pending final receipt" || stage === "terminal replay" ? 1 : 0,
+    });
+    if (stage === "pending evidence") expect(h.committed.evidence).toMatchObject({ status: "anchored" });
+    if (stage === "pending final receipt") expect(h.committed.final).toMatchObject({ status: "recorded" });
+  };
+
+  const expectRetainedIntent = (
+    record: FencedStoreRecord,
+    key: string,
+    callback: ReturnType<typeof watchEffects>[string] | undefined,
+    workerId: string,
+  ) => {
+    const intent = record.checkpoints.find((entry) => entry.key === key && entry.stage === "intent");
+    if (typeof intent?.data?.input !== "string") throw new Error("missing effect intent");
+    const input = decodeDurableForTest(intent.data.input);
+    if (!isRecordForTest(input)) throw new Error("invalid effect input");
+    expect(callback).toHaveBeenCalledWith({
+      ...input,
+      fence: {
+        owner: workerId,
+        generation: record.leaseGeneration + 1,
+        idempotencyKey: intent.data.idempotencyKey,
+      },
+    });
+  };
+
+  const recoveryCalls: Record<Stage, string[]> = {
+    "terminal replay": [],
+    "delivery-ready handle": ["anchorEvidence", "resolveEvidence", "publishFinalSessionReceipt"],
+    "pending evidence": ["reconcileEvidencePublication", "resolveEvidence", "publishFinalSessionReceipt"],
+    "pending final receipt": ["reconcileFinalSessionReceipt"],
+  };
+
+  const expectRecoveryEffects = (
+    stage: Stage,
+    record: FencedStoreRecord,
+    calls: ReturnType<typeof watchEffects>,
+    workerId: string,
+  ) => {
+    for (const [name, call] of Object.entries(calls)) {
+      expect(call, name).toHaveBeenCalledTimes(recoveryCalls[stage].includes(name) ? 1 : 0);
+    }
+    const keys = sellerFulfilmentCheckpointKey;
+    if (stage === "pending final receipt") {
+      expectRetainedIntent(record, keys.finalReceipt(2), calls.reconcileFinalSessionReceipt, workerId);
+    } else if (stage !== "terminal replay") {
+      const callback = stage === "pending evidence" ? calls.reconcileEvidencePublication : calls.anchorEvidence;
+      expectRetainedIntent(record, keys.evidencePublication(2), callback, workerId);
+    }
+  };
+
+  /** How the first store handle stands when the second one is opened. Every stage is run both ways. */
+  const firstHandle = {
+    [modes.counterparty]: "still open",
+    [modes.tp1G3Orchestrator]: "ended with its process",
+  };
+
+  /** Drive a new session to `stage` in a new filesystem store. */
+  const retainRun = async (mode: SellerFulfilmentVetMode, stage: Stage) => {
+    const dir = await mkdtemp(join(tmpdir(), "dacs-fulfilment-vet-"));
+    const owner = firstHandle[mode] === "still open" ? undefined : openStoreInOwnProcess(dir);
+    try {
+      const original = await (owner?.store ?? createFsFencedSessionStore({ dir }));
+      const h = harnessIn(mode, original);
+      const { first, recover } = await reachStage(h, stage);
+      const before = await filesystemSnapshot(h, original, dir);
+      return { mode, dir, original, h, first, recover, before, ownerExit: await owner?.end() };
+    } catch (error) {
+      await owner?.end();
+      await rm(dir, { recursive: true, force: true });
+      throw error;
+    }
+  };
+  type RetainedRun = Awaited<ReturnType<typeof retainRun>>;
+
+  /** Runs that a refusal has proved unchanged, kept because making one costs a whole fulfilment of disk syncs. */
+  const unchangedRuns = new Map<string, RetainedRun>();
+  let keepRuns = true;
+  afterAll(async () => {
+    // A case that overran its limit can still be running here; it must then remove its own run.
+    keepRuns = false;
+    for (const { dir } of unchangedRuns.values()) await rm(dir, { recursive: true, force: true });
+  });
+
+  /** Give `body` a run nobody has changed. Only a `body` that passes and `changesNothing` leaves it for another case. */
+  const withRetainedRun = async (
+    mode: SellerFulfilmentVetMode,
+    stage: Stage,
+    { changesNothing }: { changesNothing: boolean },
+    body: (run: RetainedRun) => Promise<void>,
+  ) => {
+    const key = `${mode} at ${stage}`;
+    const run = unchangedRuns.get(key) ?? await retainRun(mode, stage);
+    unchangedRuns.delete(key);
+    let reusable = false;
+    try {
+      await body(run);
+      reusable = changesNothing && keepRuns;
+    } finally {
+      if (reusable) unchangedRuns.set(key, run);
+      else await rm(run.dir, { recursive: true, force: true });
+    }
+  };
+
+  /** Open a second handle on the run's directory, check it reads what the first one left, and recover through it. */
+  const recoverThroughSecondHandle = async (
+    { mode, dir, original, h, recover, before, ownerExit }: RetainedRun,
+    recovering: SellerFulfilmentVetMode,
+    stage: Stage,
+  ) => {
+    expectStartingState(h, before, stage);
+    expect(ownerExit).toEqual(firstHandle[mode] === "still open" ? undefined : { code: 0, signal: null });
+
+    const reopened = await createFsFencedSessionStore({ dir });
+    expect(reopened).not.toBe(original);
+    expect(await filesystemSnapshot(h, reopened, dir)).toStrictEqual(before);
+    expect(await getDeliveryFinalisationStatus(reopened, h.fixture.authorization.jobId, 2))
+      .toMatchObject({ status: "ok", milestone: milestones[stage] });
+
+    const deps: DurableSellerFulfilmentDeps = { ...h.deps, vetMode: recovering };
+    const durability = { ...h.durability, store: reopened, workerId: "reopened-worker" };
+    const calls = watchEffects(h, deps, durability);
+    const inspect = vi.spyOn(h.fixture.store, "inspectPermit").mockClear();
+    const methods = [
+      "load", "list", "create", "bindHash", "bindSessionAuthorization",
+      "acquireLease", "renewLease", "claimCheckpoint", "transition",
+    ] as const;
+    const storeCalls = methods.map((method) => vi.spyOn(reopened, method));
+
+    const result = await recover(deps, durability);
+
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenCalledWith(h.fixture.request.paymentPermitId);
+    return { reopened, durability, calls, storeCalls, result };
+  };
+
+  test.each(stageDirections.map((row) => [...row, firstHandle[row[0]]] as const))(
+    "a second filesystem store handle refuses a session retained under the other Vet mode and changes nothing (retained %s, recovering %s, stage %s, first handle %s)",
+    async (retained, recovering, stage) => {
+      await withRetainedRun(retained, stage, { changesNothing: true }, async (run) => {
+        const { dir, h, before } = run;
+        const { reopened, calls, storeCalls, result } = await recoverThroughSecondHandle(run, recovering, stage);
+
+        expect(result).toMatchObject(modeMismatch);
+        expectNoCalls(calls);
+        for (const call of storeCalls) expect(call).not.toHaveBeenCalled();
+        expect(await filesystemSnapshot(h, reopened, dir)).toStrictEqual(before);
+      });
+    },
+    15_000,
+  );
+
+  test.each(sameModeStages.map((row) => [...row, firstHandle[row[0]]] as const))(
+    "a second filesystem store handle recovers a session retained under the same Vet mode (mode %s, stage %s, first handle %s)",
+    async (mode, stage) => {
+      await withRetainedRun(mode, stage, { changesNothing: false }, async (run) => {
+        const { dir, h, first, before } = run;
+        const { reopened, durability, calls, result } = await recoverThroughSecondHandle(run, mode, stage);
+
+        expect(result.decision).toBe("completed");
+        expect(reopened.load).toHaveBeenCalledWith(h.fixture.authorization.jobId);
+        expect(reopened.acquireLease).toHaveBeenCalledTimes(stage === "terminal replay" ? 0 : 1);
+        expectRecoveryEffects(stage, before.record, calls, durability.workerId);
+
+        const after = await filesystemSnapshot(h, reopened, dir);
+        expectCheckpoints(after.record, stage, true);
+        expect(after.permit).toBe(before.permit);
+        expect(after.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+        expect(after.record.checkpoints.slice(0, before.record.checkpoints.length))
+          .toStrictEqual(before.record.checkpoints);
+        if (stage === "terminal replay") {
+          expect(result).toStrictEqual(first);
+          expect(after).toStrictEqual(before);
+        }
+      });
+    },
+    15_000,
+  );
 });
