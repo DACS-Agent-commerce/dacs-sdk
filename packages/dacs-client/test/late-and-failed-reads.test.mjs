@@ -6,9 +6,11 @@ import { finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, paymentEv
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { FAILED_READS, gate, readsWorld } from './helpers/late-and-failed-reads-world.mjs';
 import { armCommitmentReadback } from './helpers/delegated-commitment-readback.mjs';
+import { resignedAnswer } from './helpers/resigned-answer.mjs';
 
 // Client source loads after the world's own doubles.
-const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
 
 const FAILS = FAILED_READS['cannot be asked for'];
 const protocolOf = (x) => x.stored().state.protocol;
@@ -152,4 +154,81 @@ test('a slow recheck that ends after a newer one saved the seller\'s answer and 
       assert.deepEqual([payments(), w.commandSends(PATHS.payments).length], [index + 1, index + 1], 'one payment and one request for each purchase');
     });
   }
+});
+
+test('a paid purchase keeps its delivery while a read or the seller fails, and shows no report after a signed change', async (t) => {
+  const { w, reads, next, payments, replace } = await readsWorld(t);
+  const x = await next();
+  await x.submit();
+  await w.handOff(x.p);
+  const deliverable = deliverableAddress(x.p.jobId);
+  const evidence = deliveryEvidenceAddress(x.p.jobId);
+  reads.answer(evidence, FAILS);
+  await x.report();
+  const { delivery: { report } } = protocolOf(x);
+  /** The saved purchase, also after a restart: paid once, with this stage, report shown and last attempt. */
+  const shows = (label, stage, shown, ...attempt) => {
+    for (const restart of [false, true]) {
+      if (restart) w.restart();
+      const view = protocolView(x.stored());
+      const last = [view.lastAttempt.step, view.lastAttempt.outcome];
+      assert.deepEqual([x.stored().status, view.stage, view.delivery?.report ?? null, last, payments()], ['settled_verified', stage, shown, attempt, 1], `${label} (${view.lastAttempt.reason})`);
+    }
+  };
+  /** Rechecks a purchase whose read fails: the verified delivery stays exactly as it was, and the attempt says it is unconfirmed. */
+  const staysUnconfirmed = async (label) => {
+    const { stage, delivery } = protocolOf(x);
+    await x.recheck();
+    shows(label, stage, report, 'chain-readback', 'indeterminate');
+    assert.deepEqual(protocolOf(x).delivery, delivery, label);
+  };
+  shows('the delivery is verified, its evidence is not there yet', 'delivery-ready', report, 'delivery', 'verified');
+
+  // Until the evidence is there the purchase asks the seller, unless it holds the seller's answer to its payment command.
+  const forgetAnswer = () => {
+    const commands = Object.entries(protocolOf(x).delegatedCommandHandoffs);
+    w.seedProtocol(x.p.id, { delegatedCommandHandoffs: Object.fromEntries(commands.filter(([, { route }]) => route !== PATHS.payments)) });
+  };
+  forgetAnswer();
+  w.changeNext(PATHS.payments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller is off' }), 503));
+  reads.answer(deliverable, FAILS);
+  await staysUnconfirmed('the seller answers 503 while the delivery cannot be read');
+  assert.match(protocolOf(x).attempts.at(-1).reason, /TEST the seller is off/);
+  reads.heal();
+  await x.recheck();
+  shows('the delivery is readable, the seller is still off', 'delivery-ready', report, 'delivery', 'verified');
+  forgetAnswer();
+  await x.recheck();
+  shows('the seller is back', 'delivered', report, 'delivery', 'verified');
+  const asked = w.commandSends(PATHS.payments).length;
+  assert.equal(asked, 3, 'one request for the payment and one for each lost answer');
+
+  for (const [record, address] of [['Agreement', agreementOf(x)], ['delivery', deliverable], ['delivery evidence', evidence]]) {
+    for (const [name, failure] of Object.entries(FAILED_READS)) {
+      reads.answer(address, failure);
+      await staysUnconfirmed(`the ${record} ${name}`);
+      reads.heal();
+      await x.recheck();
+      shows(`the ${record} is back`, 'delivered', report, 'delivery', 'verified');
+    }
+  }
+  // Another record of the same writer on the chain counts as a change once the purchase's saved copy is that signed record.
+  const { agreement, chainReadback } = protocolOf(x);
+  const changes = [
+    ['the buyer signed another Agreement', agreementOf(x), w.native.buyerKey, (artifact) => ({ ...artifact, terms: { ...artifact.terms, deadline: artifact.terms.deadline + 1 } }),
+      (signed) => ({ agreement: { ...agreement, signedProjection: signed } }), 'payment-evidenced', 'native-evidence', 'held'],
+    ['the seller signed another delivery', deliverable, w.native.sellerKey, (artifact) => ({ ...artifact, title: 'TEST another report' }),
+      (signed) => ({ chainReadback: { ...chainReadback, [deliverable]: signed } }), 'delivery-rejected', 'delivery', 'rejected'],
+  ];
+  for (const [label, address, key, change, saved, stage, ...attempt] of changes) {
+    const { signed, undo } = replace(address, key, change);
+    w.seedProtocol(x.p.id, saved(signed));
+    await x.recheck();
+    shows(label, stage, null, ...attempt);
+    undo();
+    w.seedProtocol(x.p.id, { agreement, chainReadback });
+    await x.recheck();
+    shows(`${label}, and the first one is back`, 'delivered', report, 'delivery', 'verified');
+  }
+  assert.equal(w.commandSends(PATHS.payments).length, asked, 'the seller is not asked for what the purchase kept');
 });
