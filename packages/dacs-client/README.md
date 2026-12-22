@@ -180,7 +180,7 @@ A host that holds the approved create request for a page can also free the walle
 - `readAgreementDelivery({ accountId, operationId })` returns at once, not as a Promise, exactly `{ operationId, complete: true, delivery }`. `delivery` is `null` when the host's store was read completely and has no row for this purchase, otherwise `{ state, requestHash }` with `state` `issued` or `claimed`.
 - `requestHash` is `agreementRequestHash(createRequest)`, exported from the package root: the lowercase SHA-256 of the canonical JSON of `params[0]` of the `sendTransaction` call the wallet was given, never of the whole call.
 - The host reads the record in the same database, and so in the same transaction, as the purchase. A row that is not whole gives `complete: false`, and a read that fails throws.
-- The host refuses to save or to hand out the request of an ended purchase, inside the transaction that saves it or hands it out. The client cannot check this. A host that does not keep it must not give the function.
+- The host refuses to save or to hand out the request of an ended purchase, inside the transaction that saves it or hands it out. The client cannot check this. A host that does not keep it, or that also gives requests to a wallet in another way, must not give the function.
 
 - Access and configuration errors are `not_found`, `buyer_access_closed` and `dacs_protocol_unavailable`. The usual admission and stop checks apply.
 - `invalid_state` reports the stored status in `details.status`. `agreement_anchor_unproven` means the purchase history and intent do not establish this Agreement. `agreement_plan_missing` means the matching plan was not found.
