@@ -106,11 +106,12 @@ function eventShowsHandoff({ type, data }: HistoryEvent) {
     (type === "handoff_refused" && data.gate !== undefined) || (type === "cancelled" && data.nonceFence !== null);
 }
 
-// A cancelled purchase can have been handed over, so without its cancellation event the answer is yes.
-function handedOver(status: unknown, protocol: Record<string, unknown>, events: HistoryEvent[]) {
+// A cancelled purchase can have been handed over, so without its cancellation event the answer is yes. A wallet
+// error proves neither side: it can be saved at any status, so after one nothing is called unexposed.
+function mayBeHandedOver(status: unknown, protocol: Record<string, unknown>, events: HistoryEvent[]) {
   return handoffEvidence.has(status) || handoffEvidence.has(protocol.stage) ||
     paymentFields.some(name => protocol[name] != null) || events.some(eventShowsHandoff) ||
-    (status === "cancelled" && !events.some(({ type }) => type === "cancelled"));
+    (status === "cancelled" && !events.some(({ type }) => type === "cancelled")) || events.some(({ type }) => type === "wallet_error");
 }
 
 function history(input: Evidence, value: RecoveryValue) {
@@ -164,7 +165,7 @@ function history(input: Evidence, value: RecoveryValue) {
     if (!sourceEvent) return "missing_source_copy";
     return "source_copy_mismatch";
   }
-  return { rejectedHashes, handoff: pointer !== null || handedOver(row.status, protocol, events), recorded,
+  return { rejectedHashes, handoff: pointer !== null || mayBeHandedOver(row.status, protocol, events), recorded,
     delivery: deliveryEvidence(protocol, events), audit: audit ? "unresolved" : "blocked" } as const;
 }
 

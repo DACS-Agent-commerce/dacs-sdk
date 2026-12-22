@@ -365,6 +365,24 @@ test.each(toldByData)("%s with %j contradicts a stop before handoff", (type, dat
   contradicts(operation => add(operation, type, data)));
 test("a cancelled purchase without its cancellation event contradicts a stop before handoff", () =>
   contradicts(operation => Object.assign(operation, { status: "cancelled" })));
+const beforeHandoff = ["agreement_pending", "agreement_rejected", "awaiting_approval", "approved", "expired", "terms_changed", "cancelled"];
+test.each(beforeHandoff)("a wallet error leaves a purchase saved as %s in doubt", status =>
+  contradicts(operation => {
+    Object.assign(operation, { status });
+    if (status === "cancelled") add(operation, "cancelled", { nonceFence: null });
+    add(operation, "wallet_error", { message: "wallet closed" });
+  }));
+test.each([undefined, null, 7, "", "Approved"])("a wallet error with an unreadable status %j is never unexposed", status => {
+  for (const id of ["no-send", "refusal"]) {
+    const sample = setup(id), { input, operation } = sample;
+    Object.assign(operation, { status });
+    add(operation, "wallet_error", { message: "wallet closed" });
+    input.operationExport = sql(operation);
+    const { result, tuple, permittedCalls } = inspect(sample, "purchase");
+    assert.deepEqual([tuple, permittedCalls], [["possible", "unresolved", "blocked", "blocked"], none]);
+    assert.equal(result.trace.at(-2)?.call, "readPurchaseExport");
+  }
+});
 test("records written before a handoff do not contradict a stop before handoff", () => {
   const sample = setup("no-send"), { input, operation } = sample;
   Object.assign(operation, { status: "cancelled", state: { protocol: { stage: "seller-committed", transfer: null, delivery: null } } });
@@ -402,8 +420,8 @@ test("a stop before handoff is refused after a handoff even when exposure was al
   input.operationExport = sql(operation);
   assert.equal(inspect(sample, "journal").result.trace.at(-2)?.outcome, "inconsistent_observation");
 });
-// The client writes the first 14 both before and after a handoff, and the rest only without one or never.
-test.each(["cancelled", "handoff_refused", "commitment_recheck_refused", "wallet_error", "seller_request_recorded",
+// The client writes the first 13 both before and after a handoff, and the rest only without one or never.
+test.each(["cancelled", "handoff_refused", "commitment_recheck_refused", "seller_request_recorded",
   "seller_request_failed", "seller_suspended", "seller_resumed", "seller_dispatch_recorded", "protocol_seller_command_saved",
   "protocol_seller_command_answered", "protocol_check_not_saved", "protocol_chain_pointer_kept", "protocol_seller_approval_saved",
   "agreement_pending", "agreement_rejected", "awaiting_approval", "protocol_step", "protocol_commitment_tuple_kept",
