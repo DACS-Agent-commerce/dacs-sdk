@@ -33,6 +33,7 @@ Node `^22.22.2 || ^24.15.0`, the development floor rather than the package range
 ```bash
 npm ci
 npm run conformance:sync   # fetch the pinned conformance vectors; run before npm test
+npm cache add npm@11.19.0  # the release tests install this npm from npm's cache; run before npm test
 npm run typecheck
 npm run build
 npm test
