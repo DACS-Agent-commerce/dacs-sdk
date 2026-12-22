@@ -11,7 +11,12 @@ On POSIX hosts the boundary:
 - rejects known network/distributed filesystem types and common consumer-sync
   directory locations;
 - opens directories and files without following the endpoint, and compares
-  device/inode identity before and after each open or publication;
+  device/inode identity before and after each directory open and each
+  publication;
+- checks a file it reads on the open descriptor (type, owner, mode and link
+  count, before and after the bytes are read); when a store writer atomically
+  replaces that file during the read, the read returns the complete version it
+  opened instead of refusing it;
 - rejects a retained regular file when its link count is not exactly one, so a
   record cannot remain mutable through another hard-link name; a read that
   finds an otherwise safe file with exactly two links (a hard-link publication

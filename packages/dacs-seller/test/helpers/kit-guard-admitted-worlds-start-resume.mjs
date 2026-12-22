@@ -59,7 +59,7 @@ function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
  * startChildWorld) in a child whose kit guard starts admitted ('testnet-tp1') when `guard` is 'admitted' and off otherwise.
  * The child's NODE_OPTIONS are this process's without either kit guard fixture or the client admission preload, plus a
  * generated preload serving the copy's own guard module at that state, then kit-guard-client-admitted.mjs, in both states.
- * Resolves `{ pid, stdout, stderr, signal(name), exited, refusal() }`: both streams as `{ text }`, `exited` resolving
+ * Resolves `{ pid, stdout, stderr, signal(name), exited, refusal(), effects(), preloads }`: both streams as `{ text }`, `exited` resolving
  * `{ code, signal }`, `refusal()` the `{ name, code, entry }` start rejected with, or null, and `effects()` what the child did of
  * the counted kinds: `{ packagedEvidenceReads, configReads, signatures }`, and `preloads`, whether the child was given the kit guard
  * fixture and the client admission preload: `{ kitGuardFixture, clientAdmission }`. A child still running when the world's

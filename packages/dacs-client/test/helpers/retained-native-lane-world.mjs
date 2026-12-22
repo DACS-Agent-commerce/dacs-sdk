@@ -122,6 +122,8 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     } };
     const native = passiveNativeWorld({ journal: sourceJournal, onFetch: async (message) => {
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
+      // The source's node reports the same payer nonce as the service's chain.
+      return message === 'getAddressNonce' ? Response.json({ result: 200, response: world.chainNonce }) : undefined;
     } });
     applyNode(native);
     handles = [closeOnce(() => native.source.close()), closeOnce(() => durable.close()), closeOnce(() => db.close())];

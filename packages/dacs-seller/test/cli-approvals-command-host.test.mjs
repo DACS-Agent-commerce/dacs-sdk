@@ -172,9 +172,12 @@ test('approvals abort <jobId> makes the host compensate that admission through t
   const world = await startChildWorld(t), { child, buyer, context } = await heldContext(world);
   await requested(world.dataDirectory, UNKNOWN_JOB);
   await requested(world.dataDirectory, HELD_JOB);
-  await child.recorded('operatorAbort', 2);
-  assert.deepEqual(child.recordsOf('operatorAbort'), [{ event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' },
-    { event: 'operatorAbort', jobId: HELD_JOB, code: 'compensating' }], 'the running host delivered both through its entry');
+  // Every later pass delivers a kept request again, so the held job's records grow while the host runs.
+  const held = { event: 'operatorAbort', jobId: HELD_JOB, code: 'compensating' };
+  assert.deepEqual(await child.recorded('operatorAbort', 3), held, 'a later pass delivered the kept request again');
+  const [first, ...later] = child.recordsOf('operatorAbort');
+  assert.deepEqual([first, ...later], [{ event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' }, ...later.map(() => held)],
+    'the running host delivered both through its entry');
   assert.notEqual((await context).status, 200, 'the waiting context request is refused');
   const challenge = await buyer.challenge(HELD_JOB);
   const continuation = challenge.status === 200 ? (await buyer.context(HELD_JOB, challenge.body.sessionNonce)).status : challenge.status;
