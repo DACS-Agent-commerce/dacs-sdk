@@ -650,11 +650,24 @@ test('a declined Agreement page frees the wallet once the purchase is cancelled,
 });
 
 test('an expired approval frees the wallet only after the expiry is saved', async t => {
-  const p = await declined(t, { expired: true });
-  await p.refused('invalid_state');
+  const p = await killedOpenPage(t, { expired: true });
+  await p.refused('invalid_state', usingJournal(t, p, {}));
   await assert.rejects(p.cancel(), { code: 'invalid_state' });
   assert.equal(p.purchase.get().status, 'expired');
   assert.deepEqual(await p.retire(), retired);
+  await (await secondCapture(t, p))();
+});
+
+test('a no after the approval window has passed saves the expiry, says that nothing was sent and frees the wallet', async t => {
+  const p = await endablePurchase(t, await paidWalletWorld(t), { expired: true });
+  await assert.rejects(p.submit(), { code: 'invalid_state', message: 'the purchase is already expired, and nothing was sent' });
+  assert.equal(p.purchase.get().status, 'expired');
+  assert.deepEqual(droppedIntents(p.purchase, p.purchase.get()), ['handoff-not-issued']);
+  assert.equal((await p.plan()).stage, 'denied-unsigned');
+  assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT);
+  const after = await p.snapshot();
+  assert.deepEqual(await p.retire(), retired);
+  assert.equal(await p.snapshot(), after);
   await (await secondCapture(t, p))();
 });
 
@@ -683,18 +696,18 @@ async function cancelOpenPage(t, approve = false) {
   await p.cancel();
   const finish = async () => {
     answer.resolve();
-    await assert.rejects(submission, approve ? { code: 'invalid_state', message: 'the purchase was already cancelled when the approval arrived, so nothing was sent' } : { code: 'invalid_state' });
+    await assert.rejects(submission, { code: 'invalid_state', message: approve ? 'the purchase was already cancelled when the approval arrived, so nothing was sent' : 'the purchase is already cancelled, and nothing was sent' });
   };
   return { ...p, finish };
 }
 
 // The same page, but its host was killed before an answer, so nothing after the question ran. Retirement runs on the locked journal.
-async function killedOpenPage(t) {
-  const prompt = openPrompt(), p = await endablePurchase(t, await paidWalletWorld(t), { answer: prompt.obtain, unlocked: true });
+async function killedOpenPage(t, { expired = false } = {}) {
+  const prompt = openPrompt(), p = await endablePurchase(t, await paidWalletWorld(t), { answer: prompt.obtain, unlocked: true, expired });
   // Never settles, as in the restart test above.
   void p.submit();
   await prompt.asked;
-  await p.cancel();
+  if (!expired) await p.cancel();
   return { ...p, retire: (call = usingJournal(t, p, {})) => p.retire(call) };
 }
 

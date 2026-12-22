@@ -2282,10 +2282,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (createPath) await createClaim.releaseUnusedPlans(writer, operation.id).catch(() => undefined);
       if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
-    // Set when the host's yes came after the purchase had closed, so its CREATE was never issued. The caller is told that.
-    let closedBeforeYes = null;
-    const told = (cause) => (closedBeforeYes && cause?.code === 'invalid_state'
-      ? new OperationError('invalid_state', `the purchase was already ${closedBeforeYes} when the approval arrived, so nothing was sent`, { status: closedBeforeYes }, { cause }) : cause);
+    // Set when the purchase had closed by the time the host answered and never claimed its CREATE, so nothing was sent. The caller is told that.
+    let closedUnsent = null;
+    const told = (cause) => (closedUnsent && cause?.code === 'invalid_state'
+      ? new OperationError('invalid_state', closedUnsent.message, { status: closedUnsent.status }, { cause }) : cause);
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
     function nativeResult(result) {
       if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'native readback is unavailable' };
@@ -2316,9 +2316,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           // issued/unknown handoffs and wallet rejections.
           await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
           // Read after the release, which first saves an approval window that has passed as the expiry.
-          if (error?.code === 'create-not-claimed') {
-            const { status } = ops.get(current.accountId, current.id);
-            if (status !== 'agreement_pending') closedBeforeYes = status;
+          if (error?.code === 'create-not-claimed' || provesNotIssued(error)) {
+            const row = ops.get(current.accountId, current.id), { status } = row, late = error.code === 'create-not-claimed';
+            if (status !== 'agreement_pending' && !createClaim.claimOf(row)) closedUnsent = { status, message: late ? `the purchase was already ${status} when the approval arrived, so nothing was sent` : `the purchase is already ${status}, and nothing was sent` };
           }
           return bridgeError(error);
         }

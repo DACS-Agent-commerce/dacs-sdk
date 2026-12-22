@@ -107,6 +107,18 @@ for (const [name, close, status, why] of [
   });
 }
 
+test('a late yes on a cancelled purchase whose CREATE was claimed before is not told that nothing was sent', async (t) => {
+  const w = agreementCreateWorld(t), id = w.purchase();
+  w.host.answer = async () => {
+    const { status, state: { protocol } } = w.row(id);
+    w.ops.transition(id, status, status, { state: { protocol: { ...protocol, walletAnchorClaimed: true } }, event: CLAIMED, data: {} });
+    await w.cancel(id);
+    return true;
+  };
+  await assert.rejects(w.submit(id), (error) => closedWhile('cancelled')(error) && !error.message.includes('nothing was sent'));
+  assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
+});
+
 for (const [name, close, status, movedNonce] of [
   ['a cancel', (w, id) => w.cancel(id), 'cancelled', false],
   ['a passed window that nothing has saved', (w, id) => w.passWindow(id), 'expired', false],
