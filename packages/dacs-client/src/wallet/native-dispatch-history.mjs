@@ -3,6 +3,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { operationMetadata } from './effect-history.mjs';
 
+/**
+ * Whether a lane or intent record was finished by the broadcast's last check, before anything was sent: it holds no lane and
+ * its bytes may be confirmed and broadcast again. Returns false for a missing record; never throws.
+ */
+export const withheldBroadcast = (record) => record?.stage === 'failed' && record.failure?.withheld === true;
+
 // The dispatch history records that never mean the bytes were sent: the signed bytes, every confirm record (the node
 // only checks the bytes), and a dispatch pass refused before its send (`dispatch-started` paired with `dispatch-withheld`).
 export const UNSENT_STATES = new Set(['signed', 'confirm-started', 'confirm-withheld', 'confirm-unknown', 'confirm-acknowledged', 'dispatch-started', 'dispatch-withheld']);
