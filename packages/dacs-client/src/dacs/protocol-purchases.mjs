@@ -2314,11 +2314,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           // A bridge code that proves no handoff was issued discards any unclaimed intent.
           // Every other pre-existing intent stays readback-only, including
           // issued/unknown handoffs and wallet rejections.
+          await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
+          // Read after the release, which first saves an approval window that has passed as the expiry.
           if (error?.code === 'create-not-claimed') {
             const { status } = ops.get(current.accountId, current.id);
             if (status !== 'agreement_pending') closedBeforeYes = status;
           }
-          await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
           return bridgeError(error);
         }
         return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'wallet CREATE outcome is unknown' };

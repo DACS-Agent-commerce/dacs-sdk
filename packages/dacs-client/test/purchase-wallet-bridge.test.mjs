@@ -325,7 +325,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, exp
     sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
-    state: { protocol }, expiresAt }).operation;
+    state: { protocol }, expiresAt, jobId: artifact.jobId }).operation;
   seedApproval(db, op, offlineBinding, T0);
   return { db, ops, op, path };
 }
