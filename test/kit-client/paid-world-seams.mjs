@@ -25,7 +25,7 @@ export async function installPaidWorldSeams({ mock }) {
       const answer = seams.verification;
       if (!answer || seams.directory.status !== 'active'
         || ['listingId', 'version', 'seller'].some((key) => answer[key] !== request[key])) return verifier.verify(request);
-      // The standard rail reader cannot resolve the fixture's DEM rail.
+      // The paid world's prepared verdict stands in for this verification.
       return request.fresh && seams.freshAnswer ? seams.freshAnswer(answer) : answer;
     } };
   } } });

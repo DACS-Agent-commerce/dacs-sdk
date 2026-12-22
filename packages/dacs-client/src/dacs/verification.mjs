@@ -2,7 +2,7 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
 // reported explicitly so the model (and user) can see exactly what held.
-import { canonicalize, contentHash, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
+import { canonicalize, contentHash, validateListing, purchaseSupport, purchaseRailResolution, DEM_RAIL_RECORD, SDK_PROVENANCE } from './listing.mjs';
 import { addressForClaim } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
@@ -82,6 +82,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
         const marker = await chain.readStorageProgram(anchor.locator);
         return marker.status === 'found' ? marker.data : null;
       },
+      loadRailResolution: purchaseRailResolution(DEM_RAIL_RECORD),
     });
     add('standard-reader-verified', standard.disposition === 'verified', `${standard.disposition} at step ${standard.step}: ${standard.reason}`);
     const support = purchaseSupport(listing);

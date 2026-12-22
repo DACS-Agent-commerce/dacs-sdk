@@ -124,8 +124,8 @@ async function verifyListing(w, verifier) {
   const result = await verifier.verify(selection);
   assert.equal(result.evidence.directoryOrigin, directoryOrigin);
   assert.equal(result.contentHash, summary.contentHash);
-  assert.deepEqual(result.checks.filter(check => !check.ok).map(check => check.name), ['standard-reader-verified']);
-  assert.match(result.checks.find(check => check.name === 'standard-reader-verified').detail, /malformed-rail-authority/);
+  assert.deepEqual(result.checks.filter(check => !check.ok), []);
+  assert.equal(result.transactable, true);
   assert.ok(w.urls.length > 0 && w.urls.every(url => url.startsWith(directoryOrigin + '/')));
   assert.deepEqual(w.reads, [locator]);
 }
