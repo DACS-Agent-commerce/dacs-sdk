@@ -134,8 +134,13 @@ test('a Listing the released rail cannot admit is refused with its failed check 
 });
 
 test('a caller-supplied rail value changes no verdict', async () => {
-  const railAuthority = railSteward('purchase rail caller').railAuthority();
-  const options = { railAuthority, loadRailResolution: displayRailResolution, record: { text: '{}' } };
+  // Each value would change a verdict below if the verifier used it: the first refuses the eligible Listing, the second admits the extra rail.
+  const railAuthority = railSteward('purchase rail caller').railAuthority({ changes: { availability: 'disabled' } });
+  const loadRailResolution = () => {
+    const display = displayRailResolution();
+    return { ...display, inCodeDefinitions: [...display.inCodeDefinitions, { ...extra(), phaseHandler: 'pay-x402', governanceAnchoring: 'in-code', signatureValid: true }] };
+  };
+  const options = { railAuthority, loadRailResolution, record: { text: '{}' } };
   assert.deepEqual(await verdict(eligible, { options }), await verdict(eligible));
   const extraRail = fixtureListing(seller, { now: CHECKED_AT, acceptedRails: [dem(), extra()] });
   assert.deepEqual(await verdict(extraRail, { options }), await verdict(extraRail));
