@@ -32,6 +32,7 @@ const P = PATHS.proposals;
 const CHECKED_AT = Date.UTC(2026, 2, 1);
 // The Directory's catalog observation, one minute before the check: fresh.
 const OBSERVED_AT = CHECKED_AT - 60_000;
+const TESTNET = wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 // A fixed price in a currency other than DEM: the Listing is valid and stays unsupported for purchase in either state.
 const OTHER_CURRENCY = Object.freeze({ kind: 'fixed', price: Object.freeze({ amount: '2.5', currency: 'USD' }) });
 const KIT_TIMEOUT_MS = 120_000;
@@ -64,7 +65,8 @@ const fixture = JSON.parse(readFileSync(new URL('./listings.json', import.meta.u
 report.verified = {};
 for (const [name, { listing, summary, owner, request }] of Object.entries(fixture.listings)) {
   const directory = { findSummary: async () => summary, getListingDetail: async () => listing };
-  const chain = { readStorageProgram: async () => ({ status: 'found', owner, data: listing }) };
+  const { chainIdentity } = TP1_APPROVED_IDENTITY_RECORD;
+  const chain = { pinnedIdentity: chainIdentity, networkIdentity: async () => ({ identity: chainIdentity }), readStorageProgram: async () => ({ status: 'found', owner, data: listing }) };
   const verified = await createListingVerifier({ admission, directory, chain, now: () => fixture.now }).verify(request);
   report.verified[name] = { checks: verified.checks, price: verified.price, payee: verified.payee, transactable: verified.transactable, disposition: verified.disposition };
 }
@@ -278,7 +280,7 @@ test('Listing support carries the hold reason only while held, and caller rail a
   const other = fixtureListing(seller, { now: CHECKED_AT, listingId: 'TEST-switch-other', pricing: OTHER_CURRENCY });
   const verifierFor = (forListing, railAuthority) => {
     const directory = { findSummary: async () => summaryFor(forListing, locator, { observedAt: OBSERVED_AT }), getListingDetail: async () => forListing };
-    const chain = { readStorageProgram: async () => ({ status: 'found', owner: seller.address, data: forListing }) };
+    const chain = { pinnedIdentity: TESTNET, networkIdentity: async () => ({ identity: TESTNET }), readStorageProgram: async () => ({ status: 'found', owner: seller.address, data: forListing }) };
     return createListingVerifier({ directory, chain, ...(railAuthority === undefined ? {} : { railAuthority }), now: () => CHECKED_AT });
   };
   const verify = async (forListing, railAuthority) => {

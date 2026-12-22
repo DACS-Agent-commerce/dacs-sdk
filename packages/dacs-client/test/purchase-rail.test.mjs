@@ -4,9 +4,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { contentHash, encodeAddressSegment, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { railSteward } from '../../dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
+import { fakeNode, jsonResponse } from './helpers/public-demos-reader-node.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
@@ -15,10 +17,12 @@ setPurchaseAdmission('testnet-tp1');
 const { DEM_RAIL_RECORD, purchaseRailResolution, validateListing } = await import('../src/dacs/listing.mjs');
 const { displayRailResolution } = await import('../src/dacs/listing-read-only.mjs');
 const { createListingVerifier } = await import('../src/dacs/verification.mjs');
+const { createDemosChainReader } = await import('../src/dacs/chain.mjs');
 const { RAIL_REGISTRY_VERSION } = await import('../src/dacs/purchase-protocol.mjs');
 
 const CHECKED_AT = Date.UTC(2026, 2, 1);
 const HOUR_MS = 3_600_000;
+const TESTNET = TP1_APPROVED_IDENTITY_RECORD.chainIdentity, OTHER_GENESIS = '9'.repeat(64);
 // Accepted rails of a Listing, as fresh plain JSON: the Listing schema refuses frozen members.
 const dem = (railVersion = 1) => ({ railId: 'demos-native:DEM', railVersion });
 const extra = () => ({ railId: 'x402:default', railVersion: 1 });
@@ -34,7 +38,7 @@ const readerDetail = (result) => result.checks.find((check) => check.name === 's
 // One verdict over a Directory row and a storage program that both serve `listing`, unless a part is replaced.
 function verdict(listing, { summary = {}, chainListing = listing, owner = seller.address, marker, options = {} } = {}) {
   const directory = { findSummary: async () => ({ ...summaryFor(listing, locator, { observedAt: CHECKED_AT - HOUR_MS }), ...summary }), getListingDetail: async () => listing };
-  const chain = { readStorageProgram: async (address) => (address === markerLocator ? { status: 'found', owner, data: marker } : { status: 'found', owner, data: chainListing }) };
+  const chain = { pinnedIdentity: TESTNET, networkIdentity: async () => ({ mode: 'public-chain-read', identity: TESTNET }), readStorageProgram: async (address) => (address === markerLocator ? { status: 'found', owner, data: marker } : { status: 'found', owner, data: chainListing }) };
   return createListingVerifier({ directory, chain, now: () => CHECKED_AT, ...options })
     .verify({ listingId: listing.listingId, version: listing.listingVersion, seller: seller.claim });
 }
@@ -130,6 +134,41 @@ test('a Listing the released rail cannot admit is refused with its failed check 
     assert.deepEqual([result.transactable, result.listing], [false, undefined], name);
     assert.deepEqual(failures(result), checks, `${name}: ${JSON.stringify(result.checks)}`);
     if (detail) assert.equal(readerDetail(result), detail, name);
+  }
+});
+
+// The basic chain reader answers a storage read without checking its network, so the verifier itself must check it.
+test('only an RPC that reports the approved testnet genesis releases the rail', async () => {
+  const summary = summaryFor(eligible, locator, { observedAt: CHECKED_AT - HOUR_MS });
+  const directory = { findSummary: async () => summary, getListingDetail: async () => eligible };
+  // `block(blockNumber)` answers a genesis read; the default is the testnet's own block zero.
+  const read = async ({ network = 'testnet', pinnedIdentity = TESTNET, genesis = TESTNET, block = () => undefined }) => {
+    const node = fakeNode({ genesis, answer: ({ message, data, path }) => {
+      if (path) return jsonResponse({ success: true, data: eligible, owner: seller.address });
+      return message === 'getBlockByNumber' ? block(data.blockNumber) : undefined;
+    } });
+    const chain = createDemosChainReader({ rpcUrl: 'https://rpc.invalid', network, pinnedIdentity, fetchImpl: node.fetchImpl });
+    const result = await createListingVerifier({ directory, chain, now: () => CHECKED_AT })
+      .verify({ listingId: eligible.listingId, version: eligible.listingVersion, seller: seller.claim });
+    assert.ok(node.requests.includes(`GET /storage-program/${locator}`), 'the Listing was read from this node');
+    return result;
+  };
+  const accepted = await read({});
+  assert.deepEqual([failures(accepted), accepted.transactable], [[], true]);
+
+  const refused = {
+    'mainnet, pinned to its own genesis': { network: 'mainnet', pinnedIdentity: OTHER_GENESIS, genesis: OTHER_GENESIS },
+    'mainnet behind the testnet label and pin': { genesis: OTHER_GENESIS },
+    'an unknown network': { network: 'TEST-unknown', pinnedIdentity: '8'.repeat(64), genesis: '8'.repeat(64) },
+    'an unpinned reader on the testnet': { pinnedIdentity: null },
+    'a genesis read that fails': { block: () => new Response('{}', { status: 503 }) },
+    'a node that reports no genesis': { block: () => null },
+  };
+  for (const [name, options] of Object.entries(refused)) {
+    const result = await read(options);
+    assert.deepEqual(failures(result), ['standard-reader-verified'], name);
+    assert.equal(readerDetail(result), 'indeterminate at step 8: malformed-rail-authority', name);
+    assert.deepEqual([result.transactable, result.listing], [false, undefined], name);
   }
 });
 

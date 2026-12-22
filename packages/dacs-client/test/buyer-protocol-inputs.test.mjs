@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import * as client from '@kynesyslabs/dacs-client';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { admitTp1Authority, isDevnetAgreementTransport, isDevnetSettlementTransport, isTp1AuthorityToken } from '@kynesyslabs/dacs-client/node-wallet';
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
@@ -66,7 +67,8 @@ async function world(t, { directory = false, second = false } = {}) {
   const admission = { binding: session.binding, currentLocal: owner.currentLocal };
   const options = { hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs: '100000000000' };
   const reads = [], urls = [];
-  const chain = { getTransactionFees: unexpected, evidenceMode: 'TEST', async readStorageProgram(address) {
+  const { chainIdentity } = TP1_APPROVED_IDENTITY_RECORD;
+  const chain = { getTransactionFees: unexpected, evidenceMode: 'TEST', pinnedIdentity: chainIdentity, networkIdentity: async () => ({ identity: chainIdentity }), async readStorageProgram(address) {
     reads.push(address);
     assert.equal(address, locator);
     return { status: 'found', data: listing, owner: seller.address };
