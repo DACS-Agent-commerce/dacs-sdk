@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes, sha256Hex } from '@kynesyslabs/dacs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 import { resolve } from './stored-request-flow-loader.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';

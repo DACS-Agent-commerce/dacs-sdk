@@ -77,7 +77,7 @@ test('a plan changed while the host decides is refused before the claim, and the
 test('a bridge without the claim path is refused before its anchor runs', async (t) => {
   const w = agreementCreateWorld(t), id = w.purchase(), calls = [];
   // It takes the claim as a second argument and ignores it; nothing it returns or declares makes it take part.
-  w.bridgeFor = () => ({ anchor: async (_input, _claim) => { calls.push('anchor'); return { status: 'native-read-visible' }; }, resume: async () => { calls.push('resume'); }, verifyReceipt: async () => 'valid', claims: true });
+  w.bridgeFor = () => ({ anchor: async (input, claim) => { calls.push(['anchor', input, claim]); return { status: 'native-read-visible' }; }, resume: async () => { calls.push('resume'); }, verifyReceipt: async () => 'valid', claims: true });
   await w.submit(id);
   const { protocol } = w.row(id).state;
   assert.deepEqual([calls, protocol.walletAnchor, await w.planOf(id), spent(w)], [[], undefined, undefined, { questions: 0, requests: 0, broadcasts: 0 }]);
