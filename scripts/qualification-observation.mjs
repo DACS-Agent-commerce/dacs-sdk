@@ -148,7 +148,7 @@ function checkBindings(kind, record, observation) {
   if (isPlugin(kind)) {
     const plugin = kind.split(":")[1];
     if (suiteSource.repository !== "plugin" || suiteSource.revision !== bindings.pluginRevisions?.[plugin]) refuse("proof-binding");
-  } else if (suiteSource.repository !== "sdk" || suiteSource.revision !== sourceCommit
+  } else if (suiteSource.repository !== "sdk" || suiteSource.revision !== bindings.sourceCommit
     || suiteSource.path !== `scripts/qualification-suites/${kind}.json`) refuse("proof-binding");
 }
 

@@ -31,14 +31,22 @@ const withDigest = (record, name, sha256) => ({
 });
 
 test("a scratch root holds the relative files its scripts load and read", async t => {
-  const entries = ["scripts/qualification-producer.mjs", "scripts/release-command.mjs", "scripts/qualification-test-run-files.mjs"];
-  const { root, importModule, remove } = createScratchSdkRoot({ entries });
-  t.after(remove);
-  assert.equal(typeof (await importModule(entries[0])).recordBindings, "function");
+  // Keep the entry points separate so one import cannot supply a file another entry forgot.
+  function copyEntry(entry) {
+    const scratch = createScratchSdkRoot({ entries: [entry] });
+    t.after(scratch.remove);
+    return scratch;
+  }
+  const producer = "scripts/qualification-producer.mjs";
+  const sdk = copyEntry(producer);
+  assert.equal(typeof (await sdk.importModule(producer)).recordBindings, "function");
   const policy = JSON.parse(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url)));
-  assert.deepEqual((await importModule("scripts/release-checks.mjs")).packages, policy.packages);
-  assert.ok(existsSync(join(root, "scripts/bounded-npm-http.cjs")));
-  const { recheckTestRunRecord } = await importModule(entries[2]);
+  assert.deepEqual((await sdk.importModule("scripts/release-checks.mjs")).packages, policy.packages);
+  const command = copyEntry("scripts/release-command.mjs");
+  assert.ok(existsSync(join(command.root, "scripts/bounded-npm-http.cjs")));
+  const files = "scripts/qualification-test-run-files.mjs";
+  const { root, importModule } = copyEntry(files);
+  const { recheckTestRunRecord } = await importModule(files);
   await assert.rejects(recheckTestRunRecord("r1", {}, root), incomplete("retained-file-missing"));
   assert.equal(existsSync(join(root, "scripts/qualification-trust.json")), false);
 });
