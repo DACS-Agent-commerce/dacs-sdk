@@ -6,8 +6,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import DatabaseSync from 'better-sqlite3';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { ENDPOINT, jsonResponse, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { ENDPOINT, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
+import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
+const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { paymentEvidenceHostWorld } = await import('./helpers/payment-evidence-host-world.mjs');
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
@@ -168,5 +171,110 @@ for (const { title, kind, suffix, address: addressFor, start, askAgain } of CUT_
     for (const at of [finalityCommitmentAddress(jobId), paymentEvidenceAddress(jobId, railId, phaseIndex), deliverableAddress(jobId), deliveryEvidenceAddress(jobId)]) {
       assert.deepEqual([signed.filter((other) => other === at).length, r.broadcasts(jobId, at).length], [1, 1], `one signature and one send at ${at}`);
     }
+  });
+}
+
+// What the node answers about a lost CREATE `tx`, in place of its clear "I do not have it, and its number is unused".
+const lookupOf = (call, tx, message) => call?.message === message && call.data?.hash === tx.hash;
+const feeChanged = (call, tx) => (call?.extra === 'confirmTx' && call.data.hash === tx.hash
+  ? ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: { type: 'gas', amount: '2' }, transaction: call.data },
+    signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } }) : undefined);
+const numberUsed = (call, tx) => (call?.message === 'getAddressNonce' ? ok(tx.content.nonce) : undefined);
+const emptyLookup = (call, tx) => (lookupOf(call, tx, 'getTxByHash') ? { result: 200, response: null, require_reply: false, extra: null } : undefined);
+const foundButUnknown = (call, tx) => (lookupOf(call, tx, 'getTxByHash') ? ok({ ...tx, status: 'confirmed', blockNumber: 1 }) : undefined);
+// The node takes the resend: it applies the CREATE and shows it from then on.
+const takesResend = (node) => (call, tx) => {
+  if (call?.extra === 'broadcastTx' && call.data.response.data.transaction.hash === tx.hash) {
+    node.applied.set(tx.hash, structuredClone(tx));
+    node.nonce = tx.content.nonce;
+    return ok({ hash: tx.hash });
+  }
+  if (!node.applied.has(tx.hash)) return undefined;
+  return lookupOf(call, tx, 'getTransactionStatus') ? ok({ state: 'included', blockNumber: 1 }) : foundButUnknown(call, tx);
+};
+// Puts `answer(call, tx)` in front of the node's reply about the lost `tx`; the returned function takes it away again.
+function answerAbout(node, tx, answer) {
+  const reply = node.reply;
+  let on = true;
+  node.reply = async (row) => {
+    const given = on ? answer(callOf(row), tx) : undefined;
+    return given === undefined ? reply(row) : jsonResponse(given);
+  };
+  return () => { on = false; };
+}
+// The kept record of the lost CREATE as an earlier version wrote it: with the submission profile `profile`, or with none.
+const oldRecord = (profile) => async (session, hash) => {
+  for (const [key, row] of await session.transport.journal.entries()) {
+    if (row?.hash !== hash) continue;
+    const { storageWriteSubmissionProfile, ...rest } = row;
+    assert.equal(typeof storageWriteSubmissionProfile, 'string');
+    await session.transport.journal.put(key, profile === undefined ? rest : { ...rest, storageWriteSubmissionProfile: profile });
+  }
+};
+
+const LOST_LISTINGS = [
+  { title: 'the node clearly misses it and takes the resend', sends: 2, landed: true },
+  { title: 'the node clearly misses it and loses the resend too', sends: 2 },
+  { title: 'the fee in the new confirmation changed', sends: 1, answer: feeChanged },
+  { title: 'its transaction number was used meanwhile', sends: 1, answer: numberUsed },
+  { title: 'the lookup of its hash is empty', sends: 1, answer: emptyLookup },
+  { title: 'the status is unknown but the lookup finds it', sends: 1, answer: foundButUnknown },
+  { title: 'the kept record names no submission format', sends: 1, record: oldRecord(undefined) },
+  { title: 'the kept record names an older submission format', sends: 1, record: oldRecord('hash-or-validator-relay/v2') },
+];
+for (const { title, sends, landed = false, answer = () => undefined, record = async () => {} } of LOST_LISTINGS) {
+  test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once, unchanged' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
+    const { world, session, listing } = await listingWorld(t), { node } = world;
+    const { hash } = await seedPendingCreate(world, listing), [lost] = structuredClone(node.broadcasts);
+    const signatures = () => world.trace.events().filter((event) => event === 'sign').length;
+    await record(session, hash);
+    answerAbout(node, lost, landed ? takesResend(node) : answer);
+    const expected = landed ? 'present' : 'indeterminate';
+    for (const restart of [false, true, false]) {
+      if (restart) await world.restart();
+      assert.equal((await publishListing(world, listing, () => true)).status, expected);
+      assert.deepEqual(node.broadcasts, Array(sends).fill(lost), 'every send is the same signed CREATE');
+    }
+    assert.equal(signatures(), 1, 'the seller signed it once');
+
+    const artifact = fixtureListing(world.signer, { now: T0, listingId: 'fixture-next' });
+    const next = publishListing(world, { logicalAddress: 'dacs1:listing:fixture-next:1', artifact, artifactKind: 'Listing' }, () => true);
+    if (landed) assert.equal((await next).status, 'present', 'the wallet is free for the next write');
+    else await assert.rejects(next, { code: 'indeterminate', message: /requires readback/ }, 'the wallet stays held');
+    assert.deepEqual([signatures(), node.broadcasts.length], landed ? [2, 3] : [1, sends], 'only a free wallet signs and sends the next write');
+  });
+}
+
+const LOST_PAYMENT_RECORDS = [
+  { title: 'the node clearly misses it', held: null },
+  { title: 'the fee in the new confirmation changed, until the kept fee is confirmed again', held: feeChanged },
+];
+for (const { title, held } of LOST_PAYMENT_RECORDS) {
+  test(`a lost payment record is sent again once, unchanged, and the paid order is delivered when ${title}`, { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { live: null }), { node } = world;
+    const [job] = world.jobs, txHash = await job.pay(), address = world.evidenceAddress(job.jobId);
+    const recordSends = () => node.broadcasts.filter((transaction) => addressOf(transaction) === address);
+    // The node takes the first send, names its hash and never applies it.
+    const dropped = onceAt(node, (row) => addressOf(sentTransaction(row)) === address, (row) => jsonResponse(ok({ hash: sentTransaction(row).hash })));
+    assert.equal((await job.claimOnWire(txHash)).body.status, 'held', 'the payment is not recorded yet');
+    assert.equal(dropped(), true);
+    const [lost] = structuredClone(recordSends());
+    if (held !== null) {
+      const clear = answerAbout(node, lost, held);
+      for (const restart of [false, true]) {
+        if (restart) await world.reopen();
+        assert.equal((await job.claimOnWire(txHash)).body.status, 'held');
+        assert.deepEqual(recordSends(), [lost], 'nothing is sent under the changed fee');
+      }
+      clear();
+    }
+    for (const restart of [false, true]) {
+      if (restart) await world.reopen();
+      const { body } = await job.claimOnWire(txHash);
+      assert.deepEqual([body.status, body.delivery?.status], ['payment-evidenced', 'delivery-ready']);
+      assert.deepEqual(recordSends(), [lost, lost], 'the same signed record, sent once more');
+    }
+    assert.equal(world.signedNonces(address).length, 1, 'the seller signed the record once');
+    assert.equal(world.deliveries(job.jobId), 1, 'one delivery for the payment');
   });
 }
