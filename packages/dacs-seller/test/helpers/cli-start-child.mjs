@@ -175,8 +175,12 @@ function streamText(stream, ended) {
   return sink;
 }
 
-// The hook appends UTF-8 JSON followed by LF. A snapshot can end inside even one character.
-function readRecords(file, phase) {
+/**
+ * Returns the JSON records of `file`, to which a child appends each as UTF-8 followed by LF. A snapshot can end inside even one
+ * character: phase 'live', while the child runs, leaves out a last line with no LF, and phase 'final' throws for one. A whole line
+ * that is no JSON throws in both.
+ */
+export function readRecords(file, phase) {
   const rows = [], decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let line = 1, start = 0, bytes;
   try {
