@@ -57,6 +57,8 @@
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker
 /scripts/qualification-plugin.mjs @randomblocker
+/scripts/qualification-plugin-run.mjs @randomblocker
+/scripts/qualification-resolution-recorder.mjs @randomblocker
 /scripts/qualification-plugin-tree.mjs @randomblocker
 /package.json @randomblocker
 /package-lock.json @randomblocker

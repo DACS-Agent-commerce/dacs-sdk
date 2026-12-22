@@ -73,6 +73,44 @@ Running it again with the same files is a repeat. Other bytes under the same nam
 `graph_receipt_conflict`, and the existing file stays. After a crash, run it again with the same files to
 complete the receipt. Different files need a new evidence directory.
 
+## Qualifying a plugin
+
+```sh
+npm run release:qualification:run -- plugin --evidence <dir> --run-id <id> --plugin <http-mcp|stdio> \
+  --checkout <adapter-repo> --tree <candidate-dir> --provenance <file> --node-record <file> \
+  --plugin-revision http-mcp=<40-hex> --plugin-revision stdio=<40-hex>
+```
+
+Use a new run id for every attempt. Releases use Node 22.22.2. Recording requires synchronous module hooks
+(Node 22.15+ in the 22 line or 23.5+). On older versions the recorder refuses and the failed run uses up its id.
+Set `DACS_RELEASE_NODE_RPC_URL` and `DACS_RELEASE_SELLER_CLAIM` for the node check. Neither reaches the build or tests.
+Keep the checkout at the frozen revision. Use the frozen set of five archives for the SDK dependencies in a separate candidate tree and record
+its graph first. The command checks the revision, reviewed suite, source, manifest, lock, graph receipt and node.
+It clears declared output folders, runs the optional build and checks the source and graph again before testing.
+The reviewed files run once with Node or the tree's locked tsx and the qualification reporter. Each stage has 1,800 seconds. Each stream, report and log has a 32 MiB limit.
+The report and log start fresh outside both trees. After an interruption remove any leftover `dacs-plugin-run-*`
+directory under the temporary directory once its processes have stopped. The suite goes in `test-runs/<digest>.json`
+and report and log in `test-runs/<digest>.jsonl` before `runs/<run-id>/plugin-regression%3A<name>.json` is linked.
+Success prints the result id, kind, digests and counts. Failed builds and regressions also produce records.
+Input, recheck, runner selection and directory errors stop before publication. A changed result cannot replace an earlier record.
+
+| Refusal | Meaning |
+| --- | --- |
+| `plugin_revision_invalid`, `plugin_revision_mismatch`, `plugin_git_failed` | Invalid revision pair, wrong checkout HEAD or failed Git read, including after build. |
+| `plugin_tree_not_isolated`, `plugin_tree_source_mismatch`, `plugin_graph_mismatch` | Overlapping or unsafe roots, changed or unsafe source or output, or a graph that differs from its receipt. |
+| `suite_invalid`, `plugin_runner_unavailable`, `plugin_run_directory_invalid` | Invalid suite, unchecked runner or failure to prepare private output files. |
+| `plugin_build_failed`, `plugin_regression_failed` | The command failed to start, exited unsuccessfully, timed out or exceeded its output limit. |
+| `test_run_incomplete` | Missing, oversized, malformed or inconsistent report, failed or cancelled test, missing, unlisted or unsuccessful file, or missing, repeated or unsuccessful required check. |
+| `plugin_regression_resolution_log_invalid` | Any test child's recorder refused, or its log was empty, oversized, truncated or malformed. |
+| `plugin_regression_outside_tree`, `plugin_regression_sdk_mismatch` | A judged import left the tree or used an unverified SDK copy. Unlisted package manifests are limited to 256 KiB. |
+| `plugin_regression_no_sdk_resolution` | No SDK copy was observed or a direct SDK dependency was never resolved. |
+| `run_id_invalid`, `run_record_invalid` | Invalid run id or record. |
+| `evidence_write_failed`, `evidence_sync_failed`, `run_record_conflict` | Evidence could not be saved or synchronized, or the id already has different bytes. |
+
+Only imports from the tree and parentless suite entries count. Other parentless loads, including separate child
+entries, can go unseen. Code running under the same account can change files after loading.
+A plugin result is not release evidence until a trusted observed run with two accounts and the manifest producer’s recheck exist.
+
 ## Recording a regression test run
 
 ```sh

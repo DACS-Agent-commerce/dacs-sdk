@@ -1984,20 +1984,21 @@ function pluginAttempt(fixture, overrides = {}) {
   const context = { stdout, stderr, fs: nodeEvidenceFs, env: nodeEnv, now: fixture.now, runCommand, nodePorts: ports, ...overrides.context };
   const options = { ...fixture.options, ...overrides.options };
   const before = evidenceSnapshot(fixture.evidence);
-  function check(reads, success) {
+  function check(reads) {
     assert.deepEqual(calls.map(({ command, args }) => [command, args]), expectedGit(fixture).slice(0, reads));
     assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
     assert.deepEqual(stderr.chunks, []);
-    assert.deepEqual(stdout.chunks, success ? [JSON.stringify({ plugin: fixture.plugin, preflight: "checked", regression: "not-run" }) + "\n"] : []);
+    assert.deepEqual(stdout.chunks, []);
   }
   return { calls, events, context, options, check };
 }
 
 async function passPlugin(fixture, overrides) {
-  const { pluginCommand } = await pluginModule();
+  const { preflightPlugin } = await pluginModule();
   const attempt = pluginAttempt(fixture, overrides);
-  assert.equal(await pluginCommand.run(attempt.options, attempt.context), 0);
-  attempt.check(3, true);
+  const checked = await preflightPlugin(attempt.options, attempt.context);
+  assert.equal(checked.graphIdentity, fixture.graphIdentity);
+  attempt.check(3);
   assert.equal(callsOf(attempt.events, "readQualificationObservation").length, 1);
   return attempt;
 }
@@ -2020,7 +2021,7 @@ async function refusePlugin(fixture, expected, reads = 2, overrides) {
     if (expected.detail) assert.equal(source ? error.detail.detail : error.detail, expected.detail);
     return true;
   });
-  attempt.check(reads, false);
+  attempt.check(reads);
   if (!expected.code.startsWith("node_")) assert.deepEqual(attempt.events, []);
   else assert.equal(callsOf(attempt.events, "close").length, 1);
   return refusal;
@@ -2213,13 +2214,13 @@ test("plugin command refuses an unknown plugin name and a malformed adapter revi
   await refusePlugin(fixture, { code: "plugin_revision_invalid" }, 0, { options: invalid });
 });
 
-test("plugin wrapper ends after the node check with no build, test run, record or other write when everything matches", async t => {
+test("the plugin preflight on a good tree makes only its three revision reads and writes nothing", async t => {
   const { preflightPlugin } = await pluginModule();
   for (const plugin of PLUGIN_NAMES) {
     const fixture = await pluginControl(t, plugin);
     const { options, context, events, check } = pluginAttempt(fixture);
     const checked = await preflightPlugin(options, context);
-    check(3, false);
+    check(3);
     assert.deepEqual(Object.keys(checked).sort(), ["checkout", "git", "graphIdentity", "identities", "node", "plugin", "roots", "suite", "suiteBytes", "tree"]);
     assert.equal(checked.plugin, plugin);
     assert.equal(checked.tree, fixture.tree);
@@ -2239,13 +2240,15 @@ test("plugin wrapper ends after the node check with no build, test run, record o
   }
 });
 
-test("plugin wrapper accepts a tree that matches a real local Git repository at the frozen revision", async t => {
+test("the plugin preflight with the default command runner and real Git accepts a generated repository and starts nothing else", async t => {
   const fixture = await pluginFixture(workDirectory(t), "stdio", { real: true });
-  const { pluginCommand } = await pluginModule();
+  const { preflightPlugin } = await pluginModule();
+  const before = evidenceSnapshot(fixture.tree);
   const { options, context, events, check } = pluginAttempt(fixture);
   delete context.runCommand;
-  assert.equal(await pluginCommand.run(options, context), 0);
-  check(0, true);
+  assert.equal((await preflightPlugin(options, context)).tree, fixture.tree);
+  assert.deepEqual(evidenceSnapshot(fixture.tree), before);
+  check(0);
   assert.equal(callsOf(events, "readQualificationObservation").length, 1);
 });
 
