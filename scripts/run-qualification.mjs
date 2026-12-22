@@ -144,6 +144,13 @@ export const QUALIFICATION_COMMANDS = {
     options: { required: ["evidence", "provenance", "receipts", "node-record", "plugin-revision"], optional: [], repeatable: ["plugin-revision"] },
     run: produceManifest,
   },
+  "observe-test-run": {
+    usage: "observe-test-run --kind <r1|r2> --run-id <id> --evidence <dir> --provenance <file> --node-record <file> "
+      + "--receipts <dir> --plugin-revision http-mcp=<40 hex> --plugin-revision stdio=<40 hex>",
+    options: { required: ["kind", "run-id", "evidence", "provenance", "node-record", "receipts", "plugin-revision"],
+      optional: [], repeatable: ["plugin-revision"] },
+    run: async (options, context) => (await import("./qualification-observe-command.mjs")).observeTestRunCommand(options, context),
+  },
   "record-test-run": recordTestRunCommand,
   "two-process": twoProcessCommand,
 };

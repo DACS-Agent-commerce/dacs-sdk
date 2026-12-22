@@ -48,6 +48,12 @@
 /scripts/node-qualification-record.mjs @randomblocker
 /scripts/qualification-result-records.mjs @randomblocker
 /scripts/qualification-producer.mjs @randomblocker
+/scripts/qualification-observe-command.mjs @randomblocker
+/scripts/qualification-observation.mjs @randomblocker
+/scripts/qualification-observer.mjs @randomblocker
+/scripts/qualification-suites/ @randomblocker
+/scripts/qualification-trust.json @randomblocker
+/deploy/qualification-child.mjs @randomblocker
 /scripts/run-qualification.mjs @randomblocker
 /scripts/qualification-two-process.mjs @randomblocker
 /scripts/qualification-approval-source.mjs @randomblocker

@@ -268,6 +268,16 @@ describe("code ownership", () => {
     }
   });
 
+  it("CODEOWNERS covers the qualification observer, its suites and its trust file", () => {
+    const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
+    const paths = ["scripts/qualification-observe-command.mjs", "scripts/qualification-observation.mjs",
+      "scripts/qualification-observer.mjs", "scripts/qualification-suites/", "scripts/qualification-trust.json",
+      "deploy/qualification-child.mjs"];
+    const covered = (lines: string[]) => paths.every(path => lines.includes(`/${path} @randomblocker`));
+    expect(covered(owners)).toBe(true);
+    for (const path of paths) expect(covered(owners.filter(line => !line.startsWith(`/${path} `))), path).toBe(false);
+  });
+
   it("CODEOWNERS covers the release admission script", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
     expect(owners).toContain("/scripts/admit-qualified-release.mjs @randomblocker");

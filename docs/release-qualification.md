@@ -51,7 +51,7 @@ command line prints the usage and exits with 2 before any file is read. No workf
 - `runs/<run-id>/` holds the records of one qualification run. A run id has 1 to 64 characters from
   `A-Z a-z 0-9 . _ -` and is not `.` or `..`. Copy the records you select into `results/` before you
   produce the manifest.
-- `test-runs/` holds the suite definitions and reports of recorded test runs, each named by the SHA-256 of
+- `test-runs/` holds suites, reports, runner stderr and signed observations, each named by the SHA-256 of
   its bytes.
 - `graphs/plugin-<name>/` holds the `package.json` and `package-lock.json` of a plugin's candidate install.
 - `node-record.json` is the node record written by the node recording command.
@@ -143,6 +143,25 @@ qualification reporter as the runner's reporter and write its output to a new fi
 exit code the runner returns. Pass the report, that exit code and the matching suite definition to `record-test-run`.
 Do not edit a report, and do not pass an exit code you did not observe: the command refuses an incomplete report and
 does not accept a list of failures or skips. A run that ended early has no summary line and is refused.
+
+## Observing a reviewed suite
+
+For a signed observation, run the command below for `r1` and then `r2` in a clean SDK checkout at the frozen
+commit. Git checks tracked files and non-ignored untracked files. It excludes the ignored `node_modules/` and
+`dist/`. First run `npm ci` from the committed lock and then `npm run build` in that same checkout. The proof
+does not record this preparation or bind the installed dependencies.
+
+```sh
+node scripts/run-qualification.mjs observe-test-run --kind <r1|r2> --run-id <id> --evidence <dir> \
+  --provenance <file> --node-record <file> --receipts <dir> \
+  --plugin-revision http-mcp=<40 hex> --plugin-revision stdio=<40 hex>
+```
+
+The observer needs a provisioned signing key, reviewed trust and a separate local `dacs-test` account.
+Verify the account switch on the host before committing the public key. An observation refusal leaves no
+run record. Success prints the record digest and path after the suite, report, stderr and proof are durable.
+Retry identical bytes after an interrupted write. Use a new run id for a changed result.
+The manifest producer still stops before rechecking observations, so a recorded run cannot qualify a release.
 
 ## Produce the manifest
 
