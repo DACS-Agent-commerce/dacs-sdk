@@ -1184,7 +1184,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       Object.assign(record, { txHash, payer, payee, amountOs, blockNumber },
         Object.hasOwn(fields, 'includedAt') ? { includedAt } : {},
         Object.hasOwn(fields, 'sourceDisposition') ? { sourceDisposition } : {});
-    }
+    } else if (status === 'invalid' && Number.isSafeInteger(blockNumber) && blockNumber >= 0) record.blockNumber = blockNumber;
     return Object.freeze(record);
   }
 
