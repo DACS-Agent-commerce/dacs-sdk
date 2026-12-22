@@ -46,6 +46,6 @@ export async function signedObserver(t, kind, report) {
     if (command === "prepare") for (const path of args) await mkdir(path, { mode: 0o700 });
     return { exitCode: 0, signal: null, timedOut: false, cause: null, stdout: report ?? passingReport(suite), stderr: Buffer.from("diagnostic") };
   };
-  const observe = ({ frozen, ...fields }) => observeRunnerForTest({ ...input, ...fields }, host);
+  const observe = ({ runId, bindings, suiteSource, suiteBytes }) => observeRunnerForTest({ ...input, runId, bindings, suiteSource, suiteBytes }, host);
   return { observe, trustBytes: host.trustBytes };
 }

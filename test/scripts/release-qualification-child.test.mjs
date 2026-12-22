@@ -23,7 +23,8 @@ test("the child shim keeps selected names and the four switch names only", async
   const account = "dacs-test", row = "dacs-test:x:4242:42::/home/test:/bin/false";
   assert.equal(accountUidFromPasswd(Buffer.from("other:x:1:1::/:/bin/sh\n" + row + "\n"), account), 4242);
   for (const bad of ["", row.replace(account, account + "er"), row + "\n" + row, row.slice(0, row.lastIndexOf(":")),
-    ...["abc", "042", "0", "4294967295"].map(uid => row.replace("4242", uid)), Buffer.from([255]), Buffer.alloc(1024 * 1024 + 1)]) {
+    ...["abc", "042", "0", "4294967295"].map(uid => row.replace("4242", uid)),
+    Buffer.concat([Buffer.from(row + "\n"), Buffer.from([255])]), (row + "\n").padEnd(1024 * 1024 + 1)]) {
     assert.throws(() => accountUidFromPasswd(Buffer.from(bad), account), refusal("account-unresolved"));
   }
   const ambient = { ...sudo, USER: "user", LOGNAME: "login", SHELL: "shell", MAIL: "mail", NODE_PATH: "/other", npm_config_userconfig: "ignore" };
