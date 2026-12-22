@@ -9,7 +9,9 @@ import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, PURCHASE_STATE_SCHEMA,
   createPurchaseOperations, createPurchaseChallenges, createLocalPurchaseAccount, createNativePaymentEvidenceConsumer, createSourceDemoSellerTransport, PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
-import { OFFLINE_AGREEMENT_MODE } from '../../src/dacs/protocol-purchases.mjs';
+import { OFFLINE_AGREEMENT_MODE, OFFLINE_AGREEMENT_PROFILE } from '../../src/dacs/protocol-purchases.mjs';
+import { NATIVE_AGREEMENT_PAYMENT } from '../../src/dacs/native-agreement-payment-consumer.mjs';
+import { SELLER_SR2_PUBLIC_PROJECTION } from '../../src/dacs/seller-sr2-agreement-consumer.mjs';
 import { buildUnsignedIdentityBundle } from '../../src/dacs/listing.mjs';
 import { agreementChallengeScope } from '../../src/dacs/agreement-context-consumer.mjs';
 import { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../src/wallet/devnet-native-transport.mjs';
@@ -185,9 +187,11 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
     for (let index = 0; index < events; index++) ops.record(operation.id, 'TEST-seeded-event', { index, ...eventData });
     return { operation, token: ops.handoffTokenFor(operation.id) };
   };
+  // The `protocolTerms` that make a seeded row a native Agreement purchase bound to this world's own source.
+  const nativeTerms = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: native.source.transportBinding };
   const rows = () => JSON.stringify(['operations', 'operation_events', 'write_coordinates', 'wallet_nonce_consumptions', 'approvals']
     .map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
-  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, rows, tableCounts, contextReads, wallet,
+  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, nativeTerms, rows, tableCounts, contextReads, wallet,
     accountId, rebuild };
 }
 
