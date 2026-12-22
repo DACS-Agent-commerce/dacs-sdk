@@ -200,7 +200,7 @@ for (const [label, rows, cancelled, status] of [
   ['a write not read back yet', (s) => [[OTHER, s.other, {}]], false, 'payment_handoff'],
   ['a write this source does not know, after one that failed', (s) => [[OTHER, s.other, { stage: 'failed', failure: FENCED }]], false, 'payment_uncertain'],
   ['a write this source does not know', () => [], false, 'payment_uncertain'],
-  ['a transfer with the same terms', (s) => [[OWN, s.p.content, { lane: null }, true]], false, 'settled_verified'],
+  ['a transfer with the same terms, though its lane row says others,', (s) => [[OWN, s.other, {}], [OWN, s.p.content, { lane: null }, true]], false, 'settled_verified'],
 ]) {
   test(`cancelling a refused purchase whose number was used by ${label} leaves it ${status}, and nothing is sent`, async (t) => {
     const s = await refused(t);
