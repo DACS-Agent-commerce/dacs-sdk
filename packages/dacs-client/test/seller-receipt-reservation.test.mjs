@@ -479,3 +479,30 @@ test('a purchase refused for its total can be cancelled without a fee read', asy
   assert.equal(reads, 0);
   assert.deepEqual(paymentEffects(world), NO_PAYMENT);
 });
+
+test('the CREATE bridge reserves storage and the quoted payment before signing and a refusal leaves the purchase cancellable', async (t) => {
+  for (const increase of [0n, 1n]) {
+    const world = await receiptWorld(t, { feeCeilingOs: osText(CEILING) });
+    let reads = 0, signatures = 0, sends = 0;
+    const quoted = 7_500_000_000n;
+    world.hooks.networkFee = async () => { reads++; return quoted; };
+    world.hooks.bridge = { async anchor(intent, limit) {
+      assert.equal(intent.artifactKind, 'Agreement');
+      if (quoted + increase > BigInt(limit)) return { status: 'rejected', code: 'write-fee-cap' };
+      signatures++;
+      sends++;
+      return { status: 'native-read-visible' };
+    } };
+    const result = await world.commit();
+    assert.equal(reads, 1);
+    if (increase) {
+      assert.equal(result.status, 'agreement_pending');
+      assert.equal(protocolOf(world).attempts.at(-1).reason, 'agreement-anchor: write-fee-cap');
+      assert.deepEqual([signatures, sends, world.effects.commitRequests], [0, 0, 0]);
+      assert.equal((await world.cancel()).operation.status, 'cancelled');
+    } else {
+      assert.equal(result.status, 'awaiting_approval');
+      assert.deepEqual([signatures, sends, world.effects.commitRequests], [1, 1, 1]);
+    }
+  }
+});

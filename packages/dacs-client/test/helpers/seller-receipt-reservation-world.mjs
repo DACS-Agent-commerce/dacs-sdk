@@ -77,7 +77,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     observationDisposition: 'established', observedAt: 1, blockRef: { id: IDENTITY, height: '1', timestamp: 1 }, evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
   const journal = { ...p.config.walletAgreement.journal, entries: async () => [['sr2/adapter/TEST-agreement', { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create',
     logicalAddress: anchorAddress, writer: w.buyer.claim, transactionHash: agreementCreate.hash, hash: made.agreementHash, authorizedTransaction: agreementCreate }]] };
-  const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal } };
+  const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal, bridgeFor: () => hooks.bridge } };
 
   const effects = { payloads: 0, guards: 0, signatures: 0, creates: 0, commitRequests: 0 };
   // The seller: the first commit command creates the commitment, every later one replays the stored answer. `drop`
@@ -101,8 +101,14 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     chain: { readCommitment: async ({ signedProjection }) => (++readback.reads, signedProjection === undefined && !readback.verifiesWithoutAnswer
       ? { status: 'indeterminate', reason: 'the original signed FinalityCommitment CREATE is not available yet; nothing is inferred from its absence', pointer: POINTER_MISSING }
       : { status: 'verified', ...made.summary, anchored: made.anchored, chainSignedCreate: signedProjection }) },
-    exchange: async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
-      agreementRef: { anchor: { kind: 'storage-program', locator: anchorAddress }, contentHash: made.agreementHash }, anchorReceipt } }),
+    async exchange({ anchorAdapter }) {
+      if (hooks.bridge) {
+        const result = await anchorAdapter.anchorAgreement({ logicalAddress: anchorAddress, agreementHash: made.agreementHash, artifact: made.agreement });
+        if (result.disposition !== 'submitted') return { ...result, stage: 'agreement-anchor' };
+      }
+      return { disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
+        agreementRef: { anchor: { kind: 'storage-program', locator: anchorAddress }, contentHash: made.agreementHash }, anchorReceipt } };
+    },
     // The seller's answer to one commit command, counted once per command.
     async answer(route) {
       if (route !== COMMIT_PATH) throw new TypeError(`TEST unexpected seller route ${route}`);
@@ -116,7 +122,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     },
   };
   // `networkFee` answers the chain's fee read: the OS a Pay debits beyond its price (gas and node fees).
-  const hooks = { beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS };
+  const hooks = { bridge: null, beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS };
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressNonce: async () => { await hooks.beforeNonce(); return HANDOFF_NONCE_FENCE; }, getTransactionFees: () => hooks.networkFee() };
   const verifier = { verify: async () => ({ transactable: true, contentHash: made.pin.contentHash, price: { amountOs: osText(priceOs) },
