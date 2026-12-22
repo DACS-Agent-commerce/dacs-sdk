@@ -22,7 +22,7 @@ import { Demos } from "@kynesyslabs/demosdk/websdk";
 import type { AxiosAdapter, InternalAxiosRequestConfig as AxiosConfig } from "axios";
 
 /** The demosdk and Axios versions whose call paths this guard was reviewed against. */
-const REVIEWED_DEMOSDK_VERSION = "4.0.34";
+const REVIEWED_DEMOSDK_VERSION = "4.0.35";
 const REVIEWED_AXIOS_VERSION = "1.22.0";
 const SUPPORTED_ALGORITHM = "ed25519";
 /** Axios 1.22.0's stock adapter selection; any other non-function selection is refused at install. */
@@ -328,7 +328,7 @@ function applyPatches(patches: SlotPatch[]): void {
  * @throws {WriteAttemptInstallError} before changing anything: `write_attempt_already_installed` for a second
  *   install on the instance; `write_attempt_surface_missing` when a demosdk method or object is not found;
  *   `write_attempt_install_invalid` for a non-`Demos` value, a disconnected or non-ed25519 wallet, a guard that is
- *   not a function, a demosdk other than 4.0.34, a demosdk-resolved Axios other than 1.22.0 or other than the copy
+ *   not a function, a demosdk other than 4.0.35, a demosdk-resolved Axios other than 1.22.0 or other than the copy
  *   this package resolves, an Axios layout the guard cannot hold, or a property that cannot be replaced.
  */
 export function installWriteAttemptGuard(instance: Demos, guard: () => undefined): void {

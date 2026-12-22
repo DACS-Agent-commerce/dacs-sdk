@@ -55,9 +55,9 @@ type Settings = Readonly<DacsWalletSpendTestnetAuthoritySettingsV1>;
 const BUYER_ROLE = "buyer";
 const OWNER = "dacs-wallet-spend-testnet-authority";
 /**
- * Operations the log keeps; once full, the oldest completed one is dropped for a
- * new claim, but not before it has been kept long enough for a client that lost
- * the reply to query it (the client's request timeout is at most one minute).
+ * Operations the log keeps; once full, the oldest completed or refused one is
+ * dropped for a new claim, but not before it has been kept long enough for a client
+ * that lost the reply to query it (the client's request timeout is at most one minute).
  */
 const RETAINED_OPERATIONS = 50_000;
 const RETAINED_OPERATION_MIN_MS = 5 * 60_000;

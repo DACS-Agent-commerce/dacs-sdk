@@ -4,7 +4,7 @@ import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,7 +42,8 @@ function faultOnce(t, name, matches = () => true) {
   syncBuiltinESMExports();
   t.after(() => { fs[name] = real; syncBuiltinESMExports(); });
 }
-const exists = path => readFile(path).then(() => true, () => false);
+// Whether anything is at path: a file, a directory or a link. Any error but ENOENT is thrown.
+const exists = path => lstat(path).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
 
 test('this host gives the process a boot and namespace identity', () => {
   assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
@@ -237,6 +238,9 @@ test('takeLease on a missing directory throws the filesystem error, creates noth
   assert.equal(await exists(missing), false);
   await mkdir(missing);
   assert.equal(takeLease(missing), PROCESS_LEASE_ID);
+  // Had the failed call registered the directory, this one would make no lease file.
+  // The file is listed, not read: closing a second descriptor for it would drop the lock.
+  assert.deepEqual(await readdir(join(missing, 'holders')), [`${PROCESS_LEASE_ID}.sqlite`]);
 });
 
 test('a fault while taking a lease removes the file it created, and the next takeLease works', async t => {

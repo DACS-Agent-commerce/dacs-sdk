@@ -1,4 +1,4 @@
-// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.34 and
+// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.35 and
 // the Axios 1.22.0 copy demosdk resolves can install the guard. The consumer is assembled offline from the packed
 // tarball and this checkout's installed packages; demosdk is copied, not linked, so its own Axios resolution is
 // the consumer's. Nothing is fetched or published. Run `npm run build` first.
@@ -146,7 +146,8 @@ it("a packed consumer satisfying the install-time demosdk and Axios contract can
 
   const demosdkManifest = join(consumer, "node_modules", "@kynesyslabs", "demosdk", "package.json");
   const reviewed = readFileSync(demosdkManifest, "utf8");
-  writeFileSync(demosdkManifest, JSON.stringify({ ...JSON.parse(reviewed), version: "4.0.18" }));
+  // The guard supports one version, so the release just before the reviewed one is refused.
+  writeFileSync(demosdkManifest, JSON.stringify({ ...JSON.parse(reviewed), version: "4.0.34" }));
   try {
     expect(installInConsumer()).toMatchObject({ installError: "write_attempt_install_invalid", adapterCalls: 0, unchanged: true });
   } finally {
