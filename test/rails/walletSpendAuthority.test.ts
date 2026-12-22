@@ -103,6 +103,9 @@ function reservation(
   };
 }
 
+/** A hold that can be taken again after an authenticated absence, which a DEM payment's hold cannot. */
+const retryableReservation = (id: string): WalletSpendReservationV1 => reservation(id, { phase: "pay-x402" });
+
 const settled = (
   evidenceHash = HASH_C,
   networkFee = "7",
@@ -650,7 +653,7 @@ describe("wallet-wide spend authority (#291)", () => {
       currentTime: clock,
       selectedPolicy: policy({ maximumRetainedReservations: 1 }),
     });
-    const item = reservation("retry-after-authenticated-absence");
+    const item = retryableReservation("retry-after-authenticated-absence");
     const first = await wallet.reserve(item);
     if (first.status !== "reserved") throw new Error("expected first reservation");
     await first.permit.beginEffect();
@@ -665,6 +668,50 @@ describe("wallet-wide spend authority (#291)", () => {
     if (retried.status !== "reserved") throw new Error("expected retried reservation");
     expect(retried.permit.generation).toBeGreaterThan(first.permit.generation);
     expect((await wallet.inspect()).retainedReservations).toBe(1);
+  });
+
+  test.each(["terminal-absent", "not-invoked"] as const)(
+    "never takes the hold of a DEM payment again after it was released as %s",
+    async (disposition) => {
+      const clock = { value: 1_000 };
+      const wallet = authority({ currentTime: clock });
+      const item = reservation("released-dem-payment");
+      expect((await wallet.reserve(item)).status).toBe("reserved");
+      clock.value = 1_101;
+      expect(await wallet.reconcile(item, { disposition, evidenceHash: HASH_C })).toBe("released");
+
+      const released = { status: "released", bindingHash: expect.stringMatching(/^[0-9a-f]{64}$/), evidenceHash: HASH_C };
+      expect(await wallet.reserve(item)).toEqual(released);
+      expect(await wallet.reserve(item)).toEqual(released);
+      expect((await wallet.inspect()).activeEffects).toBe(0);
+      expect((await wallet.reserve(reservation("another-dem-payment"))).status).toBe("reserved");
+    },
+  );
+
+  test("refuses a DEM payment whose hold was released while its reserve read the balance", async () => {
+    const clock = { value: 1_000 };
+    const store = createInMemoryWalletSpendStateStore();
+    const item = reservation("released-during-reserve");
+    const other = authority({ store, currentTime: clock });
+    let reads = 0;
+    const wallet = createWalletSpendAuthorityV1(policy(), {
+      store,
+      readBalance: async () => {
+        reads += 1;
+        if (reads === 1) {
+          await other.reserve(item);
+          clock.value = 1_101;
+          await other.reconcile(item, { disposition: "terminal-absent", evidenceHash: HASH_C });
+        }
+        return "1000";
+      },
+      authenticateRecovery: async () => true,
+      now: () => clock.value,
+      owner: "worker-2",
+      leaseDurationMs: 100,
+    });
+    expect((await wallet.reserve(item)).status).toBe("released");
+    expect((await wallet.inspect()).activeEffects).toBe(0);
   });
 
   test("the execution adapter fences the rail and retains a thrown effect as ambiguous", async () => {
@@ -1192,7 +1239,7 @@ test("binds the authorization validBefore once when a hold is reserved", async (
       if (value instanceof Error) throw value;
       return value as number;
     } });
-  const item = reservation("authorization");
+  const item = retryableReservation("authorization");
   const claim = await wallet.reserve(item, { authorizationWindowSeconds: 120 });
   if (claim.status !== "reserved") throw new Error("expected reservation");
   expect(calls).toEqual([{ reservation: item, authorizationWindowSeconds: 120 }]);
@@ -1309,7 +1356,7 @@ describe("an absence claim is released only against the hold it was checked on",
 
   test("hands the authenticator the current hold's generation and expiry, and none for a settlement", async () => {
     const { wallet, clock, seen } = recording();
-    const item = reservation("one");
+    const item = retryableReservation("one");
     const claim = await wallet.reserve(item, { authorizationWindowSeconds: 120 });
     if (claim.status !== "reserved") throw new Error("expected reservation");
     await claim.permit.beginEffect();
@@ -1377,7 +1424,7 @@ describe("an absence claim is released only against the hold it was checked on",
         harness.clock.value += 1_000;
         return true;
       });
-      const item = reservation("one");
+      const item = retryableReservation("one");
       const first = await harness.wallet.reserve(item);
       if (first.status !== "reserved") throw new Error("expected reservation");
       harness.clock.value = 1_101;
