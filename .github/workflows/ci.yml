@@ -35,12 +35,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # When the merge queue lands a pull request, phase0-completion moves to the commit the queue's own run of this workflow
+  # just passed. On such a push this job names that run in passed-run-id, and every test job below is skipped. The output
+  # is empty in every other case (another event or branch, no finished passing run of this exact commit, no clear answer
+  # from GitHub), and every test job runs. To run the tests on such a commit anyway, start this workflow by hand.
   build-test-plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     name: build-test plan
+    permissions:
+      contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      passed-run-id: ${{ steps.queue-pass.outputs.passed-run-id }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -52,6 +60,14 @@ jobs:
         run: |
           matrix=$(node scripts/ci-shards.mjs plan --event "$EVENT_NAME")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      - name: Look for the merge queue's passing run of this commit
+        id: queue-pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(node scripts/ci-queue-pass.mjs)
+          echo "passed-run-id=$passed" >> "$GITHUB_OUTPUT"
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
@@ -92,6 +108,7 @@ jobs:
     # The same routing applies to build-test-main.
     runs-on: ${{ (vars.SDK_BLACKSMITH == 'on' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false) && 'blacksmith-2vcpu-ubuntu-2404' || (vars.SDK_SELF_HOSTED == 'on' && matrix.node-version == '22' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.event.pull_request.user.login)) && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.triggering_actor)) && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.actor)) && !contains(github.event.pull_request.labels.*.name, 'ci-hosted')) && fromJSON('["self-hosted","linux","x64","dacs-pool"]') || 'ubuntu-latest' }}
     needs: build-test-plan
+    if: ${{ !needs.build-test-plan.outputs.passed-run-id }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -175,9 +192,14 @@ jobs:
   #   build-test        the seller, client and unit (`npm test`) suites, each split into shards, and the kit-client
   #                     harness (scripts/ci-shards.mjs), one job per shard, on the legs and events that run that suite
   #                     (build-test-plan lists them);
-  #   build-test-result one job per Node leg: checks that this leg's main job and each of its planned shards succeeded.
+  #   build-test-result one job per Node leg: checks that this leg's main job and each of its planned shards succeeded,
+  #                     or that they were skipped because the merge queue already passed this commit.
   # build-test-main and build-test route to runners by the same runs-on expression (described at build-test).
+  # build-test-main and the jobs after build-test-result use build-test-plan only to learn whether the merge queue
+  # already passed this commit, so !cancelled() lets them run even when that job failed.
   build-test-main:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ${{ (vars.SDK_BLACKSMITH == 'on' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false) && 'blacksmith-2vcpu-ubuntu-2404' || (vars.SDK_SELF_HOSTED == 'on' && matrix.node-version == '22' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.event.pull_request.user.login)) && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.triggering_actor)) && contains(format(',{0},', vars.SDK_SELF_HOSTED_AUTHORS), format(',{0},', github.actor)) && !contains(github.event.pull_request.labels.*.name, 'ci-hosted')) && fromJSON('["self-hosted","linux","x64","dacs-pool"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
@@ -633,8 +655,9 @@ jobs:
         run: node scripts/check-npm-advisories.mjs --scope direct --omit dev --threshold high --summary
 
   # The required checks. Each Node leg passes only when its main job and every shard build-test-plan listed for it
-  # succeeded in this run; a failed, cancelled, skipped or missing job fails it. It runs even when a job it needs
-  # failed or the run was cancelled, so it never reports a skipped (passing) required check.
+  # succeeded in this run; a failed, cancelled, skipped or missing job fails it. The one exception is a run whose test
+  # jobs were skipped because build-test-plan named the merge queue run that already passed this commit. This job runs
+  # even when a job it needs failed or the run was cancelled, so it never reports a skipped (passing) required check.
   build-test-result:
     if: ${{ always() }}
     needs: [build-test-plan, build-test-main, build-test]
@@ -655,10 +678,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN_RESULT: ${{ needs.build-test-plan.result }}
+          PASSED_RUN_ID: ${{ needs.build-test-plan.outputs.passed-run-id }}
+          MAIN_RESULT: ${{ needs.build-test-main.result }}
+          SHARDS_RESULT: ${{ needs.build-test.result }}
           NODE_VERSION: ${{ matrix.node-version }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           test "$PLAN_RESULT" = success || { echo "build-test plan: $PLAN_RESULT"; exit 1; }
+          if [ -n "$PASSED_RUN_ID" ] && [ "$MAIN_RESULT" = skipped ] && [ "$SHARDS_RESULT" = skipped ]; then
+            echo "::notice::Tests skipped because merge queue run $PASSED_RUN_ID already passed this commit ($GITHUB_SHA)."
+            exit 0
+          fi
           # Every job this one needs has finished, but the jobs API can report a just-finished job as still running for a
           # few seconds. While any other build-test job reads as unfinished, read the list again (up to 12
           # times, 15 s apart, about 3 minutes) before verify decides; a job that really failed fails verify the same way on every read.
@@ -673,6 +703,8 @@ jobs:
           node scripts/ci-shards.mjs verify --node "$NODE_VERSION" --event "$EVENT_NAME" --jobs "$RUNNER_TEMP/jobs.jsonl"
 
   postgres-wallet-authority:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     name: PostgreSQL wallet authority (node 22.22.2, postgres 16)
@@ -706,6 +738,8 @@ jobs:
         run: npm run host:test:postgres
 
   packed-live-rail:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -791,6 +825,8 @@ jobs:
           NODE
 
   buyer-minimum-runtime:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -844,6 +880,8 @@ jobs:
   # the release range admits. The runner stays on Node 22.22.2; the test starts every child with the Node 20 binary that
   # DACS_NODE20_BIN names. seller:test never lists this file. This is its own check, outside build-test-result.
   seller-node20-import:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     name: seller-node20-import
@@ -888,6 +926,8 @@ jobs:
   # extraction. The template test entry runs packages/dacs-seller/test/templates/ with that binary; seller:test never
   # lists those files. This is its own check, outside build-test-result.
   seller-templates:
+    needs: build-test-plan
+    if: ${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     name: seller-templates
