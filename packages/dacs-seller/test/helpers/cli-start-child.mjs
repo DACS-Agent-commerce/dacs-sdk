@@ -11,7 +11,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { createServer } from 'node:https';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { ENDPOINT, T0 } from './seller-node-wallet-world.mjs';
@@ -140,6 +141,8 @@ async function serveNodeOverHttps(t, node, directory) {
  * for it (`kit`); `t` is kept for runStartChild's cleanup.
  */
 export async function startChildWorld(t, options) {
+  // Register the join before the world registers its directory and server cleanup.
+  childOwner(t);
   const world = await purchaseWorld(t, options);
   const https = await serveNodeOverHttps(t, world.node, join(world.dataDirectory, '..'));
   world.config = { ...world.config, rpcUrl: https.endpoint };
@@ -148,8 +151,13 @@ export async function startChildWorld(t, options) {
 }
 
 // Resolves once `check()` is true, looking again every POLL_MS.
-const until = (check) => new Promise((resolve) => {
-  const look = () => (check() ? resolve() : setTimeout(look, POLL_MS));
+const until = (check) => new Promise((resolve, reject) => {
+  const look = () => {
+    try {
+      if (check()) resolve();
+      else setTimeout(look, POLL_MS);
+    } catch (error) { reject(error); }
+  };
   look();
 });
 
@@ -167,6 +175,139 @@ function streamText(stream, ended) {
   return sink;
 }
 
+// The hook appends UTF-8 JSON followed by LF. A snapshot can end inside even one character.
+function readRecords(file, phase) {
+  const rows = [], decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let line = 1, start = 0, bytes;
+  try {
+    bytes = readFileSync(file);
+    for (let end = bytes.indexOf('\n'); end !== -1; end = bytes.indexOf('\n', start)) {
+      if (end > start) rows.push(JSON.parse(decoder.decode(bytes.subarray(start, end))));
+      start = end + 1;
+      line++;
+    }
+  } catch (cause) {
+    throw new Error(`TEST ${file} ${phase} line ${line}: ${cause.code ?? cause.name}`, { cause });
+  }
+  if (phase === 'final' && start !== bytes.length) throw new Error(`TEST ${file} final line ${line}: unterminated record`);
+  return rows;
+}
+
+// A test can abandon several children at once, including inside an expected rejection.
+// Start all stops before waiting. A failed check must not prevent a sibling's final read.
+const childOwners = new WeakMap();
+function childOwner(t) {
+  if (childOwners.get(t) === null) throw new Error('TEST start after child cleanup');
+  if (childOwners.has(t)) return childOwners.get(t);
+  const owner = { stops: [], failure: null };
+  childOwners.set(t, owner);
+  t.after(async () => {
+    childOwners.set(t, null);
+    const results = await Promise.allSettled(owner.stops.map((stop) => stop()));
+    const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+    if (!failures.length) return;
+    // node:test keeps the body error when an after hook also fails.
+    const details = failures.map((error) => error.outcome ? `${error.message} ${JSON.stringify(error.outcome)}` : error.message).join('\n');
+    if (t.passed === false) t.diagnostic(details);
+    owner.failure = failures.length === 1 ? failures[0] : new AggregateError(failures, details);
+  });
+  return owner;
+}
+
+// script -e waits for its command. Publish that command's PID before exec so a broken
+// log cannot prevent teardown. A concurrent stop either sees the PID or prevents exec.
+function terminalCommand(directory, args, options) {
+  const launch = join(directory, 'start.sh'), identity = join(directory, 'pid'), stop = join(directory, 'stop');
+  writeFileSync(launch, `set -e
+directory=\${0%/*}
+echo $$ > "$directory/starting"
+mv "$directory/starting" "$directory/pid"
+test ! -f "$directory/stop"
+exec "$@"
+`);
+  const child = spawnOnTerminal('sh', [launch, process.execPath, ...args], options);
+  const pid = () => {
+    const value = Number(readFileSync(identity, 'utf8'));
+    if (!Number.isSafeInteger(value) || value <= 1) throw new Error('TEST invalid terminal writer PID');
+    return value;
+  };
+  const signal = (name) => process.kill(pid(), name);
+  const terminate = () => {
+    writeFileSync(stop, '');
+    if (existsSync(identity)) {
+      try { signal('SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  };
+  const verify = (outcome) => {
+    if (outcome.signal === null && existsSync(identity)) {
+      try { signal(0); } catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    }
+    terminate();
+    throw new Error('TEST terminal writer completion unverified');
+  };
+  return { child, signal, terminate, verify };
+}
+
+function launchChild(t, file, args, options, terminal) {
+  const owner = childOwner(t), directory = dirname(file);
+  writeFileSync(file, '');
+  const command = terminal ? terminalCommand(directory, args, options) : null;
+  const child = command?.child ?? spawn(process.execPath, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+  const signal = command?.signal ?? ((name) => child.kill(name));
+  let ended = false, failure, finalRows;
+  const records = () => {
+    if (failure) throw failure;
+    if (ended) return structuredClone(finalRows);
+    try { return readRecords(file, 'live'); } catch (error) { failure = error; throw error; }
+  };
+  const recordsOf = (event) => records().filter((entry) => entry.event === event);
+  const recorded = async (event, count = 1) => {
+    let entry;
+    await until(() => {
+      const matches = recordsOf(event);
+      entry = matches[count - 1];
+      return ended || matches.length >= count;
+    });
+    return entry;
+  };
+  const exited = new Promise((resolve, reject) => {
+    child.on('error', (error) => {
+      failure ??= error;
+      // A failed spawn has no writer and may never emit exit.
+      if (child.pid === undefined) { ended = true; reject(failure); }
+    });
+    child.once('exit', (code, signal) => {
+      ended = true;
+      const outcome = { code, signal };
+      try {
+        command?.verify(outcome);
+        finalRows = readRecords(file, 'final');
+      } catch (error) { failure ??= error; }
+      if (failure) reject(Object.assign(failure, { outcome }));
+      else resolve(outcome);
+    });
+  });
+  // Observe even an unused exit promise immediately, and rethrow at the test boundary.
+  const checked = exited.then(() => undefined, (error) => error);
+  const generation = owner.stops.push(async () => {
+    if (!ended) {
+      if (command) command.terminate();
+      else child.kill('SIGKILL');
+    }
+    const error = await checked;
+    try { rmSync(directory, { recursive: true, force: true }); } catch (removal) {
+      if (error) throw new AggregateError([error, removal], `${error.message}\n${removal.message}`);
+      throw removal;
+    }
+    if (error) throw error;
+  });
+  // A thrown after hook skips later hooks. Report once, after the last world's cleanup.
+  t.after(() => {
+    if (generation === owner.stops.length && owner.failure) throw owner.failure;
+  });
+  return { child, signal, exited, records, recordsOf, recorded, ended: () => ended };
+}
+
 /**
  * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
  * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), `failures`, `advanceAtFirstAskMs`,
@@ -175,7 +316,8 @@ function streamText(stream, ended) {
  * and `signal(name)` reaches the start process itself.
  * Returns `{ pid, stdout, stderr, signal(name), type(text), exited, records(), recordsOf(event), recorded(event, count), host(),
  * buyer({ pin }), buyerJobs({ clock }) }`:
- * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
+ * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }` after checking the whole file and rejects
+ * on a bad record or unfinished last line. `records()` lists the hook's LF-terminated records and throws on invalid rows,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
  * or undefined once the child ended without it; `host({ ready })` resolves the listening child's `{ url, publicOrigin }` once its
  * /ready answers 200 (at once when it listens, with `ready: false`), and rejects when it ended without listening; `buyer({ pin,
@@ -186,31 +328,28 @@ function streamText(stream, ended) {
  */
 export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null, hold = null, terminal = false } = {}) {
   const { t } = world;
-  const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
+  // The world's cleanup may remove its data directory before this child's after hook.
+  const directory = mkdtempSync(join(tmpdir(), 'TEST-start-records-')), recordFile = join(directory, 'records.jsonl');
   const args = ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory];
   const env = { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
     DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs, haltAt, hold }) };
-  const child = terminal ? spawnOnTerminal(process.execPath, args, { cwd: kit, env }) : spawn(process.execPath, args, { cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env });
-  const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
-  let ended = false;
-  exited.then(() => { ended = true; });
-  t.after(() => { if (!ended) child.kill('SIGKILL'); return exited; });
-  const records = () => (existsSync(recordFile) ? readFileSync(recordFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
-  const recordsOf = (event) => records().filter((entry) => entry.event === event);
-  const recorded = async (event, count = 1) => { await until(() => ended || recordsOf(event).length >= count); return recordsOf(event)[count - 1]; };
-  const stdout = streamText(child.stdout, () => ended), stderr = streamText(child.stderr, () => ended);
+  let launch;
+  try { launch = launchChild(t, recordFile, args, { cwd: kit, env }, terminal); } catch (error) {
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
+  const { child, signal, exited, records, recordsOf, recorded, ended } = launch;
+  const stdout = streamText(child.stdout, ended), stderr = streamText(child.stderr, ended);
   const host = async ({ ready = true } = {}) => {
     await stdout.written(/^public origin: /m);
     const url = stdout.text.match(/^listening: (\S+)$/m)?.[1];
     if (url === undefined) throw new Error(`TEST the start child did not listen: ${stderr.text}`);
     const listening = { url, publicOrigin: world.config.publicOrigin };
-    while (ready && !ended && await readyStatus(listening) !== READY);
+    while (ready && !ended() && await readyStatus(listening) !== READY);
     return listening;
   };
   const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
-  // On a terminal the start process is `script`'s child, named by its own record.
-  const signal = (name) => (terminal ? process.kill(recordsOf('terminal')[0].pid, name) : child.kill(name));
   // The commitment a payment carries is read back as the child's own anchor last read it (the hook's `commitmentRead` records),
   // and the buyer's receipt reader finds valid only a receipt the child read back.
   const commitmentReads = () => recordsOf('commitmentRead');
