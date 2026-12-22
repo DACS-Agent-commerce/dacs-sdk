@@ -54,10 +54,11 @@ export { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement } from './dacs/protoco
 export { readAnchorReservedWriteId } from './dacs/protocol-purchases.mjs';
 /** CREATE_STORAGE_RESERVE_OS is the constant storage reserve, in OS as a positive decimal string, that the buyer funds check holds for an Agreement CREATE: the largest CREATE the native wallet allows (three 10 KiB chunks at 1 DEM each), not the CREATE's actual debit. Reading it has no effect. */
 export { CREATE_STORAGE_RESERVE_OS } from './public-admission.mjs';
-/** paymentFeeAllowanceOs(operation, feeCeilingOs) returns decimal OS left for the payment's three fees after the signed CREATE and payment gas.
- * Throws OperationError(write-fee-cap) for a malformed ceiling or too little left for gas.
+/** paymentFeeCeilingOs(operation, feeCeilingOs) returns the most the payment of a saved purchase may cost beside its price, in decimal OS: its
+ * three fees and the 1 DEM gas together, after what the signed CREATE cost. It is the limit the payment handoff carries under the same name, so
+ * a host can read it before it opens the wallet session. It reads only the operation it is given. Throws OperationError(write-fee-cap) for a malformed ceiling or too little left for gas.
  * A non-purchase or unreadable CREATE throws the same error with reason agreement_fee_unreadable. */
-export { paymentFeeAllowanceOs } from './public-admission.mjs';
+export { paymentFeeCeilingOs } from './public-admission.mjs';
 /** deriveStorageAddress(owner,programName,nonce,salt='') returns the deterministic stor- storage address text for that tuple. It throws TypeError when owner is not text; it performs no reads or writes. */
 export { deriveStorageAddress } from './dacs/wallet-transactions.mjs';
 /** SR2_WALLET_KIND is the wallet Agreement request-kind constant; reading it has no side effects. */

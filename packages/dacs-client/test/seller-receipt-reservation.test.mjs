@@ -9,7 +9,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { receiptWorld, osText, EXACT_SUM_OS, PRICE_OS, PAY_FEE_OS, ANCHOR_FEE_OS, NETWORK_FEE_OS } from './helpers/seller-receipt-reservation-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 const { assertWithinFeeCeiling } = await import('../src/public-admission.mjs');
-const { paymentFeeAllowanceOs, OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
+const { paymentFeeCeilingOs, OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
 
 const REFUSED = 'seller_receipt_reservation_insufficient';
 const refused = (code = REFUSED) => (error) => error instanceof OperationError && error.code === code;
@@ -445,26 +445,32 @@ test('a restart after guard issuance never grants another payment', async (t) =>
   assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
 });
 
-test('the payment handoff carries the fee limit that is left', async (t) => {
-  for (const [charge, limit, allowance] of [[9n, '9000000000', '8000000000'], [2n, '16000000000', '15000000000'], [17n, '1000000000', '0']]) {
+test('the saved purchase gives the fee limit its payment handoff carries, before the handoff and after a restart', async (t) => {
+  for (const [charge, limit] of [[9n, '9000000000'], [2n, '16000000000'], [17n, '1000000000']]) {
     const world = await purchaseAt(t, charge * DEM, { fee: DEM });
+    assert.equal(paymentFeeCeilingOs(world.get(), osText(CEILING)), limit);
+    world.restart();
+    assert.equal(paymentFeeCeilingOs(world.get(), osText(CEILING)), limit);
     const handoff = await assertPaid(world);
     assert.equal(handoff.paymentFeeCeilingOs, limit);
-    assert.equal(paymentFeeAllowanceOs(handoff.operation, osText(CEILING)), allowance);
+    assert.equal(paymentFeeCeilingOs(handoff.operation, osText(CEILING)), limit);
   }
 });
 
-test('the payment fee allowance refuses malformed ceilings and too little left for gas', async (t) => {
+test('the payment fee limit refuses malformed ceilings and too little left for gas', async (t) => {
   const operation = (await purchaseAt(t, 9n * DEM)).get();
   for (const ceiling of ['9999999999', '0', '01', '-1', '1.2', undefined, CEILING, Number(CEILING)]) {
-    assert.throws(() => paymentFeeAllowanceOs(operation, ceiling), overBudget);
+    assert.throws(() => paymentFeeCeilingOs(operation, ceiling), overBudget);
   }
 });
 
-test('the payment fee allowance refuses a non-purchase or an unreadable Agreement', async (t) => {
+test('the payment fee limit refuses a non-purchase and a missing or unreadable Agreement CREATE', async (t) => {
   const operation = (await purchaseAt(t, 9n * DEM)).get();
-  for (const row of [null, {}, { ...operation, kind: 'other' }, { ...operation, state: {} }]) {
-    assert.throws(() => paymentFeeAllowanceOs(row, osText(CEILING)), unreadable);
+  const withoutCreate = structuredClone(operation), changed = structuredClone(operation);
+  delete withoutCreate.state.protocol.agreement.signedProjection;
+  changed.state.protocol.agreement.signedProjection.content.transaction_fee.network_fee = '1';
+  for (const row of [null, {}, { ...operation, kind: 'other' }, { ...operation, state: {} }, withoutCreate, changed]) {
+    assert.throws(() => paymentFeeCeilingOs(row, osText(CEILING)), unreadable);
   }
 });
 

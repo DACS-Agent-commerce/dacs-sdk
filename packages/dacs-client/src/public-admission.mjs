@@ -56,7 +56,7 @@ export function paymentFeeAllowanceOs(operation, feeCeilingOs) {
   return String(BigInt(feeCeilingOs) - used);
 }
 
-/** Returns the payment pass limit including gas, or throws the same OperationError as paymentFeeAllowanceOs. */
+/** Returns the payment pass limit including gas, or throws the same OperationError as paymentFeeAllowanceOs. The client root exports this one. */
 export function paymentFeeCeilingOs(operation, feeCeilingOs) {
   return String(BigInt(paymentFeeAllowanceOs(operation, feeCeilingOs)) + SDK_GAS_OS);
 }

@@ -5,7 +5,7 @@ import { installPaidWorldSeams } from './paid-world-seams.mjs';
 const seams = await installPaidWorldSeams({ mock });
 const { buildCountingSigns } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
 const { jsonResponse, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
-const { paymentFeeAllowanceOs } = await import('@kynesyslabs/dacs-client');
+const { paymentFeeCeilingOs } = await import('@kynesyslabs/dacs-client');
 const { createRunLatch } = await import('../../scripts/testnet-buy/limits.mjs');
 const { createPaidWorld, stampBlocks, assertPaymentOnly, assertPaidResult } = await import('./paid-world.mjs');
 
@@ -29,7 +29,7 @@ test('only complete approval lets the paid wallet sign and broadcast one native 
         const { from, to, nonce, amountOs, feeCeilingOs, debit } = approvals[0].content;
         const signed = payments[0].content;
         assert.deepEqual([from, to, nonce, amountOs], [signed.from, signed.to, signed.nonce, world.verification.price.amountOs]);
-        const limit = BigInt(paymentFeeAllowanceOs(world.active.at(-1).operation, world.options.feeCeilingOs)) + 1_000_000_000n;
+        const limit = BigInt(paymentFeeCeilingOs(world.active.at(-1).operation, world.options.feeCeilingOs));
         assert.ok(limit < BigInt(world.options.feeCeilingOs));
         assert.equal(feeCeilingOs, String(limit));
         assert.equal(seams.passLimits.at(-1), feeCeilingOs);
