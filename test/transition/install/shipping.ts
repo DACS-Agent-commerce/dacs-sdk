@@ -113,7 +113,7 @@ function namesAllOfTest(path: string, text: string) {
   return quoted.some(entry => /[\\/]/.test(entry) && reach(owner, entry) === 2);
 }
 
-/** Every file under src, packages or scripts that names a path into the trial, and every link, which could lead there. */
+/** Every file except Markdown under src, packages or scripts that names a path into the trial, and every link, which could lead there. */
 export function sourceProblems(changed: Changed = {}, base = root) {
   const problems: string[] = [], pending = ["src", "packages", "scripts"];
   const check = (path: string, text: string) => {

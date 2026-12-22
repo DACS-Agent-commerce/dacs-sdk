@@ -356,7 +356,8 @@ const savedAfterHandoff: Record<string, unknown>[] = [{ stage: "payment-observed
   { attempts: [{ step: "identity" }, { step: "native-evidence" }] }, { attempts: [{ step: "delivery" }] },
   { attempts: [{ step: "chain-readback" }] }, { sellerSuspension: { path: "/dacs/v1/payments" } },
   { delegatedCommandHandoffs: { r1: { route: "/dacs/v1/payments" } } }, { sellerRequests: { "/dacs/v1/payments": {} } },
-  { sellerRequests: { r1: { path: "/dacs/v1/payments" } } }];
+  { sellerRequests: { r1: { path: "/dacs/v1/payments" } } },
+  { sellerRequests: { "session:r1": { path: "/dacs/v1/sessions/commands", stage: "payment-observed" } } }];
 test.each(savedAfterHandoff)("saved protocol state %j contradicts a stop before handoff", protocol =>
   contradicts(operation => Object.assign(operation, { state: { protocol } }),
     protocol.delivery || protocol.stage === "delivered" ? "unresolved" : "blocked"));
@@ -376,7 +377,7 @@ test.each(beforeHandoff)("a wallet error leaves a purchase saved as %s in doubt"
     if (status === "cancelled") add(operation, "cancelled", { nonceFence: null });
     add(operation, "wallet_error", { message: "wallet closed" });
   }));
-test.each([undefined, null, 7, "", "Approved"])("a wallet error with an unreadable status %j is never unexposed", status => {
+test.each([undefined, null, 7, "", "Approved"])("the reader refuses the unreadable status %j, so the purchase is never unexposed", status => {
   for (const id of ["no-send", "refusal"]) {
     const sample = setup(id), { input, operation } = sample;
     Object.assign(operation, { status });
@@ -391,7 +392,9 @@ test("records written before a handoff do not contradict a stop before handoff",
   const sample = setup("no-send"), { input, operation } = sample;
   Object.assign(operation, { status: "cancelled", state: { protocol: { stage: "seller-committed", transfer: null, delivery: null,
     attempts: [{ step: "identity" }, { step: "commitment" }], sellerSuspension: { path: "/dacs/v1/commitments" },
-    sellerRequests: { "/dacs/v1/proposals": { path: "/dacs/v1/proposals" } }, delegatedCommandHandoffs: { r1: { route: "/dacs/v1/proposals" } } } } });
+    sellerRequests: { "/dacs/v1/proposals": { path: "/dacs/v1/proposals" },
+      "session:r0": { path: "/dacs/v1/sessions/commands", stage: "seller-committed" } },
+    delegatedCommandHandoffs: { r1: { route: "/dacs/v1/proposals", stage: "answered" } } } } });
   add(operation, "seller_resumed", { id: "s1" });
   add(operation, "commitment_recheck_refused", { stage: "handoff", reason: "agreement_missing" });
   add(operation, "seller_request_recorded", { path: "/dacs/v1/proposals" });

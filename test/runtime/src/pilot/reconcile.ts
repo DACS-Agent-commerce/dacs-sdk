@@ -101,10 +101,11 @@ const handoffEvidence = new Set<unknown>(["payment_handoff", "broadcast_reported
 const paymentFields = ["transfer", "paymentEvidence", "nativeEvidence", "nativePaymentLaneIssued", "delivery", "deliveryDeadline",
   "sellerAnswer", "chainReadbackHeld", "chainPointerAsks"];
 
-// The words that the saved protocol state keeps apart from its stage: seller routes, and steps named like their events.
+// The words that the saved protocol state keeps in its records: seller routes, the stage a record was first saved at,
+// and steps named like their events.
 function savedWords({ attempts, sellerSuspension, sellerRequests, delegatedCommandHandoffs }: Record<string, unknown>) {
   const members = (value: unknown) => typeof value === "object" && value !== null ? Object.entries(value) : [];
-  const own = (value: unknown) => isRecord(value) ? [value.path, value.route, "protocol_" + String(value.step)] : [];
+  const own = (value: unknown) => isRecord(value) ? [value.path, value.route, value.stage, "protocol_" + String(value.step)] : [];
   return [...own(sellerSuspension), ...[attempts, sellerRequests, delegatedCommandHandoffs].flatMap(members)
     .flatMap(([key, value]) => [key, ...own(value)])];
 }
