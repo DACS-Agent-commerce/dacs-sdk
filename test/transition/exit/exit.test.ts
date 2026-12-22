@@ -463,7 +463,7 @@ test("The consumer uses only the public entry", () => {
 }, deadline);
 
 const checks = ["readOnlyRestart", "atMostOneEffect", "resourceSurvival", "staleFence", "restoredFileBlocked", "unresolvedBlocked"];
-const schedulePin = "0e15a8d8610d8f79e1cfc6ac6a5b5eae95e190482e033814f50da4948aee23a0";
+const schedulePin = "90e428b3bf13b93cd8f33d15dea13d38337683331e281629c40d60fd12c5e856";
 const scheduleDigest = sha(readFileSync("test/transition/crash/schedules.json"));
 type Assertion = { ancestorTitles: string[]; title: string; status: string };
 type Report = { success: boolean; testResults: { name: string; status: string; assertionResults: Assertion[] }[] };
@@ -500,7 +500,7 @@ test("Every crash result is required", () => {
   const rows = capture(), crash = crashes();
   assert.equal(decide(rows, crashes({ success: false, testResults: [] })).recommendation, "stop");
   assert.equal(decide(rows, { ...crash, cuts: crash.cuts.slice(1) }).recommendation, "stop");
-  assert.equal(crash.cuts.length, 22);
+  assert.equal(crash.cuts.length, 43);
   assert(crash.cuts.every(row => row.passed));
   for (const key of checks) {
     assert.equal(crash.checks[key], true);
