@@ -48,7 +48,7 @@ for(const restart of [false,true])for(const order of ['reported-B','observed-B']
    assert.deepEqual(after.coordinate.observation,before.coordinate.observation,'stale A cannot overwrite B observation');
    assert.equal(after.operation.status,before.operation.status,'stale A cannot settle or change B status');
    assert.equal(after.coordinate.verifiedAt,before.coordinate.verifiedAt,'stale A cannot verify B');
-   assert.deepEqual(after.consumptions,[],'stale A cannot write durable nonce consumption');
+   assert.deepEqual(after.consumptions.map(row=>[row.from_address,row.network,row.nonce,row.tx_hash,row.operation_id]),aStatus==='included'?[[WALLET,'testnet',7,A,w.op.id]]:[],'stale A records only the number that its confirmed transaction used');
    assert.deepEqual(after.other,before.other,'stale A cannot supersede another purchase');
    assert.deepEqual(after.otherCoordinate,before.otherCoordinate,'stale A cannot consume another lane');
    assert.equal(answer.verification.outcome,'stale_readback','caller receives the current pointer without a stale success');

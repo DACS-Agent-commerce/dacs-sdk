@@ -790,8 +790,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The row this transaction writes, not the snapshot checked above, must still carry a usable receipt.
       protocol.assertSellerReceiptReservation(ops.get(operation.accountId, operation.id), networkFeeOs);
       assertNoUnresolved(t.buyer.wallet, operation.id);
-      const consumed = coordinates.walletConsumedSenderNonce(t.buyer.wallet, t.network, expectedNonce)
-        .find(({ operationId }) => sameDomain(ops.get(operation.accountId, operationId)?.terms.domain, t.domain));
+      const consumed = recordedNumberUse(operation, expectedNonce);
       if (consumed) throw new OperationError('nonce_readback_unavailable', 'a verified payment consumed this nonce while handoff was being prepared; retry the handoff to read the current nonce', { operationId: consumed.operationId });
       const saved = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: t.network, from: t.buyer.wallet, nonceFence, expectedNonce, target: t.seller.payee, amountOs: t.price.amountOs, payload });
       issued = true;
@@ -1011,6 +1010,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return false;
     }
   };
+  // The purchase through which a transaction of this buyer's wallet at `nonce` was recorded on this purchase's network, if any.
+  const recordedNumberUse = (operation, nonce) => coordinates.walletConsumedSenderNonce(operation.terms.buyer.wallet, operation.terms.network, nonce)
+    .find(({ operationId }) => sameDomain(ops.get(operation.accountId, operationId)?.terms.domain, operation.terms.domain));
+
   // True only when the body names the block its observation names: a missing or different number places the transaction nowhere.
   const blockAgrees = (body, seen) => Number.isSafeInteger(body?.blockNumber) && body.blockNumber === seen.blockNumber;
   // True only when the canonical body read back for a nonce slot is that slot's own confirmed transaction: its hash is the slot's hash,
@@ -1398,13 +1401,21 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       });
     }
     const { observation, body, bodyError, bodyFailed } = await readTransfer(operation, hash);
+    const recordOwnNumber = () => coordinates.recordWalletNonceConsumption({ from: coords.from, network: coords.network, nonce: coords.expectedNonce, txHash: hash, operationId: operation.id });
     const decided = transaction(db, () => {
       // BEGIN IMMEDIATE serializes the pointer check with nonce consumption,
       // observation/status changes and every other purchase's lane update.
       const current = ops.get(operation.accountId, operation.id);
       const retained = coordinates.get(operation.id);
       const stale = overtaken(current, retained);
-      if (stale) return stale;
+      if (stale) {
+        // A confirmed transaction the wallet itself signed used its number whichever hash the purchase has now. After the checks a
+        // current answer passes, only that number is recorded, and only while no transaction is recorded for it.
+        if (current && observation.sourceDisposition !== 'failed' && same(body?.content?.from, t.buyer.wallet)
+          && slotBodyAgrees(body, observation, { hash, wallet: t.buyer.wallet, nonce: coords.expectedNonce })
+          && !recordedNumberUse(operation, coords.expectedNonce)) recordOwnNumber();
+        return stale;
+      }
       // An in-flight read of the same pointer can also predate a completed
       // decision. Keep its evidence and terminal state; cancellation alone
       // still allows the existing confirmed late-landing reconciliation.
@@ -1501,12 +1512,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The wallet's own nonce is used whichever branch follows (settlement,
       // mismatch, an earlier owner or a cancelled purchase): record it durably,
       // apart from this pointer and observation, for the handoff race guard.
-      else coordinates.recordWalletNonceConsumption({ from: coords.from, network: coords.network, nonce: coords.expectedNonce, txHash: hash, operationId: operation.id });
+      else recordOwnNumber();
       // The slot holds a transaction that already settled a different operation
       // (e.g. a cancelled purchase's payload landed late): this purchase's
-      // approved transfer can provably never land.
-      const owner = coordinates.verifiedOwnerOf(hash);
-      if (owner && owner !== operation.id && observation.status === 'included') {
+      // approved transfer can provably never land. Another key's transaction
+      // shows that only where the network counts one nonce per account; else
+      // it is an unproven mismatch below, and the purchase stays open.
+      const owner = coordinates.verifiedOwnerOf(hash), owned = Boolean(owner) && owner !== operation.id;
+      if (owned && observation.status === 'included' && (walletSigned || slotProofEnabled)) {
         recordUnverified({ ...result, supersededBy: owner });
         coordinates.clearRejectedPointer(operation.id, hash);
         const next = moveUnverified('superseded', { supersededBy: owner, txHash: hash });
@@ -1518,6 +1531,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         if (!same(observation.payer, t.buyer.wallet)) mismatches.push('payer is not the approved buyer wallet');
         if (!same(observation.payee, t.seller.payee)) mismatches.push('payee is not the listing seller');
         if (observation.amountOs !== t.price.amountOs) mismatches.push('amount differs from the approved price');
+        if (owned) mismatches.push('transaction already settled another purchase');
         result.mismatches = mismatches;
         if (mismatches.length === 0) {
           try {
