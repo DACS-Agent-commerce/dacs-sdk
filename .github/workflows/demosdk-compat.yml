@@ -36,7 +36,7 @@ jobs:
           node-version: "22.22.2"
 
       - name: Check for a newer published demosdk
-        run: node scripts/demosdk-pin-drift.mjs 4.0.34 latest
+        run: node scripts/demosdk-pin-drift.mjs 4.0.35 latest
 
   demosdk-compat:
     runs-on: ubuntu-24.04
@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        demosdk: ["4.0.34"]
+        demosdk: ["4.0.35"]
     name: typecheck + build (demosdk ${{ matrix.demosdk }})
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -83,7 +83,7 @@ jobs:
   demosdk-pinned-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    name: typecheck + tests (demosdk 4.0.34)
+    name: typecheck + tests (demosdk 4.0.35)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -108,12 +108,12 @@ jobs:
         run: npm run host:build
 
       # Last step: it replaces the installed SDK for the rest of this job.
-      - name: Typecheck and test against demosdk 4.0.34
+      - name: Typecheck and test against demosdk 4.0.35
         run: |
-          npm install --no-save --no-audit --ignore-scripts @kynesyslabs/demosdk@4.0.34
-          test "$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")" = "4.0.34"
+          npm install --no-save --no-audit --ignore-scripts @kynesyslabs/demosdk@4.0.35
+          test "$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")" = "4.0.35"
           npm run typecheck
           npm run host:typecheck
           npx vitest run test/substrate/demos-adapter.test.ts test/rails/payDem-adapter.test.ts test/rails/payDem.test.ts test/agent/settlementFailure.test.ts
-          # Every client file this area promises under 4.0.34, named one by one; later changes append theirs. No glob selects one.
+          # Every client file this area promises under 4.0.35, named one by one; later changes append theirs. No glob selects one.
           node --test --test-concurrency=1 packages/dacs-client/test/node-demos-loading.test.mjs packages/dacs-client/test/node-wallet-demosdk.test.mjs packages/dacs-client/test/node-wallet-final-content.test.mjs packages/dacs-client/test/node-wallet-fresh-child.test.mjs packages/dacs-client/test/node-wallet-observer.test.mjs packages/dacs-client/test/node-wallet-source-reads.test.mjs packages/dacs-client/test/node-wallet-effect-gate.test.mjs packages/dacs-client/test/node-signer-reservation.test.mjs packages/dacs-client/test/node-payment-evidence-adapter.test.mjs packages/dacs-client/test/node-wallet-packed.test.mjs

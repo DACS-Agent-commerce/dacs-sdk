@@ -445,7 +445,7 @@ function assertCryptoGuarded(demos, allowNone = false) {
   }
 }
 
-// demosdk 4.0.34's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
+// demosdk 4.0.35's constructor hides `crypto` as an own non-enumerable data property (hideSecretFields) and then assigns it, so the raw
 // crypto shadows the class accessor. The value moves back behind the accessor, which keeps it off the instance's own keys; any other shape
 // is refused by assertCryptoGuarded.
 function routeCryptoThroughAccessor(demos) {

@@ -224,11 +224,11 @@ test('the client manifest is public, carries the release metadata and declares t
   assert.match(client.homepage, /packages\/dacs-client#readme$/);
 });
 
-test('the client manifest declares exactly demosdk 4.0.34 and dacs-node and @scure/bip39 exact; the root import loads neither demosdk nor the loading hooks', () => {
+test('the client manifest declares exactly demosdk 4.0.35 and dacs-node and @scure/bip39 exact; the root import loads neither demosdk nor the loading hooks', () => {
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
   assert.deepEqual(Object.keys(client.dependencies).sort(), ['@kynesyslabs/dacs-node', '@kynesyslabs/demosdk', '@scure/bip39']);
-  assert.equal(client.dependencies['@kynesyslabs/demosdk'], '4.0.34');
+  assert.equal(client.dependencies['@kynesyslabs/demosdk'], '4.0.35');
   assert.equal(client.dependencies['@kynesyslabs/dacs-node'], core.version);
   assert.match(client.dependencies['@scure/bip39'], /^\d+\.\d+\.\d+$/);
   assert.deepEqual(Object.keys(client.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-sources', './host/verified-enrollment-reader', './host/buyer-protocol-inputs'], 'no export is added for the loading modules');

@@ -1,4 +1,4 @@
-// The pinned demosdk (4.0.34) signing the payment-evidence storage CREATE, for
+// The pinned demosdk (4.0.35) signing the payment-evidence storage CREATE, for
 // the wallet journal tests: Demos.sign of the CREATE
 // buildStorageProgramCreatePayload prepares, with the evidence metadata. Offline:
 // the three node answers sign asks for (getNetworkInfo's denomination fork and
