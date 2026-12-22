@@ -122,10 +122,15 @@ const STORAGE_PROGRAM_MAX_BYTES = 256 * 1024;
 
 /**
  * The client's read-only Demos chain reader for `rpcUrl`. `identityMaxBytes`
- * bounds each genesis block read of `networkIdentity` and `storageMaxBytes`
- * each `readStorageProgram` answer; `timeoutMs` bounds each request.
+ * narrows the byte limit of each genesis block read of `networkIdentity`
+ * (at most NODE_CALL_MAX_BYTES) and `storageMaxBytes` that of each
+ * `readStorageProgram` answer (at most STORAGE_PROGRAM_MAX_BYTES); a larger
+ * value is capped at the default, never widening it. `timeoutMs` bounds each
+ * request.
  */
 export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, identityMaxBytes = NODE_CALL_MAX_BYTES, storageMaxBytes = STORAGE_PROGRAM_MAX_BYTES, fetchImpl = globalThis.fetch }) {
+  const identityLimit = Math.min(identityMaxBytes, NODE_CALL_MAX_BYTES);
+  const storageLimit = Math.min(storageMaxBytes, STORAGE_PROGRAM_MAX_BYTES);
   const base = rpcUrl.replace(/\/$/, '');
   const origin = new URL(base).origin;
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
@@ -166,7 +171,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       const response = await observingFetch(input, init);
       marked = Boolean(response.headers.get(SIMULATION_HEADER));
       return response;
-    }, signal, identityMaxBytes);
+    }, signal, identityLimit);
     signal?.throwIfAborted();
     const answered = isRecord(payload) && payload.result === 200 && Object.hasOwn(payload, 'response');
     return { block: answered && isRecord(payload.response) ? payload.response : null, marked };
@@ -201,7 +206,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       body = await fetchBoundedJson(`${base}/storage-program/${locator}`, {
         fetchImpl: observingFetch,
         timeoutMs,
-        maxBytes: storageMaxBytes,
+        maxBytes: storageLimit,
         expectedOrigin: origin,
       });
     } catch (error) {
@@ -302,7 +307,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // result is unavailable (never "no identities"), and the same decoded-value
   // bound is applied before returning the envelope.
   //
-  // With demosdk 4.0.34 the RPC helper uses the wallet connection state,
+  // With demosdk 4.0.35 the RPC helper uses the wallet connection state,
   // so without a wallet it sends the read UNSIGNED, with the auth headers
   // present but empty: identity "ed25519:", signature "", timestamp "". This
   // reader holds no key and sends exactly that unsigned shape; it signs

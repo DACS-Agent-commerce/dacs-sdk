@@ -10,6 +10,7 @@ of truth for scope. This file covers how to build, test, and lay out the code.
 ```bash
 npm install
 npm run conformance:sync   # pull DACS-Standard §14 vectors into vendor/ (pinned)
+npm cache add npm@11.19.0  # the release tests install this npm from npm's cache
 ```
 
 ## Commands

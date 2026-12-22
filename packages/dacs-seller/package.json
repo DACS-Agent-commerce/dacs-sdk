@@ -45,7 +45,7 @@
   "dependencies": {
     "@kynesyslabs/dacs-client": "0.1.0-alpha.1",
     "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
-    "@kynesyslabs/demosdk": "4.0.34",
+    "@kynesyslabs/demosdk": "4.0.35",
     "@scure/bip39": "2.2.0",
     "better-sqlite3": "12.6.2"
   }

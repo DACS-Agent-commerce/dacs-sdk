@@ -18,8 +18,8 @@ All three artifacts must come from the same reviewed SDK revision. Release-set a
 
 The package installs on Node `^20.19.0 || >=22.12.0`. Purchases and wallet operations need Node `^22.22.2 || ^24.15.0` and refuse any other version with `runtime_unsupported`. `@kynesyslabs/dacs-client/listing/read-only` also runs on Node 20.19 (see "Read-only Listing verifier"). The root does not load SQLite during import. `@kynesyslabs/dacs-client/wallet/durable-journal` separately exports the durable wallet journal, its format/version constants and the wallet-lane view; it loads `node:sqlite`, so it cannot be imported on Node 20. Source paths are private.
 
-The client depends on `@kynesyslabs/dacs-node` (the same release), `@kynesyslabs/demosdk` (`4.0.34`) and `@scure/bip39` (exact).
-Node can import `@kynesyslabs/demosdk/websdk` from demosdk 4.0.34 without a custom resolver.
+The client depends on `@kynesyslabs/dacs-node` (the same release), `@kynesyslabs/demosdk` (`4.0.35`) and `@scure/bip39` (exact).
+Node can import `@kynesyslabs/demosdk/websdk` from demosdk 4.0.35 without a custom resolver.
 The wallet's internal loader imports `@kynesyslabs/dacs-node/demos-loader` and registers a reviewed load transform before it imports websdk.
 Importing the client root does not run the loader.
 
@@ -29,7 +29,7 @@ An earlier import skips the transform, so the wallet refuses to load with `node_
 If another component needs the same websdk before a wallet is opened, first await `createNodeWalletSession.prepareSdk()` from `@kynesyslabs/dacs-client/node-wallet`. It loads the reviewed code without opening a session or exposing keys. The seller CLI uses this path for identity setup.
 
 The transform replaces each reviewed diagnostic statement on the signing paths with an empty statement on the same line.
-For demosdk 4.0.34 these are GCRGeneration.js lines 254, 378, 381, 382 and demosclass.js lines 907, 2393, 2399, 2460-2462.
+For demosdk 4.0.35 these are GCRGeneration.js lines 254, 378, 381, 382 and demosclass.js lines 907, 2393, 2399, 2460-2462.
 It checks the source SHA-256, the text of each listed line and the output SHA-256 against the reviewed values.
 A mismatch stops loading with `node_wallet_sdk_unreviewed`. Nothing assigns `console`, `process.stdout` or `process.stderr`.
 
@@ -111,7 +111,7 @@ The seller is reached only at the verified chain Listing's `publicEndpoint`. `pr
 
 A delegated purchase can recover its authenticated saved command answer. The contribution must match the fresh state read and verify against the planned Agreement before the result is saved and anchoring starts.
 
-Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `retireUnsentAgreementPlan`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 
@@ -159,7 +159,30 @@ The ceilings are the buyer's own limits. They need not equal the seller's, but a
 
 ### createPurchaseService
 
-Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
+Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
+
+
+After a buyer declines the Agreement CREATE page or lets it expire, call
+`await service.retireUnsentAgreementPlan({ accountId, operationId })` to free the wallet for another purchase.
+The service calls `protocol.retireUnsentAgreementPlan(operation)`. Both check the stored purchase.
+The purchase must be `cancelled`, `expired` or `agreement_rejected`.
+For an elapsed approval, call `cancel` first. It saves `expired` and then rejects with `invalid_state`.
+Check the stored status before continuing.
+
+The preview the host approves is unsigned. Nothing is signed or sent before `handoff-issued`.
+Retirement checks the purchase history and matching prepared plan under the purchase and wallet locks.
+If the purchase ended with its page open, it saves the missing non-issuance record before retiring the plan.
+It needs no unlocked wallet, approval callback or node read for evidence.
+It returns `{ retired: true }` and keeps the plan. A repeat after a lost reply or restart returns the same result without writing.
+
+- Access and configuration errors are `not_found`, `buyer_access_closed` and `dacs_protocol_unavailable`. The usual admission and stop checks apply.
+- `invalid_state` reports the stored status in `details.status`. `agreement_anchor_unproven` means the purchase history and intent do not establish this Agreement. `agreement_plan_missing` means the matching plan was not found.
+- `agreement_handoff_issued` or `agreement_signed_record_present` requires readback. `agreement_lane_held` means another plan holds this wallet.
+- `journal-busy` or `journal-reentrant` means no work started. Retry after the lock is released. For any other journal error the outcome is uncertain. Repeat the call to finish or confirm retirement.
+- `agreement_handoff_unproven` means the saved plan came from an older version or its record is damaged.
+  The client cannot prove that nothing was handed out. No setting or repeat can free this wallet.
+  Use a new wallet with its own journal for purchases. Keep the old journal intact as the only record of what may have been sent.
+  The owner can still move the DEM with a wallet app that holds the key.
 
 Passive: `status`, `portalOperation`, `portalEvidence`, `verifyDeal`, `planRunning` (synchronous), `nativePaymentLaneRead`, `verifyDealPassive`
 
@@ -173,6 +196,8 @@ The native payment lane readback: `nativePaymentLaneRead({ operationId, token, k
 Payment recovery: `protocolRecheck` on a native protocol purchase at `payment_handoff`, `payment_uncertain` or `broadcast_reported` that is not yet verified first recovers its payment from the buyer's own records, then continues as before. It reads the wallet journal and the chain only; it never signs, sends, approves or issues a wallet guard.
 - A saved transaction hash with a stored report of it (`broadcast_reported` or `reported_hash_replaced`) is verified as it is.
 - With no saved hash, the protocol's `readIssuedPaymentForHandoff(operation, coordinates)` reads the wallet journal for the transfer the handoff saved (payer, nonce, payee, amount). An issued transfer is attached with the source `retained-native-journal`, only where no hash is saved yet; a hash saved meanwhile wins and is the one verified. Nothing issued answers `no_transaction_reported` and changes nothing.
+- A transfer the transport withheld at its last check, before sending it, also answers `no_transaction_reported` while the purchase is at `payment_handoff`. The purchase can then be cancelled. Until it is, the wallet's next purchase stays refused.
+- That answer needs both journal rows and the dispatch history to show only withheld sends, no claim on the transfer, and a node that has not used its nonce and does not know its hash. With a claim, or a nonce or status that cannot be read, the recheck rejects `payment_recovery_uncertain` and changes nothing; call it again later. With any other doubt the transfer counts as issued and the purchase cannot be cancelled.
 - A saved hash with no stored report (a stop between saving it and the status move) is completed only when the journal holds that same issued transfer.
 - Conflicting, malformed or unreadable journal rows, a claim on the transfer, signed bytes of it with no intent row, or a hash the readback already rejected reject `OperationError('payment_recovery_uncertain')`, and nothing is written.
 
@@ -238,7 +263,7 @@ For a delegated purchase, call `agreementContextAccept` after identity acceptanc
 `import { createPurchaseWalletBridge } from '@kynesyslabs/dacs-client/purchase/wallet-bridge'`. It builds the bridge that `createProtocolPurchases` takes from `dacsProtocol.walletAgreement.bridgeFor(operation)`, for one purchase. Build a new one, with its own callback, for each operation; nothing is cached between them.
 
 `createPurchaseWalletBridge({ walletFactory })` calls `walletFactory()` once, when it is built. The callback only gathers configuration: it must not sign, send or write. It returns `{ rpcUrl, network, journal, sourceCapability, requestWallet }`:
-- `rpcUrl` and `network` equal the `walletAgreement` values of the purchase service that receives the bridge, and `journal` and `sourceCapability` are the same objects. The journal is the buyer wallet's one durable journal from `./wallet/durable-journal`, shared by all of that wallet's purchases. The purchase service finds the verified Agreement CREATE there, and a wallet request still unresolved for one purchase refuses the next one on the same wallet with `wallet-fenced`.
+- `rpcUrl` and `network` equal the `walletAgreement` values of the purchase service that receives the bridge, and `journal` and `sourceCapability` are the same objects. The journal is the buyer wallet's one durable journal from `./wallet/durable-journal`, shared by all of that wallet's purchases. The purchase service finds the verified Agreement CREATE there, and an unresolved plan or wallet request blocks the next purchase on the same wallet with `wallet-fenced`. Use `retireUnsentAgreementPlan` for an unsent Agreement when the purchase has ended.
 - `requestWallet({ anchorJournal })` returns this operation's packaged wallet `{ request, getPublicAccount, getWriteProfile }`. A wallet request factory alone is not enough: without the four values above there is no source to read the CREATE back from and no journal.
 - `obtainPaidWritePermit(request, { preparePaidWrite, authorizePaidWrite })` is optional: the host's paid-write callback. A keystore wallet (`openKeystoreWalletSession`) carries those two members on its views and sends a paid write only with a permit; it needs this callback. Other wallet sessions do not need it.
 - Other members are ignored. The bridge takes no `anchor`, `resume` or `verifyReceipt` from the host.
@@ -400,7 +425,7 @@ The wallet reads the head again before issuing a permit. The check consumes the 
 
 `authorizePaidWrite` resolves only for the view's own handle and field-for-field equal content. It rejects `paid_approval_mismatch` for another view's or another session's handle and for any other content, including a params value or digest. Once the height recheck starts, reusing the handle gives `paid_approval_used` even if no permit was issued. A held profile gives `profile_not_admitted`. A `sendTransaction` request answers one of these before anything is signed, authenticated or sent: `paid_approval_required` with no permit or one this session did not mint; `paid_approval_used` for a permit already entered; `paid_approval_mismatch` on another view, or for a request that differs anywhere from the prepared one; `invalid_params` for a second argument other than exactly `{paidApproval}`, or a request that is not bounded plain JSON. Such a refusal leaves the permit usable once for its unchanged request. A request that passes these checks spends the permit whatever happens next, even when a read fails before anything is signed. A permit lives only in its session's memory. When an outcome is unknown, read back the wallet's retained transfer or anchor before preparing another write; a new write, or a new session after a restart, needs a new preview and approval. The preview refuses a keystore CREATE request holding a string that is not in Unicode NFC form, even though the wallet's own CREATE hashing normalizes such a string.
 
-`preparePaidWrite(request, {feeCeilingOs})`, on the composition (for its default wallet) and on each wallet view (for its journal), is the read-only preview of one native send or Agreement CREATE `sendTransaction` request, made before any effect pass. It resolves `{content, signedContent, prepared}`: `content` is the complete approval request `{method, address, purpose, content}`, whose content adds `nonceSource`, `observedNonce`, `referenceBlock` and the intended pass `feeCeilingOs` to what the wallet's approval callback shows; `signedContent` is the `transaction.content` demosdk 4.0.34 will sign; `prepared` is an opaque handle. Both projections are deeply frozen copies, with no observation time or observation provenance. It reads the source binding, the nonce, the fees, the reference block and the denomination through the transport's keyless reads, and never signs, authenticates, confirms, broadcasts, executes or writes a journal record. It rejects `profile_not_admitted` while held; `invalid_params` for options other than a positive decimal OS `feeCeilingOs`, a request that is not bounded plain JSON (undefined, symbols, functions, accessors, holes, non-plain containers, cycles, non-NFC strings), another method, a malformed transaction, or a missing or non-positive safe-integer timestamp; `fee_ceiling_above_session`; `locked`; `wrong_wallet` for another wallet's transaction; `nonce_lane_order` inside an effect pass; `outcome_unknown` while the wallet's native lane holds a transfer that is not `observed` or `failed`, or, for a CREATE, the view's anchor lane holds one that is not `broadcast-accepted`; `transport_closed`, `upstream_unavailable`, `stale_plan`, `network_binding_unavailable` or `network_binding_required` for its reads; and the anchor planner's refusals of a CREATE whose envelope, signed scope or derived address differs.
+`preparePaidWrite(request, {feeCeilingOs})`, on the composition (for its default wallet) and on each wallet view (for its journal), is the read-only preview of one native send or Agreement CREATE `sendTransaction` request, made before any effect pass. It resolves `{content, signedContent, prepared}`: `content` is the complete approval request `{method, address, purpose, content}`, whose content adds `nonceSource`, `observedNonce`, `referenceBlock` and the intended pass `feeCeilingOs` to what the wallet's approval callback shows; `signedContent` is the `transaction.content` demosdk 4.0.35 will sign; `prepared` is an opaque handle. Both projections are deeply frozen copies, with no observation time or observation provenance. It reads the source binding, the nonce, the fees, the reference block and the denomination through the transport's keyless reads, and never signs, authenticates, confirms, broadcasts, executes or writes a journal record. It rejects `profile_not_admitted` while held; `invalid_params` for options other than a positive decimal OS `feeCeilingOs`, a request that is not bounded plain JSON (undefined, symbols, functions, accessors, holes, non-plain containers, cycles, non-NFC strings), another method, a malformed transaction, or a missing or non-positive safe-integer timestamp; `fee_ceiling_above_session`; `locked`; `wrong_wallet` for another wallet's transaction; `nonce_lane_order` inside an effect pass; `outcome_unknown` while the wallet's native lane holds a transfer that is not `observed` or `failed`, or, for a CREATE, the view's anchor lane holds one that is not `broadcast-accepted`; `transport_closed`, `upstream_unavailable`, `stale_plan`, `network_binding_unavailable` or `network_binding_required` for its reads; and the anchor planner's refusals of a CREATE whose envelope, signed scope or derived address differs.
 
 Before the SDK's inner transaction signature, the session checks synchronously that the signed message is the transaction hash (or, once the node's `signatureDomain` fork is active, `demos-tx:v1:<decimal chain id>:` followed by it), that the hash is the SHA-256 of `JSON.stringify(content)`, and that the SDK's finalized content (amount, fees, edits, and the denomination the node reported at approval) is exactly what was approved, returned as two canonical OS amount strings; otherwise the request fails `payload_mismatch` and nothing is signed. The returned `internalCauseOf(envelope)` gives the host the error a failed request was closed over; its `cause` chain holds the original failure, which the public envelope never carries. `confirm_rejected` means only a validated `valid:false` answer; a malformed, non-200 or unavailable confirmation, or a `valid:true` answer this session cannot match to the approval, is `upstream_unavailable`, and nothing is broadcast after either.
 
@@ -494,7 +519,7 @@ The entry also re-exports the boolean capability checks `isDevnetAgreementTransp
 ## Seller transport composition
 
 `createSourceDemoSellerTransport({authority, sessionPolicyFor, endpointProofFor, effectBoundary, delegatedCommandsFor})` takes the required expiry policy, endpoint proof resolver and effect boundary. The endpoint proof resolver is accepted but not read for a delegated purchase. `delegatedCommandsFor(operation)` returns `{ endpoint, approval }` for a delegated purchase.
-The buyer supplies synchronous methods `approval.readBeginState(purchaseId)` for begin and `approval.read(purchaseId)` for subsequent requests.
+The buyer supplies synchronous methods `approval.readBeginState(purchaseId)` for begin and `approval.read(purchaseId)` for subsequent requests. `createDelegatedPurchaseApprovalReader` (see Delegated approval reader) builds both over the purchase store.
 The client checks approval before reserving a begin, before writing each request and before returning a verified answer.
 The client saves a digest of the complete admission binding alongside the begin proof. A change to the connection or authority stops the purchase with `approval_scope_changed` before payment. After the transfer is verified, a Node wallet can continue delivery on a fresh connection with the same buyer, durable journal, network profile, identity record, endpoint and transport authority. The approval reader must still return the current binding and the original signed delegation.
 A missing endpoint or reader method refuses the request with `seller_agent_unavailable`. Supplying `sessionSignerFor` refuses `session_signer_unsupported` before any other option is checked. The buyer signs no seller request. Prepare declares this transport in the terms only together with `nativeAgreementPayment` and `nativePaymentEvidence`; without all three it rejects with `seller_agent_unavailable` before anything is signed or saved.
@@ -604,6 +629,26 @@ const challenges = createPurchaseChallenges({
 - `issue` needs an account id (`challenge_account_required`). Every challenge is signed under the one `origin` the host passes at construction. An `origin` given to `issue` refuses `challenge_origin_not_accepted`. `purchaseApprovalChallengeText` rebuilds the signed text from the fields `issue` returns and that origin. The first line uses the full origin when the hostname starts with dacs- or when the hostname is demos-web2, l2ps-im or l2ps-settlement and the port is non-default. This keeps the challenge clear of the SDK's reserved message prefixes.
 - `verifyAndConsume` reads, checks and consumes a challenge in one store transaction, so a challenge is consumed at most once, and only for a signature by its own wallet.
 
+### Delegated approval reader
+
+`createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})` returns the frozen `{readBeginState, read}` of one purchase, answered from the purchase store.
+
+```js
+const delegatedCommandsFor = operation => ({
+  endpoint: operation.state.protocol.listing.seller.publicEndpoint,
+  approval: createDelegatedPurchaseApprovalReader({
+    db, accountId: operation.accountId, purchaseId: operation.id, binding: session.binding,
+  }),
+});
+```
+
+- Make a new reader at each lookup. Both methods are synchronous, run one SELECT on `db` and work inside an open store transaction. They write, ask and keep nothing, and there is nothing to close.
+- `binding` is the live session's own binding object, not a copy. After a restart, pass the new session's binding.
+- While the purchase may not ask its seller, both methods answer `{current: false, code}`. `approval_missing` is another purchase or account, or a purchase with no saved begin (for `read`, also no signed delegation). `approval_terminal` is a closed purchase; a paid one stays open until its delivery is final. `approval_withdrawn` is a row with a `withdrawn_at` value. `approval_unreadable` is saved data that cannot be read or does not match.
+- `readBeginState` answers `{current: true}` only while the Agreement is pending. `read` returns the buyer claim, the saved signed delegation and its revision, both deadlines and the binding. After the payment is approved it adds the approval's time and amount, taken only from the purchase wallet's own approval over the challenge this purchase used. It checks that signature again, and that the signed text names the saved purpose, wallet, purchase, terms and amount.
+- An answer is an observation, not a permission. Time limits stay with the client.
+- Construction throws `TypeError('approval_reader_invalid')` for a missing, extra or malformed input. On a store without the `withdrawn_at` column it throws SQLite's own error.
+
 ### Buyer host inputs and approvals
 
 These root exports serve a buyer host that runs its purchase driver as a child process and keeps the approval decision in the parent.
@@ -664,6 +709,8 @@ Use main and TEMP only; detach all other schemas before a package transaction. A
 The required schema objects are supplied by `PURCHASE_STATE_SCHEMA`; the application owns initialization and migrations.
 
 The `job_id` column of `operations` and its unique index `operations_job_id_unique` reserve each protocol purchase's job id when the host's `createIdempotent` writes it to `job_id`; keep both when extending the schema (purchases without a protocol job store NULL). `createPurchaseService` generates the id inside the create transaction and passes it to `createIdempotent` as jobId. Construction refuses with code schema_migration_required when `operations` has no `job_id` column or no unique index on `job_id` alone; a partial unique index does not count. The reservation also depends on the host's `createIdempotent` writing jobId to `job_id` in the same insert as the terms, which the package cannot check; it must throw an `OperationError` with code job_id_collision when the index refuses the id. The service then retries with a new id, at most 3 attempts, and otherwise fails with code job_id_unavailable having written nothing.
+
+The nullable `withdrawn_at` column of `operations` is NULL on every new purchase, and nothing in this package sets it. The delegated approval reader answers `approval_withdrawn` for any other value. Applying the schema again does not add the column to an existing table. Without it `createPurchaseService` refuses with code `schema_migration_required`, and `createPurchaseOperations` and `createDelegatedPurchaseApprovalReader` throw SQLite's own error. Start from a new database.
 
 | Kind | Name |
 | --- | --- |

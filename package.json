@@ -159,7 +159,7 @@
     "release:qualification:run": "node scripts/run-qualification.mjs",
     "release:dry-run": "node scripts/release-dry-run.mjs",
     "release:test:native": "DACS_RELEASE_NATIVE_INTEGRATION=1 node --test --test-concurrency=1 --test-name-pattern=\"native sqlite integration\" test/scripts/release-checks.test.mjs",
-    "ci:test": "node --test test/scripts/ci-shards.test.mjs",
+    "ci:test": "node --test test/scripts/ci-*.test.mjs",
     "release:test": "node --test --test-concurrency=1 test/scripts/release-*.test.mjs && vitest run test/scripts/release-identity.test.ts",
     "release:set:publish": "node scripts/publish-release-set.mjs",
     "acceptance:registry-container": "bash scripts/verify-registry-container-consumer.sh",
@@ -191,7 +191,7 @@
     "xpath": "^0.0.34"
   },
   "peerDependencies": {
-    "@kynesyslabs/demosdk": "4.0.34",
+    "@kynesyslabs/demosdk": "4.0.35",
     "@x402/core": "^2.15.0",
     "@x402/evm": "^2.15.0",
     "@x402/fetch": "^2.15.0",
@@ -205,7 +205,7 @@
     "viem": { "optional": true }
   },
   "devDependencies": {
-    "@kynesyslabs/demosdk": "4.0.34",
+    "@kynesyslabs/demosdk": "4.0.35",
     "@types/node": "^20",
     "@x402/core": "^2.15.0",
     "@x402/evm": "^2.15.0",

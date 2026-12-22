@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createRetainingDacsWalletSpendOperationLogV1 } from "../src/walletSpendTestnetOperationLog.js";
 
@@ -74,6 +74,22 @@ describe("retaining wallet-spend operation log", () => {
     expect(await log.claim(claim(2))).toBe("full");
     clock = 10_500;
     expect(await log.claim(claim(2))).toBe("new");
+  });
+
+  it("measures retention on a monotonic clock, not the wall clock, by default", async () => {
+    const wall = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(wall);
+    try {
+      const log = createRetainingDacsWalletSpendOperationLogV1(1, 10_000);
+      expect(await log.claim(claim(1))).toBe("new");
+      await log.complete(finish(claim(1)));
+      // The wall clock steps forward a minute; the retention minimum still holds.
+      spy.mockReturnValue(wall + 60_000);
+      expect(await log.claim(claim(2))).toBe("full");
+      expect((await log.load(claim(1)))?.response).toBeDefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("answers an exact repeat of a kept operation and refuses a changed one", async () => {

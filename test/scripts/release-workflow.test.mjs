@@ -86,6 +86,28 @@ test("failed manual checks retain evidence and still prepare unless cancelled", 
 
 const workflows = readdirSync(workflowsDirectory).filter(name => name.endsWith(".yml"))
   .map(name => ({ name, jobs: parse(readFileSync(new URL(name, workflowsDirectory), "utf8")).jobs }));
+
+test("checkout, setup-node and upload-artifact stay on the verified Node 24 action pins", () => {
+  const pins = new Map([
+    ["actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"], // v5.1.0
+    ["actions/setup-node", "a0853c24544627f65ddf259abe73b1d18a591444"], // v5.0.0
+    ["actions/upload-artifact", "b7c566a772e6b6bfb58ed0dc250532a479d7789f"], // v6.0.0
+  ]);
+  const seen = new Set();
+  const mismatches = [];
+  for (const { name, jobs } of workflows) for (const [id, job] of Object.entries(jobs)) {
+    for (const { uses } of job.steps ?? []) {
+      if (!uses) continue;
+      const [action, ref] = uses.split("@");
+      if (!pins.has(action)) continue;
+      seen.add(action);
+      if (ref !== pins.get(action)) mismatches.push(`${name} ${id}: ${uses}`);
+    }
+  }
+  assert.equal(seen.size, pins.size, "all three action families are checked");
+  assert.deepEqual(mismatches, [], "every use must keep its verified Node 24 pin, including newly added jobs");
+});
+
 const pinsNpm = line => /\bnpm (?:install|i)\b/.test(line) && /\s(?:-g|--global)\b/.test(line) && /\snpm@/.test(line);
 
 // A global install of npm over the npm that is running it fails midway with

@@ -11,8 +11,8 @@ export const LOADING_MODULES = ['src/wallet/demos-quiet-hooks.mjs'];
 /** Modules the package ships that no entry point imports. */
 const PACKED_UNREACHED_MODULES = ['src/wallet/effect-fence.mjs', 'src/dacs/seller-https-connector.mjs'];
 
-/** Package-relative paths of every module reachable from the package's entry points, plus the packed unreached modules, sorted. Throws if an import leaves `src/`. */
-export function entryPointClosure() {
+/** Package-relative paths of every module reachable from the given modules, sorted. Throws if an import leaves `src/`. */
+export function closureOf(entries) {
   const files = new Set();
   function visit(path) {
     if (files.has(path)) return;
@@ -23,20 +23,15 @@ export function entryPointClosure() {
       visit(relative(packageDir, resolve(packageDir, dirname(path), specifier)));
     }
   }
-  visit('src/index.mjs');
-  visit('src/wallet/durable-journal.mjs');
-  visit('src/wallet/node-wallet-session.mjs');
-  visit('src/substrate/demos.mjs');
-  visit('src/passive-evidence-recorder.mjs');
-  visit('src/rpc-endpoint.mjs');
-  visit('src/purchase/wallet-bridge.mjs');
-  visit('src/wallet/effect-history-public.mjs');
-  visit('src/wallet/devnet-delivery-transport.mjs');
-  visit('src/dacs/sr2-receipts.mjs');
-  visit('src/listing/read-only-verifier.mjs');
-  visit('src/wallet/keyless-effect-sources.mjs');
-  visit('src/host/verified-enrollment-reader.mjs');
-  visit('src/host/buyer-protocol-inputs.mjs');
-  for (const path of PACKED_UNREACHED_MODULES) files.add(path);
+  for (const path of entries) visit(path);
   return [...files].sort();
+}
+
+/** Package-relative paths of every module reachable from the package's entry points, plus the packed unreached modules, sorted. Throws if an import leaves `src/`. */
+export function entryPointClosure() {
+  const files = closureOf(['src/index.mjs', 'src/wallet/durable-journal.mjs', 'src/wallet/node-wallet-session.mjs', 'src/substrate/demos.mjs',
+    'src/passive-evidence-recorder.mjs', 'src/rpc-endpoint.mjs', 'src/purchase/wallet-bridge.mjs', 'src/wallet/effect-history-public.mjs',
+    'src/wallet/devnet-delivery-transport.mjs', 'src/dacs/sr2-receipts.mjs', 'src/listing/read-only-verifier.mjs',
+    'src/wallet/keyless-effect-sources.mjs', 'src/host/verified-enrollment-reader.mjs', 'src/host/buyer-protocol-inputs.mjs']);
+  return [...new Set([...files, ...PACKED_UNREACHED_MODULES])].sort();
 }

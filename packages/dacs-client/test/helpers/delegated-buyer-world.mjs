@@ -292,7 +292,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `requestRecords(id)`: the real request records of purchase `id` over its stored row, which test calls may fill;
  * - `whenWritten(match)`: a promise of the first store write after the call, a transition `{ kind: 'transition', state, event, data }`
  *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
- * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
+ * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it, and `db`, its open connection.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `makeService(options, factory)` builds each protocol service with its normal options, allowing tests to retain the composition.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
@@ -503,7 +503,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     get service() { return current.service; },
     get protocol() { return current.protocol; },
     get internalProtocol() { return current.internalProtocol; },
-    control, get reader() { return current.reader; },
+    control, get reader() { return current.reader; }, get db() { return current.db; },
     purchase, stored, host, now, address: buyerKey.address, seedProtocol, commandSends,
     // How often the armed binding edit fired, and the number of seller commands sent when it last fired (paid worlds only).
     get bindingEditFired() { return paidSide?.edits.fired; },

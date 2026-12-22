@@ -3,7 +3,9 @@
 // worker thread: the five archives, the public registry packages the repository lock pins, the running Node's headers and,
 // once a test has built one, the native driver as a prebuild. npm reaches that registry through a wrapper on PATH that logs
 // each call and loads registry-origin-redirect.cjs, so npm asks for and records canonical registry URLs while every byte
-// comes from loopback. Setup failures throw `release consume integration setup: <step>: ...`; nothing is skipped.
+// comes from loopback. The world reads no service outside this machine: the pinned packages and the pinned npm come from
+// npm's cache, checked against their pins, and the lock's git dependency from a local repository. Setup failures throw
+// `release consume integration setup: <step>: ...`; nothing is skipped.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -14,10 +16,12 @@ import { mkdir } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker, parentPort, workerData } from "node:worker_threads";
-import { bootstrapNpm } from "../../../scripts/acceptance-bootstrap.mjs";
+import { NPM_BOOTSTRAP_ARTIFACT, bootstrapNpm } from "../../../scripts/acceptance-bootstrap.mjs";
+import { cachedArchive } from "../../../scripts/installation-closure.mjs";
 import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../../scripts/publish-exact-local-registry.mjs";
 import { QUALIFICATION_MANIFEST_MAX_BYTES, dependencyGraphIdentity, readQualificationLock } from "../../../scripts/qualification-manifest.mjs";
 import { consume, prepare } from "../../../scripts/release-checks.mjs";
+import { git, localGitDependency } from "./local-git.mjs";
 import { registryClosureOf, startLoopbackNpmRegistry } from "./loopback-npm-registry.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../../../", import.meta.url));
@@ -31,7 +35,6 @@ const CONSUME_LOG_TAIL_LINES = 200;
 const DRIVER = "better-sqlite3";
 const PHASES = ["without-native", "with-native"];
 const HEADER_FILES = ["node.h", "node_version.h", "common.gypi", "config.gypi"];
-const GIT_IDENTITY = ["-c", "user.name=Release test", "-c", "user.email=release-test@example.invalid", "-c", "commit.gpgsign=false"];
 // Linux refuses one environment string over 131,072 bytes (its NUL included); the total stays at an eighth of ARG_MAX.
 const ENVIRONMENT_STRING_MAX_BYTES = 131_071;
 const ENVIRONMENT_TOTAL_MAX_BYTES = 262_144;
@@ -57,11 +60,6 @@ function probeTools() {
   const missing = HEADER_FILES.filter((file) => !existsSync(join(headers, file)));
   if (missing.length > 0) throw setupError("headers", `${headers} lacks ${missing.join(", ")}`);
   return headers;
-}
-
-function git(cwd, ...args) {
-  return execFileSync("git", [...GIT_IDENTITY, ...args], { cwd, encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
 }
 
 // Every tracked file of the repository as a regular file under `root`, committed once and read back.
@@ -107,15 +105,25 @@ function linkDependencies(root) {
 
 const npmCliVersion = (cli) => execFileSync(process.execPath, [cli, "--version"], { encoding: "utf8" }).trim();
 
-// The pinned npm's npm-cli.js: the first npm on PATH when it is that version, else a reviewed bootstrap into `directory`.
-async function pinnedNpmCli(directory) {
+// The cache directory `npm ci` filled, as the npm on PATH names it.
+const npmCacheDirectory = () => execFileSync("npm", ["config", "get", "cache"], { cwd: REPOSITORY, encoding: "utf8" }).trim();
+
+// The pinned npm's npm-cli.js: the first npm on PATH when it is that version, else a reviewed bootstrap into `directory`
+// from the archive in `npmCache`.
+async function pinnedNpmCli(directory, npmCache) {
   const first = (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((entry) => join(entry, "npm")).find((path) => existsSync(path));
   const cli = first === undefined ? undefined : realpathSync(first);
   if (cli?.endsWith("/npm/bin/npm-cli.js") && npmCliVersion(cli) === PINNED_ACCEPTANCE_NPM_VERSION) return cli;
+  const { version, sha512 } = NPM_BOOTSTRAP_ARTIFACT;
+  let bytes;
+  try { bytes = cachedArchive(npmCache, `sha512-${sha512}`); } catch (cause) {
+    throw setupError("npm", `npm ${version} is neither first on PATH nor in npm's cache; run: npm cache add npm@${version}`, cause);
+  }
+  const registry = await startLoopbackNpmRegistry({ archives: [{ manifest: { name: "npm", version }, bytes }] });
   try {
-    const prefix = await bootstrapNpm({ directory, githubPath: join(directory, "npm-path") });
+    const prefix = await bootstrapNpm({ descriptor: { ...NPM_BOOTSTRAP_ARTIFACT, url: `${registry.url}npm/-/${version}.tgz` }, directory, githubPath: join(directory, "npm-path") });
     return join(prefix, "lib/node_modules/npm/bin/npm-cli.js");
-  } catch (cause) { throw setupError("npm", cause.message, cause); }
+  } catch (cause) { throw setupError("npm", cause.message, cause); } finally { await registry.close(); }
 }
 
 // Replaces the npm wrapper whole: it logs `<pid>\t<$0>\t<argv...>` and runs `body`.
@@ -230,7 +238,9 @@ export async function createConsumeIntegrationWorld(directory) {
   const root = join(directory, "checkout");
   const source = copyCheckout(root);
   linkDependencies(root);
-  const npmCli = await pinnedNpmCli(directory);
+  const lockPath = join(REPOSITORY, "package-lock.json"), npmCache = npmCacheDirectory();
+  const gitDependency = localGitDependency(join(directory, "git-host"), JSON.parse(readFileSync(lockPath, "utf8")));
+  const npmCli = await pinnedNpmCli(directory, npmCache);
   const npmBin = join(directory, "npm-bin"), npmWrapper = join(npmBin, "npm"), callLog = join(directory, "npm-calls.log");
   mkdirSync(npmBin);
   writeFileSync(callLog, "");
@@ -242,7 +252,7 @@ export async function createConsumeIntegrationWorld(directory) {
   const admitted = archives.map(({ name, version, integrity }) => ({ name, version, integrity }));
   const driverVersion = manifests.find(({ name }) => name === "@kynesyslabs/dacs-seller")?.dependencies?.[DRIVER];
   const registry = await startRegistryWorker({
-    archives: archives.map(({ bytes }, index) => ({ manifest: manifests[index], bytes })), lockPath: join(REPOSITORY, "package-lock.json"),
+    archives: archives.map(({ bytes }, index) => ({ manifest: manifests[index], bytes })), lockPath, npmCache,
     native: { ...nodeHeadersHost(directory, headers), version: process.version, driverVersion },
   });
   try {
@@ -250,10 +260,11 @@ export async function createConsumeIntegrationWorld(directory) {
       `exec ${shellWord(process.execPath)} --require ${shellWord(REDIRECT_PRELOAD)} ${shellWord(npmCli)} "$@"`);
     const host = registry.url.replace(/\/$/, "");
     const environment = { HOME: join(directory, "home"), npm_config_registry: CANONICAL_ORIGIN, npm_config_update_notifier: "false",
-      npm_config_better_sqlite3_binary_host: host, npm_config_dist_url: host, npm_config_disturl: host, ...NO_PROXY_VARIABLES };
+      npm_config_better_sqlite3_binary_host: host, npm_config_dist_url: host, npm_config_disturl: host, ...NO_PROXY_VARIABLES,
+      ...gitDependency.environment };
     mkdirSync(environment.HOME);
     return worldMembers({ root, source, artifacts, policy, archives, admitted, manifests, toolchain, environment, npmWrapper, npmBin, npmCli,
-      preparationNpmCalls, callLog, registry });
+      preparationNpmCalls, callLog, registry, gitResolution: gitDependency.resolution });
   } catch (error) {
     await registry.close();
     throw error;
@@ -267,7 +278,7 @@ function worldMembers(world) {
   return {
     root, head: world.source.commit, source: world.source, artifacts, policy, archives: world.archives, admitted, manifests: world.manifests,
     toolchain: world.toolchain, environment, npmWrapper: world.npmWrapper, npmBin, npmCli: world.npmCli, preparationNpmCalls: world.preparationNpmCalls,
-    withEnvironment,
+    gitResolution: world.gitResolution, withEnvironment,
     async consume(scratch, outputDirectory) {
       await mkdir(scratch, { recursive: true });
       const tail = [];
@@ -384,7 +395,7 @@ function canonicalPackument(document, name) {
   return Buffer.from(JSON.stringify(document));
 }
 
-async function serveRegistry({ archives, lockPath, native }) {
+async function serveRegistry({ archives, lockPath, npmCache, native }) {
   const failures = [];
   const headersArchive = readFileSync(native.archive);
   let prebuild, origin;
@@ -428,7 +439,7 @@ async function serveRegistry({ archives, lockPath, native }) {
   };
 
   const registry = await startLoopbackNpmRegistry({ archives: archives.map(({ manifest, bytes }) => ({ manifest, bytes: Buffer.from(bytes) })),
-    upstream: registryClosureOf(JSON.parse(readFileSync(lockPath, "utf8"))), responseFor });
+    upstream: registryClosureOf(JSON.parse(readFileSync(lockPath, "utf8"))), npmCache, responseFor });
   origin = registry.url;
   parentPort.on("message", async ({ id, type, bytes }) => {
     let value = true;

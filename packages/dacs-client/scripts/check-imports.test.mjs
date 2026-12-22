@@ -30,6 +30,19 @@ test('reviewed imports preserve forbidden dependency checks', async t => {
   cpSync(join(pkg, 'src'), join(dir, 'src'), { recursive: true });
   symlinkSync(join(pkg, '../../node_modules'), join(dir, 'node_modules'), 'dir');
   const { importAudit: audit } = await import(pathToFileURL(join(dir, 'scripts/check-imports.mjs')));
+  await t.test('a quoted dynamic import is recorded like a static import', () => {
+    const path = 'src/wallet/unreviewed.mjs';
+    writeFileSync(join(dir, path), "export const load = () => import('../client-errors.mjs');\nexport const loadPackage = () => import('node:fs');\n");
+    const { rows, failures } = audit();
+    assert.deepEqual(failures, []);
+    assert.deepEqual(rows.filter(row => row.where.startsWith(`${path}:`)), [
+      { where: `${path}:1`, spec: '../client-errors.mjs', target: 'src/client-errors.mjs' },
+    ]);
+  });
+  await t.test('import.meta and import methods are not dynamic imports', () => {
+    writeFileSync(join(dir, 'src/wallet/unreviewed.mjs'), 'export const find = (loader, name) => [import.meta.resolve(name), loader.import(name)];');
+    assert.deepEqual(audit().failures, []);
+  });
   const cases = [
     ['another importer', 'src/wallet/unreviewed.mjs', "import '../public/portal/embedded-wallet/sdk-provider.mjs';", /forbidden import/],
     ['another portal target', 'src/wallet/node-wallet-session.mjs', "import '../public/portal/unreviewed.mjs';", /forbidden import/],
@@ -42,6 +55,12 @@ test('reviewed imports preserve forbidden dependency checks', async t => {
     ['wallet signature', 'src/wallet/unreviewed.mjs', "import '../wallet/demos-signature.mjs';", /forbidden import/],
     ['a missing target', 'src/wallet/unreviewed.mjs', "import './missing.mjs';", /missing\/outside dependency/],
     ['an outside target', 'src/wallet/unreviewed.mjs', "import '../../../outside.mjs';", /missing\/outside dependency/],
+    ['a forbidden dynamic import', 'src/wallet/unreviewed.mjs', "export const load = () => import('../public/portal/embedded-wallet/sdk-provider.mjs');", /forbidden import/],
+    ['a missing dynamic target', 'src/wallet/unreviewed.mjs', "export const load = () => import('./missing.mjs');", /missing\/outside dependency/],
+    ['a variable dynamic target', 'src/wallet/unreviewed.mjs', 'export const load = name => import(name);', /dynamic import target is not a quoted string/],
+    ['a concatenated dynamic target', 'src/wallet/unreviewed.mjs', "export const load = name => import('./' + name);", /dynamic import target is not a quoted string/],
+    ['a template dynamic target', 'src/wallet/unreviewed.mjs', 'export const load = () => import(`../client-errors.mjs`);', /dynamic import target is not a quoted string/],
+    ['a dynamic import without a target', 'src/wallet/unreviewed.mjs', 'export const load = () => import();', /dynamic import target is not a quoted string/],
   ];
   for (const [name, path, source, error] of cases) {
     await t.test(name, () => {
