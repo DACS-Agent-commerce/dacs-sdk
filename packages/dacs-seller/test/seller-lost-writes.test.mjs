@@ -176,9 +176,13 @@ for (const { title, kind, suffix, address: addressFor, start, askAgain } of CUT_
 
 // What the node answers about a lost CREATE `tx`, in place of its clear "I do not have it, and its number is unused".
 const lookupOf = (call, tx, message) => call?.message === message && call.data?.hash === tx.hash;
-const feeChanged = (call, tx) => (call?.extra === 'confirmTx' && call.data.hash === tx.hash
-  ? ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: { type: 'gas', amount: '2' }, transaction: call.data },
-    signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } }) : undefined);
+// A confirmation that names a fee; the node's usual one names none.
+const namesFee = (call) => {
+  if (call?.extra !== 'confirmTx') return undefined;
+  const { network_fee, rpc_fee, additional_fee } = call.data.content.transaction_fee;
+  return ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: { fees: { network_fee, rpc_fee, additional_fee } }, transaction: call.data },
+    signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
+};
 const numberUsed = (call, tx) => (call?.message === 'getAddressNonce' ? ok(tx.content.nonce) : undefined);
 const emptyLookup = (call, tx) => (lookupOf(call, tx, 'getTxByHash') ? { result: 200, response: null, require_reply: false, extra: null } : undefined);
 const foundButUnknown = (call, tx) => (lookupOf(call, tx, 'getTxByHash') ? ok({ ...tx, status: 'confirmed', blockNumber: 1 }) : undefined);
@@ -198,7 +202,7 @@ function answerAbout(node, tx, answer) {
   let on = true;
   node.reply = async (row) => {
     const given = on ? answer(callOf(row), tx) : undefined;
-    return given === undefined ? reply(row) : jsonResponse(given);
+    return given === undefined ? reply?.(row) : jsonResponse(given);
   };
   return () => { on = false; };
 }
@@ -215,17 +219,20 @@ const oldRecord = (profile) => async (session, hash) => {
 const LOST_LISTINGS = [
   { title: 'the node clearly misses it and takes the resend', sends: 2, landed: true },
   { title: 'the node clearly misses it and loses the resend too', sends: 2 },
-  { title: 'the fee in the new confirmation changed', sends: 1, answer: feeChanged },
+  { title: 'the new confirmation names a fee and the first named none', sends: 1, answer: namesFee },
+  { title: 'the first confirmation named a fee and the new one names none', sends: 1, first: namesFee },
   { title: 'its transaction number was used meanwhile', sends: 1, answer: numberUsed },
   { title: 'the lookup of its hash is empty', sends: 1, answer: emptyLookup },
   { title: 'the status is unknown but the lookup finds it', sends: 1, answer: foundButUnknown },
   { title: 'the kept record names no submission format', sends: 1, record: oldRecord(undefined) },
   { title: 'the kept record names an older submission format', sends: 1, record: oldRecord('hash-or-validator-relay/v2') },
 ];
-for (const { title, sends, landed = false, answer = () => undefined, record = async () => {} } of LOST_LISTINGS) {
+for (const { title, sends, landed = false, first = () => undefined, answer = () => undefined, record = async () => {} } of LOST_LISTINGS) {
   test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once, unchanged' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
     const { world, session, listing } = await listingWorld(t), { node } = world;
+    const endFirst = answerAbout(node, null, first);
     const { hash } = await seedPendingCreate(world, listing), [lost] = structuredClone(node.broadcasts);
+    endFirst();
     const signatures = () => world.trace.events().filter((event) => event === 'sign').length;
     await record(session, hash);
     answerAbout(node, lost, landed ? takesResend(node) : answer);
@@ -247,7 +254,7 @@ for (const { title, sends, landed = false, answer = () => undefined, record = as
 
 const LOST_PAYMENT_RECORDS = [
   { title: 'the node clearly misses it', held: null },
-  { title: 'the fee in the new confirmation changed, until the kept fee is confirmed again', held: feeChanged },
+  { title: 'the new confirmation names a fee, until one names none again', held: namesFee },
 ];
 for (const { title, held } of LOST_PAYMENT_RECORDS) {
   test(`a lost payment record is sent again once, unchanged, and the paid order is delivered when ${title}`, { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
