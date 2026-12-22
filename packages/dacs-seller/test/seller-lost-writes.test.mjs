@@ -74,12 +74,12 @@ for (const { title, fault, left, restart, ask } of LOST_DELIVERIES) {
     const happened = fault(world, job);
     const cut = await job.claimOnWire(txHash);
     assert.equal(happened(), true, 'the fault happened during the first claim');
-    assert.equal(cut.status, 503, cut.text);
+    assert.equal(cut.status, 503, 'the cut claim reports no delivery');
     assert.deepEqual(sent(world.createCounts(address)), left, 'what the cut claim signed and sent');
     if (restart) await world.reopen();
 
     const answer = await ask(world, job, txHash);
-    assert.deepEqual([answer.status, answer.body.status, answer.body.delivery?.status], [200, 'payment-evidenced', 'delivery-ready'], answer.text);
+    assert.deepEqual([answer.status, answer.body.status, answer.body.delivery?.status], [200, 'payment-evidenced', 'delivery-ready']);
     const again = await job.claimOnWire(txHash);
     assert.deepEqual([again.status, deliveryOf(again)], [200, deliveryOf(answer)], 'a later request gets the same delivery');
     assert.deepEqual(sent(world.createCounts(address)), ONCE, 'one Deliverable CREATE, signed once and sent once');

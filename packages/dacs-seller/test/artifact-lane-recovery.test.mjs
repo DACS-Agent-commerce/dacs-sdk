@@ -118,15 +118,15 @@ for(const outcome of ['crash','unknown','unbound','hash-save-crash'])test(`accep
  assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);
  assert.equal(w.resends.length,0);
 });
-for(const [changed,damage] of [['content',row=>{row.signedTransaction.content.nonce+=1;}],['signature',row=>{row.signedTransaction.signature.data='00'.repeat(64);}]])test(`a wallet lane whose signed ${changed} differs from the public copy stays held until the exact CREATE is read back`,async()=>{
+for(const [changed,damage] of [['content',row=>{row.signedTransaction.content.timestamp+=1;}],['signature',row=>{row.signedTransaction.signature.data='00'.repeat(64);}]])test(`a wallet lane whose signed ${changed} differs from the public copy stays held until the exact CREATE is read back`,async()=>{
  const w=await world({sourceCopy:true});await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
- w.include();
+ w.include();w.controls.nonce=1;
  const original=await w.journal.get('demo/wallet/lane'),damaged=structuredClone(original);damage(damaged);
  await w.journal.put('demo/wallet/lane',damaged);
  for(let restart=0;restart<2;restart++)await assert.rejects(w.publish(w.open(),jobs[1]),{code:'indeterminate',message:/differs from its original public projection/});
  assert.deepEqual(await w.journal.get('demo/wallet/lane'),damaged);
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
- await w.journal.put('demo/wallet/lane',original);w.controls.nonce=1;
+ await w.journal.put('demo/wallet/lane',original);
  await assert.rejects(w.publish(w.open(),jobs[1]),/interrupted/);
  assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,0);
 });
