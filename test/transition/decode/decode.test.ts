@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -397,10 +397,32 @@ it("product code that names a path into the trial is refused", () => {
 it("a build or release script that names all of test is refused", () => {
   const copies = { "packages/dacs-node/scripts/copy.mjs": `cpSync(new URL("../../../test", import.meta.url), new URL("../dist", import.meta.url));`,
     "packages/dacs-client/scripts/glob.mjs": `globSync("../../test/*/src/**/*.ts");`, "scripts/copy.mjs": `cpSync("./test/", "dist/test");`,
-    "scripts/deep/up.mjs": `new URL('../../test', import.meta.url);` };
+    "scripts/deep/up.mjs": `new URL('../../test', import.meta.url);`,
+    "scripts/join.mjs": `await cp(join(repoRoot, "test"), join(repoRoot, "dist", "test"), { recursive: true });`,
+    "scripts/bare.mjs": `cpSync("test", "dist/test", { recursive: true });`,
+    "packages/dacs-node/scripts/up.mjs": `cpSync(resolve(here, "..", "..", "..", "test"), out);`,
+    "scripts/template.mjs": "cpSync(`${root}/test`, out);", "scripts/shell.mjs": `execSync("cp -r test dist/test");`,
+    "scripts/spawn.mjs": `spawnSync("cp", ["-r", "test", "dist/"]);`, "scripts/pack.sh": "cp -r test dist/",
+    "packages/dacs-node/build/copy.mjs": `cpSync("../../test", "dist/test");` };
   assert.deepEqual(sourceProblems(copies), Object.keys(copies).map(path => path + ": names all of test"));
   assert.deepEqual(sourceProblems({ "packages/dacs-client/scripts/own.mjs": `new URL("../test", import.meta.url); spawn("npm", ["test"]);`,
+    "packages/dacs-client/scripts/own-copy.mjs": `cpSync("test", out); cpSync(join(here, "test"), out);`,
+    "scripts/host.mjs": `await cp(join(repoRoot, HOST, "test"), join(host, "test"), { recursive: true });`,
     "packages/dacs-client/src/k.mjs": `const link = "../../../test";`, "scripts/policy.json": `{ "forbidden": ["test/**/*"] }` }), []);
+});
+it("the check of the packed archives refuses a copy of the trial in every package, however it was made", async () => {
+  const at = (path: string) => new URL("../../../" + path, import.meta.url);
+  const { pathPattern } = await import(at("scripts/release-policy-rules.mjs").href) as { pathPattern: (glob: string) => RegExp };
+  const policy = JSON.parse(readFileSync(at("scripts/release-policy.json"), "utf8")) as { packages: { name: string; allow: string[] }[] };
+  assert.equal(policy.packages.length, 5);
+  for (const folder of trialFolders.filter(name => existsSync(at("test/" + name)))) {
+    const code = readdirSync(at("test/" + folder), { recursive: true }).map(String).filter(path => path.endsWith(".ts"));
+    assert(code.length > 0, folder);
+    for (const { name, allow } of policy.packages) for (const target of ["test", "dist/test", "src/test"]) for (const path of code) {
+      const packed = `${target}/${folder}/${path.replaceAll("\\", "/")}`;
+      assert(!allow.some(glob => pathPattern(glob).test(packed)), `${name} would ship ${packed}`);
+    }
+  }
 });
 it("the search on disk reads every source file, refuses links and skips installed packages", () => {
   const base = mkdtempSync(resolve(tmpdir(), "trial-sources-")), at = (path: string) => resolve(base, path);

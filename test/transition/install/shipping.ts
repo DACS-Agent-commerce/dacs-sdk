@@ -103,12 +103,23 @@ export function releaseProblems(changed: Changed = {}) {
     ...builds.flatMap(folder => buildProblems(folder, changed))];
 }
 
+// What a copy call, a cp command or a spawned cp names. A folder held in a variable stands for the package's own folder.
+function copied(text: string) {
+  const words = (list: string) => [...list.matchAll(/["'`]([^"'`]*)["'`]/g)].map(([, word = ""]) => word.replace(/^\$\{[\w.]+\}/, "."));
+  const calls = /\b(?:cp|cpSync|copyFile|copyFileSync)\(\s*(?:(?:join|resolve)\(\s*[\w.]+\s*((?:,\s*["'`][^"'`]*["'`]\s*)+)\)|(["'`][^"'`]*["'`]))/g;
+  return [...[...text.matchAll(calls)].map(([, parts, whole = ""]) => words(parts ?? whole).join("/")),
+    ...[...text.matchAll(/\bcp(?:\s+-\w+)*\s+([^\s"'`;&|]+)/g)].map(([, source = ""]) => source),
+    ...[...text.matchAll(/["'`]cp["'`]\s*,\s*\[([^\]]*)\]/g)].flatMap(([, list = ""]) => words(list))];
+}
+
 // A build or release script can copy all of test. Its paths start from the package's folder or from its own,
 // which lies deeper, so more steps up lead to the same place. JSON there is data, such as the release policy's list
-// of paths that may not ship.
+// of paths that may not ship. No search of texts finds every way to copy; the check of the packed archive is the last word.
 function namesAllOfTest(path: string, text: string) {
-  const [, owner] = /^((?:packages\/[^/]+\/)?)scripts\//.exec(path) ?? [];
-  if (owner === undefined || path.endsWith(".json")) return false;
+  const [owner = ""] = /^packages\/[^/]+\//.exec(path) ?? [];
+  if (path.endsWith(".json")) return false;
+  if (copied(text).some(entry => reach(owner, "./" + entry) === 2)) return true;
+  if (!path.startsWith(owner + "scripts/")) return false;
   const quoted = [...text.matchAll(/(["'`])([.\w\\/*?{},-]+)\1/g)].map(([, , entry = ""]) => entry);
   return quoted.some(entry => /[\\/]/.test(entry) && reach(owner, entry) === 2);
 }
