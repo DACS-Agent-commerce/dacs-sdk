@@ -33,7 +33,7 @@ function errorsFile(table = { "schema.invalid_field": "permanent", "net.timeout"
   return `const codeCategory = ${JSON.stringify(table)} as const satisfies Record<string, string>;\n${CLASSES}\n`;
 }
 
-type Retained = { path: string; throw: string; reason?: string };
+type Retained = { path: string; throw: string; reason?: string; count?: unknown };
 
 /** A repo whose `src/migrated.ts` is declared migrated unless `migrated` says otherwise. */
 function problemsOf(source: string, options: { retained?: Retained[]; migrated?: string[]; extra?: Record<string, string> } = {}): string[] {
@@ -296,6 +296,49 @@ describe("error code check", () => {
     ] })).toEqual([
       'tools/lint/error-codes.json: retained throw `new Error("unreachable")` in src/migrated.ts has no reason',
       'tools/lint/error-codes.json: retained throw `new Error("gone")` in src/migrated.ts matches no plain throw',
+    ]);
+  });
+
+  const assertion = { path: "src/migrated.ts", throw: "new TypeError()", reason: "programmer assertion" };
+  const first = "export function a() { throw new TypeError(); }";
+  const second = "export function b() { throw new TypeError(); }";
+
+  it("accepts the declared number of retained throws per file", () => {
+    expect(problemsOf([first, second].join("\n"), {
+      migrated: ["src/", "src/migrated.ts"],
+      extra: { "src/other.ts": first },
+      retained: [{ ...assertion, count: 2 }, { ...assertion, path: "src/other.ts", count: 1 }],
+    })).toEqual([]);
+  });
+
+  it("refuses an extra identical retained throw", () => {
+    expect(problemsOf([first, second].join("\n"), { retained: [{ ...assertion, count: 1 }] })).toEqual([
+      "tools/lint/error-codes.json: retained throw `new TypeError()` in src/migrated.ts count mismatch (expected 1, found 2)",
+    ]);
+  });
+
+  it("counts whitespace variants together when count is omitted", () => {
+    const source = [first, "export function b() { throw new   TypeError(); }"].join("\n");
+    expect(problemsOf(source, { retained: [assertion] })).toEqual([
+      "tools/lint/error-codes.json: retained throw `new TypeError()` in src/migrated.ts count mismatch (expected 1, found 2)",
+    ]);
+  });
+
+  it("refuses fewer retained throws than declared", () => {
+    expect(problemsOf("throw SyntaxError();", { retained: [{ ...assertion, throw: "SyntaxError()", count: 2 }] })).toEqual([
+      "tools/lint/error-codes.json: retained throw `SyntaxError()` in src/migrated.ts count mismatch (expected 2, found 1)",
+    ]);
+  });
+
+  it("refuses duplicate retained entries after collapsing whitespace", () => {
+    expect(problemsOf(first, { retained: [assertion, { ...assertion, throw: "new  TypeError()" }] })).toEqual([
+      "tools/lint/error-codes.json: duplicate retained throw `new  TypeError()` in src/migrated.ts",
+    ]);
+  });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1", true, null])("refuses invalid retained throw count %j", (count) => {
+    expect(problemsOf(first, { retained: [{ ...assertion, count }] })).toEqual([
+      "tools/lint/error-codes.json: retained throw `new TypeError()` in src/migrated.ts must have a positive safe integer count",
     ]);
   });
 
