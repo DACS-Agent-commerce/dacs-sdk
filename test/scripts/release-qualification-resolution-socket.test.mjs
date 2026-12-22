@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import * as files from "node:fs/promises";
 import { connect } from "node:net";
@@ -17,11 +18,14 @@ const invocation = { code: "test_run_unobserved", reason: "runner-invocation" };
 const mismatch = { code: "test_run_unobserved", reason: "resolution-mismatch" };
 
 async function setup(t, pathBytes) {
-  const root = await files.realpath(tmpdir());
-  // Allow for the slash, six random characters and the 42-byte socket suffix.
-  const available = (pathBytes ?? 100) - Buffer.byteLength(root) - 49;
-  const prefix = "s".repeat(pathBytes ? available : Math.min(1, available));
-  const parent = await files.mkdtemp(`${root}/${prefix}`);
+  let root = await files.realpath(tmpdir());
+  // The socket path adds a slash, "s", six random characters and a 42-byte suffix to the root. A long root would pass the limit.
+  if (Buffer.byteLength(root) > 40) root = await files.realpath("/tmp");
+  const top = await files.mkdtemp(join(root, "s"));
+  // Nest the parent so that the socket path has exactly pathBytes bytes.
+  const nested = pathBytes === undefined ? 0 : pathBytes - Buffer.byteLength(top) - 43;
+  const parent = pathBytes === undefined ? top : join(top, "n".repeat(nested));
+  if (parent !== top) await files.mkdir(parent);
   let socket;
   t.after(async () => {
     try {
@@ -31,7 +35,7 @@ async function setup(t, pathBytes) {
       }
       assert.ok((await files.lstat(parent)).isDirectory());
     } finally {
-      await files.rm(parent, { recursive: true, force: true });
+      await files.rm(top, { recursive: true, force: true });
     }
   });
   await files.chown(parent, observerUid, socketGid);
@@ -76,6 +80,21 @@ async function client(path) {
   return { stream, closed: once(stream, "close") };
 }
 
+/** Resolves the listener's side of the next connection and what it reports before it closes. */
+function nextAccepted(t) {
+  return new Promise(resolve => {
+    const name = "net.server.socket";
+    const listener = ({ socket }) => {
+      unsubscribe(name, listener);
+      const events = [];
+      for (const event of ["end", "error"]) socket.on(event, () => events.push(event));
+      resolve({ socket, events });
+    };
+    subscribe(name, listener);
+    t.after(() => unsubscribe(name, listener));
+  });
+}
+
 async function send(path, ...pieces) {
   const { stream, closed } = await client(path);
   for (const piece of pieces) stream.write(piece);
@@ -112,17 +131,23 @@ test("the resolution socket keeps whole lines and refuses a damaged log or an un
     assert.equal(entry.gid, socketGid);
     assert.equal((await files.lstat(socketPath)).mode & 0o7777, 0o660);
     await send(socketPath, '{"a":', '1}\n');
-    const { stream, closed } = await client(socketPath);
-    stream.write("part");
     await send(socketPath, '{"b":2}\n');
-    stream.end("ial\n");
-    await closed;
-    assert.deepEqual(await finish(), Buffer.from('{"a":1}\n{"b":2}\npartial\n'));
+    assert.deepEqual(await finish(), Buffer.from('{"a":1}\n{"b":2}\n'));
     await assert.rejects(finish(), withCause(mismatch, "ERR_SERVER_NOT_RUNNING"));
     const disposal = dispose();
     await disposal;
     assert.equal(dispose(), disposal);
     assert.deepEqual(calls.rm, [[directory, { recursive: true, force: true }]]);
+  });
+
+  await t.test("keeps a line whole when another connection writes between its pieces", async t => {
+    const { socketPath, finish } = await openSocket(t);
+    const { stream, closed } = await client(socketPath);
+    stream.write("part");
+    await send(socketPath, '{"b":2}\n');
+    stream.end("ial\n");
+    await closed;
+    assert.deepEqual(await finish(), Buffer.from('{"b":2}\npartial\n'));
   });
 
   await t.test("keeps a line of exactly one mebibyte and refuses one byte more", async t => {
@@ -143,6 +168,33 @@ test("the resolution socket keeps whole lines and refuses a damaged log or an un
     const { socketPath, finish } = await openSocket(t);
     await send(socketPath, '{"a":1}\n{"b"');
     await assert.rejects(finish(), mismatch);
+  });
+
+  await t.test("refuses a connection that drops mid-line, with or without an end event", async t => {
+    for (const side of ["client", "listener"]) {
+      const { socketPath, finish } = await openSocket(t);
+      const accepted = nextAccepted(t);
+      const { stream, closed } = await client(socketPath);
+      const { socket, events } = await accepted;
+      const received = once(socket, "data");
+      stream.write('{"a":1}\n{"b"');
+      await received;
+      // Destroying the accepted side closes it with neither an end nor an error event.
+      (side === "client" ? stream : socket).destroy();
+      await assert.rejects(finish(), mismatch, side);
+      await closed;
+      if (side === "listener") assert.deepEqual(events, []);
+    }
+  });
+
+  await t.test("refuses a log after the listener reports an error", async t => {
+    const { socketPath, finish } = await openSocket(t);
+    const accepted = nextAccepted(t);
+    const { closed } = await client(socketPath);
+    const { socket } = await accepted;
+    socket.server.emit("error", Object.assign(new Error("accept failed"), { code: "EMFILE" }));
+    await closed;
+    await assert.rejects(finish(), withCause(mismatch, "EMFILE"));
   });
 
   await t.test("keeps exactly the report limit and refuses one byte more in total", async t => {
@@ -214,12 +266,16 @@ test("the resolution socket keeps whole lines and refuses a damaged log or an un
       const { open, calls, fs, parent } = await setup(t);
       const { mkdir } = fs;
       fs.mkdir = async (path, options) => {
-        if (fault === "link") return files.symlink(target.parent, path);
+        if (fault === "link") {
+          calls.mkdir.push([path, options]);
+          return files.symlink(target.parent, path);
+        }
         await mkdir(path, options);
         if (typeof fault === "number") await files.chmod(path, fault);
       };
       if (fault === "group") changeGroup(fs, path => path !== parent);
       await assert.rejects(open(), invocation);
+      assert.equal(calls.mkdir.length, 1);
       assert.deepEqual(calls.chmod, []);
       assert.equal(calls.rm.length, 1);
       await assert.rejects(files.lstat(calls.rm[0][0]), { code: "ENOENT" });
@@ -248,6 +304,22 @@ test("the resolution socket keeps whole lines and refuses a damaged log or an un
     assert.ok((await files.lstat(calls.mkdir[0][0])).isDirectory());
   });
 
+  await t.test("reports a file error as its own refusal and keeps that error as the cause", async t => {
+    const { open, calls, fs, parent } = await setup(t);
+    const { lstat } = fs;
+    const foreign = Object.assign(new QualificationEvidenceError("test_run_incomplete", "other check"), { reason: "report-missing" });
+    fs.lstat = async path => {
+      if (path !== parent) throw foreign;
+      return lstat(path);
+    };
+    await assert.rejects(open(), error => {
+      assert.deepEqual({ code: error.code, reason: error.reason }, invocation);
+      assert.equal(error.cause, foreign);
+      return true;
+    });
+    assert.equal(calls.rm.length, 1);
+  });
+
   await t.test("refuses a socket with the wrong group after listening and closes it", async t => {
     const { open, calls, fs } = await setup(t);
     changeGroup(fs, path => path.endsWith("/r.sock"));
@@ -265,6 +337,9 @@ test("the resolution socket keeps whole lines and refuses a damaged log or an un
     await dispose();
     await closed;
     await waiting;
-    await assert.rejects(finish(), mismatch);
+    await assert.rejects(finish(), withCause(mismatch, "ERR_SERVER_NOT_RUNNING"));
+    const idle = await openSocket(t);
+    await idle.dispose();
+    await assert.rejects(idle.finish(), withCause(mismatch, "ERR_SERVER_NOT_RUNNING"));
   });
 });
