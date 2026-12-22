@@ -302,33 +302,53 @@ function olderPinBinding(binding) {
   return { ...restamped, bindingId: id };
 }
 
+// Changes the connection while `publishing` waits for `fence`, which the test holds, then calls `free`: the holder logs
+// `fence-freed` and lets the fence go. `askNext(granted)` asks for the same fence and calls `granted` once it has it. A fence is
+// granted in request order, so the publish makes its next stop check after `fence-freed` and before `next-granted` only if it
+// was already waiting when the connection changed. A publish that ended before it waited fails that order too. Resolves its outcome.
+async function switchWhileWaiting(trace, publishing, { fence, askNext, free }) {
+  let ended = false;
+  publishing.then(() => { ended = true; });
+  while (!ended && trace.fenceReached() !== fence) await turns(1);
+  const switched = trace.baseline();
+  trace.switchConnection();
+  const asked = askNext(() => trace.mark('next-granted'));
+  free();
+  const [outcome] = await Promise.all([publishing, asked]);
+  const events = trace.events().slice(switched);
+  const [freed, resumed, next] = ['mark:fence-freed', 'stop', 'mark:next-granted'].map((event) => events.indexOf(event));
+  assert.ok(freed >= 0 && freed < resumed && resumed < next, `the publish was waiting for the ${fence} when the connection changed: ${events.join(' ')}`);
+  return outcome;
+}
+
 // Each case of the connection change before signing, in a fresh world: `arrange(world)` starts the publish with the change set
 // up and resolves its outcome; `reads` is the kit reads it makes (S, then F(sign)); `stage` is the anchor's intent afterwards:
 // `unsigned` when the wallet answered that it signed nothing, `intent` when the pass refused before the wallet was asked.
 // Either one is asked again from a fresh nonce.
 const CONNECTION_CASES = Object.freeze([
   { name: 'kit fence', reads: 1, stage: 'unsigned', async arrange({ world, effectBoundary, listing }) {
-    let release;
-    const held = new Promise((resolve) => { release = resolve; });
+    let release, entered;
+    const held = new Promise((resolve) => { release = resolve; }), holding = new Promise((resolve) => { entered = resolve; });
     const other = { operationId: 'TEST-fence-holder', lane: 'TEST-other-lane', kind: 'seller-create', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
       pinVersion: effectBoundaryBinding(effectBoundary).profile.pinVersion };
-    const holder = world.trace.asTest(() => effectBoundary.withFence(other, () => held, { context: jobPassContext('job-create', () => true) }));
+    const holder = world.trace.asTest(() => effectBoundary.withFence(other, async () => { entered(); await held; world.trace.mark('fence-freed'); },
+      { context: jobPassContext('job-create', () => true) }));
+    await holding;
     // The connection changes while the publish waits for the kit fence, after its pre-check read.
-    world.trace.when('kit-read', () => { world.trace.switchConnection(); release(); });
-    const outcome = await outcomeOf(publishListing(world, listing, () => true));
+    const outcome = await switchWhileWaiting(world.trace, outcomeOf(publishListing(world, listing, () => true)),
+      { fence: 'kit fence', askNext: (granted) => effectBoundary.replaceConnection(granted), free: release });
     await holder;
     return outcome;
   } },
-  { name: 'session fence', reads: 1, stage: 'unsigned', async arrange({ world, session, listing }, since) {
+  { name: 'session fence', reads: 1, stage: 'unsigned', async arrange({ world, session, listing }) {
     // The approval runs before the pass, so the caller's check is asked twice: the fence is taken on the second ask, right before runCreate.
-    let lease = null, asked = 0;
-    const authorize = async () => { asked += 1; if (asked === 2) lease = await session.acquireConnectionFence(); return true; };
-    const publishing = outcomeOf(publishListing(world, listing, () => true, { authorize }));
-    await kitReadLogged(world.trace, since);
-    await turns(SETTLE_TURNS);
-    world.trace.switchConnection();
-    lease.release();
-    return publishing;
+    let release, asked = 0;
+    const held = new Promise((resolve) => { release = resolve; });
+    const holdFence = async () => { const lease = await session.acquireConnectionFence(); held.then(() => { world.trace.mark('fence-freed'); lease.release(); }); };
+    const authorize = async () => { asked += 1; if (asked === 2) await holdFence(); return true; };
+    // The connection changes while the publish, which already owns the kit fence, waits for the session's.
+    return switchWhileWaiting(world.trace, outcomeOf(publishListing(world, listing, () => true, { authorize })),
+      { fence: 'session fence', askNext: (granted) => session.acquireConnectionFence().then((next) => { granted(); next.release(); }), free: release });
   } },
   { name: 'final authority read', reads: 2, stage: 'unsigned', async arrange({ world, listing }) {
     const hold = world.trace.holdKitRead('sign');
@@ -353,7 +373,7 @@ test('the connection changing at fence acquisition, the final authority read and
     const opened = await listingWorld(t);
     const original = opened.world.stages.local().connectionId;
     const since = opened.world.trace.baseline();
-    const outcome = await connectionCase.arrange(opened, since);
+    const outcome = await connectionCase.arrange(opened);
     assertOwnRefusal(outcome, 'tp1_local_binding_changed', { trace: opened.world.trace, since, historyCause: await historyCause(opened.session) });
     assert.equal(kitReadsSince(opened.world.trace, since), connectionCase.reads, `${connectionCase.name}: the kit reads before the refusal`);
     assert.equal((await intentOf(opened.session, opened.listing))?.stage, connectionCase.stage, `${connectionCase.name}: the intent stays askable`);
