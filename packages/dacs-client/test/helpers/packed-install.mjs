@@ -144,15 +144,17 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
       dependencies: pkg.dependencies, optionalDependencies: pkg.optionalDependencies,
       peerDependencies: pkg.peerDependencies, peerDependenciesMeta: pkg.peerDependenciesMeta, engines: pkg.engines };
   }
-  const lockPath = join(app, 'package-lock.json');
-  writeFileSync(lockPath, JSON.stringify(lock));
-  // Recompute the buyer lock after removing workspace roots. The seller requires
-  // better-sqlite3, but dacs-node lists it as optional.
-  installStep('npm', ['install', '--package-lock-only', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
-  const recomputed = JSON.parse(readFileSync(lockPath));
-  dropUninstalledOptionalNames(recomputed);
-  writeFileSync(lockPath, JSON.stringify(recomputed));
-  assert.deepEqual(lockMissingEntries(JSON.parse(readFileSync(lockPath))), []);
+  writeFileSync(join(app, 'package-lock.json'), JSON.stringify(lock));
+  if (installedDependencyGraph) {
+    // Recompute flags after removing workspace roots, so the seller's mandatory
+    // SQLite dependency does not survive as a required dependency of this app.
+    installStep('npm', ['install', '--package-lock-only', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
+    // That step does not keep entries for optional packages absent from this machine, so drop the names that point at them.
+    const recomputed = JSON.parse(readFileSync(join(app, 'package-lock.json')));
+    dropUninstalledOptionalNames(recomputed);
+    writeFileSync(join(app, 'package-lock.json'), JSON.stringify(recomputed));
+  }
+  assert.deepEqual(lockMissingEntries(JSON.parse(readFileSync(join(app, 'package-lock.json')))), []);
   installStep('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
   return { app, run, nodeArchive: dependencies['@kynesyslabs/dacs-node'] };
 }

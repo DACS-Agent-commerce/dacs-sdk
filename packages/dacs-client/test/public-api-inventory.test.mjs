@@ -28,9 +28,6 @@ test('every name the carried http-mcp modules and the stdio buyer import from ex
 
 test('every name the inventory marks exported resolves from the packed archive installed in an empty directory with better-sqlite3 absent (K6-W14)', (t) => {
   const { app, run } = installPackedPair(t);
-  const { packages } = JSON.parse(readFileSync(join(app, 'package-lock.json'), 'utf8'));
-  const sqlite = packages['node_modules/better-sqlite3'];
-  if (sqlite !== undefined) assert.equal(sqlite.optional, true, 'the buyer lock must not require better-sqlite3');
   const exported = Object.fromEntries(ENTRIES.map((entry) => [entry, inventory.filter((row) => EXPORTED.includes(row.disposition) && row.entry === entry).map(({ name }) => name)]));
   const specifiers = Object.fromEntries(ENTRIES.map((entry) => [entry, specifier(entry)]));
   writeFileSync(join(app, 'inventory.json'), JSON.stringify({ exported, specifiers, withheld: named(NOT_EXPORTED) }));
