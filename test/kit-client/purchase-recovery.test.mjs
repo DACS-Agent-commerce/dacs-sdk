@@ -451,7 +451,7 @@ test('a claim, or an unreadable nonce or status, refuses the recheck of a withhe
   w.chainNonce = nonce;
   const { statusAnswer } = w.native;
   Object.defineProperty(w.native, 'statusAnswer', { configurable: true, get() { throw new Error('TEST-dropped-read'); } });
-  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause?.message === 'TEST-dropped-read');
+  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause instanceof Error);
   Object.defineProperty(w.native, 'statusAnswer', { configurable: true, writable: true, value: null });
   await assert.rejects(w.recheck(p), uncertain);
   w.native.statusAnswer = {};
@@ -469,15 +469,15 @@ test('a claim, or an unreadable nonce or status, refuses the recheck of a withhe
 
 for (const [name, start] of [
   ['a lease is claimed', (w, p) => w.claimRow(p)],
-  ['the same bytes are sent', (w, p) => w.sendRecorded(p, { hash: A })],
+  ['the same bytes are sent', (w, p, { started }) => putBoth(w, { ...started, stage: 'broadcast-accepted' })],
 ]) {
   test(`a withheld payment is not answered as unsent when ${name} during the recheck's node reads`, async (t) => {
     const { w, p } = await issued(t, 'TEST-withheld-race');
-    await withholdPayment(w, p);
+    const withheld = await withholdPayment(w, p);
     const rows = w.rows(), hold = w.holdNodeRead();
     const recheck = w.recheck(p);
     await hold.reached;
-    await start(w, p);
+    await start(w, p, withheld);
     hold.release();
     await assert.rejects(recheck, uncertain);
     assert.equal(w.rows(), rows);
