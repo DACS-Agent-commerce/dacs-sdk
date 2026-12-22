@@ -78,25 +78,40 @@ function agrees(input: Evidence, expected: Infer<typeof independent>) {
       network, payer, nonce, transitionDigest });
 }
 
-function deliveryEvidence(state: unknown, events: HistoryEvent[]) {
-  const protocol = isRecord(state) && isRecord(state.protocol) ? state.protocol : undefined;
-  const delivery = protocol?.delivery;
+function deliveryEvidence({ stage, delivery }: Record<string, unknown>, events: HistoryEvent[]) {
   const reports = events.filter(event => event.type === "protocol_delivery");
-  if (!reports.length && delivery == null && protocol?.stage !== "delivered") return "absent";
-  const delivered = protocol?.stage === "delivered" && isRecord(delivery) && delivery.status === "delivered";
+  if (!reports.length && delivery == null && stage !== "delivered") return "absent";
+  const delivered = stage === "delivered" && isRecord(delivery) && delivery.status === "delivered";
   const verified = reports.some(({ data }) => data.stage === "delivered" && data.outcome === "verified");
   return delivered && verified ? "matching" : "incomplete";
 }
 
 const paymentSources = new Set(["portal", "portal-wallet-error", "verify_deal", "source-readback", "retained-native-journal"]);
-// Each of these shows that a transfer was handed to a wallet, even if the handoff event is missing.
-const handoffEvidence = new Set(["payment_handoff", "broadcast_reported", "reported_hash_replaced", "payment_uncertain",
+// Each of these shows that a transfer was handed to a wallet, even if the handoff event is missing: events
+// and statuses, then the saved stages, the two commitment checks and the seller route used only after it.
+const handoffEvidence = new Set<unknown>(["payment_handoff", "broadcast_reported", "reported_hash_replaced", "payment_uncertain",
   "payment_failed", "payment_mismatch", "settled_verified", "superseded", "handoff_readback_only", "handoff_reissued",
   "handoff_nonce_consumed", "readback_refused", "cancel_deferred", "cancel_refused", "native_supersession_resolved",
   "native_supersession_pending", "native_nonce_resolved", "native_nonce_pending", "protocol_native_transfer_observed",
   "protocol_native_wallet_guard_issued", "protocol_native-evidence", "protocol_delivery", "protocol_chain-readback",
   "protocol_chain_readback_held", "protocol_delivery_deadline_overdue", "protocol_seller_resume_unresolved",
-  "protocol_seller_resume_restored", "protocol_seller_resume_included"]);
+  "protocol_seller_resume_restored", "protocol_seller_resume_included", "pointer_rejected", "payment-observed",
+  "payment-evidenced", "native-payment-evidence-held", "delivery-ready", "delivery-rejected", "delivered",
+  "handoff-reissue", "wallet-native-lane-read", "/dacs/v1/payments"]);
+const paymentFields = ["transfer", "paymentEvidence", "nativeEvidence", "nativePaymentLaneIssued", "delivery", "deliveryDeadline"];
+
+// A refusal by the wallet's source names its gate. A cancellation saves an empty fence only if nothing was handed over.
+function eventShowsHandoff({ type, data }: HistoryEvent) {
+  return [type, data.event, data.stage, data.savedStage, data.path, data.route].some(word => handoffEvidence.has(word)) ||
+    (type === "handoff_refused" && data.gate !== undefined) || (type === "cancelled" && data.nonceFence !== null);
+}
+
+// A cancelled purchase can have been handed over, so without its cancellation event the answer is yes.
+function handedOver(status: unknown, protocol: Record<string, unknown>, events: HistoryEvent[]) {
+  return handoffEvidence.has(status) || handoffEvidence.has(protocol.stage) ||
+    paymentFields.some(name => protocol[name] != null) || events.some(eventShowsHandoff) ||
+    (status === "cancelled" && !events.some(({ type }) => type === "cancelled"));
+}
 
 function history(input: Evidence, value: RecoveryValue) {
   const { binding, pointer, retained, sourceEvent, purchaseExpected } = input;
@@ -117,9 +132,10 @@ function history(input: Evidence, value: RecoveryValue) {
   if (row.id !== operationId || row.account_id !== subject.accountId || row.job_id !== subject.jobId ||
       row.request_hash !== request || typeof row.state !== "string") return;
   const state: unknown = JSON.parse(row.state);
+  const protocol: Record<string, unknown> = isRecord(state) && isRecord(state.protocol) ? state.protocol : {};
   const events: HistoryEvent[] = [];
   let audit = false, recorded = false;
-  let handoff = false, first: HistoryEvent | null = null, previous = 0;
+  let first: HistoryEvent | null = null, previous = 0;
   const rejectedHashes: string[] = [];
   for (const event of copy.events) {
     if (!isRecord(event) || event.operation_id !== operationId || typeof event.seq !== "number" ||
@@ -130,7 +146,6 @@ function history(input: Evidence, value: RecoveryValue) {
     if (!isRecord(data)) return;
     events.push({ seq, type, data });
     if (type === "payment_handoff" && data.expectedNonce !== nonce) return;
-    if (handoffEvidence.has(type)) handoff = true;
     if (type === "pointer_rejected") {
       if (!is(digest, data.txHash)) return;
       rejectedHashes.push(data.txHash);
@@ -149,8 +164,8 @@ function history(input: Evidence, value: RecoveryValue) {
     if (!sourceEvent) return "missing_source_copy";
     return "source_copy_mismatch";
   }
-  return { rejectedHashes, handoff, recorded, delivery: deliveryEvidence(state, events),
-    audit: audit ? "unresolved" : "blocked" } as const;
+  return { rejectedHashes, handoff: pointer !== null || handedOver(row.status, protocol, events), recorded,
+    delivery: deliveryEvidence(protocol, events), audit: audit ? "unresolved" : "blocked" } as const;
 }
 
 type History = Exclude<ReturnType<typeof history>, string | undefined>;
@@ -161,8 +176,7 @@ function corroborates(input: Evidence, facts: History, selected: Observation, cu
     if (retained || sourceEvent || current.kind !== "unknown") return false;
     if (pointer) return selected.why === "missing-source" && current.why === "missing-source";
     if (selected.why !== "missing-entry") return false;
-    return current.why === "missing-entry" || (!facts.handoff && !facts.rejectedHashes.length &&
-      (current.why === "no-handoff" || current.why === "refused"));
+    return current.why === "missing-entry" || (!facts.handoff && (current.why === "no-handoff" || current.why === "refused"));
   }
   if (!equal(selected.source, binding.source)) return false;
   if (selected.kind === "conflict" || selected.kind === "withheld") return equal(selected, current);
@@ -238,7 +252,8 @@ export function reconcile(input: Evidence, expected: Infer<typeof independent>) 
   if (!selected || journal.observations.length !== 1) return refuse("readJournalExport", rawDigests.journal, "ambiguous_entry");
   record("readJournalExport", rawDigests.journal, canonicalize(selected));
   const stepDigest = sha(recoveryBytes);
-  if (!corroborates(input, facts, selected, value.event.observation)) {
+  // A withheld entry agrees with the wallet alone, so the purchase's own records are asked here as well.
+  if (!corroborates(input, facts, selected, value.event.observation) || (facts.handoff && value.exposure === "none")) {
     return refuse("transitions.json", stepDigest, "inconsistent_observation");
   }
   if (!matchesRow(value)) return refuse("transitions.json", stepDigest, "invalid_transition");

@@ -331,10 +331,82 @@ test.each(["payment_handoff", "broadcast_reported", "reported_hash_replaced", "p
     assert.equal(result.trace.at(-2)?.outcome, "inconsistent_observation");
   }
 });
-// The client writes the first 13 both before and after a handoff, and the rest only without one.
+function contradicts(change: (operation: Case["operation"]) => void, delivery = "blocked") {
+  for (const id of ["no-send", "refusal"]) {
+    const sample = setup(id), { input, operation } = sample;
+    change(operation);
+    input.operationExport = sql(operation);
+    const { result, tuple } = inspect(sample, "journal");
+    assert.deepEqual(tuple, ["possible", "unresolved", delivery, "blocked"]);
+    assert.equal(result.trace.at(-2)?.outcome, "inconsistent_observation");
+  }
+}
+function add(operation: Case["operation"], type: string, data: Record<string, unknown>) {
+  operation.events.push({ seq: operation.events.length + 1, type, data });
+}
+test.each(["payment_handoff", "broadcast_reported", "payment_uncertain", "payment_failed", "payment_mismatch",
+  "settled_verified", "superseded"])("a saved status of %s contradicts a stop before handoff", status =>
+  contradicts(operation => Object.assign(operation, { status })));
+test("a settled purchase with a saved delivery contradicts a stop before handoff without any event", () =>
+  contradicts(operation => Object.assign(operation, { status: "settled_verified", state: delivered }), "unresolved"));
+const savedAfterHandoff: Record<string, unknown>[] = [{ stage: "payment-observed" }, { stage: "payment-evidenced" },
+  { stage: "native-payment-evidence-held" }, { stage: "delivery-ready" }, { stage: "delivery-rejected" }, { stage: "delivered" },
+  { transfer: {} }, { paymentEvidence: {} }, { nativeEvidence: {} }, { nativePaymentLaneIssued: true }, { delivery: {} },
+  { deliveryDeadline: {} }];
+test.each(savedAfterHandoff)("saved protocol state %j contradicts a stop before handoff", protocol =>
+  contradicts(operation => Object.assign(operation, { state: { protocol } }),
+    protocol.delivery || protocol.stage === "delivered" ? "unresolved" : "blocked"));
+const toldByData: [string, Record<string, unknown>][] = [["handoff_refused", { gate: null }], ["cancelled", { nonceFence: 6 }],
+  ["cancelled", {}], ["commitment_recheck_refused", { stage: "handoff-reissue" }],
+  ["commitment_recheck_refused", { stage: "wallet-native-lane-read" }], ["protocol_check_not_saved", { event: "protocol_delivery" }],
+  ["protocol_check_not_saved", { savedStage: "payment-observed" }], ["seller_request_recorded", { path: "/dacs/v1/payments" }],
+  ["protocol_seller_command_saved", { route: "/dacs/v1/payments" }]];
+test.each(toldByData)("%s with %j contradicts a stop before handoff", (type, data) =>
+  contradicts(operation => add(operation, type, data)));
+test("a cancelled purchase without its cancellation event contradicts a stop before handoff", () =>
+  contradicts(operation => Object.assign(operation, { status: "cancelled" })));
+test("records written before a handoff do not contradict a stop before handoff", () => {
+  const sample = setup("no-send"), { input, operation } = sample;
+  Object.assign(operation, { status: "cancelled", state: { protocol: { stage: "seller-committed", transfer: null, delivery: null } } });
+  add(operation, "commitment_recheck_refused", { stage: "handoff", reason: "agreement_missing" });
+  add(operation, "seller_request_recorded", { path: "/dacs/v1/proposals" });
+  add(operation, "handoff_refused", { reason: "payment_terms_cancelled", expectedNonce: 7 });
+  add(operation, "protocol_check_not_saved", { event: "protocol_agreement", stage: "agreement-signing", savedStage: "seller-committed" });
+  add(operation, "cancelled", { reason: "cancelled by account owner", nonceFence: null });
+  input.operationExport = sql(operation);
+  assert.deepEqual(inspect(sample).tuple, stopped);
+});
+test("a withheld entry clears a purchase only when its own records show no handoff", () => {
+  const sample = setup("no-send"), { input, operation, wrapper, current } = sample, { source } = input.binding;
+  const prior: Snapshot = { state: "clear", exposure: "none" };
+  wrapper.journal.entries.push({ key: source.entryKey, hash: issuedHash, status: "withheld" });
+  input.journalExport = bytes(wrapper);
+  input.purchaseExpected = { ...input.purchaseExpected, prior };
+  input.recoveryBytes = encode({ ...current, prior, event: { observation: { kind: "withheld", source, artifacts: [] }, nextExposure: "none" } });
+  assert.deepEqual(inspect(sample).tuple, stopped);
+  const pointed = { ...sample, input: { ...input, pointer: issuedHash } };
+  operation.status = "payment_handoff";
+  input.operationExport = sql(operation);
+  for (const doubtful of [pointed, sample]) {
+    const { result, tuple } = inspect(doubtful, "journal");
+    assert.deepEqual(tuple, ["possible", "unresolved", "blocked", "blocked"]);
+    assert.equal(result.trace.at(-2)?.outcome, "inconsistent_observation");
+  }
+});
+test("a stop before handoff is refused after a handoff even when exposure was already possible", () => {
+  const sample = setup("no-send"), { input, operation, current } = sample, prior: Snapshot = { state: "clear", exposure: "possible" };
+  input.purchaseExpected = { ...input.purchaseExpected, prior };
+  input.recoveryBytes = encode({ ...current, prior, event: { ...current.event, nextExposure: "possible" } });
+  assert.deepEqual(inspect(sample).tuple, ["possible", "blocked", "blocked", "blocked"]);
+  operation.status = "payment_handoff";
+  input.operationExport = sql(operation);
+  assert.equal(inspect(sample, "journal").result.trace.at(-2)?.outcome, "inconsistent_observation");
+});
+// The client writes the first 14 both before and after a handoff, and the rest only without one or never.
 test.each(["cancelled", "handoff_refused", "commitment_recheck_refused", "wallet_error", "seller_request_recorded",
   "seller_request_failed", "seller_suspended", "seller_resumed", "seller_dispatch_recorded", "protocol_seller_command_saved",
-  "protocol_seller_command_answered", "protocol_check_not_saved", "protocol_chain_pointer_kept",
+  "protocol_seller_command_answered", "protocol_check_not_saved", "protocol_chain_pointer_kept", "protocol_seller_approval_saved",
+  "agreement_pending", "agreement_rejected", "awaiting_approval", "protocol_step", "protocol_commitment_tuple_kept",
   "created", "approved", "expired", "terms_changed", "protocol_identity_requested", "protocol_identity_presented",
   "protocol_context-challenge", "protocol_agreement-context", "protocol_agreement-context-readback", "protocol_agreement",
   "protocol_agreement_identity_kept", "protocol_agreement_planned", "protocol_agreement_signed",
@@ -345,8 +417,10 @@ test.each(["cancelled", "handoff_refused", "commitment_recheck_refused", "wallet
   "protocol_seller_session_begun", "protocol_seller_session_begin_requested", "protocol_seller_session_begin_signed",
   "protocol_seller_session_capability_saved"])("%s does not contradict a stop before handoff", type => {
   for (const id of ["no-send", "refusal"]) {
-    const sample = setup(id), { input, operation } = sample, { events } = operation;
-    if (!events.some(event => event.type === type)) events.push({ seq: events.length + 1, type, data: {} });
+    const sample = setup(id), { input, operation } = sample;
+    // A cancellation with nothing handed over saves an empty fence.
+    const data = type === "cancelled" ? { nonceFence: null } : {};
+    if (!operation.events.some(event => event.type === type)) add(operation, type, data);
     input.operationExport = sql(operation);
     const { tuple, permittedCalls } = inspect(sample);
     assert.deepEqual([tuple, permittedCalls], [stopped, none]);

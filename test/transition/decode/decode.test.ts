@@ -10,6 +10,7 @@ import { decode } from "../../contracts/src/recovery/v1/decode.js";
 import { encode, TRANSITIONS_DIGEST } from "../../contracts/src/recovery/v1/encode.js";
 import table from "../../contracts/src/recovery/v1/transitions.json" with { type: "json" };
 import type { Expected, Exposure, Observation, Problem, RecoveryInput, Snapshot } from "../../contracts/src/recovery/v1/types.js";
+import { releaseProblems, sourceProblems, trialFolders } from "../install/shipping.js";
 
 const fixtures = fileURLToPath(new URL("../cases/v1/", import.meta.url));
 const inventoryPin = "b75255060fef2cfcd2ebb250774138b83132a4283fc3044dadeff57c8d8f4e92";
@@ -305,20 +306,97 @@ it("trial files create no workspace and leave release inputs unchanged", () => {
   const manifests = ["package.json", ...children.map(child => `packages/${child}/package.json`)];
   for (const path of [...manifests, "package-lock.json"]) assert(lstatSync(at(path)).isFile(), path);
   assert.deepEqual(JSON.parse(readFileSync(at("package.json"), "utf8")).workspaces, ["packages/*"]);
-  const records = manifests.map(path => `${path}\t${sha(readFileSync(at(path)))}\n`);
-  assert.equal(sha(Buffer.from(records.join(""))), "fde9b1cbfc326ac6e7e9ea47c85a49eb0de8f974dbe90ea182f4ea25a4d871f8");
-  assert.equal(sha(readFileSync(at("package-lock.json"))), "b3760e5abbdbd9badaf5803c25d40e9e387aa3559cf9a305ca31f51450bd9a84");
+  assert.deepEqual([...releaseProblems(), ...sourceProblems()], []);
   const packaging = ["package.json", "package-lock.json", "npm-shrinkwrap.json"];
   assert(lstatSync(at("test")).isDirectory());
   const names = readdirSync(at("test"));
   for (const name of names) assert(!packaging.includes(name), name);
-  const dirs = names.filter(name => ["contracts", "testkit", "transition"].includes(name)).map(name => at(`test/${name}`));
+  const dirs = names.filter(name => trialFolders.includes(name)).map(name => at(`test/${name}`));
   for (const dir of dirs) assert(lstatSync(dir).isDirectory(), dir);
   // Adding each directory to the list walks the whole tree without following links.
   for (const dir of dirs) for (const entry of readdirSync(dir, { withFileTypes: true })) {
     assert(!packaging.includes(entry.name) && !entry.isSymbolicLink(), resolve(dir, entry.name));
     if (entry.isDirectory()) dirs.push(resolve(dir, entry.name));
   }
+});
+/** The text of a JSON file in the repository after a change to its top level. */
+function rewritten(path: string, change: (data: Record<string, unknown>) => object) {
+  const data = JSON.parse(readFileSync(new URL("../../../" + path, import.meta.url), "utf8"));
+  return { [path]: JSON.stringify({ ...data, ...change(data) }) };
+}
+const client = "packages/dacs-client/package.json", seller = "packages/dacs-seller/package.json", pilot = "test/runtime/src/pilot/reconcile.ts";
+const manifestChanges: [string, string, object, string][] = [
+  ["a missing files list", "package.json", { files: undefined }, "without a files list npm packs the whole folder"],
+  ["the test folder in files", "package.json", { files: ["dist", "test"] }, "files names test"],
+  ["a trial folder in files", "package.json", { files: ["./test/adapters/"] }, "files names ./test/adapters/"],
+  ["a detour in files", "package.json", { files: ["docs/../test/testkit"] }, "files names docs/../test/testkit"],
+  ["a pattern in files", "package.json", { files: ["dist", "**/*.ts"] }, "files names **/*.ts"],
+  ["a pattern below test in files", "package.json", { files: ["test/{scripts,runtime}"] }, "files names test/{scripts,runtime}"],
+  ["a double negation in files", "package.json", { files: ["!!test"] }, "files names !!test"],
+  ["another package's files", seller, { files: ["src/", "../../test/contracts"] }, "files names ../../test/contracts"],
+  ["main", "package.json", { main: pilot }, "main names " + pilot],
+  ["types", client, { types: "../../test/contracts/src/recovery/v1/types.ts" }, "types names ../../test/contracts/src/recovery/v1/types.ts"],
+  ["bin", "package.json", { bin: { trial: "./" + pilot } }, "bin names ./" + pilot],
+  ["exports", "package.json", { exports: { "./trial": { import: "./" + pilot } } }, "exports names ./" + pilot],
+  ["an exports pattern", "package.json", { exports: { "./*": "./*" } }, "exports names ./*"],
+  ["imports", client, { imports: { "#trial": "../../" + pilot } }, "imports names ../../" + pilot],
+  ["a dependency", seller, { dependencies: { trial: "file:../../test/runtime" } }, "dependencies names file:../../test/runtime"],
+  ["a script that loads a trial file", "package.json", { scripts: { prepack: "node ./test/transition/crash/worker.mjs" } },
+    "scripts names ./test/transition/crash/worker.mjs"],
+  ["a script that copies the test folder", client, { scripts: { prepack: "cp -r '../../test' src" } }, "scripts names ../../test"],
+  ["any other entry", "package.json", { config: { extra: ["Test\\Runtime"] } }, "config names Test\\Runtime"],
+  ["a sixth workspace", "package.json", { workspaces: ["packages/*", "test/contracts"] }, "workspaces names test/contracts"],
+];
+it.each(manifestChanges)("a release that reaches the trial through %s is refused", (_, path, change, problem) =>
+  assert.deepEqual(releaseProblems(rewritten(path, () => change)), [`${path}: ${problem}`]));
+it.each(["files", "main", "module", "browser", "types", "typings", "typesVersions", "bin", "man", "directories", "exports", "imports",
+  "workspaces"])("the root's %s may not name the whole repository", field =>
+  assert.deepEqual(releaseProblems(rewritten("package.json", () => ({ [field]: ["./"] }))), [`package.json: ${field} names ./`]));
+it.each(["scripts", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides"])(
+  "the root's %s may not name all of test", field =>
+    assert.deepEqual(releaseProblems(rewritten("package.json", () => ({ [field]: { trial: "link:test" } }))), [`package.json: ${field} names link:test`]));
+it("a manifest or lockfile of another shape is refused", () => {
+  assert.deepEqual(releaseProblems({ "package.json": "[]" }), ["package.json: not an object"]);
+  assert.deepEqual(releaseProblems({ "package-lock.json": "{}" }), ["package-lock.json: no package list"]);
+  assert.deepEqual(releaseProblems({ "package-lock.json": `{"packages":{"pad":null}}` }), ["package-lock.json: invalid entry pad"]);
+});
+type Locked = Record<string, { version?: string; resolved?: string; link?: boolean; dependencies?: Record<string, string> }>;
+const lockChanges: [string, Locked, string][] = [
+  ["a workspace", { "test/contracts": { version: "0.0.0" } }, "the listed folders are not the root and its five workspaces"],
+  ["an install folder below test", { "test/contracts/node_modules/pad": { version: "1.0.0" } },
+    "the listed folders are not the root and its five workspaces"],
+  ["a link", { "node_modules/trial": { resolved: "test/runtime", link: true } }, "the links are not the root and its five workspaces"],
+  ["an archive", { "node_modules/trial": { resolved: "file:test/trial.tgz" } }, "node_modules/trial points into test"],
+  ["a workspace's dependency", { "packages/dacs-client": { dependencies: { trial: "file:../../test/runtime" } } }, "packages/dacs-client points into test"],
+];
+it.each(lockChanges)("a lockfile that reaches the trial through %s is refused", (_, entries, problem) => {
+  const lock = rewritten("package-lock.json", data => ({ packages: { ...Object(data.packages), ...entries } }));
+  assert.deepEqual(releaseProblems(lock), ["package-lock.json: " + problem]);
+});
+it("a published build that compiles more than its own source is refused", () => {
+  for (const path of ["tsconfig.build.json", "packages/create-dacs-agent/tsconfig.build.json", "packages/dacs-node/tsconfig.build.json"])
+    for (const change of [{ include: undefined }, { include: ["src", "../../test"] }, { files: ["../../" + pilot] }])
+      assert.deepEqual(releaseProblems(rewritten(path, () => change)), [path + ": compiles more than the package's own source"]);
+});
+it("product code that names a path into the trial is refused", () => {
+  const sources = { "src/a.ts": `import { reconcile } from "../test/runtime/src/pilot/reconcile.js";`,
+    "packages/dacs-client/src/b.mjs": "await import('../../../test/./contracts/src/recovery/v1/decode.js');",
+    "packages/dacs-client/scripts/c.mjs": `require("..\\\\..\\\\..\\\\test\\\\testkit\\\\recovery");`,
+    "packages/dacs-seller/templates/d.json": `{ "run": "node ../../TEST/transition/crash/worker.mjs" }`,
+    "packages/dacs-seller/src/e.mjs": `readFileSync(join(root, "test", "adapters", "store"));`,
+    "packages/create-dacs-agent/src/g.ts": `const pilot = "../../../test" + "/runtime/src/pilot";` };
+  assert.deepEqual(sourceProblems(sources), Object.keys(sources).map(path => path + ": names a path into the trial"));
+  const harmless = `// See test/contracts.test.ts and test/scripts.\nimport "./runtime/adapters.js";\nfetch("https://example.org/latest/runtime");`;
+  assert.deepEqual(sourceProblems({ "src/f.ts": harmless }), []);
+});
+it("ordinary version bumps, exclusions and a new outside dependency are accepted", () => {
+  const bumped = { version: "9.9.9", files: ["dist", "!**/*.map"], devDependencies: { typescript: "^9", "@types/node": "*" },
+    dependencies: { "left-pad": "npm:pad@9.9.9" },
+    scripts: { check: "npm test --workspace create-dacs-agent && npm run test && vitest run test/scripts/a.test.ts" } };
+  const changed = ["package.json", client, seller].map(path => rewritten(path, () => bumped));
+  const lock = rewritten("package-lock.json", data => ({ version: "9.9.9", packages: { ...Object(data.packages),
+    "node_modules/left-pad": { version: "9.9.9", resolved: "https://registry.npmjs.org/left-pad/-/left-pad-9.9.9.tgz" } } }));
+  assert.deepEqual(releaseProblems(Object.assign({}, ...changed, lock)), []);
 });
 it("the transition digest pins the reviewed file bytes", () =>
   assert.equal(TRANSITIONS_DIGEST, sha(readFileSync(new URL("../../contracts/src/recovery/v1/transitions.json", import.meta.url)))));

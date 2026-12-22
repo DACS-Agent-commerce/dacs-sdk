@@ -46,7 +46,7 @@ const eventTypes = new Set([
   "protocol_seller_resume_unresolved", "protocol_seller_session_requested", "protocol_seller_session_refused",
   "protocol_seller_session_delegated", "protocol_seller_session_message_saved", "protocol_seller_session_begun",
   "protocol_seller_session_begin_requested", "protocol_seller_session_begin_signed",
-  "protocol_seller_session_capability_saved",
+  "protocol_seller_session_capability_saved", "protocol_seller_approval_saved",
 ]);
 const reads = new Set(["none", "readOperation", "readSourceEvent", "readJournal", "requestProof"]);
 

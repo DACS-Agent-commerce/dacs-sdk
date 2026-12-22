@@ -6,6 +6,7 @@ import * as decoder from "../../contracts/src/recovery/v1/decode.js";
 import { encode, TRANSITIONS_DIGEST } from "../../contracts/src/recovery/v1/encode.js";
 import type { Expected, Observation, RecoveryInput, Snapshot } from "../../contracts/src/recovery/v1/types.js";
 import { expectView, type RawCase } from "../../testkit/recovery/v1/model.js";
+import { releaseProblems } from "../install/shipping.js";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url));
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -187,9 +188,7 @@ test("the purchase adapters join no workspace and ship in no package", () => {
   for (const path of [...manifests, lock, "test/adapters/legacy/client-purchase-v1/read.ts"]) expect(realpathSync(at(path))).toBe(realpathSync(at(".")) + "/" + path);
   const paths = [...readdirSync(at("test")), ...readdirSync(at("test/adapters"), { recursive: true, encoding: "utf8" })];
   const own = (path: string) => path.endsWith("package.json"), reaches = (entry: string) => /^(\W|test)|\.\.|[*?[{]/.test(entry);
-  const records = manifests.map(path => path + "\t" + sha(readFileSync(at(path))) + "\n").join("");
-  expect(sha(Buffer.from(records))).toBe("fde9b1cbfc326ac6e7e9ea47c85a49eb0de8f974dbe90ea182f4ea25a4d871f8");
-  expect(sha(readFileSync(at(lock)))).toBe("b3760e5abbdbd9badaf5803c25d40e9e387aa3559cf9a305ca31f51450bd9a84");
+  expect(releaseProblems()).toEqual([]);
   expect([readdirSync(at("packages")).sort(), workspaces, paths.filter(own), files.filter(reaches)]).toEqual([children, ["packages/*"], [], []]);
   expect([[...paths, "legacy/package.json"].filter(own), [...files, "test/adapters"].filter(reaches)]).toEqual([["legacy/package.json"], ["test/adapters"]]);
 });
@@ -307,6 +306,12 @@ test("malformed SQL, incomplete columns and unknown vocabulary quarantine the or
   for (const patch of [{ seq: 1 }, { seq: 4 }, { data: "{" }, { at: undefined }]) refused(s, "invalid_event", alter(patch));
   refused(s, "unknown_event", alter({ type: "other" }));
   refused(s, "malformed", s.original, s.expected, Buffer.from("{"));
+});
+test("a saved seller approval is read while a misspelled one is refused", () => {
+  const s = accepted(), { operation, events } = s.sql;
+  const renamed = (type: string) => bytes({ operation, events: events.map(e => e.seq === 2 ? { ...e, type } : e) });
+  accepted({ ...s, original: renamed("protocol_seller_approval_saved") });
+  refused(s, "unknown_event", renamed("protocol_seller_approval_save"));
 });
 test("repeated reads preserve inputs and hash the original SQL whitespace", () => {
   const s = accepted(), copy = sample("issued-match");
