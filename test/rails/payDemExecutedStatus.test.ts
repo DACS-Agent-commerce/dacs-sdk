@@ -2,7 +2,7 @@ import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/r
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  createPayDemRail,
+  createPayDemRail as createRail,
   payDemSettle,
   type PayDemRail,
   type PayDemRailConfig,
@@ -19,6 +19,10 @@ const TX_HASH = "85".repeat(32);
 const NONCE = 9;
 const BLOCK = 480_877;
 const AMOUNT_OS = "9500000000";
+
+/** A rail that saves every transfer. */
+const createPayDemRail: typeof createRail = (config) =>
+  createRail({ journalPreparedTransfer: async () => undefined, ...config });
 
 const sdk = vi.hoisted(() => ({
   broadcast: vi.fn(),

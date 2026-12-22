@@ -2338,9 +2338,15 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it("refuses a late same-nonce write at confirm without blocking the wallet", async () => {
+  it("refuses a late same-nonce write at confirm and keeps the wallet blocked", async () => {
     const { adapter, raw, wallet } = await makeAdapter();
     const signedConfirm = raw.tx.confirm.getMockImplementation();
+    const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
+    raw.nodeCall.mockImplementation(async (message: string) =>
+      message === "getAddressNonce" ? getAddressNonce
+        : message === "getLastBlockNumber" ? getLastBlockNumber
+          : L.getTransactionStatus);
+    raw.getTxByHash.mockResolvedValue(L.getTxByHash);
     // demosdk's own confirm reads the recorded answer and throws on valid:false.
     raw.tx.confirm = raw.DemosTransactions.confirm;
     raw.call = vi.fn(async () => lateWrite.confirmL.callReturned);
@@ -2361,7 +2367,9 @@ describe("DemosAdapter.anchorAndWait", () => {
       chainIdentity: "test-chain",
       wallet: wallet.toLowerCase(),
     });
-    expect(lease.snapshot.records.map((record) => record.stage)).toEqual(["prepared"]);
+    expect(lease.snapshot.records).toMatchObject([
+      { stage: "signed", txRef: refused.receipt.txRef },
+    ]);
     await lease.release();
 
     raw.tx.confirm = vi.fn(signedConfirm);
@@ -2371,8 +2379,9 @@ describe("DemosAdapter.anchorAndWait", () => {
         { value: 2 },
         { completion: "included", timeoutMs: 1_000, pollMs: 1 },
       ),
-    ).resolves.toMatchObject({ state: "included" });
-    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    ).rejects.toMatchObject({ code: "demos-write-unresolved" });
+    expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+    expect(raw.tx.broadcast).not.toHaveBeenCalled();
   });
 
   it("treats a thrown transport timeout as ambiguous until hash reconciliation", async () => {

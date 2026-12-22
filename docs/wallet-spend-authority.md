@@ -218,11 +218,16 @@ runtime user that owns the secret files:
    executed from the policy wallet to the agreed payee for the exact amount,
    with the fee the chain record shows, and it keeps one claim per transfer in
    its data directory's `transfers/` folder, so a transfer settles one hold even
-   across restarts. Only a payment found this way ends a DEM hold. At
-   reserve it records the wallet's next account nonce, and the buyer refuses to
-   broadcast a payment for that hold signed with any other nonce. If a DEM
+   across restarts. Only a payment found this way ends a DEM hold. The buyer
+   signs a DEM payment, saves its hash and nonce, takes and begins the hold at
+   the authorised maximum, and only then gives the signed payment to the node to
+   confirm. At reserve the lane records the wallet's next account nonce, and the
+   buyer refuses to give the node a payment for that hold signed with any other
+   nonce. If a DEM
    payment may have been sent and is not found, the buyer's Demos wallet stays
-   locked until the payment is found. That can take a long time. Do not start
+   locked until the payment is found. That includes a payment whose confirmation
+   failed, was refused or timed out, although it was never broadcast. It can take
+   a long time. Do not start
    another purchase from this wallet, and do not start a new lineage while it is
    locked. Nothing is sent again. Never reuse an epoch.
 8. In a dual-rail project one service on one address serves both lanes, because
@@ -287,6 +292,9 @@ the DEM lane. In each case the hold stays.
 The buyer reports these codes while a DEM payment is not found. Nothing is sent
 again in any of them, and no other purchase should start from this wallet:
 
+- `pay-dem-transfer-not-confirmed`: the node was given the signed transfer to
+  confirm, and the confirmation failed, was refused or was not usable. Nothing was
+  broadcast. The hold stays and the buyer looks for the transfer.
 - `pay-dem-prepared-transfer-pending`: the node does not show the transfer as
   executed. The hold stays and the buyer keeps looking for the transfer.
 - `pay-dem-prepared-transfer-invalid`: the node shows the transfer as failed or
@@ -299,5 +307,8 @@ again in any of them, and no other purchase should start from this wallet:
 
 A `pay-dem` hold that was released before is not taken again: a new reservation
 for the same payment is refused with `wallet-spend-released`. While a DEM
-transfer of a wallet is recorded as failed, each later Demos write of that wallet
-fails with `demos-write-unresolved` and is not sent.
+transfer or a record write of a wallet was saved for the node and is not found, or
+a DEM transfer is recorded as failed, each later Demos write of that wallet fails
+with `demos-write-unresolved` and is not sent. A saved entry without a transaction
+hash cannot be looked up: the message names its nonce, and an operator must check
+that nonce on the chain.

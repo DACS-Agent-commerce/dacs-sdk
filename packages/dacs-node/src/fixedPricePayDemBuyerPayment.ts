@@ -21,6 +21,7 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import type {
   DacsPayDemBuyerChainReconciliationV1,
   DacsPayDemBuyerPaymentAuthorityV1,
@@ -213,13 +214,15 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
 }
 
 /**
- * Reconcile only the exact signed hash retained before broadcast. A missing
+ * Reconcile only the exact signed hash saved before the node got it. A missing
  * prepared checkpoint requires operator recovery because actor-local backups
  * can roll back independently of the wallet authority and the Demos chain.
  * An included observation must attest `execution: "executed"` after checking
  * the bound confirmed transaction record, including the retained signed nonce;
- * otherwise the payment stays held. A transfer that is not found stays pending
- * for as long as it takes; no other chain state ends it.
+ * otherwise the payment stays held. The fee is the executed record's own debit
+ * (`totalDebitOs`), or the one saved with the transfer when the observation has
+ * none. A transfer that is not found stays pending for as long as it takes; no
+ * other chain state ends it.
  */
 export function createDacsFixedPricePayDemBuyerReconciliationV1(
   observeDemosTransfer: (txHash: string) => Promise<DemosTransferObservation>,
@@ -246,6 +249,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
         reasonCode: "pay-dem-chain-observation-unavailable" });
     }
     if (observation.status === "included") {
+      const networkFeeOs = payDemNetworkFeeOs(observation, prepared, payment);
       if ((observation.nonce !== undefined &&
           (typeof observation.nonce !== "number" ||
            !Number.isSafeInteger(observation.nonce) || observation.nonce < 0 ||
@@ -253,10 +257,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
           observation.txHash !== prepared.txHash ||
           observation.payer !== payment.payer || observation.payee !== payment.payee ||
           observation.amountOs !== payment.amountOs ||
-          prepared.confirmedTotalDebitOs === undefined ||
-          !INTEGER_RE.test(prepared.confirmedTotalDebitOs) ||
-          BigInt(prepared.confirmedTotalDebitOs) < BigInt(payment.amountOs) ||
-          BigInt(prepared.confirmedTotalDebitOs) > BigInt(payment.maxTotalDebitOs)) {
+          networkFeeOs === null) {
         return Object.freeze({ status: "operator-action" as const,
           reasonCode: "pay-dem-chain-observation-conflict" });
       }
@@ -264,7 +265,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
         return Object.freeze({ status: "indeterminate" as const,
           reasonCode: "pay-dem-chain-execution-unconfirmed" });
       }
-      if (observation.nonce === undefined) {
+      if (observation.nonce === undefined || networkFeeOs === undefined) {
         return Object.freeze({ status: "operator-action" as const,
           reasonCode: "pay-dem-chain-observation-conflict" });
       }
@@ -281,9 +282,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
           blockNumber: observation.blockNumber,
           txRefKind: "demos" as const,
           amountOs: observation.amountOs,
-          networkFeeOs: (
-            BigInt(prepared.confirmedTotalDebitOs) - BigInt(payment.amountOs)
-          ).toString(),
+          networkFeeOs,
         }),
       });
     }

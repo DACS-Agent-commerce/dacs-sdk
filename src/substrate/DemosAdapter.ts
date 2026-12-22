@@ -373,6 +373,9 @@ const JOURNAL_STAGE_RANK: Record<DemosWriteStage, number> = {
   "index-visible": 5,
 };
 
+/** Durable fee limits of one write and of every write under the same budget. */
+type DemosFeeBudget = NonNullable<AnchorWriteOnceOptions["feeBudget"]>;
+
 function queueWalletWrite<T>(
   key: string,
   waitForTurn: (turn: Promise<void>) => Promise<void>,
@@ -1210,20 +1213,107 @@ export class DemosAdapter implements SubstrateAdapter {
     return confirmedFeeOs;
   }
 
-  private reserveAggregateFeeBudget(
-    input: Readonly<{
-      budgetId: string;
-      maximumPerWriteFeeOs: bigint;
-      maximumTotalFeeOs: bigint;
-    }>,
-    confirmedFeeOs: bigint,
-  ) {
+  /**
+   * Refuse a signed write whose own fee is over a ceiling, while the node has
+   * nothing yet. A fee the signed content does not show is checked after `confirm`.
+   */
+  private async assertSignedFeeWithinCaps(
+    ctx: AnchorContext,
+    signed: unknown,
+    feeBudget?: DemosFeeBudget,
+  ): Promise<void> {
+    const ceilings = [this.config.maximumFeeOs, feeBudget?.maximumPerWriteFeeOs]
+      .filter((ceiling) => ceiling !== undefined);
+    const fee = isRecord(signed) && isRecord(signed.content)
+      ? signed.content.transaction_fee : undefined;
+    if (ceilings.length === 0 || fee === undefined) return;
+    const postFork = demosOsDenominationActivated(await this.waitFor(
+      ctx,
+      () => this.#requireDemos().getNetworkInfo(),
+      "signed fee ceiling",
+    ));
+    const feeOs = postFork === undefined
+      ? undefined : demosConfirmedTransactionFeeOs(fee, postFork);
+    if (feeOs !== undefined && ceilings.some((ceiling) => feeOs > ceiling)) {
+      throw this.fail(
+        ctx,
+        "prepare-failed",
+        `Demos signed transaction fee ${feeOs} OS exceeds its ceiling; the node was given nothing`,
+      );
+    }
+  }
+
+  /**
+   * Ask the node to confirm a write whose hash the journal already holds, then
+   * save the broadcast intent. `confirm` posts the whole signed transaction, so
+   * any failure from here on leaves the write possibly sent: its entry stays and
+   * the wallet waits for that transaction.
+   */
+  private async confirmSavedWrite(
+    ctx: AnchorContext,
+    signed: Parameters<Demos["tx"]["confirm"]>[0],
+    txRef: string,
+    feeBudget?: DemosFeeBudget,
+  ): Promise<Awaited<ReturnType<Demos["tx"]["confirm"]>>> {
+    const demos = this.#requireDemos();
+    try {
+      const validity = await this.waitFor(
+        ctx,
+        () => demos.tx.confirm(signed, demos),
+        "confirmation",
+      );
+      const { response } = validity as unknown as {
+        response?: { data?: { valid?: unknown; transaction?: { hash?: string } } };
+      };
+      if (isDemosTransportFailure(validity) || response?.data?.valid === false) {
+        throw new SubstrateError("the node did not confirm it");
+      }
+      const confirmedTxRef = response?.data?.transaction?.hash;
+      if (confirmedTxRef !== undefined && confirmedTxRef !== txRef) {
+        throw new SubstrateError(
+          `confirmation returned transaction hash ${confirmedTxRef}; expected ${txRef}`,
+        );
+      }
+      const confirmedFeeOs = await this.waitFor(
+        ctx,
+        this.assertConfirmedFeeWithinCap(validity, feeBudget !== undefined),
+        "confirmed fee ceiling",
+      );
+      if (this.remaining(ctx) <= 0) {
+        throw this.fail(ctx, "timeout", "timed out before broadcast");
+      }
+      await this.putActiveWrite(
+        "broadcast-intent",
+        feeBudget === undefined || confirmedFeeOs === undefined
+          ? {}
+          : { feeBudget: this.reserveAggregateFeeBudget(feeBudget, confirmedFeeOs) },
+      );
+      return validity;
+    } catch (error) {
+      throw this.fail(
+        ctx,
+        error instanceof AnchorWaitError ? error.code : "prepare-failed",
+        `Demos write ${txRef} may have been sent, but was not broadcast: ` +
+          `${error instanceof Error ? error.message : String(error)}. ` +
+          "Its journal entry is kept, so the wallet stays blocked until that " +
+          "transaction is found; nothing is resent.",
+        error,
+      );
+    }
+  }
+
+  /**
+   * The reservation of the active write at `feeOs`. Before `confirm` that is the
+   * per-write maximum, so the total limit holds while the real fee is unknown.
+   */
+  private reserveAggregateFeeBudget(input: DemosFeeBudget, feeOs: bigint) {
     const lease = this.activeWriteLease;
     if (!lease) throw new DacsError("Demos write journal lease is missing");
     let reserved = 0n;
     for (const record of lease.snapshot.records) {
       const budget = record.feeBudget;
-      if (budget?.budgetId !== input.budgetId) continue;
+      if (budget?.budgetId !== input.budgetId ||
+          record.writeId === this.activeWriteRecord?.writeId) continue;
       if (BigInt(budget.maximumTotalFeeOs) !== input.maximumTotalFeeOs) {
         throw new DacsError("Demos aggregate fee budget ceiling conflicts with its journal");
       }
@@ -1232,17 +1322,17 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       reserved += BigInt(budget.reservedFeeOs);
     }
-    if (confirmedFeeOs > input.maximumPerWriteFeeOs) {
+    if (feeOs > input.maximumPerWriteFeeOs) {
       throw new SubstrateError("Demos confirmed fee exceeds per-write purchase budget");
     }
-    if (reserved + confirmedFeeOs > input.maximumTotalFeeOs) {
+    if (reserved + feeOs > input.maximumTotalFeeOs) {
       throw new SubstrateError("Demos aggregate confirmed fee exceeds purchase budget");
     }
     return {
       budgetId: input.budgetId,
       maximumPerWriteFeeOs: input.maximumPerWriteFeeOs.toString(),
       maximumTotalFeeOs: input.maximumTotalFeeOs.toString(),
-      reservedFeeOs: confirmedFeeOs.toString(),
+      reservedFeeOs: feeOs.toString(),
     };
   }
 
@@ -2815,9 +2905,11 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Reconcile every broadcast-intent for this wallet before another nonce is
-   * signed. Anchors and native transfers share one Demos account nonce, so a
-   * caller may never recover only its own write kind.
+   * Reconcile every write of this wallet that may have been sent before another
+   * nonce is signed: a row at `prepared`, `signed` or `broadcast-intent` holds the
+   * wallet until its hash is settled, and a row without a hash always does.
+   * Anchors and native transfers share one Demos account nonce, so a caller may
+   * never recover only its own write kind.
    */
   async reconcileWalletJournal(
     lease: DemosWriteJournalLease,
@@ -2852,11 +2944,22 @@ export class DemosAdapter implements SubstrateAdapter {
       ? undefined
       : { signal: options.signal };
     for (const retained of lease.snapshot.records) {
-      if (retained.stage === "prepared" ||
-          retained.stage === "canonical-failed") continue;
+      if (retained.stage === "canonical-failed") continue;
+      const mayHaveBeenSent =
+        JOURNAL_STAGE_RANK[retained.stage] <= JOURNAL_STAGE_RANK["broadcast-intent"];
+      if (retained.stage === "prepared" && !retained.txRef) {
+        throw this.fail(
+          this.newContext(retained.logicalName, 1, pollMs, contextOptions),
+          "demos-write-unresolved",
+          `Demos write ${retained.writeId} (${retained.logicalName}, nonce ` +
+            `${retained.nonce}) has no saved transaction hash, so it cannot be ` +
+            "looked up and may have been sent. Its journal entry is kept, so the " +
+            "wallet stays blocked; an operator must check that nonce on the chain.",
+        );
+      }
       if (retained.kind === "native-transfer") {
         if (retained.stage === "canonical-confirmed") continue;
-        if (retained.stage !== "broadcast-intent" || !retained.txRef) {
+        if (!mayHaveBeenSent || !retained.txRef) {
           throw new DacsError("native DEM wallet journal has an invalid pending record");
         }
         const ctx = this.newContext(
@@ -2894,8 +2997,7 @@ export class DemosAdapter implements SubstrateAdapter {
         continue;
       }
 
-      if (retained.stage !== "broadcast-intent" &&
-          retained.stage !== "canonical-confirmed") continue;
+      if (!mayHaveBeenSent && retained.stage !== "canonical-confirmed") continue;
       if (!retained.txRef) {
         throw new DacsError("Demos wallet journal has an anchor without a transaction hash");
       }
@@ -2908,13 +3010,23 @@ export class DemosAdapter implements SubstrateAdapter {
       ctx.receipt.address = retained.nativeAddress;
       ctx.receipt.txRef = retained.txRef;
       let current = { ...retained, generation: lease.generation };
-      if (retained.stage === "broadcast-intent") {
+      if (mayHaveBeenSent) {
         const terminal = await this.waitForTerminal(
           retained.txRef,
           ctx,
           retained.nonce,
         );
         if (terminal === "failed") {
+          // A write whose broadcast was never started ends only when it is found as executed.
+          if (retained.stage !== "broadcast-intent") {
+            throw this.unresolvedWrite(
+              ctx,
+              retained.txRef,
+              retained.nonce,
+              await this.readLastBlock(ctx),
+              "the write is recorded as failed, but its broadcast was never started",
+            );
+          }
           await lease.put({
             ...current,
             stage: "canonical-failed",
@@ -3077,7 +3189,8 @@ export class DemosAdapter implements SubstrateAdapter {
       if (error instanceof AnchorWaitError) {
         throw new AnchorWaitError(
           error.code,
-          "previous wallet write is unresolved; refusing a potentially conflicting nonce",
+          "previous wallet write is unresolved; refusing a potentially conflicting " +
+            `nonce: ${error.message}`,
           error.receipt,
           { cause: error },
         );
@@ -3212,8 +3325,8 @@ export class DemosAdapter implements SubstrateAdapter {
         nonce: prepared.nonce,
         updatedAt: Date.now(),
       };
+      // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      await lease.put(preparedRecord);
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
       throw this.fail(
@@ -3225,7 +3338,6 @@ export class DemosAdapter implements SubstrateAdapter {
     }
 
     let signed: Awaited<ReturnType<Demos["storagePrograms"]["sign"]>>;
-    let validity: Awaited<ReturnType<Demos["tx"]["confirm"]>>;
     try {
       signed = await this.waitFor(
         ctx,
@@ -3234,16 +3346,6 @@ export class DemosAdapter implements SubstrateAdapter {
           { nonce: prepared.nonce },
         ),
         "signing",
-      );
-      validity = await this.waitFor(
-        ctx,
-        this.#requireDemos().tx.confirm(signed, this.#requireDemos()),
-        "confirmation",
-      );
-      await this.waitFor(
-        ctx,
-        this.assertConfirmedFeeWithinCap(validity),
-        "confirmed fee ceiling",
       );
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
@@ -3255,9 +3357,6 @@ export class DemosAdapter implements SubstrateAdapter {
       );
     }
 
-    const validityRecord = validity as unknown as {
-      response?: { data?: { transaction?: { hash?: string } } };
-    };
     const signedRecord = signed as unknown as {
       hash?: string;
       content?: { nonce?: unknown };
@@ -3281,23 +3380,15 @@ export class DemosAdapter implements SubstrateAdapter {
         `signed anchor ${prepared.address} used nonce ${signedNonce}; expected ${prepared.nonce}`,
       );
     }
-    const signedTxRef = signedRecord.hash;
-    const confirmedTxRef = validityRecord.response?.data?.transaction?.hash;
-    if (!signedTxRef) {
+    const preBroadcastTxRef = signedRecord.hash;
+    if (!preBroadcastTxRef) {
       throw this.fail(
         ctx,
         "prepare-failed",
         `signed anchor ${prepared.address} has no transaction hash`,
       );
     }
-    if (confirmedTxRef !== undefined && confirmedTxRef !== signedTxRef) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        `confirmed anchor ${prepared.address} returned transaction hash ${confirmedTxRef}; expected ${signedTxRef}`,
-      );
-    }
-    const preBroadcastTxRef = signedTxRef;
+    await this.assertSignedFeeWithinCaps(ctx, signed);
     ctx.receipt.txRef = preBroadcastTxRef;
     const signedTransaction = serializeSignedTransaction(signed);
     await this.putActiveWrite("signed", {
@@ -3308,7 +3399,7 @@ export class DemosAdapter implements SubstrateAdapter {
     ctx.receipt.state = "broadcast-unknown";
     this.emit(ctx);
 
-    await this.putActiveWrite("broadcast-intent");
+    const validity = await this.confirmSavedWrite(ctx, signed, preBroadcastTxRef);
     await this.activeWriteLease!.assertCurrent();
     const broadcastPromise = this.#requireDemos().tx.broadcast(
       validity,
@@ -3829,11 +3920,7 @@ export class DemosAdapter implements SubstrateAdapter {
         "anchorWriteOnce timeoutMs/pollMs must be non-negative",
       );
     }
-    let feeBudget: Readonly<{
-      budgetId: string;
-      maximumPerWriteFeeOs: bigint;
-      maximumTotalFeeOs: bigint;
-    }> | undefined;
+    let feeBudget: DemosFeeBudget | undefined;
     if (opts?.feeBudget !== undefined) {
       const raw = opts.feeBudget;
       if (raw === null || typeof raw !== "object") {
@@ -4008,22 +4095,12 @@ export class DemosAdapter implements SubstrateAdapter {
         nonce,
         updatedAt: Date.now(),
       };
+      // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      await lease.put(preparedRecord);
       const signed = await this.waitFor(
         ctx,
         this.#requireDemos().storagePrograms.sign(payload, { nonce }),
         "immutable signing",
-      );
-      const validity = await this.waitFor(
-        ctx,
-        this.#requireDemos().tx.confirm(signed, this.#requireDemos()),
-        "immutable confirmation",
-      );
-      const confirmedFeeOs = await this.waitFor(
-        ctx,
-        this.assertConfirmedFeeWithinCap(validity, feeBudget !== undefined),
-        "immutable confirmed fee ceiling",
       );
       const signedRecord = signed as unknown as {
         hash?: string;
@@ -4044,23 +4121,13 @@ export class DemosAdapter implements SubstrateAdapter {
           `immutable anchor ${name} signed with nonce ${signedNonce}; expected ${nonce}`,
         );
       }
-      const validityRecord = validity as unknown as {
-        response?: { data?: { transaction?: { hash?: string } } };
-      };
-      const signedTxRef = signedRecord.hash;
-      const confirmedTxRef = validityRecord.response?.data?.transaction?.hash;
-      if (!signedTxRef) {
+      const txRef = signedRecord.hash;
+      if (!txRef) {
         throw new SubstrateError(
           `immutable anchor ${name} signed without a transaction hash`,
         );
       }
-      if (confirmedTxRef !== undefined && confirmedTxRef !== signedTxRef) {
-        throw new SubstrateError(
-          `immutable anchor ${name} confirmation returned transaction hash ` +
-            `${confirmedTxRef}; expected ${signedTxRef}`,
-        );
-      }
-      const txRef = signedTxRef;
+      await this.assertSignedFeeWithinCaps(ctx, signed, feeBudget);
 
       ctx.receipt.txRef = txRef;
       const signedTransaction = serializeSignedTransaction(signed);
@@ -4068,19 +4135,12 @@ export class DemosAdapter implements SubstrateAdapter {
         txRef,
         signedTransaction,
         signedTransactionHash: demosSignedTransactionProofHash(signed),
-        ...(feeBudget === undefined || confirmedFeeOs === undefined
-          ? {}
-          : { feeBudget: this.reserveAggregateFeeBudget(feeBudget, confirmedFeeOs) }),
+        ...(feeBudget === undefined ? {} : {
+          feeBudget: this.reserveAggregateFeeBudget(feeBudget, feeBudget.maximumPerWriteFeeOs),
+        }),
       });
-      if (this.remaining(ctx) <= 0) {
-        throw this.fail(
-          ctx,
-          "timeout",
-          `immutable anchor ${name} timed out before broadcast`,
-        );
-      }
       ctx.receipt.state = "broadcast-unknown";
-      await this.putActiveWrite("broadcast-intent");
+      const validity = await this.confirmSavedWrite(ctx, signed, txRef, feeBudget);
       await lease.assertCurrent();
       const broadcastPromise = this.#requireDemos().tx.broadcast(
         validity,

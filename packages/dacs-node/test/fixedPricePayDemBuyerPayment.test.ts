@@ -210,6 +210,35 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
     },
   );
 
+  describe("a transfer saved before its fee was known", () => {
+    const savedFirst = { ...prepared, confirmedTotalDebitOs: undefined };
+    const reconcileWith = (observed: object) => createDacsFixedPricePayDemBuyerReconciliationV1(async () => ({
+      status: "included", txHash: prepared.txHash, payer: payment.payer, payee: payment.payee,
+      amountOs: payment.amountOs, blockNumber: 42, includedAt: 1_000, ...observed,
+    }))({ payment, prepared: savedFirst, fence } as never);
+    const executed = { execution: "executed", nonce: prepared.nonce };
+
+    it("takes the fee from the executed record's debit", async () => {
+      await expect(reconcileWith({ ...executed, totalDebitOs: "1500000000" })).resolves.toMatchObject({
+        status: "completed", settlement: { txHash: prepared.txHash, networkFeeOs: "500000000" },
+      });
+    });
+
+    it("waits while the record does not show execution, without needing its debit", async () => {
+      await expect(reconcileWith({})).resolves.toEqual({
+        status: "indeterminate", reasonCode: "pay-dem-chain-execution-unconfirmed",
+      });
+    });
+
+    it.each([undefined, "", "0x59682f00", "999999999", "2000000001"])(
+      "stops for an operator when the executed debit reads %j", async (totalDebitOs) => {
+        await expect(reconcileWith({ ...executed, totalDebitOs })).resolves.toEqual({
+          status: "operator-action", reasonCode: "pay-dem-chain-observation-conflict",
+        });
+      },
+    );
+  });
+
   it("never treats a temporarily missing prepared hash as proof of absence", async () => {
     const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1(
       vi.fn(async () => ({ status: "not-found" as const, reason: "not indexed" })),

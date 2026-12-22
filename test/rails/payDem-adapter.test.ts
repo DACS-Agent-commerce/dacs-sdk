@@ -10,7 +10,7 @@ import {
 } from "../../src/rails/idempotency.js";
 import {
   PayDemIncludedNonceVisibilityError,
-  createPayDemRail,
+  createPayDemRail as createRail,
   payDemSettle,
 } from "../../src/rails/payDem.js";
 import {
@@ -24,6 +24,10 @@ const WALLET = `0x${"ab".repeat(32)}`;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const OTHER_TX_HASH = "34".repeat(32);
+
+/** A rail that saves every transfer; `createRail` builds one exactly as configured. */
+const createPayDemRail: typeof createRail = (config) =>
+  createRail({ journalPreparedTransfer: async () => undefined, ...config });
 
 const sdk = vi.hoisted(() => ({
   broadcast: vi.fn(),
@@ -186,6 +190,7 @@ describe("createPayDemRail nonce coordination", () => {
     const rail = await createPayDemFundedRail({
       rpc: "https://node.test",
       secret: "test-secret",
+      journalPreparedTransfer: async () => undefined,
     });
     const result = rail.settle({ recipient: RECIPIENT, amount: "1" });
     const completed = vi.fn();
@@ -565,8 +570,6 @@ describe("createPayDemRail nonce coordination", () => {
             amountOs: "1000000000",
             denomination: "os",
             maxTotalDebitOs: "2000000000",
-            confirmedTotalDebitOs: "2000000000",
-            confirmedRecordFeeOs: "1000000000",
             network: "demos",
           });
           return { response: { hash: TX_HASH } };
@@ -590,7 +593,7 @@ describe("createPayDemRail nonce coordination", () => {
     }
   });
 
-  it("journals validated immutable transfer facts immediately before broadcast", async () => {
+  it("journals validated immutable transfer facts before the node confirms them", async () => {
     const order: string[] = [];
     const journalPreparedTransfer = vi.fn(async (prepared) => {
       order.push("journal");
@@ -601,12 +604,15 @@ describe("createPayDemRail nonce coordination", () => {
         payer: "ab".repeat(32),
         payee: "cd".repeat(32),
         amountOs: "1000000000",
-        confirmedTotalDebitOs: "2000000000",
-        confirmedRecordFeeOs: "1000000000",
         denomination: "os",
         network: "demos",
         maxTotalDebitOs: "2000000000",
       });
+    });
+    const confirm = sdk.confirm.getMockImplementation()!;
+    sdk.confirm.mockImplementation(async (signed) => {
+      order.push("confirm");
+      return confirm(signed);
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
@@ -623,7 +629,7 @@ describe("createPayDemRail nonce coordination", () => {
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
     ).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: 42 });
-    expect(order).toEqual(["journal", "broadcast"]);
+    expect(order).toEqual(["journal", "confirm", "broadcast"]);
     expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
@@ -649,7 +655,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("supports a per-settlement journal and rechecks its fence beside broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
+    const rail = await createRail({
       rpc: "https://node.test",
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
@@ -674,7 +680,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("keeps the settlement generation and prepared-transfer fences current through broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
+    const rail = await createRail({
       rpc: "https://node.test",
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
@@ -706,6 +712,7 @@ describe("createPayDemRail nonce coordination", () => {
     expect(order).toEqual([
       "generation-fence",
       "journal",
+      "generation-fence",
       "prepared-transfer-fence",
       "generation-fence",
       "broadcast",
@@ -820,8 +827,9 @@ describe("createPayDemRail nonce coordination", () => {
       rpc: "https://node.test",
       secret: "test-secret",
       maxTotalDebitOs: 1_500_000_000n,
+      journalPreparedTransfer: async () => undefined,
     };
-    const rail = await createPayDemRail(config);
+    const rail = await createRail(config);
     config.maxTotalDebitOs = 3_000_000_000n;
 
     await expect(
@@ -1058,7 +1066,7 @@ describe("createPayDemRail nonce coordination", () => {
         return reads === 1 ? 1_500_000_000n : undefined;
       },
     };
-    await expect(createPayDemRail(config)).rejects.toThrow(/must be stable data/);
+    await expect(createRail(config)).rejects.toThrow(/must be stable data/);
     expect(reads).toBe(0);
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
@@ -1074,7 +1082,7 @@ describe("createPayDemRail nonce coordination", () => {
         return Reflect.get(target, property, receiver);
       },
     });
-    await expect(createPayDemRail(config)).rejects.toThrow(/must be stable data/);
+    await expect(createRail(config)).rejects.toThrow(/must be stable data/);
     expect(reads).toBe(0);
     expect(sdk.connect).not.toHaveBeenCalled();
   });
@@ -1425,7 +1433,7 @@ describe("payDemSettle requires a prepared-transfer journal unless the caller al
     payee: `did:demos:agent:${"cd".repeat(32)}`, expectedPayee: RECIPIENT,
     jobId: "unjournaled-rail", phaseIndex: 0,
   } as const;
-  const unjournaledRail = () => createPayDemRail({ rpc: "https://node.test", secret: "test-secret" });
+  const unjournaledRail = () => createRail({ rpc: "https://node.test", secret: "test-secret" });
 
   it("payDemSettle refuses a rail built without a prepared-transfer journal before any transfer", async () => {
     const rail = await unjournaledRail();
@@ -1509,7 +1517,7 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
     // 300 DEM - (amount + networkFeeOs) = 249 DEM, the observed balance.
     expect(300n * DEM - AMOUNT - BigInt(result.networkFeeOs!)).toBe(249n * DEM);
     expect(prepared).toEqual([expect.objectContaining({
-      confirmedTotalDebitOs: (AMOUNT + DEM).toString(), confirmedRecordFeeOs: (2n * DEM).toString(), maxTotalDebitOs: (AMOUNT + DEM).toString(),
+      maxTotalDebitOs: (AMOUNT + DEM).toString(),
     })]);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
