@@ -409,8 +409,13 @@ test('a missing, changed or unreadable CREATE cost refuses the payment', async (
 test('a repeated commit or send of the same CREATE counts once', async (t) => {
   for (const delta of [0n, 1n]) {
     const world = await purchaseAt(t, 9n * DEM + delta, { drop: true });
+    // The exchange stand-in returns the receipt directly. Keep the intent a real wallet writes before handing off.
+    const { artifact, hash, anchorReceipt } = protocolOf(world).agreement;
+    world.change({ walletAnchor: { artifact, artifactKind: 'Agreement', jobId: artifact.jobId, writer: anchorReceipt.writer,
+      logicalAddress: anchorReceipt.logicalAddress, receiptContentHash: hash } });
     const entries = await world.journal.entries();
-    world.journal.entries = async () => entries.concat(entries);
+    const sent = { stage: 'broadcast-accepted', signedTransaction: entries[0][1].authorizedTransaction };
+    world.journal.entries = async () => [...entries, ['devnet/native-transfer/first', sent], ['devnet/native-transfer/repeat', sent]];
     world.seller.drop = false;
     assert.equal((await world.retry()).status, 'awaiting_approval');
     assert.equal(world.effects.commitRequests, 2);
