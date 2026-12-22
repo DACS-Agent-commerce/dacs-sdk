@@ -176,7 +176,7 @@ test('the continuation module is refused at load when it stops importing the wir
 test('the buyer\'s test wallet signs a CREATE only within the fee limit it is given', async (t) => {
   const world = await composedWorld(t, { commitOnSignature: false }), a = await start(world, 'TEST-a');
   await plan(world, a);
-  const own = world.buyerWallet.factory, answers = [];
+  const own = world.buyerWallet.factory, answers = [], limits = [];
   // The same request is offered without a limit and one OS below its cost first, then as the purchase sent it.
   world.buyerWallet.factory = (options) => {
     const wallet = own(options);
@@ -186,13 +186,14 @@ test('the buyer\'s test wallet signs a CREATE only within the fee limit it is gi
         assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0, 'a refused CREATE is not sent');
         assert.equal(await options.anchorJournal.get(world.buyerWallet.lane), undefined, 'a refused CREATE is not kept');
       }
-      assert.equal(limit.feeCeilingOs, '14000000000', '18 DEM less the storage reserve and the payment\'s network fee');
+      limits.push(limit.feeCeilingOs);
       return wallet.request(request, { feeCeilingOs: '2000000000' });
     } };
   };
   world.restart();
   await submit(world, a);
   assert.deepEqual(answers, ['write-fee-cap', 'write-fee-cap']);
+  assert.deepEqual(limits, ['13000000000'], '18 DEM less the 3 DEM storage reserve and the 2 DEM a payment costs in this world, gas included');
   assert.equal(stage(a), 'seller-committed');
   assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1);
 });
