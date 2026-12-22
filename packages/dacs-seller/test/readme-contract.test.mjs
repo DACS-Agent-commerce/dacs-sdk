@@ -26,7 +26,7 @@ test('the README distinguishes delivery authorities, payment evidence origins an
     .map(oneLine)
     .find((item) => /accept a `TEST-` authority or a bound TP-1 token\b/.test(item));
   assert.ok(delivery, 'the payment evidence requirement names the fixture and bound token authorities');
-  // Both lists end where they do: text added to either would claim a further authority or origin.
+  // Each list must end where it does now, so a value added inside this sentence fails. A separate sentence is not checked.
   assert.match(delivery, /accept a `TEST-` authority or a bound TP-1 token(?:,? and native|\. Native) payment evidence (?:accepts )?(?:a loopback fixture node|the loopback fixture RPC origin) or the Node wallet's (?:own )?source capability\./);
   assert.match(delivery, /`agreementAnchor` and `artifactAnchor` only by shape/);
   assert.match(delivery, /`broadcast` is the operator's own callback/);
@@ -87,8 +87,8 @@ function parseOptionList(source, name, parents = []) {
     const quoted = /^'([^'\\\r\n]+)'$/.exec(entry);
     if (quoted) return [quoted[1]];
     const spread = /^\.\.\.([A-Za-z_]\w*)$/.exec(entry);
-    if (spread) return parseOptionList(source, spread[1], [...parents, name]);
-    assert.fail(`unrecognized ${name} option list entry: ${JSON.stringify(entry)}`);
+    assert.ok(spread, `unrecognized ${name} option list entry: ${JSON.stringify(entry)}`);
+    return parseOptionList(source, spread[1], [...parents, name]);
   });
 }
 
