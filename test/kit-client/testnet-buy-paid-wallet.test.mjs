@@ -332,7 +332,7 @@ test('the paid wallet forwards its passive members to one lazy view, sign and co
   w.spy.viewWrap = (real) => ({ ...real, request: async (request, ...rest) => { seen.push(request.method); return real.request(request, ...rest); } });
   let wrapperApproves = 0;
   const wallet = w.factory({ approval: { ...w.approval, approve: () => { wrapperApproves += 1; return false; } } })();
-  assert.deepEqual(Object.keys(wallet).sort(), ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
+  assert.deepEqual(Object.keys(wallet).sort(), ['enforcesFeeCeiling', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
   assert.equal(w.views.length, 0, 'no view before first use');
   assert.equal(wallet.getPublicAccount().address, w.session.wallet.getPublicAccount().address);
   assert.deepEqual(wallet.getWriteProfile(), w.session.wallet.getWriteProfile());
@@ -354,6 +354,13 @@ test('the paid wallet forwards its passive members to one lazy view, sign and co
   wallet.lock();
   assert.equal(wallet.isLocked(), true);
   assert.equal(w.views.length, 1);
+
+  // A limit that was handed over but cannot be read never falls back to the wallet's own ceiling.
+  for (const feeCeilingOs of [undefined, null, '0', '1.5', 9000000000]) {
+    const w3 = await paidWorld(t);
+    refusedWith(await w3.factory()().request(w3.native(), { agreedAmountOs: PRICE_OS, feeCeilingOs }), 'paid_approval_unavailable');
+    assert.deepEqual([w3.views.length, w3.approveCalls.length, w3.node.broadcasts.length], [0, 0, 0], String(feeCeilingOs));
+  }
 
   // An invalid-input wallet refuses a paid request before any view and still forwards sign with one prompt.
   const w2 = await paidWorld(t), invalid = w2.factory({ ceilingOs: undefined })();

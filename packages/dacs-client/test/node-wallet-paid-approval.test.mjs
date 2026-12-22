@@ -387,9 +387,9 @@ test('a complete native paid-write preview approved before the pass signs and br
   assert.equal(w.node.broadcasts[0].content.from, SENDER);
   assert.equal(canonicalize(w.node.broadcasts[0].content), canonicalize(preview.signedContent));
   assert.deepEqual(w.approvals, [], 'the host approve callback is not asked for a scoped paid write');
-  // A non-keystore buyer keeps its members and asks its approve callback once.
+  // A non-keystore buyer has no paid-write members, says that it keeps a fee limit itself, and asks its approve callback once.
   const control = await approvingControl(t);
-  assert.deepEqual([Object.keys(control.session).sort(), Object.keys(control.session.wallet).sort()], [BASE_KEYS, VIEW_KEYS]);
+  assert.deepEqual([Object.keys(control.session).sort(), Object.keys(control.session.wallet).sort()], [BASE_KEYS, sorted([...VIEW_KEYS, 'enforcesFeeCeiling'])]);
   assert.equal((await control.send()).success, true);
   assert.deepEqual(control.approvals, ['sendTransaction']);
 });
@@ -721,7 +721,7 @@ test('a paid write whose broadcast acknowledgement is lost spends its permit and
 test('a payment request that carries its own limit refuses a preview at another limit, a permit made for a copy of it, and a fee above it', async t => {
   const limit = '2000000000', full = { feeCeilingOs: '18000000000' };
   for (const networkFee of [1, 2]) {
-    const w = await previewWorld(t), request = demRequest(), { wallet } = w.session;
+    const w = await previewWorld(t), request = w.request(), { wallet } = w.session;
     w.node.intercept = row => (row.body?.params?.[0]?.message === 'getNetworkParameters'
       ? new Response(JSON.stringify(ok({ networkFee, rpcFee: 0, additionalFee: 0 })), { headers: { 'content-type': 'application/json' } }) : null);
     bindRequestFeeCeiling(request, limit);

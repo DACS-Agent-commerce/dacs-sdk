@@ -147,9 +147,9 @@ async function paidStep(work) {
  *
  * The wallet's `request(request, { agreedAmountOs, feeCeilingOs })` takes every `sendTransaction` on the paid path. A native transfer
  * must sign exactly `agreedAmountOs` (a decimal OS string), or it resolves the `paid_amount_mismatch` envelope; other
- * content is not amount-checked. The path selects one session view, previews at `feeCeilingOs`, or at `ceilingOs` when no `feeCeilingOs` member is passed, shows
- * its canonical bytes with approval.promptExact, authorizes that exact content into a one-use permit on the same view,
- * and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
+ * content is not amount-checked. The path selects one session view, previews at `feeCeilingOs`, or at `ceilingOs`
+ * when no `feeCeilingOs` member is passed, shows its canonical bytes with approval.promptExact, authorizes that exact
+ * content into a one-use permit on the same view, and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
  * outcome. The pass refreshes the TP-1 binding, stops on approval.stopped and has a deadline `now() + 10_000`.
  *
  * Each refusal resolves `{ success: false, data: null, error: { code, message } }`: paid_approval_unavailable when an
