@@ -1,22 +1,25 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 
 // Evaluates the build-test job's `runs-on` expression from .github/workflows/ci.yml against event contexts, so the
 // routing rules are tested as written. The evaluator covers only the subset of GitHub's expression language that
-// expression uses (&&, ||, !, ==, parentheses, property paths with `.*.`, string literals, contains, format,
-// fromJSON), with GitHub's semantics: && and || return an operand, string comparison ignores case, a missing
+// expression and the jobs' `if` conditions use (&&, ||, !, ==, parentheses, property paths with `.*.`, string literals,
+// contains, format, fromJSON, cancelled), with GitHub's semantics: && and || return an operand, string comparison ignores case, a missing
 // property is null, and contains() on a string is a case-insensitive substring test.
 
 const repoRoot = resolve(import.meta.dirname, "../..");
-type Step = { name?: string; if?: string; run?: string; env?: Record<string, string> };
+type Step = { id?: string; name?: string; if?: string; run?: string; env?: Record<string, string> };
 type Job = {
   "runs-on"?: string;
   name?: string;
   if?: string;
   needs?: string | string[];
   permissions?: Record<string, string>;
+  outputs?: Record<string, string>;
   strategy?: { matrix?: string | { "node-version"?: (string | number)[] } };
   steps?: Step[];
 };
@@ -95,6 +98,7 @@ function evaluate(source: string, context: Record<string, Value>): Value {
       : String(haystack ?? "").toLowerCase().includes(String(needle ?? "").toLowerCase()),
     format: (template, ...args) => String(template).replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)] ?? "")),
     fromJSON: (text) => JSON.parse(String(text)),
+    cancelled: () => context.cancelled === true,
   };
   function primary(): Value {
     const t = take();
@@ -563,5 +567,82 @@ describe("run concurrency (.github/workflows/ci.yml)", () => {
     expect(group("workflow_dispatch", "refs/heads/some-branch", 6)).toBe("ci-6");
     // Run ids and pull request numbers never share a group name.
     expect(group("push", "refs/heads/main", 9)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
+  });
+});
+
+// On a phase0-completion push, build-test-plan names the merge queue run that already passed the commit, if there is one
+// (scripts/ci-queue-pass.mjs, tested in ci-queue-pass.test.mjs). The test jobs are then skipped.
+describe("reusing the merge queue's result (.github/workflows/ci.yml)", () => {
+  const PLAN = workflow.jobs["build-test-plan"] ?? {};
+  const testJobs = Object.entries(workflow.jobs).filter(([id]) => id !== "build-test-plan" && id !== "build-test-result");
+  const starts = (job: Job, passedRunId: string | undefined, cancelled = false) =>
+    holds(job.if, { cancelled, needs: { "build-test-plan": { outputs: { "passed-run-id": passedRunId } } } });
+
+  it("asks for the merge queue's run in build-test-plan, with read-only permissions", () => {
+    const step = (PLAN.steps ?? []).find((s) => s.run?.includes("ci-queue-pass.mjs"));
+    expect(step?.run).toBe('passed=$(node scripts/ci-queue-pass.mjs)\necho "passed-run-id=$passed" >> "$GITHUB_OUTPUT"\n');
+    expect(step?.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+    expect(PLAN.outputs?.["passed-run-id"]).toBe(`\${{ steps.${step?.id}.outputs.passed-run-id }}`);
+    expect(PLAN.permissions).toEqual({ contents: "read", actions: "read" });
+  });
+
+  it("runs every test job unless build-test-plan names a passing run", () => {
+    expect(testJobs.length).toBeGreaterThan(1);
+    for (const [id, job] of testJobs) {
+      expect(job.needs, id).toBe("build-test-plan");
+      expect(starts(job, ""), id).toBe(true);
+      expect(starts(job, "101"), id).toBe(false);
+    }
+  });
+
+  // GitHub adds success() to a condition that calls no status function. Only the shards need the plan's matrix.
+  it("runs every test job but the shards when build-test-plan failed, and none of them once the run is cancelled", () => {
+    const needPlan = testJobs.filter(([, job]) => !/\b(?:always|cancelled|failure|success)\(\)/.test(job.if ?? ""));
+    expect(needPlan.map(([id]) => id)).toEqual(["build-test"]);
+    for (const [id, job] of testJobs.filter(([key]) => key !== "build-test")) {
+      expect(starts(job, undefined), id).toBe(true);
+      expect(starts(job, undefined, true), id).toBe(false);
+    }
+  });
+
+  const RESULT_STEP = (RESULT.steps ?? []).find((s) => s.run?.includes("ci-shards.mjs verify"));
+  const SKIPPED = { PLAN_RESULT: "success", PASSED_RUN_ID: "101", MAIN_RESULT: "skipped", SHARDS_RESULT: "skipped" };
+  const LISTS_JOBS = 7;
+
+  /** Runs the result job's script. Only its check of this run's own jobs calls gh, here a stub that exits LISTS_JOBS. */
+  function runResult(env: Record<string, string>) {
+    const dir = mkdtempSync(join(tmpdir(), "ci-result-test-"));
+    try {
+      writeFileSync(join(dir, "gh"), `#!/bin/sh\nexit ${LISTS_JOBS}\n`, { mode: 0o755 });
+      return spawnSync("bash", ["-e", "-c", RESULT_STEP?.run ?? ""], {
+        encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, GITHUB_SHA: "abc123", ...env },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("passes the result jobs of a skipped run and names the run that passed", () => {
+    expect(RESULT_STEP?.env?.PASSED_RUN_ID).toBe("${{ needs.build-test-plan.outputs.passed-run-id }}");
+    expect(RESULT_STEP?.env?.MAIN_RESULT).toBe("${{ needs.build-test-main.result }}");
+    expect(RESULT_STEP?.env?.SHARDS_RESULT).toBe("${{ needs.build-test.result }}");
+    const { status, stdout } = runResult(SKIPPED);
+    expect(status).toBe(0);
+    expect(stdout).toBe("::notice::Tests skipped because merge queue run 101 already passed this commit (abc123).\n");
+  });
+
+  it("does not pass the result jobs when the plan or a test job failed or was cancelled, or no run is named", () => {
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      const { status, stdout } = runResult({ ...SKIPPED, PLAN_RESULT: result });
+      expect(status, result).toBe(1);
+      expect(stdout).toBe(`build-test plan: ${result}\n`);
+    }
+    const checksJobs = [{ PASSED_RUN_ID: "" }, ...["failure", "cancelled", "success"].flatMap((result) =>
+      [{ MAIN_RESULT: result }, { SHARDS_RESULT: result }])];
+    for (const over of checksJobs) {
+      const { status, stdout } = runResult({ ...SKIPPED, ...over });
+      expect(status, JSON.stringify(over)).toBe(LISTS_JOBS);
+      expect(stdout).toBe("");
+    }
   });
 });
