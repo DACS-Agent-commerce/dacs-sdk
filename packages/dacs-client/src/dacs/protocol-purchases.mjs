@@ -165,8 +165,13 @@ const RETIRABLE_STATUSES = new Set(['cancelled', 'expired', 'agreement_rejected'
 const ANCHOR_INTENT = 'protocol_wallet_anchor_intent';
 const ANCHOR_NOT_ISSUED = 'protocol_wallet_anchor_not_issued';
 const agreementLock = id => `plugin/agreement/${id}`;
+// The members, sorted, of the host's `readAgreementDelivery` answer and of its `delivery`.
+const DELIVERY_RECORD_NAMES = ['complete', 'delivery', 'operationId'];
+const DELIVERY_NAMES = ['requestHash', 'state'];
 
 const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
+// Ended purchases whose sent payment can still land.
+const PAYMENT_CAN_LAND_STATUSES = new Set(['superseded', 'payment_failed']);
 // A step that leads to a NEW seller write (the Agreement plan, the first
 // Agreement signature, and every pre-payment gate) starts only while the
 // seller session delegation has at least this long left. It exceeds one full
@@ -261,6 +266,7 @@ export function readAnchorReservedWriteId(operation) {
 // delivery, completed copies and human acceptance apart.
 export const STAGE_HELP = {
   suspended: 'The seller or this host stopped work on this purchase, so retries are suspended and the outcome stays unknown. Readback still works. To resume, call protocolRecheck with resumeSuspensionId set to the suspension id shown here; admission is checked again first. Do not pay again.',
+  'suspended-ended': 'The seller or this host stopped work on this purchase after it ended. A payment already sent can still land, so the outcome stays unknown. Readback still works. Nothing can be resumed. Do not pay again.',
   identity: 'Open the approval link: approve the seller session delegation, then present your wallet identity over the seller\'s challenge to start the DACS Agreement. Nothing is signed for payment and nothing is paid at this step.',
   'agreement-signing': 'Sign the Agreement and its anchor authorization in your wallet (approval link). Nothing is paid at this step.',
   'agreement-anchored': 'Both parties signed the Agreement and it is anchored, but the seller\'s finalized commitment has not been read back yet. Payment is not possible before that; re-open the approval link or call verify_deal to re-check.',
@@ -291,7 +297,7 @@ const buyerCopyReadBack = (p) => p?.bundle?.buyerCopyReadBack === true;
 const shownStage = (p) => (p?.stage === 'completed' && !buyerCopyReadBack(p) ? 'awaiting-countersignature' : p?.stage);
 
 export function protocolStageHelp(operation) {
-  if (operation?.state?.protocol?.sellerSuspension) return STAGE_HELP.suspended;
+  if (operation?.state?.protocol?.sellerSuspension) return STAGE_HELP[PAYMENT_CAN_LAND_STATUSES.has(operation.status) ? 'suspended-ended' : 'suspended'];
   const notSaved = operation?.state?.protocol?.notSaved;
   if (notSaved) return `This check's result was not saved: another check saved newer progress for this purchase first (saved step: ${notSaved.savedStage ?? 'unset'}). Call verify_deal again, or re-check in the approval link, to read the saved state.`;
   if (shownStage(operation?.state?.protocol) === 'awaiting-countersignature' && operation.state.protocol.bundle?.buyerSignature) return COUNTERSIGNED_HELP;
@@ -608,7 +614,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   const UNRESOLVED_CLASSES = new Set([SELLER_ANSWER_CLASS.UNKNOWN, SELLER_ANSWER_CLASS.SUSPENDED]);
   const hasQueuedWork = (protocol) => Boolean(protocol.signatures) || Object.values(protocol.sellerRequests ?? {}).some((record) => UNRESOLVED_CLASSES.has(record.lastClass));
   // One transaction on the latest stored row: a newer save, even one that moved the status or stage, does not drop the suspension.
-  // An ended purchase takes no further requests, so nothing is recorded for it.
+  // An ended purchase takes no further requests, so nothing is recorded for it. A payment can still land after `superseded` or
+  // `payment_failed`, so a stop is recorded there.
   // A purchase keeps its first suspension and its id: a later stop or re-hold writes nothing, and only `resume(id)` clears it.
   // With an attempt id the route's unknown outcome becomes `suspended`, under the kept suspension when there is one; the attempt
   // counts are untouched, so it stays possibly dispatched.
@@ -620,7 +627,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (!row) throw new StaleProtocolCheck(seen);
       const prior = protocol.sellerRequests?.[path], kept = protocol.sellerSuspension;
       const current = prior?.attemptId === attemptId && prior?.lastClass === SELLER_ANSWER_CLASS.UNKNOWN;
-      if ((ENDED_STATUSES.has(row.status) && row.status !== 'settled_verified') || (queuedOnly && !hasQueuedWork(protocol)) || (attemptId ? !current : kept)) return row;
+      if ((ENDED_STATUSES.has(row.status) && row.status !== 'settled_verified' && !PAYMENT_CAN_LAND_STATUSES.has(row.status)) || (queuedOnly && !hasQueuedWork(protocol)) || (attemptId ? !current : kept)) return row;
       const outcome = attemptId ? { sellerRequests: { ...protocol.sellerRequests, [path]: { ...prior, lastClass: SELLER_ANSWER_CLASS.SUSPENDED } } } : {};
       return writeProtocol(row, { ...outcome, sellerSuspension: kept ?? { id: randomUUID(), cause, path: resumePath, at: new Date(now()).toISOString() } }, 'seller_suspended', { cause, path });
     });
@@ -877,7 +884,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw new NotWiredError('buyer-access-not-wired');
     }
   };
-  const walletConfig = dacsProtocol?.walletAgreement;
+  const walletConfig = dacsProtocol?.walletAgreement, readAgreementDelivery = walletConfig?.readAgreementDelivery;
+  if (readAgreementDelivery !== undefined && typeof readAgreementDelivery !== 'function') throw new TypeError('readAgreementDelivery must be a function');
   const sellerConnector = createSellerHttpsConnector();
   const sellerRequestTimeoutMs = dacsProtocol?.sellerRequestTimeoutMs ?? AUTHENTICATED_SELLER_TIMEOUT_MS;
   if (!Number.isSafeInteger(sellerRequestTimeoutMs) || sellerRequestTimeoutMs < 1000 || sellerRequestTimeoutMs > 300000) throw new TypeError('sellerRequestTimeoutMs must be an integer from 1000 through 300000');
@@ -2086,8 +2094,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded };
   }
 
-  function recordMissingAnchor(current, proof) {
-    if (proof.recorded) return;
+  // Passes only when the host's record, read in this transaction, says the request of this ended purchase never left the host.
+  function assertRequestUnfetched({ accountId, id }, requestHash) {
+    let record, cause;
+    try { record = readAgreementDelivery({ accountId, operationId: id }); } catch (error) { cause = error; }
+    if (typeof record?.then === 'function') Promise.resolve(record).catch(() => {});
+    const delivery = hasExactly(record, DELIVERY_RECORD_NAMES) && record.complete === true && record.operationId === id ? record.delivery : undefined;
+    if (delivery === null) return;
+    const matches = hasExactly(delivery, DELIVERY_NAMES);
+    if (matches && delivery.state === 'claimed') throw new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host');
+    if (!matches || delivery.state !== 'issued' || delivery.requestHash !== requestHash) {
+      throw new OperationError('agreement_delivery_unproven', 'the host\'s delivery record does not prove that this Agreement request was never fetched', undefined, { cause });
+    }
+  }
+
+  // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
+  function recordMissingAnchor(current, proof, requestHash) {
+    if (proof.recorded && requestHash === undefined) return;
     transaction(db, () => {
       const latest = ops.get(current.accountId, current.id);
       if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
@@ -2095,8 +2118,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (logicalAddress !== proof.logicalAddress || agreementHash !== proof.agreementHash || writer !== proof.writer) {
         throw new OperationError('agreement_anchor_unproven', 'the stored Agreement changed before retirement');
       }
+      if (requestHash !== undefined) assertRequestUnfetched(latest, requestHash);
       if (!recorded) save(latest, { walletAnchor: null }, {
-        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: 'handoff-not-issued' },
+        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
       });
     });
   }
@@ -2120,7 +2144,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
       const proof = unsentAnchorProof(current);
       try {
-        return await retireUnsentAgreementCreate(walletConfig, proof, () => recordMissingAnchor(current, proof));
+        return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, requestHash => recordMissingAnchor(current, proof, requestHash));
       } catch (cause) {
         if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
           throw new OperationError(cause.code, cause.message, undefined, { cause });
