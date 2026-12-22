@@ -70,9 +70,12 @@ A retry with stored input and no carried permit reconciles without sending.
 refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
 until its deadline. Every other denied reason, including a balance that was read
 and is too low, ends the purchase. The DEM track checks that the balance can be
-read before it signs, so it waits with nothing signed. If the balance becomes
-unreadable after signing, no hold is granted, the transfer is not broadcast and
-the purchase stops for an operator. It never signs another transfer by itself.
+read before it stores the payment's input, so it waits with nothing signed. It
+does not check again after that. If the balance is unreadable when the hold is
+asked for, no hold is granted, the transfer is not broadcast and the purchase
+stops for an operator. It never signs another transfer by itself. A custom DEM
+rail asks for the hold before signing, so there the purchase stops with nothing
+signed.
 
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.
