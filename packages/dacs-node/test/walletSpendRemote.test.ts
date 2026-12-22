@@ -28,6 +28,9 @@ import {
   dacsWalletSpendLineageKeyV1,
   type DacsWalletSpendContinuityReceiptV1,
 } from "../src/walletSpendPostgres.js";
+import { createRetainingDacsWalletSpendOperationLogV1 } from "../src/walletSpendTestnetOperationLog.js";
+
+type Log = ReturnType<typeof createRetainingDacsWalletSpendOperationLogV1>;
 
 const WALLET_A = `0x${"5e".repeat(20)}`;
 const roots: string[] = [];
@@ -424,6 +427,94 @@ describe("remote PostgreSQL wallet authority boundary", () => {
     expect(otherRole.status).toBe(200);
     const exact = await postService("1", handler, body("1"));
     expect(exact.status).toBe(200);
+  });
+
+  describe("over a log that drops ended operations", () => {
+    const LIMIT = 4;
+    const KEEP_MS = 500;
+
+    /** Two lanes behind one handler and one operation log, as the testnet service runs them. */
+    async function twoLanes(wrap: (log: Log) => Log = (log) => log) {
+      const clock = { now: 0 };
+      const policies = [policy(), { ...policy("policy-b"), wallet: `0x${"6f".repeat(20)}` }] as const;
+      const services = [await serverV2(undefined, policies[0]), await serverV2(undefined, policies[1])] as const;
+      const handler = createDacsWalletSpendAuthorityServiceV2({
+        authenticate: (token) => token === TOKEN ? "buyer" : null,
+        resolveAuthority: ({ policyHash }) =>
+          services.find(({ authority }) => authority.policyHash === policyHash)?.binding ?? null,
+        operations: wrap(createRetainingDacsWalletSpendOperationLogV1(LIMIT, KEEP_MS, () => clock.now)),
+      });
+      const queries: string[] = [];
+      const send = handlerFetch(handler);
+      const tokenFilePath = await tokenFile();
+      const client = (lane: 0 | 1) => createDacsRemoteWalletSpendAuthorityV2({
+        policy: policies[lane],
+        endpoint: "http://127.0.0.1:8080/",
+        tokenFilePath,
+        authorityId: services[lane].authorityId,
+        epoch: services[lane].epoch,
+        witnessVerificationKey: services[lane].verificationKey,
+        allowInsecureLoopback: true,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === "GET") queries.push(String(input));
+          return send(input, init);
+        }) as typeof fetch,
+      });
+      const lookUp = (url: string) => handler(new Request(url, { headers: { authorization: `Bearer ${TOKEN}` } }));
+      return { clock, services, queries, lookUp, stuck: await client(0), other: await client(1) };
+    }
+
+    const absent = { disposition: "terminal-absent", evidenceHash: "d".repeat(64) } as const;
+    const otherReservation = () => ({ ...reservation(), wallet: `0x${"6f".repeat(20)}` });
+
+    it("a stuck hold's refused releases age out, so the other lane can still buy", async () => {
+      const { clock, services, queries, lookUp, stuck, other } = await twoLanes();
+      expect((await stuck.reserve(reservation())).status).toBe("reserved");
+      for (let asked = 1; asked < LIMIT; asked += 1) {
+        await expect(stuck.reconcile(reservation(), absent)).rejects.toMatchObject({
+          reasonCode: "wallet-spend-authority-request-rejected",
+        });
+      }
+      const [oldestRefused] = queries;
+      if (oldestRefused === undefined) throw new Error("expected the client to look its refusal up");
+
+      // The log is full, and everything in it is still young enough to be looked up.
+      await expect(other.reserve(otherReservation())).rejects.toMatchObject({
+        reasonCode: "wallet-spend-authority-operation-capacity-exceeded",
+      });
+
+      clock.now = KEEP_MS;
+      const claim = await other.reserve(otherReservation());
+      if (claim.status !== "reserved") throw new Error("expected the other lane's hold");
+      await claim.permit.beginEffect();
+
+      // A dropped refusal reads as unknown, and the stuck hold still counts against its wallet.
+      const late = await lookUp(oldestRefused);
+      expect(late.status).toBe(404);
+      await expect(late.json()).resolves.toEqual({ reasonCode: "wallet-spend-authority-operation-missing" });
+      expect(await services[0].authority.inspect()).toMatchObject({ activeEffects: 1 });
+    });
+
+    it("keeps an operation that was applied but whose answer could not be stored", async () => {
+      const { clock, services, queries, lookUp, stuck, other } = await twoLanes((log) => ({
+        ...log,
+        complete: async () => { throw new Error("the log could not store the answer"); },
+      }));
+      await expect(stuck.reserve(reservation())).rejects.toThrow();
+      expect(await services[0].authority.inspect()).toMatchObject({ activeEffects: 1 });
+
+      for (let asked = 1; asked < LIMIT; asked += 1) {
+        clock.now += KEEP_MS;
+        await expect(stuck.reconcile(reservation(), absent)).rejects.toThrow();
+      }
+      clock.now += 100 * KEEP_MS;
+      // The other lane's claim drops a refused release, never the applied hold.
+      await expect(other.reserve(otherReservation())).rejects.toThrow();
+      expect(await services[1].authority.inspect()).toMatchObject({ activeEffects: 1 });
+      const [applied] = queries;
+      if (applied === undefined) throw new Error("expected the client to look its hold up");
+      expect((await lookUp(applied)).status).not.toBe(404);
+    });
   });
 
   it.each(["V1", "V2"] as const)(

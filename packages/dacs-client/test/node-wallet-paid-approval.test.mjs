@@ -63,7 +63,7 @@ async function assertUntouched(w, before, { admittedCalls = 0, readsAllowed = fa
   assert.deepEqual(after, { ...before, effects: 0, ...reads });
 }
 
-// demosdk 4.0.34 websdk/demosclass.js:912 signs the fixture head for both transaction kinds.
+// demosdk 4.0.35 websdk/demosclass.js:912 signs the fixture head for both transaction kinds.
 const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
 const wire = (postFork, os, dem) => (postFork ? os : dem);
 

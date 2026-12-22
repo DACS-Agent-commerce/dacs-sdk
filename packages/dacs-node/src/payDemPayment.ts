@@ -37,6 +37,7 @@ import {
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
+import { requireReadableDemBalance } from "./payDemUnreadableBalance.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -180,6 +181,14 @@ export interface DacsPayDemBuyerPaymentTrackOptionsV1 {
    * checks and removes that attestation before storing the settlement or
    * publishing its notice. Missing or other execution evidence stays
    * indeterminate without changing wallet accounting or publishing a notice.
+   *
+   * This is not only the first reconciliation read. The track also calls
+   * `reconcile` each time it replays a payment that has already completed,
+   * to re-authenticate the stored settlement, and that replay fence refuses
+   * checkpoints. `reconcile` must therefore only read: it must never write a
+   * checkpoint or perform any other effect through the fence. A reconciler
+   * that writes a checkpoint leaves an already completed payment
+   * indeterminate on every replay.
    */
   reconcile(input: Readonly<{
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>;
@@ -856,6 +865,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         operation,
         rail,
       );
+      await requireReadableDemBalance(walletSpendAuthority);
       return capturePaymentInput({
         ...authority,
         paymentInputVersion: "1",

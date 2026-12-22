@@ -62,6 +62,7 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 
 const RESPONSE_INVALID = "wallet-spend-evm-rpc-response-invalid";
+const RPC_UNAVAILABLE = "wallet-spend-evm-rpc-unavailable";
 const REQUEST_INVALID = "wallet-spend-evm-rpc-request-invalid";
 const CHAIN_MISMATCH = "wallet-spend-testnet-authority-rpc-chain-mismatch";
 
@@ -163,7 +164,13 @@ export function createDacsWalletSpendEvmReaderV1(input: Readonly<{
     const chunks: Uint8Array[] = [];
     let length = 0;
     for (;;) {
-      const chunk = await reader.read();
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        // The connection can drop after the headers; name that like a refused connection.
+        throw new Error(RPC_UNAVAILABLE, { cause: error });
+      }
       if (chunk.done) break;
       length += chunk.value.byteLength;
       if (length > maximumBytes) {
@@ -197,7 +204,7 @@ export function createDacsWalletSpendEvmReaderV1(input: Readonly<{
         signal,
       });
     } catch (error) {
-      throw new Error("wallet-spend-evm-rpc-unavailable", { cause: error });
+      throw new Error(RPC_UNAVAILABLE, { cause: error });
     }
     if (response.status !== 200) {
       void response.body?.cancel().catch(() => undefined);

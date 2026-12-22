@@ -1,9 +1,10 @@
 import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
+import { isRecord, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
-import { classifyDispatchHistory } from '../wallet/native-dispatch-history.mjs';
+import { classifyDispatchHistory, withheldBroadcast } from '../wallet/native-dispatch-history.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -43,15 +44,18 @@ export async function readIssuedWallet({sourceCapability,address,hash,nativeOnly
   return {status:'readback-only',noResend:true,hash,observation:await observeTransferReadOnly({sourceCapability,hash})};
 }
 
+// One node call over the source's fenced read RPC, which binds the network and limits the reply's size and time.
+const sourceNode=(sourceCapability)=>async(message,data)=>{
+  const answer=await sourceCapability.readRpc('/',{method:'nodeCall',params:[{message,data}]});
+  if(answer?.result!==200)throw new Error('issued payment observation is unavailable');
+  return answer.response;
+};
+
 // The SDK observation over the source's fenced read RPC only. Unlike the
 // source chainReader, it never runs the persisting binding readback of a
 // retained native intent, whoever's transfer the hash names.
 export async function observeTransferReadOnly({sourceCapability,hash}) {
-  const node=async(message,data)=>{
-    const answer=await sourceCapability.readRpc('/',{method:'nodeCall',params:[{message,data}]});
-    if(answer?.result!==200)throw new Error('issued payment observation is unavailable');
-    return answer.response;
-  };
+  const node=sourceNode(sourceCapability);
   return observePayDemTransferCore(hash,{
     getTransactionStatus:(value)=>node('getTransactionStatus',{hash:value}),
     getTxByHash:(value)=>node('getTxByHash',{hash:value}),
@@ -61,18 +65,20 @@ export async function observeTransferReadOnly({sourceCapability,hash}) {
 // Whether a native transfer's content pays a payment handoff's saved tuple: payer, nonce, payee and amount.
 const paysHandoff = (content, { from, expectedNonce, target, amountOs }) => content?.type === 'native'
   && content.from === from && content.nonce === expectedNonce && content.to === target && content.amount === amountOs;
-// A transaction is an object with an object `content`; anything else (`{}`, `null`, a string) names no transfer.
-const isTransaction = (value) => typeof value?.content === 'object' && value.content !== null;
-const samePins =(binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
+// A transaction is a non-array object with a non-array object `content`; anything else (`{}`, `null`, a string, an array) names no transfer.
+const isTransaction = (value) => isRecord(value) && isRecord(value.content);
+const samePins = (binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
 
 /**
- * findIssuedNativeTransfer({ sourceCapability, operation, coordinates }) reads, from the source's durable journal only (no
- * network read, lock or write), whether the wallet issued the transfer a payment handoff saved: payer `coordinates.from`,
- * nonce `expectedNonce`, payee `target` and amount `amountOs`. Resolves `{ status: 'issued', hash, signedTransaction,
- * journalStage }` with the stored intent row's own bytes, or `{ status: 'none' }` when no row, claim or signed dispatch
- * record names that transfer. Rejects OperationError(payment_recovery_uncertain), with the real cause, for an unreadable
+ * findIssuedNativeTransfer({ sourceCapability, operation, coordinates }) reads, from the source's durable journal and writing
+ * nothing, whether the wallet issued the transfer a payment handoff saved: payer `coordinates.from`, nonce `expectedNonce`,
+ * payee `target` and amount `amountOs`. Resolves `{ status: 'issued', hash, signedTransaction, journalStage }` with the stored
+ * intent row's own bytes, or `{ status: 'none' }` when no row, claim or signed dispatch record names that transfer, or when
+ * every record shows it was withheld before its send and the node has not used its nonce and does not know its hash
+ * (`neverSent`; only such a row makes network reads). Rejects OperationError(payment_recovery_uncertain), with the real cause, for an unreadable
  * journal or history, more than one issued hash, a malformed or other-pin row, a lane row with no intent row or that
  * disagrees with it, any claim on the transfer or a failed claim read, and signed bytes of the transfer with no intent row.
+ * For a withheld row, an unreadable history keeps it issued, and a claim or an unreadable payer nonce or status rejects.
  */
 export async function findIssuedNativeTransfer({ sourceCapability, operation, coordinates }) {
   const fail = (message, cause) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered from the journal: ${message}; nothing was written or sent`,
@@ -101,23 +107,71 @@ export async function findIssuedNativeTransfer({ sourceCapability, operation, co
     const same = (member) => canonicalize(laneRow[member]) === canonicalize(intent[member]);
     if (!same('signedTransaction') || !same('nonce') || !same('networkBinding')) throw fail('the lane and intent rows of this transfer differ');
   } else if (laneRow && !(laneRow.nonce > coordinates.expectedNonce)) throw fail('the payer lane names another transfer at or below this nonce');
+  if (withheldBroadcast(intent) && await neverSent({ sourceCapability, operation, coordinates, laneKey, laneRow, intent, fail })) return { status: 'none' };
   return { status: 'issued', hash, signedTransaction: intent.signedTransaction, journalStage: intent.stage };
+}
+
+// Whether every record agrees that this withheld transfer was never sent: the purchase still waits at its handoff with no
+// reported hash, the lane row is the same row, neither holds a receipt, the dispatch history shows only withheld dispatches
+// of these bytes, and the node has not used the nonce and does not know the hash. A record that disagrees answers false, so
+// the transfer stays issued and its purchase cannot be cancelled. A claim, or a nonce or status that cannot be read, rejects
+// and changes nothing, so the next recheck decides; an unreadable history answers false. The claim is read before the node
+// and again after it, so a send that starts during the node reads rejects too. One that starts later is decided by the
+// cancel, which reads the claim and the nonce again under the payer's lane lock.
+async function neverSent({ sourceCapability, operation, coordinates, laneKey, laneRow, intent, fail }) {
+  if (operation.status !== 'payment_handoff' || coordinates.reportedTxHash) return false;
+  if (!laneRow || canonicalize(laneRow) !== canonicalize(intent) || Object.hasOwn(intent, 'receipt')) return false;
+  if (!await onlyWithheldDispatches({ sourceCapability, coordinates, laneKey, intent, fail })) return false;
+  await assertUnclaimed({ sourceCapability, coordinates, fail });
+  const node = sourceNode(sourceCapability);
+  let nonce, status;
+  try { nonce = nonceFromNode(await node('getAddressNonce', { address: coordinates.from })); } catch (cause) { throw fail('the payer nonce could not be read', cause); }
+  if (nonce >= coordinates.expectedNonce) return false;
+  try { status = await node('getTransactionStatus', { hash: intent.hash }); } catch (cause) { throw fail('the transaction status could not be read', cause); }
+  if (typeof status?.state !== 'string') throw fail('the transaction status is malformed');
+  // Only exactly {state:'unknown'} is the node's absent answer.
+  if (status.state !== 'unknown' || Object.keys(status).length !== 1) return false;
+  await assertUnclaimed({ sourceCapability, coordinates, fail });
+  return true;
+}
+
+// Whether the payer lane's dispatch history signs this transfer only as the intent row's own transaction, and records at
+// least one withheld dispatch of it and nothing that may have sent it.
+async function onlyWithheldDispatches({ sourceCapability, coordinates, laneKey, intent, fail }) {
+  let history;
+  try { history = await readTransferHistory({ sourceCapability, coordinates, laneKey, fail }); } catch { return false; }
+  const own = JSON.stringify(intent.signedTransaction), artifacts = new Set(history.signed.map(({ record }) => record.artifactHash));
+  if (artifacts.size !== 1 || history.signed.some(({ transaction }) => JSON.stringify(transaction) !== own)) return false;
+  const records = history.records.filter((record) => artifacts.has(record.artifactHash));
+  return records.some((record) => record.state === 'dispatch-withheld') && classifyDispatchHistory(records).status === 'never-transmitted';
 }
 
 // With no row naming the transfer: no claim on it, and no signed record of it in the payer lane's dispatch history.
 async function assertNothingIssued({ sourceCapability, coordinates, laneKey, fail }) {
+  await assertUnclaimed({ sourceCapability, coordinates, fail });
+  const { records, signed } = await readTransferHistory({ sourceCapability, coordinates, laneKey, fail });
+  // Signed bytes of this transfer exist: this lookup cannot show they were never handed on, whatever the history says.
+  if (signed.length) {
+    throw fail('signed bytes of this transfer exist with no intent row', classifyDispatchHistory(records.filter((record) => record.artifactHash === signed[0].record.artifactHash)));
+  }
+}
+
+// Refuses while the source, in any process on its journal, holds a claim on the transfer.
+async function assertUnclaimed({ sourceCapability, coordinates, fail }) {
   let claimed;
   try { claimed = await sourceCapability.nativeTransferClaimed(coordinates.from, coordinates.payload); } catch (cause) { throw fail('the claim read failed', cause); }
   if (claimed !== null) throw fail('the source holds a claim on this transfer');
+}
+
+// The payer lane's dispatch `records` in commit order, and the `signed` ones that carry this transfer, each as `{ record, transaction }`.
+async function readTransferHistory({ sourceCapability, coordinates, laneKey, fail }) {
   let records;
   try { records = await createEffectHistory({ journal: sourceCapability.journal }).readLane({ lane: laneKey }); } catch (cause) { throw fail('the dispatch history could not be read', cause); }
-  for (const signed of records.filter((record) => record.state === 'signed')) {
+  const signed = records.filter((record) => record.state === 'signed').map((record) => {
     let transaction;
-    try { transaction = decodeSignedTransaction(signed.bytes); } catch (cause) { throw fail('a signed record on the payer lane is not a transaction', cause); }
+    try { transaction = decodeSignedTransaction(record.bytes); } catch (cause) { throw fail('a signed record on the payer lane is not a transaction', cause); }
     if (!isTransaction(transaction)) throw fail('a signed record on the payer lane is not a transaction');
-    // Signed bytes of this transfer exist: this lookup cannot show they were never handed on, whatever the history says.
-    if (paysHandoff(transaction.content, coordinates)) {
-      throw fail('signed bytes of this transfer exist with no intent row', classifyDispatchHistory(records.filter((record) => record.artifactHash === signed.artifactHash)));
-    }
-  }
+    return { record, transaction };
+  });
+  return { records, signed: signed.filter(({ transaction }) => paysHandoff(transaction.content, coordinates)) };
 }

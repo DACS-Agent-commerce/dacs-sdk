@@ -1,10 +1,10 @@
-// Writes revocation-proof-pinned.json and its manifest from the pinned node build. The storage proofs, heads and
+// Writes revocation-proof-node.json and its manifest from the pinned node build. The storage proofs, heads and
 // encoder outputs in those files are produced by the node's own tree, record, set-hash and encoder functions and are
 // accepted only after the node's verifyStorageProof returns the verdict each vector is designed for.
 //
 // Run by hand, never in SDK CI: copy this file to test/dacs-revocation-vectors.tmp.mjs inside a node checkout at
 // NODE_COMMIT (with `bun install` done), then, from the node checkout,
-//   bun run test/dacs-revocation-vectors.tmp.mjs --output ../sdk/packages/dacs-seller/test/vectors/revocation-proof-pinned.json
+//   bun run test/dacs-revocation-vectors.tmp.mjs --output ../sdk/packages/dacs-seller/test/vectors/revocation-proof-node.json
 // The signing keys are fresh ed25519 keys made for one run; only their public identities and signatures are written,
 // so every run changes every identity, signature and digest, and the json and manifest are replaced together.
 import { execFileSync } from 'node:child_process';

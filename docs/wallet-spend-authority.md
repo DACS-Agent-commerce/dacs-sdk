@@ -66,6 +66,17 @@ has no record for the payment. The hold uses `x402BuyerUnsignedIntentHash()` to 
 terms before signing; the stored settlement intent still binds the signed bytes.
 A retry with stored input and no carried permit reconciles without sending.
 
+`balance-unavailable` means the authority could not read the balance. It is not a
+refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
+until its deadline. Every other denied reason, including a balance that was read
+and is too low, ends the purchase. The DEM track checks that the balance can be
+read before it stores the payment's input, so it waits with nothing signed. It
+does not check again after that. If the balance is unreadable when the hold is
+asked for, no hold is granted, the transfer is not broadcast and the purchase
+stops for an operator. It never signs another transfer by itself. A custom DEM
+rail asks for the hold before signing, so there the purchase stops with nothing
+signed.
+
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.
 `authority.reconcile()` releases it only after the injected rail authenticator
@@ -180,8 +191,8 @@ runtime user that owns the secret files:
 5. Start the roles and run `npm run dacs:doctor -- --phase post-start --for buy`
    (`--rail x402` or `--rail pay-dem` in a dual-rail project). Buy on a rail
    only when its `x402.service-limit` or `pay-dem.service-limit` check passes:
-   a buyer whose pins differ from the service refuses the answer only after the
-   service has recorded a hold.
+   a buyer whose pins differ from the service cannot pay, and an x402 purchase
+   refuses the answer only after the service has recorded a hold.
 6. A changed wallet limit, wallet or rail asset changes the policy: write it
    again and start a new lineage (a new data directory and epoch), whose spend
    totals start from zero. Both lanes share one epoch, so in a dual-rail project
@@ -190,8 +201,10 @@ runtime user that owns the secret files:
 7. The x402 lane counts a payment only when the chain shows the purchase's
    authorization nonce used in a final transaction that moves exactly the
    agreed amount to the agreed payee. Holds for one job phase on different
-   rails share that nonce, so a payment counts for one of them only: it is
-   refused while another rail's hold for the job phase is held or settled.
+   rails share that nonce, so a payment counts for one of them only: a new
+   settlement of a hold is refused while another rail's hold for the same job
+   phase is held or settled. A retry of the hold that already settled is not
+   refused; it is answered `existing` from its record.
    When it records a hold, it sets the
    authorization's `validBefore` from the chain's time, at most 24 hours later;
    the generated buyer asks for 120 seconds. An interrupted purchase keeps its

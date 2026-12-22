@@ -143,7 +143,7 @@ export function auditAdvisories(audit) {
   return advisories;
 }
 
-const unevaluated = reason => new Error("advisory applicability unevaluated: " + reason);
+const unevaluated = (reason, options) => new Error("advisory applicability unevaluated: " + reason, options);
 
 /** The exact versions each package name is installed at as a direct dependency
  * of the lock root, aliases resolved to the installed name, as the CI audit
@@ -178,7 +178,7 @@ export function directVersions(lock) {
   let versions;
   try {
     versions = collectAuditVersions({ packages: { ...lock.packages, "": { dependencies } } }, { scope: "direct" });
-  } catch (error) { throw unevaluated(error.message); }
+  } catch (error) { throw unevaluated(error.message, { cause: error }); }
   // Every direct version is read here, whether or not the report names its package.
   const semver = npmModule("semver");
   for (const [name, installed] of Object.entries(versions)) {
@@ -358,11 +358,16 @@ const INSTALL_LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall"];
 const MODULE_FILE_EXTENSIONS = [".js", ".json", ".node"];
 const MAX_LISTED_DIFFERENCES = 20;
 
+function parseJsonFile(text, path) {
+  try { return JSON.parse(text); }
+  catch (error) { throw new Error(`cannot parse ${path}: ${error.message}`, { cause: error }); }
+}
+
 // The release candidates in `releaseSet`, as `{ name, integrity, version,
 // files }`: each packed tarball must be the one release-provenance.json
 // records for `version` before either is compared with the consumer's lock.
 function releaseCandidates(releaseSet, version) {
-  const provenance = JSON.parse(readFileSync(join(releaseSet, "release-provenance.json"), "utf8"));
+  const provenance = parseJsonFile(readFileSync(join(releaseSet, "release-provenance.json"), "utf8"), join(releaseSet, "release-provenance.json"));
   if (provenance?.version !== version) throw new Error(`release-provenance.json is not for version ${version}`);
   const candidates = CANDIDATE_NAMES.map(name => {
     const bytes = readFileSync(join(releaseSet, `${name.slice(1).replace("/", "-")}-${version}.tgz`));
@@ -881,8 +886,8 @@ function writeDependencyPolicyReport({ projectPath, registry, report, releaseSet
   const npmText = bytes => bytes.toString("utf8").replace(/^\uFEFF/, "");
   const manifestBytes = readFileSync(join(project, "package.json"));
   const manifestText = npmText(manifestBytes);
-  const manifest = JSON.parse(manifestText);
-  const lock = JSON.parse(npmText(readFileSync(join(project, "package-lock.json"))));
+  const manifest = parseJsonFile(manifestText, join(project, "package.json"));
+  const lock = parseJsonFile(npmText(readFileSync(join(project, "package-lock.json"))), join(project, "package-lock.json"));
   const missing = DUAL_RAIL_DEPENDENCIES.filter(name => typeof manifest.dependencies?.[name] !== "string");
   if (missing.length) throw new Error("dual-rail consumer is missing " + missing.join(", "));
   const candidates = releaseCandidates(releaseSet, version);
@@ -1289,8 +1294,9 @@ export function extractPolicyFindings(readInput) {
 
 // Baseline Git, engine and image identities pin archive version and integrity;
 // engine ones also pin the required range. An SBOM rule elides the installed
-// and required versions after `invalid:`/`extraneous:` and after `required by`,
-// which npm prints from the tree, so a rule matches the same package pair.
+// version after `invalid:`/`extraneous:` and the dependent package's version
+// after `required by`, retaining any required range in the line, so a rule
+// matches the same package pair.
 // Only a plain version (no `@` or `:`) is elided. An alias pkgid,
 // `<name>@npm:<package>@<version>`, installs another package under the name,
 // so it stays in the rule and matches no recorded line.

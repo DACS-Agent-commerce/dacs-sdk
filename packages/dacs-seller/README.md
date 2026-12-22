@@ -1265,7 +1265,7 @@ must send the public `Host`, or it is answered 421.
   operator's wallet primitives. `signCreate(input)` signs, and does not send,
   the storage CREATE (`{ signedTransaction, txHash, nonce }`).
   For `signedTransaction`, encode only `{ hash, content, signature: { type, data } }`
-  from the demosdk 4.0.34 `sign()` result as JSON. Keep `content` unchanged. The SDK
+  from the demosdk 4.0.35 `sign()` result as JSON. Keep `content` unchanged. The SDK
   writes the latest block height to `content.reference_block` before hashing.
   The journal checks that this height, when present, is a nonnegative safe
   integer. Omit the top-level `status`, `blockNumber` and `ed25519_signature`.
@@ -1849,7 +1849,7 @@ must send the public `Host`, or it is answered 421.
   payment transfer observed again on this call, `absent` only when the session records no payment
   and the connection reads as the bound chain, and otherwise refuses `payment_unverified`.
   A buyer with more than one enrollment entry for this seller and Listing, for example a revoked
-  entry and a later re-enrollment, is refused; re-enrollment is planned for a later release.
+  entry and a later re-enrollment, is refused.
   At finalize a publication naming the binding's own `TP1-` label gets a token for that binding; the anchor keeps the label. Its
   `artifactAnchor` is the one handle the operator gives the host, the Vet
   provider and the delivery capability. Until the host finalizes the port
@@ -1897,6 +1897,13 @@ must send the public `Host`, or it is answered 421.
   The provider's `resolveBuyer`, `recoverBuyer` and `resolveSeller` and each
   method of the kit client `createSellerAgentClient` check the kit operation
   guard at each call.
+- One storage CREATE carries the signed Listing in at most 16,384 canonical
+  bytes, and the signature takes 225 of them. `createDevnetDemoListingPublisher`
+  refuses a larger Listing with `listing_too_large` before it reads the history,
+  signs or asks for approval. The error's `details` are `{ unsignedBytes,
+  signedBytes, limitBytes }`. Shorten the Listing's text, or publish the long
+  text elsewhere and name it in `offering.extendedDescriptionUrl` with
+  `offering.extendedDescriptionHash`.
 - `openVerifiedEnrollmentReader` (`src/devnet-demo/seller-enrollment-reader.mjs`,
   a root export) is a `participantImplementations` source that the operator's node
   signs. It takes the node connection (`endpoint`, `transportAuthority`,
@@ -1980,6 +1987,9 @@ only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
+`listing_too_large{unsignedBytes, signedBytes, limitBytes}` (the signed Listing
+would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
+the Listing's text in seller.json and run the command again),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
 detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,
