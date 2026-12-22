@@ -150,12 +150,22 @@ test("this checkout: the plan has every seller shard on both legs and the split 
 });
 
 // A file at the default weight counts as half a minute. These run for minutes, so planning them at the default left
-// the shard that held several of them past the job time limit.
+// the shard that held several of them past the job time limit. Each number is the file's shortest time in the seven CI
+// runs its weight comes from, rounded down to 5 seconds.
 test("the seller files that take over a minute are planned at their measured time, not the default", () => {
   const slow = {
-    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
-    "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
-    "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
+    "cli-https-fixture-node.test.mjs": 65,
+    "cli-listing-publish-stages.test.mjs": 70,
+    "cli-start-factory.test.mjs": 95,
+    "cli-start.test.mjs": 220,
+    "kit-operation-switch.test.mjs": 75,
+    "mutant-helper-verdicts.test.mjs": 75,
+    "payment-recovery.test.mjs": 360,
+    "seller-commitment-resume.test.mjs": 110,
+    "seller-delivery-resume.test.mjs": 655,
+    "seller-effect-paths.test.mjs": 130,
+    "seller-publish-lanes.test.mjs": 60,
+    "seller-suspension-resume.test.mjs": 275,
   };
   for (const [file, atLeast] of Object.entries(slow)) {
     assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
