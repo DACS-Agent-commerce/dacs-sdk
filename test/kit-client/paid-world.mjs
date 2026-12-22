@@ -70,6 +70,33 @@ function answerBuyerReads(world) {
   };
 }
 
+const INNER_READ = 'x-paid-world-inner';
+/**
+ * Gives every transaction sent from now on a block of its own, stamped with the time it was sent. Without this every block has
+ * one fixed time, and the seller holds a delivery whose block is older than its own checks once a test moves the clock.
+ */
+export function stampBlocks(world) {
+  const { node } = world, prior = node.intercept, numbers = new Map(), stamps = new Map();
+  node.intercept = async (row) => {
+    if (row.headers[INNER_READ]) return prior(row);
+    const { message, data, extra } = row.body?.params?.[0] ?? {};
+    const hash = extra === 'broadcastTx' ? data.response.data.transaction.hash : data?.hash;
+    if (extra === 'broadcastTx' && !numbers.has(hash)) {
+      numbers.set(hash, numbers.size + 2);
+      stamps.set(numbers.get(hash), Math.floor(Date.now() / 1000));
+    }
+    if (message === 'getLastBlockNumber') return jsonResponse(ok(numbers.size + 1));
+    const block = message === 'getBlockByNumber' && stamps.get(data.blockNumber);
+    if (!block && !(['getTransactionStatus', 'getTxByHash'].includes(message) && numbers.has(hash))) return prior(row);
+    // The world's own answer to this read, with only the block's number or time put in.
+    const answer = await (await node.fetch(row.url, { method: 'POST', body: JSON.stringify(row.body), headers: { ...row.headers, [INNER_READ]: '1' } })).json();
+    node.calls.splice(node.calls.findIndex(({ headers }) => headers[INNER_READ]), 1);
+    if (block) answer.response.content.timestamp = block;
+    else if (answer.response?.blockNumber !== undefined) answer.response.blockNumber = numbers.get(hash);
+    return jsonResponse(answer);
+  };
+}
+
 async function startDelegated(world) {
   const { config, dataDirectory } = world;
   await runSessionKey({ dataDirectory, stdout: { write() {} } });
@@ -183,8 +210,11 @@ async function openBuyer(t, world) {
   return buyer;
 }
 
-/** Starts a delegated seller and one shared chain. Returns the buyer inputs and observers or rejects on setup failure. */
-export async function createPaidWorld(t, { seams, refused = false }) {
+/**
+ * Starts a delegated seller and one shared chain. Returns the buyer inputs and observers or rejects on setup failure.
+ * `receiptFeeCeilings` replaces what the seller reserves for fees; the buyer refuses to pay a fee above that reservation.
+ */
+export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
@@ -193,7 +223,8 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   privateKey.fill(0);
   const nativeSignatures = [], signedTransactions = [];
   const world = await purchaseWorld(t, {
-    config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) } }),
+    config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
+      ...(receiptFeeCeilings && { receiptFeeCeilings }) }),
     onSigned(tx) {
       signedTransactions.push(structuredClone(tx));
       if (tx.content.type === 'native') nativeSignatures.push(tx.hash);

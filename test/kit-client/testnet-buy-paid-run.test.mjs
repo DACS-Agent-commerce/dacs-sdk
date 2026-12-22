@@ -6,7 +6,8 @@ const seams = await installPaidWorldSeams({ mock });
 const { buildCountingSigns } = await import('../../packages/dacs-client/test/helpers/keystore-world.mjs');
 const { jsonResponse, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
 const { paymentFeeAllowanceOs } = await import('@kynesyslabs/dacs-client');
-const { createPaidWorld, assertPaymentOnly, assertPaidResult } = await import('./paid-world.mjs');
+const { createRunLatch } = await import('../../scripts/testnet-buy/limits.mjs');
+const { createPaidWorld, stampBlocks, assertPaymentOnly, assertPaidResult } = await import('./paid-world.mjs');
 
 test('only complete approval lets the paid wallet sign and broadcast one native transfer', async (t) => {
   for (const refused of [false, true]) {
@@ -57,27 +58,47 @@ const takenBy = ({ content }) => ['network_fee', 'rpc_fee', 'additional_fee'].re
     .reduce((sum, edit) => sum + osOf(edit.amount), 0n);
 
 test('the fees, gas and storage the buyer really signs over one whole purchase never pass 18 DEM, however late the fee rises', async (t) => {
-  // After the CREATE the fee rises to exactly what is left, or to one DEM more before the payment preview or after its approval.
-  for (const [name, over] of [['the payment uses all that is left', null], ['one DEM more before the preview', 'preview'], ['one DEM more after the approval', 'approval']]) {
+  // When the buyer opens the approval, the fee rises to exactly what is left, or to one DEM more before the payment preview or after its approval.
+  // After the payment the fee is 1 DEM, so the seller can write its own records. It reserves enough for the largest payment.
+  const receiptFeeCeilings = { payFeeCeilingOs: '9000000000', anchorFeeCeilingOs: '9000000000' };
+  for (const [name, over, code] of [['the payment uses all that is left', null], ['one DEM more before the preview', 'preview', 'write-fee-cap'],
+    ['one DEM more after the approval', 'approval', 'paid_approval_mismatch']]) {
     await t.test(name, async (t) => {
-      const world = await createPaidWorld(t, { seams }), prior = world.node.intercept, limit = 18n * OS_PER_DEM;
+      const world = await createPaidWorld(t, { seams, receiptFeeCeilings }), limit = 18n * OS_PER_DEM;
+      stampBlocks(world);
+      const prior = world.node.intercept;
       const buyerSigned = () => world.signedTransactions.filter(({ content }) => content.from === world.options.buyerAddress);
-      let atPreview = false;
+      let atPreview = false, high = false;
       seams.beforePaymentPreview = () => { atPreview = true; };
       t.after(() => { delete seams.beforePaymentPreview; });
+      // The SDK keeps a fee it has read for 30 seconds, and this world's clock moves only when it is told to. It moves only between
+      // the buyer's steps: a seller answer the buyer is still checking would expire if the clock moved under it.
+      const setHigh = (next) => { if (next !== high) { high = next; world.wall.offsetMs += 30_000; } };
+      const open = world.open;
+      world.open = async () => {
+        const buyer = await open();
+        return { ...buyer, service: { ...buyer.service, issueApprovalChallenge(input) {
+          setHigh(true);
+          return buyer.service.issueApprovalChallenge(input);
+        } } };
+      };
       const quote = () => {
-        const [create] = buyerSigned();
-        if (!create) return 6;
+        const [create, payment] = buyerSigned();
+        if (!high) return payment ? 1 : 6;
         const left = Number((limit - takenBy(create)) / OS_PER_DEM) - 1;
         const approved = world.prompts.some(({ content }) => content?.action === 'native DEM transfer');
         return left + Number(over === 'preview' ? atPreview : over === 'approval' && approved);
       };
-      world.node.intercept = (row) => (row.body?.params?.[0]?.message === 'getNetworkParameters'
-        ? jsonResponse(ok({ networkFee: quote(), rpcFee: 0, additionalFee: 0 })) : prior(row));
+      world.node.intercept = (row) => {
+        if (world.node.broadcasts.some(({ content }) => content.type === 'native')) setHigh(false);
+        if (row.body?.params?.[0]?.message === 'getNetworkParameters') return jsonResponse(ok({ networkFee: quote(), rpcFee: 0, additionalFee: 0 }));
+        return prior(row);
+      };
       const { record } = await world.run(), signed = buyerSigned(), kinds = signed.map(({ content }) => content.type);
       const total = signed.reduce((sum, tx) => sum + takenBy(tx), 0n) - (over ? 0n : BigInt(world.verification.price.amountOs));
       assert.ok(atPreview, JSON.stringify(record.steps));
       assert.equal(record.success, over === null, JSON.stringify(record.steps));
+      assert.equal(record.steps.find(({ outcome }) => outcome === 'refused')?.code, code);
       assert.deepEqual(kinds, over ? ['storageProgram'] : ['storageProgram', 'native']);
       assert.equal(world.node.broadcasts.filter(({ content }) => content.type === 'native').length, over ? 0 : 1);
       if (over) assert.ok(total < limit, String(total));
@@ -98,15 +119,19 @@ test('a higher fee at CREATE signing leaves the buyer able to cancel with no sig
     }
     return prior(row);
   };
+  // The refusal stops the run for good. The buyer has a stop of its own, as the host has when it opens the purchase later.
+  world.options.latch = createRunLatch();
   let buyer;
   const counts = await buildCountingSigns(t, { build: async () => { buyer = await world.open(); } });
   world.open = async () => buyer;
-  const sent = world.node.broadcasts.length;
+  const fromBuyer = (txs) => txs.filter(({ content }) => content.from === world.options.buyerAddress);
   const { record } = await world.run();
   assert.ok(raised, JSON.stringify(record.steps));
   assert.equal(record.success, false);
   assert.equal(counts.inSign, 0);
-  assert.equal(world.node.broadcasts.length, sent);
+  // The seller's own records from before the buyer's CREATE are on the same chain; none of the transactions is the buyer's.
+  assert.deepEqual(fromBuyer(world.signedTransactions), []);
+  assert.deepEqual(fromBuyer(world.node.broadcasts), []);
   assert.equal(world.prompts.find(({ content }) => content?.artifactKind === 'Agreement').content.feeCeilingOs, '13000000000');
   assert.deepEqual(seams.passLimits, ['13000000000']);
   const result = await buyer.service.cancel({ accountId: buyer.accountId, operationId: world.prepared[0].id });
