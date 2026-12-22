@@ -72,7 +72,7 @@ test('the anchor write record is unchanged when the wallet bridge is asked for t
     anchor: async () => { bridgeCalls.push({ call: 'anchor', seen: observe(flow.p.get()) }); return { status: 'indeterminate' }; },
     resume: async () => { bridgeCalls.push({ call: 'resume' }); return { status: 'indeterminate' }; },
   };
-  registerCreatePath(bridge, { anchor: bridge.anchor, observe: bridge.resume, retireUnissued: async () => [] });
+  registerCreatePath(bridge, { anchor: bridge.anchor, observe: bridge.resume });
   let atStart;
   const outcome = await sellerFlow(t, 'agreement', (s, state) => {
     flow = s;

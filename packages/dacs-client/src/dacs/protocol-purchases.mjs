@@ -37,7 +37,7 @@ import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { createAgreementCreateClaim, createReadbackDue } from './agreement-create-claim.mjs';
-import { createDemosSr2WalletBridge, createPathOf, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -162,6 +162,11 @@ function assertBeginConsistent({ scope, challengeScope }) {
   }
 }
 // Purchase statuses after which a job's Agreement context is never read again.
+const RETIRABLE_STATUSES = new Set(['cancelled', 'expired', 'agreement_rejected']);
+const ANCHOR_INTENT = 'protocol_wallet_anchor_intent';
+const ANCHOR_NOT_ISSUED = 'protocol_wallet_anchor_not_issued';
+const agreementLock = id => `plugin/agreement/${id}`;
+
 const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
 // A step that leads to a NEW seller write (the Agreement plan, the first
 // Agreement signature, and every pre-payment gate) starts only while the
@@ -2064,13 +2069,81 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // ---- DACS-3 exchange, anchor, commitment readback ----
+  // Only a matching intent can supply a missing record when cancellation raced the approval page.
+  function unsentAnchorProof(operation) {
+    if (!RETIRABLE_STATUSES.has(operation.status)) {
+      throw new OperationError('invalid_state', 'the purchase is not cancelled, expired or Agreement-rejected', { status: operation.status });
+    }
+    const protocol = operation.state.protocol, planned = protocol?.planned;
+    const logicalAddress = fixedPriceAgreementLogicalAddress(operation.terms.protocol.jobId);
+    const agreementHash = planned?.plan?.agreementHash, intent = protocol?.walletAnchor;
+    const events = ops.history(operation.id).filter(e => e.type === ANCHOR_INTENT || e.type === ANCHOR_NOT_ISSUED);
+    const recorded = events.at(-1)?.type === ANCHOR_NOT_ISSUED;
+    if (!agreementHash || planned.anchorAddress !== logicalAddress || !events.length
+      || events.some(e => e.data?.logicalAddress !== logicalAddress || e.data.agreementHash !== agreementHash)
+      || (recorded ? intent !== null : intent?.logicalAddress !== logicalAddress || intent.receiptContentHash !== agreementHash)) {
+      throw new OperationError('agreement_anchor_unproven', 'the stored wallet intent and anchor history do not establish this Agreement');
+    }
+    return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded };
+  }
+
+  function recordMissingAnchor(current, proof) {
+    if (proof.recorded) return;
+    transaction(db, () => {
+      const latest = ops.get(current.accountId, current.id);
+      if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
+      const { recorded, logicalAddress, agreementHash, writer } = unsentAnchorProof(latest);
+      if (logicalAddress !== proof.logicalAddress || agreementHash !== proof.agreementHash || writer !== proof.writer) {
+        throw new OperationError('agreement_anchor_unproven', 'the stored Agreement changed before retirement');
+      }
+      if (!recorded) save(latest, { walletAnchor: null }, {
+        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: 'handoff-not-issued' },
+      });
+    });
+  }
+
+  const withAgreementLock = (id, work) => walletConfig.journal.withWalletLock(agreementLock(id), work);
+
+  // Re-read under the same lock as submission. The argument identifies the purchase but cannot prove its state.
+  async function retireUnsentAgreementPlan(operation) {
+    assertPurchaseActionsAdmitted();
+    hostStop.assert();
+    const { accountId, id } = operation ?? {};
+    if (typeof accountId !== 'string' || !accountId || typeof id !== 'string' || !id) {
+      throw new OperationError('not_found', 'purchase not found for this account');
+    }
+    if (!available || !walletConfig.journal || walletConfig.network !== sourceCapability.pins.network
+      || walletConfig.rpcUrl !== sourceCapability.pins.endpoint) throw unavailable();
+    return withAgreementLock(id, () => retireUnsentPlanOf(accountId, id));
+  }
+
+  // The one release of an unsent plan, for the host's call above and for the trigger in agreement-create-claim.mjs.
+  // The caller holds the purchase's Agreement lock.
+  async function retireUnsentPlanOf(accountId, id) {
+    const current = ops.get(accountId, id);
+    if (current?.kind !== 'purchase' || current.accountId !== accountId || current.id !== id) {
+      throw new OperationError('not_found', 'purchase not found for this account');
+    }
+    assertBuyerAccess(current.terms.buyer.wallet, current);
+    if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
+    const proof = unsentAnchorProof(current);
+    try {
+      return await retireUnsentAgreementCreate(walletConfig, proof, () => recordMissingAnchor(current, proof));
+    } catch (cause) {
+      if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
+        throw new OperationError(cause.code, cause.message, undefined, { cause });
+      }
+      throw cause;
+    }
+  }
+
   async function submitAgreement(operation, { agreementSignature, anchorSignature } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
     assertSellerDeclaration(operation);
     if (isOfflineWalletAgreement(operation)) {
       if (!walletAvailable) throw unavailable();
-      const work = () => walletConfig.journal.withWalletLock(`plugin/agreement/${operation.id}`, () => {
+      const work = () => walletConfig.journal.withWalletLock(agreementLock(operation.id), () => {
         const current = ops.get(operation.accountId, operation.id);
         if (nativePayment) nativePayment.unresolved(current);
         return submitAgreementCore(current, { agreementSignature, anchorSignature });
@@ -2106,7 +2179,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   const walletBridgeFor = (operation) => (walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge);
   const createClaim = createAgreementCreateClaim({ db, ops, transaction, now, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
-    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: walletBridgeFor });
+    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: walletBridgeFor,
+    preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
+    // The running submission holds its own purchase's Agreement lock already.
+    retire: ({ accountId, id }, currentId) => (id === currentId ? retireUnsentPlanOf(accountId, id) : withAgreementLock(id, () => retireUnsentPlanOf(accountId, id))) });
 
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
@@ -2203,7 +2279,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // retained intent: the next submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE
     // that never existed.
     const settleFailedAttempt = async (error, notIssued) => {
-      if (createPath) await createClaim.releaseUnusedPlans(createPath, writer).catch(() => undefined);
+      if (createPath) await createClaim.releaseUnusedPlans(writer, operation.id).catch(() => undefined);
       if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
@@ -2223,8 +2299,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (!previous) {
           // Only a bridge that lets the purchase claim its CREATE under the wallet lock may be asked for one.
           if (!createPath) return { disposition: 'indeterminate', reason: 'this wallet bridge cannot claim the Agreement CREATE; nothing was sent' };
-          try { await createClaim.releaseUnusedPlans(createPath, writer); } catch (error) { return bridgeError(error); }
-          current = save(current, { walletAnchor: expected }, { event: 'protocol_wallet_anchor_intent', data: { logicalAddress, agreementHash: input.agreementHash } });
+          try { await createClaim.releaseUnusedPlans(writer, operation.id); } catch (error) { return bridgeError(error); }
+          current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;
         try { result = previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }); }
@@ -2755,9 +2831,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedWallet({sourceCapability,address:operation.terms.buyer.wallet,hash,nativeOnly:true});
     },
-    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal only
-    // (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
-    // without a native payment and source, and payment_recovery_uncertain for any evidence it cannot trust.
+    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal and, for one
+    // withheld before its send, the node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses
+    // dacs_protocol_unavailable without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
     readIssuedPaymentForHandoff:async(operation,coordinates)=>{
       if(!nativePayment||!sourceCapability)throw unavailable();
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
@@ -2786,6 +2862,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     planFlightsRunning,
     signRequest,
     submitAgreement: endIfStale(submitAgreement),
+    retireUnsentAgreementPlan,
     recheckCommitment,
     // Whether the operator's source, in any process, has claimed a transfer
     // with this handoff's settlement terms (devnet-native-transport.mjs

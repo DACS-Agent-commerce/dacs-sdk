@@ -30,12 +30,11 @@ import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
 // The reply limit of each source read made under a caller's `signal`, enforced before the reply is decoded.
 const SIGNALLED_REPLY_MAX_BYTES = 1048576;
-// Terminal stage for an explicitly denied, provably unsigned handoff only.
+// Plans with this version save and read back the issued stage before either handoff returns.
+const HANDOFF_MARK = 1;
+const PURCHASE_ENDED = 'purchase-ended-before-handoff';
+// Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
-// Terminal stage for a plan that was never issued and whose purchase is over.
-const RETIRED_UNISSUED = 'retired-unissued';
-/** The plan stages that no longer hold the wallet: a new CREATE plan and a payment may follow each of them. */
-export const FINISHED_PLAN_STAGES = Object.freeze(['verified', DENIED_UNSIGNED, RETIRED_UNISSUED]);
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
@@ -188,6 +187,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const sourceInputs=(raw)=>{const i=inputs(raw);i.metadata.networkBinding=clone(sourceCapability.transportBinding);return i;};
   const walletKey = (writer) => canonicalize([scope, writer]);
   const ownRecords = async () => (await journal.records()).filter((r) => r.scope === scope);
+  const holdsLane = (record, writer) => record.writer === writer && !['verified', DENIED_UNSIGNED].includes(record.stage);
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
     await journal.put(record);
@@ -431,7 +431,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         await persist(complete);
         return descriptor(complete);
       }
-      if ((await ownRecords()).some((r) => r.writer === requested.writer && !FINISHED_PLAN_STAGES.includes(r.stage))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
+      if ((await ownRecords()).some((r) => holdsLane(r, requested.writer))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
       const current = await nodeCall('getAddressNonce', { address: requested.owner });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
@@ -444,9 +444,41 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       payload.content.from_ed25519_address = requested.owner;
       const authorizationMessage = sha256Hex(JSON.stringify(payload.content));
       const record = { ...requested, scope, planId: exactHash([scope, requested.writer, requested.logicalAddress]), nativeAddress, nonce,
-        stage: 'prepared', payload, authorizationMessage,...({evidenceMode:mode}) };
+        stage: 'prepared', handoffMark: HANDOFF_MARK, payload, authorizationMessage,...({evidenceMode:mode}) };
       await persist(record);
       return descriptor(record);
+    });
+  }
+
+  // Under the handoff lock, record non-issuance before releasing the lane. A retry can finish either step.
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, recordNotIssued }) {
+    return journal.withWalletLock(walletKey(writer), async () => {
+      const planId = exactHash([scope, writer, logicalAddress]);
+      const current = await journal.get(planId);
+      if (!current || current.scope !== scope || current.planId !== planId || current.writer !== writer
+        || current.owner !== addressForClaim(writer) || current.logicalAddress !== logicalAddress
+        || current.artifactKind !== 'Agreement' || current.hash !== agreementHash
+        || !object(current.artifact) || contentHash(current.artifact) !== agreementHash) {
+        reject('agreement_plan_missing', 'no matching Agreement plan for this wallet');
+      }
+      if (current.stage === DENIED_UNSIGNED && current.retirement?.reason === PURCHASE_ENDED) return { retired: true };
+      if (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
+        || 'authorizationProfile' in current || 'authorizedTransaction' in current) {
+        reject('agreement_handoff_issued', 'the Agreement handoff has already been issued');
+      }
+      if (current.stage !== 'prepared' || current.handoffMark !== HANDOFF_MARK) {
+        reject('agreement_handoff_unproven', 'the saved plan cannot prove that no handoff was issued');
+      }
+      const record = await walletRecord(current.owner);
+      if (record?.approved?.logicalAddress === logicalAddress || record?.signedTransaction?.content?.to === current.nativeAddress) {
+        reject('agreement_signed_record_present', 'the wallet holds a record for this Agreement');
+      }
+      const open = async () => (await ownRecords()).filter(plan => holdsLane(plan, writer));
+      if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
+      recordNotIssued();
+      await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason: PURCHASE_ENDED } });
+      if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
+      return { retired: true };
     });
   }
 
@@ -461,8 +493,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce)) reject('indeterminate', 'account nonce is unavailable');
       if (nonce + 1 !== current.nonce) reject('stale-plan', 'wallet nonce changed after planning');
-      // Persist before returning. Unknown outcomes remain fenced forever until
-      // authenticated readback; there is no reset/re-send method here.
+      // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
       current.stage = 'handoff-issued';
       await persist(current);
       return { ...descriptor(current), request: { method: 'sign', params: [current.authorizationMessage] },
@@ -589,6 +620,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
         claim?.(handoff());
+        // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
         current.stage = 'handoff-issued';
         await persist(current);
       }
@@ -663,30 +695,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return saved && ['scope', 'writer', 'logicalAddress', 'hash', 'envelopeHash', 'artifactKind'].every((name) => saved[name] === wanted[name]) ? descriptor(saved) : null;
   }
 
-  // Terminal retirement of this writer's plans that were never issued. Each is
-  // reread under the lane lock, which also covers every issue, and needs its own
-  // identity and nonce intact. `reasonFor(plan)` gives the reason, or null to
-  // keep the plan. The account nonce is not read: a retired plan can never issue,
-  // so a moved nonce neither allows nor prevents it. The record is kept.
-  // Resolves the retired plans, those of an earlier call included.
-  async function retireUnissuedPlans(writer, reasonFor) {
-    return journal.withWalletLock(walletKey(writer), async () => {
-      const retired = [];
-      for (const plan of (await ownRecords()).filter((r) => r.writer === writer)) {
-        const unissued = plan.stage === 'prepared' && !plan.authorizationProfile && !plan.authorizedTransaction && !plan.transactionHash
-          && plan.planId === exactHash([scope, writer, plan.logicalAddress]) && plan.nativeAddress === deriveStorageAddress(plan.owner, plan.programName, plan.nonce, '');
-        const reason = unissued ? await reasonFor(clone(plan)) : null;
-        if (reason) {
-          plan.stage = RETIRED_UNISSUED;
-          plan.retirement = { reason };
-          await persist(plan);
-        }
-        if (plan.stage === RETIRED_UNISSUED) retired.push(plan);
-      }
-      return retired;
-    });
-  }
+  // This writer's Agreement plans still prepared, as they stand under the lane lock. Whether one may be retired is retireUnsentPlan's decision.
+  const preparedPlans = (writer) => journal.withWalletLock(walletKey(writer), async () =>
+    (await ownRecords()).filter((plan) => plan.writer === writer && plan.artifactKind === 'Agreement' && plan.stage === 'prepared').map(clone));
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retainedPlan, retireUnissuedPlans, read, recheck, write, verifyReceipt,
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

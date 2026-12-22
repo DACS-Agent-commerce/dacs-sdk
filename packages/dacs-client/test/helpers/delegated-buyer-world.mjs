@@ -201,7 +201,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
   };
   const bridgeFor = (operation) => registerCreatePath({ anchor: (wanted) => anchored(operation.id, wanted), resume: (wanted) => anchored(operation.id, wanted),
     verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') },
-  { anchor: (wanted, claim) => anchored(operation.id, wanted, claim), retireUnissued: async () => [],
+  { anchor: (wanted, claim) => anchored(operation.id, wanted, claim),
     observe: async (_planId, { logicalAddress }) => (answers.has(logicalAddress) ? structuredClone(answers.get(logicalAddress)) : { status: 'indeterminate', code: 'handoff-not-issued' }) });
 
   const reader = source.chainReader();
@@ -426,7 +426,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const agreementWallet = registerCreatePath({ anchor: anchorVisible, resume: anchorVisible,
     verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') },
   { anchor: async (wanted, claim) => { claim(claimedCreate(wanted, source.source.pins, { planId: `TEST-plan-${wanted.jobId}`, nonce: 1, nativeAddress: 'TEST-agreement' })); return anchorVisible(wanted); },
-    observe: (_planId, wanted) => anchorVisible(wanted), retireUnissued: async () => [] });
+    observe: (_planId, wanted) => anchorVisible(wanted) });
   const chain = paidSide?.chain ?? { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };

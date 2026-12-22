@@ -6,7 +6,7 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
-import { createDemosSr2Adapter, FINISHED_PLAN_STAGES } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter } from './demos-sr2-adapter.mjs';
 import { createSellerSr2AgreementAnchor, SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { OperationError } from '../client-errors.mjs';
@@ -46,7 +46,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
     unresolved(op);
     const records = await journal.entries();
     const writer = claimForAddress(op.terms.buyer.wallet);
-    if (records.some(([key, r]) => key.startsWith('sr2/adapter/') && r.writer === writer && !FINISHED_PLAN_STAGES.includes(r.stage))) {
+    if (records.some(([key, r]) => key.startsWith('sr2/adapter/') && r.writer === writer && !['verified', 'denied-unsigned'].includes(r.stage))) {
       throw new OperationError('wallet_fenced', 'an existing CREATE intent occupies the shared wallet lane; read it back first');
     }
     const lane = await journal.get(laneKey(op));

@@ -1,25 +1,30 @@
-// A purchase's one Agreement CREATE: the claim it takes before the wallet may be asked, the release of a plan that can never be
-// used, and the readback of a CREATE that was claimed before its purchase closed.
+// A purchase's one Agreement CREATE: the claim it takes before the wallet may be asked, the trigger that releases a plan whose
+// purchase closed, and the readback of a CREATE that was claimed before its purchase closed.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { approvalWindowElapsed, expireElapsed } from '../host/purchase-ops.mjs';
+import { OperationError } from '../client-errors.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { createPathOf, DemosSr2BridgeError } from './demos-sr2-wallet-bridge.mjs';
 import { fixedPriceAgreementLogicalAddress, plainJson } from './purchase-protocol.mjs';
 
 // The event that records a purchase's one claim on its Agreement CREATE.
 const CREATE_CLAIMED = 'protocol_wallet_anchor_claimed';
+// The event that records why a closed purchase's plan was not released. The trigger does not try that plan again; the host still can.
+const RELEASE_REFUSED = 'protocol_wallet_anchor_release_refused';
+const recordedRefusal = (error) => error instanceof OperationError && (error.code === 'invalid_state' || error.code.startsWith('agreement_'));
 
-/** Whether the purchase `row` closed after it claimed its Agreement CREATE and before that CREATE was read back. */
+/** Whether the purchase `row` closed after it claimed its Agreement CREATE and before that CREATE was read back or proven unsent. */
 export const createReadbackDue = ({ status, state }) => status !== 'agreement_pending' && state?.protocol?.walletAnchorClaimed === true
-  && !state.protocol.agreement && !state.protocol.walletAnchorReceipt;
+  && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorReceipt;
 
 /**
  * Creates the claim, release and readback steps of the protocol factory's Agreement CREATEs over its own store. `pins` are the native
  * source's network and chain identity, `isStopped()` and `isEnded(row)` say whether purchases are stopped and whether a purchase is
- * over, `sameProgress(a, b)` and `nextProgress(row)` compare and move on a row's saved progress, and `bridgeFor(operation)` gives the
- * purchase's wallet bridge.
+ * over, `sameProgress(a, b)` and `nextProgress(row)` compare and move on a row's saved progress, `bridgeFor(operation)` gives the
+ * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's prepared Agreement plans, and `retire(row, currentId)` releases
+ * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isEnded, sameProgress, nextProgress, bridgeFor }) {
+export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const latest = (operation) => ops.get(operation.accountId, operation.id);
   const saveStep = (row, patch, event, data) => ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch, ...nextProgress(row) } }, event, data });
   // The saved claim's data, or null when this CREATE was never claimed. The event is saved with the row's walletAnchorClaimed mark.
@@ -64,14 +69,18 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
     return isEnded(current) && !claimOf(current) ? current : null;
   });
 
-  // Frees `writer`'s wallet from CREATE plans that can never be used: never issued, and their purchase closed without a claim, so it
-  // cannot ask again. The plan is retired first and the intent cleared after, so an interrupted release is finished by the next one.
+  // Asks for the release of each prepared plan of `writer` whose purchase closed without a claim. `retire` alone decides. A plan it
+  // refuses keeps the wallet, and that answer is saved once. Any other failure is thrown and leaves the release to a later submission.
   // While purchases are stopped or held nothing is saved or released.
-  async function releaseUnusedPlans(path, writer) {
+  async function releaseUnusedPlans(writer, currentId) {
     if (isStopped()) return;
-    for (const plan of await path.retireUnissued(writer, (candidate) => (closedPurchaseOf(candidate) ? 'purchase-closed' : null))) {
+    for (const plan of await preparedPlans(writer)) {
       const row = closedPurchaseOf(plan);
-      if (row) dropUnissuedIntent(row, plan.retirement.reason);
+      if (!row || ops.history(row.id).some(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId)) continue;
+      try { await retire(row, currentId); } catch (error) {
+        if (!recordedRefusal(error)) throw error;
+        transaction(db, () => saveStep(latest(row), {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code }));
+      }
     }
   }
 

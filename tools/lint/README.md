@@ -75,7 +75,11 @@ In a migrated file the check refuses:
 
 A class imported under another name (`import { DacsError as SDKError }`) is checked as the class it stands for, and the messages name that class.
 
-A retained throw is listed with its path, the throw written as it is in the file, and the reason it stays, for example a programmer assertion that no caller can reach. The check also fails when a listed throw has no reason or no longer exists, or when a migrated path does not exist.
+List each retained throw once with its path, the thrown expression as written, the reason it stays and the expected `count`.
+The count must be a positive safe integer. An omitted count means one.
+The check groups matches by file and expression, collapsing each run of whitespace to one space.
+It rejects duplicate entries and counts that are too high or too low, including a throw that no longer exists.
+It also fails when a listed throw has no reason or a migrated path does not exist.
 
 Classes are found by name: every top-level class under `src/` that extends `DacsError`, directly or through other classes. The check reads the syntax only. It cannot tell whether a plain throw reaches a caller, so a listed throw is a judgement for the reviewer.
 

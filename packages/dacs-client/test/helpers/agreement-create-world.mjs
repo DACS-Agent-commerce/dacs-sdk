@@ -153,6 +153,8 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     events: (id, type) => open.ops.history(id).filter((event) => event.type === type).map(({ data }) => data),
     submit: (id) => open.protocol.submitAgreement(row(id)),
     cancel: (id) => open.service.cancel({ accountId: ACCOUNT, operationId: id }),
+    // The host's own release of an ended purchase's unsent plan.
+    retire: (id) => open.service.retireUnsentAgreementPlan({ accountId: ACCOUNT, operationId: id }),
     recheck: async (id) => (await open.service.protocolRecheck({ operationId: id, token: open.ops.handoffTokenFor(id) })).operation,
     // The saved window ends one millisecond ago on both clocks; the row still says agreement_pending.
     passWindow: (id) => { open.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1).toISOString(), id); },

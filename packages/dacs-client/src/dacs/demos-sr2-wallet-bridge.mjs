@@ -47,8 +47,7 @@ export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-r
 const createPaths = new WeakMap();
 /**
  * Registers `path` as the CREATE path of `bridge` and returns `bridge`. `anchor(input, claim)` calls `claim(create)` under the wallet
- * lock right before it issues, and issues nothing when that throws; `observe(planId, input)` only reads that plan's CREATE back;
- * `retireUnissued(writer, reasonFor)` retires the writer's unissued plans that `reasonFor(plan)` gives a reason for and resolves the retired ones.
+ * lock right before it issues, and issues nothing when that throws; `observe(planId, input)` only reads that plan's CREATE back.
  */
 export const registerCreatePath = (bridge, path) => { createPaths.set(bridge, path); return bridge; };
 /** The CREATE path registered for `bridge`, or undefined. */
@@ -124,6 +123,41 @@ function snapshot(input) {
     ...(input.deliveryBinding !== undefined ? { deliveryBinding:clone(input.deliveryBinding) } : {}) };
 }
 
+// Planning, handoff and retirement must all see the same records under the same wallet lock.
+function planLane({ network, journal, sourceCapability }) {
+  const adapterPrefix = 'sr2/adapter/';
+  const lane = (address) => walletLane({ network, chainIdentity: sourceCapability.pins.chainIdentity, address });
+  const laneKey = (address) => walletLaneKey(lane(address));
+  async function exactPut(key, record) {
+    await journal.put(key, clone(record));
+    const retained = await journal.get(key);
+    if (!retained || canonicalize(retained) !== canonicalize(record)) fail('journal-error', 'the exact issued stage was not retained');
+  }
+  const adapterJournal = {
+    get: async (id) => clone(await journal.get(adapterPrefix + id)),
+    put: async (record) => exactPut(adapterPrefix + record.planId, record),
+    records: async () => (await journal.entries()).filter(([key]) => key.startsWith(adapterPrefix)).map(([, value]) => clone(value)),
+    withWalletLock: (key, work) => {
+      const [, writer] = JSON.parse(key);
+      return journal.withWalletLock(laneKey(addressForClaim(writer)), work);
+    },
+  };
+  return { laneKey, adapterJournal, exactPut };
+}
+
+/** Returns the retirement result without opening a wallet. Throws the adapter or journal error on refusal. */
+export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability }, proof, recordNotIssued) {
+  const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
+  const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
+  return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), recordNotIssued });
+}
+
+/** The Agreement plans of `writer` that are still prepared in the wallet journal. */
+export function preparedAgreementPlans({ rpcUrl, network, journal, sourceCapability }, writer) {
+  const { adapterJournal } = planLane({ network, journal, sourceCapability });
+  return createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).preparedPlans(writer);
+}
+
 // Inject an atomic journal with async-compatible get(key), put(key,value),
 // entries() -> [key,value][], withWalletLock(key,work). No RAM or filesystem
 // fallback is installed here. All entries contain only public transaction /
@@ -146,24 +180,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   if (typeof walletFactory !== 'function') fail('wallet-required', 'an explicit packaged-wallet factory is required');
   if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) fail('invalid', 'an explicit fixture network label is required');
   if (obtainPaidWritePermit !== undefined && typeof obtainPaidWritePermit !== 'function') fail('invalid', 'obtainPaidWritePermit must be a function when it is given');
-  const adapterPrefix = 'sr2/adapter/';
-  const lane = (address) => walletLane({ network, chainIdentity: sourceCapability.pins.chainIdentity, address });
-  const laneKey = (address) => walletLaneKey(lane(address));
-  async function exactPut(key, record) {
-    await journal.put(key, clone(record));
-    const retained = await journal.get(key);
-    if (!retained || canonicalize(retained) !== canonicalize(record)) fail('journal-error', 'the exact issued stage was not retained');
-  }
+  const { laneKey, adapterJournal, exactPut } = planLane({ network, journal, sourceCapability });
   const walletJournal = createWalletLaneView({ journal });
-  const adapterJournal = {
-    get: async (id) => clone(await journal.get(adapterPrefix + id)),
-    put: async (record) => exactPut(adapterPrefix + record.planId, record),
-    records: async () => (await journal.entries()).filter(([key]) => key.startsWith(adapterPrefix)).map(([, value]) => clone(value)),
-    withWalletLock: (key, work) => {
-      const [, writer] = JSON.parse(key);
-      return journal.withWalletLock(laneKey(addressForClaim(writer)), work);
-    },
-  };
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability, fetchImpl, now });
   const receiptCheck = (receipt, input) => verifyReceiptWithCause(adapter, { receipt, logicalAddress: input.logicalAddress, artifact: input.artifact,
     expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding: input.deliveryBinding });
@@ -342,14 +360,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, addressForClaim(input.writer)); } catch (error) { return observationError(error, plan); }
   }
 
-  // The adapter holds this wallet's lane lock here, as in retireDenied: a wallet record naming the plan's address keeps the plan.
-  const retireUnissued = (writer, reasonFor) => adapter.retireUnissuedPlans(writer, async (plan) => {
-    const record = await journal.get(laneKey(plan.owner));
-    const named = record?.approved?.logicalAddress === plan.logicalAddress || record?.signedTransaction?.content?.to === plan.nativeAddress;
-    return named ? null : reasonFor(plan);
-  });
-
   return registerCreatePath({ wallet, evidenceMode: mode, anchor: (raw) => anchor(raw), resume, retireDenied,
     read: (logicalAddress, options) => adapter.read(logicalAddress, options),
-    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor, observe, retireUnissued });
+    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor, observe });
 }

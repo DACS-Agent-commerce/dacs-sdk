@@ -1790,6 +1790,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return { operation: move(operation, 'payment_uncertain', { reason: 'cancel refused: the buyer nonce was used outside the operator source; readback only', nonce }), cancelled: false };
   }
 
+  // Retire only a stored, ended purchase's plan. An elapsed approval still needs cancel to save expiry.
+  async function retireUnsentAgreementPlan(request) {
+    assertPurchaseOpen();
+    const operation = ownedPurchase(request?.accountId, request?.operationId);
+    protocol?.assertBuyerAccess?.(operation.terms.buyer.wallet, operation);
+    if (!protocol?.retireUnsentAgreementPlan) throw protocolUnavailable();
+    return protocol.retireUnsentAgreementPlan(operation);
+  }
+
   // Cancel a purchase that was never handed to a wallet (no coordinates); a
   // native handoff is decided by the operator's source below; any other
   // handoff is cancelled only once its nonce slot is used by another
@@ -1904,7 +1913,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const service = {
-    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, cancel, portalOperation, portalEvidence,
+    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
     agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, agreementPlan,
     planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };
