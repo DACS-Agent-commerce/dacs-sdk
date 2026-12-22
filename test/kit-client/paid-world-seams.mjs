@@ -81,6 +81,7 @@ export async function installPaidWorldSeams({ mock }) {
         const view = session.walletFactory(input);
         return { ...view, preparePaidWrite(request, limit) {
           if (request.params[0].artifactKind === 'Agreement') seams.beforeCreatePreview?.();
+          else seams.beforePaymentPreview?.();
           return view.preparePaidWrite(request, limit);
         } };
       },

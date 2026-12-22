@@ -16,7 +16,7 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
-import { bindCreateFeeCeiling } from '../wallet/signed-write-fees.mjs';
+import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -41,7 +41,7 @@ const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, m
  * The `anchor` and `resume` refusal codes that mean no wallet handoff was issued for the plan, so nothing was handed
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
  */
-export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-permit-required', 'handoff-not-issued']);
+export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued']);
 
 // The seller-side SDK producer for this profile emits one exact pay-dem
 // success variant. SettlementEvidence has no artifactType, so its kind is
@@ -127,6 +127,9 @@ function snapshot(input) {
 // `{ paidApproval: permit }`. A paid-approval view with no callback refuses
 // `paid-write-callback-required`; a callback that throws or returns no object refuses
 // `paid-write-permit-required` (its error is the cause). Both leave the plan prepared.
+// Any other wallet must have `enforcesFeeCeiling: true` to be given a limit. It takes
+// `request(request, { feeCeilingOs })` and refuses before signing when gas and fees are
+// above it. Without that member the bridge refuses `paid-write-limit-unsupported`.
 export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFactory, obtainPaidWritePermit, sourceCapability = null, signer, fetchImpl = globalThis.fetch, now = () => Date.now() }) {
   if (!isDevnetAgreementTransport(sourceCapability)) fail('profile-held','an opaque source Agreement capability is required');
   const profile = DEVNET_AGREEMENT_PROFILE;
@@ -257,7 +260,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   // issued only after that, and the previewed object is sent only when the issued handoff yields the same request.
   async function sendWithPermit(input, kind, target, feeCeilingOs) {
     const request = deepFreeze(sendRequest(input, kind, await adapter.previewStorageAnchorHandoff(target)));
-    if (feeCeilingOs !== undefined) bindCreateFeeCeiling(request, feeCeilingOs);
+    if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
     const permit = await permitFor(request, feeCeilingOs);
     const handoff = await adapter.takeStorageAnchorHandoff(target);
     if (canonicalize(sendRequest(input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved');
@@ -276,12 +279,15 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     }
     const target = { planId: plan.planId, walletAddress: address, network };
     if (!obtainPaidWritePermit && paidApprovalView) fail('paid-write-callback-required', 'this wallet sends a paid write only with the host paid-write callback');
+    if (feeCeilingOs !== undefined && !paidApprovalView && wallet.enforcesFeeCeiling !== true) {
+      fail('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; nothing was issued');
+    }
     let handoff, answer;
     if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
     else {
       handoff = await adapter.takeStorageAnchorHandoff(target);
       const request = sendRequest(input, kind, handoff);
-      if (feeCeilingOs !== undefined) bindCreateFeeCeiling(request, feeCeilingOs);
+      if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
       answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
     }
     if (!answer?.success) {

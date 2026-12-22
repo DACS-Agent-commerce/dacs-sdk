@@ -49,6 +49,43 @@ test('one purchase runs from prepare to the verified Deliverable and readback, a
   assertPaymentOnly(await world.readback(buyer));
 });
 
+const OS_PER_DEM = 1_000_000_000n;
+const osOf = (amount) => (typeof amount === 'string' ? BigInt(amount) : BigInt(amount) * OS_PER_DEM);
+// Everything one signed transaction takes from its sender: the three fees and each amount its edits remove, storage and gas included.
+const takenBy = ({ content }) => ['network_fee', 'rpc_fee', 'additional_fee'].reduce((sum, name) => sum + osOf(content.transaction_fee[name]), 0n)
+  + content.gcr_edits.filter((edit) => edit.type === 'balance' && edit.operation === 'remove' && edit.account === content.from)
+    .reduce((sum, edit) => sum + osOf(edit.amount), 0n);
+
+test('the fees, gas and storage the buyer really signs over one whole purchase never pass 18 DEM, however late the fee rises', async (t) => {
+  // After the CREATE the fee rises to exactly what is left, or to one DEM more before the payment preview or after its approval.
+  for (const [name, over] of [['the payment uses all that is left', null], ['one DEM more before the preview', 'preview'], ['one DEM more after the approval', 'approval']]) {
+    await t.test(name, async (t) => {
+      const world = await createPaidWorld(t, { seams }), prior = world.node.intercept, limit = 18n * OS_PER_DEM;
+      const buyerSigned = () => world.signedTransactions.filter(({ content }) => content.from === world.options.buyerAddress);
+      let atPreview = false;
+      seams.beforePaymentPreview = () => { atPreview = true; };
+      t.after(() => { delete seams.beforePaymentPreview; });
+      const quote = () => {
+        const [create] = buyerSigned();
+        if (!create) return 6;
+        const left = Number((limit - takenBy(create)) / OS_PER_DEM) - 1;
+        const approved = world.prompts.some(({ content }) => content?.action === 'native DEM transfer');
+        return left + Number(over === 'preview' ? atPreview : over === 'approval' && approved);
+      };
+      world.node.intercept = (row) => (row.body?.params?.[0]?.message === 'getNetworkParameters'
+        ? jsonResponse(ok({ networkFee: quote(), rpcFee: 0, additionalFee: 0 })) : prior(row));
+      const { record } = await world.run(), signed = buyerSigned(), kinds = signed.map(({ content }) => content.type);
+      const total = signed.reduce((sum, tx) => sum + takenBy(tx), 0n) - (over ? 0n : BigInt(world.verification.price.amountOs));
+      assert.ok(atPreview, JSON.stringify(record.steps));
+      assert.equal(record.success, over === null, JSON.stringify(record.steps));
+      assert.deepEqual(kinds, over ? ['storageProgram'] : ['storageProgram', 'native']);
+      assert.equal(world.node.broadcasts.filter(({ content }) => content.type === 'native').length, over ? 0 : 1);
+      if (over) assert.ok(total < limit, String(total));
+      else assert.equal(total, limit, 'the largest payment that is still signed brings the purchase to the limit exactly');
+    });
+  }
+});
+
 test('a higher fee at CREATE signing leaves the buyer able to cancel with no signature or send', async (t) => {
   const world = await createPaidWorld(t, { seams });
   const prior = world.node.intercept;

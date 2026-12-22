@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 
 const { driveCompletedPublicPurchase: drive, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 
 // Each row owns a listening seller and the discovery connector until its cleanup runs.
 async function guardRow(t, name, check) {
@@ -108,6 +109,7 @@ test("the driver gives the authorizer the payment's own fee limit", async t => {
     const { request, permit } = w.events.permits.at(-1);
     assert.ok(BigInt(limit) > 0n && BigInt(limit) < BigInt(PAID_WRITE_FEE_CEILING_OS));
     assert.deepEqual(calls, [[request, { feeCeilingOs: limit }]]);
+    assert.equal(requestFeeCeilingOf(request), limit, 'the wallet can check the limit on the request itself');
     assert.equal(w.events.permits.length, 2);
     assert.ok(Object.isFrozen(request.params[0]));
     assert.equal(request, w.events.payment);
@@ -215,15 +217,14 @@ test("a repeat after each retained stage resumes at the next stage and repeats n
   });
 });
 
-test("the driver passes an undefined fee ceiling when the handoff has no limit", async t => {
-  const w = await openWorld(t);
-  const inputs = w.change('approve', (protocol, operation, handoff) => { delete handoff.paymentFeeCeilingOs; });
-  let options;
-  await drive({ ...inputs, authorizePaidSend: (request, received) => {
-    options = received;
-    return w.inputs.authorizePaidSend(request);
-  } });
-  assert.deepEqual(options, { feeCeilingOs: undefined });
+test("a payment handoff without a usable fee limit sends nothing and never asks the authorizer", async t => {
+  for (const limit of [undefined, null, '0', '-1', '1.5', 18000000000]) await guardRow(t, String(limit), async w => {
+    const inputs = w.change('approve', (protocol, operation, handoff) => { handoff.paymentFeeCeilingOs = limit; });
+    let asked = 0;
+    await assert.rejects(drive({ ...inputs, authorizePaidSend: () => { asked += 1; return {}; } }), { code: 'paid_send_not_authorized' });
+    assert.deepEqual([asked, w.events.attempts, w.counts().payments], [0, 0, 0]);
+    assert.ok(!w.events.calls.includes('nativePaymentLane'));
+  });
 });
 
 test("a lost payment answer never authorizes another payment after restart", async t => {

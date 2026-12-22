@@ -743,7 +743,7 @@ const { challenge, buyerVetRef, sellerVetRef, agreementCreateTxHash,
 ```
 
 authorizePaidSend gets the request and an object whose feeCeilingOs is the payment's fee limit. Use that limit for the permit and for the wallet pass.
-When a handoff has no paymentFeeCeilingOs, feeCeilingOs is undefined.
+A keystore wallet refuses a preview at any other limit. The driver sends no payment when a handoff has no paymentFeeCeilingOs.
 
 The buyer signs the begin proof, delegation, identity presentation, Agreement and purchase approval.
 The seller keeps the session key. Each payment needs a permit for that request.

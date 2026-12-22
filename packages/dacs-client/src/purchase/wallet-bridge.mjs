@@ -19,6 +19,8 @@ const refuse = (message) => { throw new DemosSr2BridgeError('wallet-required', m
  * { preparePaidWrite, authorizePaidWrite, feeCeilingOs? })` is passed to the inner bridge: before the handoff is
  * issued, `anchor` hands it the frozen request it will send and returns its refusal codes
  * (`paid-write-callback-required`, `paid-write-permit-required`, `paid-write-request-changed`).
+ * A `feeCeilingOs` needs a wallet that keeps it: the paid-write members, or `enforcesFeeCeiling: true`; otherwise
+ * `anchor` refuses `paid-write-limit-unsupported`.
  * Other members of the result are ignored.
  *
  * @returns {{ anchor(input: object, feeCeilingOs?: string): Promise<object>, resume(input: object): Promise<object>,

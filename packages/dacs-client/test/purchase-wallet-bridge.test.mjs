@@ -78,10 +78,10 @@ async function paidWalletWorld(t) {
 // every argument. With `loseAnswer` the node takes the CREATE but the answer is lost; with `withholdSend` the answer is unknown
 // and nothing reaches the wallet; with `inPass` the request runs in a plain effect pass at `passCeilingOs`, by default the
 // exported paid-write ceiling.
-function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, inPass = false, passCeilingOs = () => PAID_WRITE_FEE_CEILING_OS } = {}) {
+function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, inPass = false, passCeilingOs = () => PAID_WRITE_FEE_CEILING_OS, ...members } = {}) {
   return options => {
     const wallet = w.session.walletFactory(options);
-    const own = { ...wallet, request: async (input, ...rest) => {
+    const own = { ...wallet, ...members, request: async (input, ...rest) => {
       operation.requests.push(input);
       operation.options.push(rest);
       if (withholdSend) return { success: false, error: { code: 'outcome_unknown' } };
@@ -483,6 +483,28 @@ test('an unknown send outcome is read back and never sent again without a new pe
     }
     assert.deepEqual({ calls: first.calls.length + later.calls.length, requests: unknown.requests.length + repeat.requests.length, signed: counts.inSign, broadcasts: w.node.broadcasts.length },
       { calls: 1, requests: 1, ...sent }, label);
+  }
+});
+
+test('a wallet without paid approval keeps the purchase CREATE limit up to the signature, and one that does not say so is refused before the handoff', async t => {
+  const limit = '2000000000';
+  for (const networkFee of [1, 2]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    const silent = operationBridge(w, walletAgreement, { enforcesFeeCeiling: undefined });
+    await assert.rejects(silent.bridge.anchor(input, limit), bridgeCode('paid-write-limit-unsupported'));
+    assert.deepEqual([silent.requests.length, (await planOf(w, input)).stage], [0, 'prepared']);
+    const operation = operationBridge(w, walletAgreement);
+    const result = await operation.bridge.anchor(input, limit);
+    assert.deepEqual(operation.options, [[{ feeCeilingOs: limit }]]);
+    assert.equal(w.node.broadcasts.length - before, networkFee === 1 ? 1 : 0);
+    if (networkFee === 1) assert.equal(result.status, 'native-read-visible', JSON.stringify(result));
+    else {
+      assert.equal(result.code, 'write-fee-cap');
+      assert.deepEqual(executed(w), [], 'nothing reached the node');
+      assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), false, 'no signed bytes were kept');
+    }
   }
 });
 

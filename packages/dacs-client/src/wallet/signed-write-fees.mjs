@@ -1,4 +1,4 @@
-// What a signed Demos write costs, and the limit bound to one purchase CREATE request.
+// What a signed Demos write costs, and the fee limit bound to one purchase write.
 // This module imports nothing, so the wallet transport can read a fee without loading the purchase hold.
 const OS_PER_DEM = 1_000_000_000n;
 /** Gas charged by the SDK for one signed transaction in OS. */
@@ -18,13 +18,19 @@ export function signedFeesOs(transactionFee) {
   return fees.includes(null) ? null : fees.reduce((sum, fee) => sum + BigInt(fee), 0n);
 }
 
-// Bind the storage reservation to this bridge request only. An ordinary CREATE still checks its full debit.
-const createLimits = new WeakMap();
+/** Returns gas plus the signed fees in OS, without storage, or null if a fee is unreadable. */
+export function signedGasAndFeesOs(transactionFee) {
+  const fees = signedFeesOs(transactionFee);
+  return fees === null ? null : fees + SDK_GAS_OS;
+}
 
-/** Records the gas and fee limit for a purchase CREATE without changing the bytes sent to the wallet. */
-export function bindCreateFeeCeiling(request, feeCeilingOs) {
-  createLimits.set(request, feeCeilingOs);
+// The limit of one request object. A wallet that is handed the request can refuse when the host dropped the limit.
+const requestLimits = new WeakMap();
+
+/** Binds the gas and fee limit of one purchase write to its request object without changing the bytes sent to the wallet. */
+export function bindRequestFeeCeiling(request, feeCeilingOs) {
+  requestLimits.set(request, feeCeilingOs);
 }
 
 /** Returns the limit bound to this exact request object, or undefined. */
-export const createFeeCeilingOf = (request) => createLimits.get(request);
+export const requestFeeCeilingOf = (request) => requestLimits.get(request);

@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
-import { createFeeCeilingOf, SDK_GAS_OS, signedFeesOs } from './signed-write-fees.mjs';
+import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
 
 const PAID_JSON_MAX_DEPTH = 64;
 const PAID_JSON_MAX_BYTES = 256 * 1024;
@@ -120,13 +120,14 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
-    const createLimit = createFeeCeilingOf(request);
-    if (createLimit !== undefined && createLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
+    const requestLimit = requestFeeCeilingOf(request);
+    if (requestLimit !== undefined && requestLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
     const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
     const address = session.getPublicAccount()?.address, transaction = copy.params[0];
     if (!address) fail('locked', 'the wallet is locked');
-    await refuseUncertainLanes({ transport, anchorJournal, address, create: typeof transaction?.kind === 'string' });
+    const create = typeof transaction?.kind === 'string';
+    await refuseUncertainLanes({ transport, anchorJournal, address, create });
     const binding = await transport.observeBinding();
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
@@ -137,7 +138,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(approvalContent(projection.callback, feeCeilingOs, referenceBlock));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, createLimit, referenceBlock, state: 'prepared' });
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, referenceBlock, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -164,7 +165,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (!record) throw refusePaid('paid_approval_required');
     if (record.state !== 'authorized') throw refusePaid('paid_approval_used');
     const requestCanonical = strictPaidJson(request);
-    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || createFeeCeilingOf(request) !== record.createLimit) throw refusePaid('paid_approval_mismatch');
+    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || requestFeeCeilingOf(request) !== record.requestLimit) throw refusePaid('paid_approval_mismatch');
     return record;
   }
   async function enter(viewToken, send, request, options) {
@@ -204,9 +205,9 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       if (signedCanonical !== record.signedCanonical) throw refusePaid('paid_approval_mismatch', new Error('the finalized Demos content differs from the prepared content'));
       if (record.createLimit !== undefined) {
         // The purchase already reserved maximum storage. The finalized CREATE matches the approved edits above.
-        const fees = signedFeesOs(content.transaction_fee);
+        const fees = signedGasAndFeesOs(content.transaction_fee);
         if (fees === null || BigInt(debit.totalDebitOs) > BigInt(sessionCeilingOs)) throw refusePaid('write-fee-cap');
-        return { ...debit, feeDebitOs: String(fees + SDK_GAS_OS), requiredCeilingOs: record.createLimit };
+        return { ...debit, feeDebitOs: String(fees), requiredCeilingOs: record.createLimit };
       }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },

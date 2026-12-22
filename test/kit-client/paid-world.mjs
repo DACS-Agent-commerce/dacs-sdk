@@ -191,10 +191,13 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   const phrase = entropyToMnemonic(new Uint8Array(32).fill(7), wordlist);
   const { address: buyerAddress, privateKey } = await deriveWalletIdentity(phrase);
   privateKey.fill(0);
-  const nativeSignatures = [];
+  const nativeSignatures = [], signedTransactions = [];
   const world = await purchaseWorld(t, {
     config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) } }),
-    onSigned(tx) { if (tx.content.type === 'native') nativeSignatures.push(tx.hash); },
+    onSigned(tx) {
+      signedTransactions.push(structuredClone(tx));
+      if (tx.content.type === 'native') nativeSignatures.push(tx.hash);
+    },
   });
   assert.notEqual(buyerAddress, world.signer.address);
   const pki = createLoopbackTestCa(join(root, 'ca'));
@@ -223,7 +226,7 @@ export async function createPaidWorld(t, { seams, refused = false }) {
   const sellerEnrollmentFile = join(root, 'enrollment.json');
   await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [entryFor(world.signer.claim)] }), { mode: 0o600 });
   const { listingId, version, seller } = verification;
-  Object.assign(world, { started, caFile, root, terminal, clock, relay, directory, verification, nativeSignatures,
+  Object.assign(world, { started, caFile, root, terminal, clock, relay, directory, verification, nativeSignatures, signedTransactions,
     prepared: [], active: [], passive: [], status: [], calls: [], sellerCalls: [] });
   world.manual.answer = (shown) => shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
   const fetchImpl = transport(world);

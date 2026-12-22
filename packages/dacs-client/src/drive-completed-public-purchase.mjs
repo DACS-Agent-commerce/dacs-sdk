@@ -5,6 +5,8 @@ import { deepFreeze } from './util/deep-freeze.mjs';
 import { usesAgreementContext, OFFLINE_AGREEMENT_MODE } from './dacs/protocol-purchases.mjs';
 import { normalizeDemosAddress } from './dacs/read-only-address.mjs';
 import { sellerEndpointOrigin } from './dacs/seller-http.mjs';
+import { POSITIVE_OS_AMOUNT } from './public-admission.mjs';
+import { bindRequestFeeCeiling } from './wallet/signed-write-fees.mjs';
 
 const INPUTS = ['sellerOrigin', 'purchaseService', 'protocolPurchases', 'wallet', 'chain', 'accountId', 'handoffTokenFor', 'authorizePaidSend'];
 const SERVICE = ['prepare', 'portalOperation', 'portalEvidence', 'agreementBeginRequest', 'agreementBeginAccept',
@@ -196,7 +198,11 @@ async function offer({ service, auth, address, input }, operation) {
 }
 
 async function requestPayment({ input, service, auth, current }, { payload, paymentFeeCeilingOs }) {
+  if (typeof paymentFeeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(paymentFeeCeilingOs)) {
+    refuse('paid_send_not_authorized', 'the payment has no fee limit; this call sent no payment');
+  }
   const request = deepFreeze({ method: 'sendTransaction', params: [payload] });
+  bindRequestFeeCeiling(request, paymentFeeCeilingOs);
   let permit;
   try {
     permit = await input.authorizePaidSend(request, { feeCeilingOs: paymentFeeCeilingOs });

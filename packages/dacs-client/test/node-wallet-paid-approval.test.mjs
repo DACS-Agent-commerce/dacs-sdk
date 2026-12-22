@@ -20,6 +20,7 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
 const { createPaidSendAuthorizer } = await import('../src/host/paid-send-authorizer.mjs');
 const { createPaidApproval } = await import('../src/wallet/paid-approval.mjs');
+const { bindRequestFeeCeiling } = await import('../src/wallet/signed-write-fees.mjs');
 const { createDevnetAgreementWalletTransport, EmbeddedWalletError, projectPaidWrite } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
 
 const SENDER = '0xc6daef40e1d433c82885c850e5cd8fe321654d8625eac544aa49ca767c2f23be';
@@ -715,6 +716,29 @@ test('a paid write whose broadcast acknowledgement is lost spends its permit and
   assert.equal(observed.disposition, 'included');
   assert.deepEqual(w.effects(), ['confirmTx', 'broadcastTx']);
   assert.equal(w.node.broadcasts.length, 1);
+});
+
+test('a payment request that carries its own limit refuses a preview at another limit, a permit made for a copy of it, and a fee above it', async t => {
+  const limit = '2000000000', full = { feeCeilingOs: '18000000000' };
+  for (const networkFee of [1, 2]) {
+    const w = await previewWorld(t), request = demRequest(), { wallet } = w.session;
+    w.node.intercept = row => (row.body?.params?.[0]?.message === 'getNetworkParameters'
+      ? new Response(JSON.stringify(ok({ networkFee, rpcFee: 0, additionalFee: 0 })), { headers: { 'content-type': 'application/json' } }) : null);
+    bindRequestFeeCeiling(request, limit);
+    const signed = w.counts.inSign;
+    await assert.rejects(wallet.preparePaidWrite(request, full), hasCode('paid_approval_mismatch'));
+    const copy = structuredClone(request), loose = await wallet.preparePaidWrite(copy, full);
+    const permit = await wallet.authorizePaidWrite(loose.prepared, loose.content);
+    assert.equal((await inPlainPass(w, () => wallet.request(request, { paidApproval: permit }), full.feeCeilingOs)).error?.code, 'paid_approval_mismatch');
+    const preview = await wallet.preparePaidWrite(request, { feeCeilingOs: limit });
+    const paidApproval = await wallet.authorizePaidWrite(preview.prepared, preview.content);
+    assert.equal(w.counts.inSign, signed);
+    const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }), limit);
+    if (networkFee === 1) assert.equal(answer.success, true, JSON.stringify(answer));
+    else assert.equal(answer.error?.code, 'write-fee-cap');
+    assert.equal(w.counts.inSign - signed, networkFee === 1 ? 1 : 0);
+    assert.equal(w.node.broadcasts.length, networkFee === 1 ? 1 : 0);
+  }
 });
 
 test('higher and lower valid pass ceilings than the prepared ceiling refuse before an inner transaction signature', async t => {
