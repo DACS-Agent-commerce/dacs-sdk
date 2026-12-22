@@ -307,7 +307,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // result is unavailable (never "no identities"), and the same decoded-value
   // bound is applied before returning the envelope.
   //
-  // With demosdk 4.0.34 the RPC helper uses the wallet connection state,
+  // With demosdk 4.0.35 the RPC helper uses the wallet connection state,
   // so without a wallet it sends the read UNSIGNED, with the auth headers
   // present but empty: identity "ed25519:", signature "", timestamp "". This
   // reader holds no key and sends exactly that unsigned shape; it signs

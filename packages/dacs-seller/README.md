@@ -1265,7 +1265,7 @@ must send the public `Host`, or it is answered 421.
   operator's wallet primitives. `signCreate(input)` signs, and does not send,
   the storage CREATE (`{ signedTransaction, txHash, nonce }`).
   For `signedTransaction`, encode only `{ hash, content, signature: { type, data } }`
-  from the demosdk 4.0.34 `sign()` result as JSON. Keep `content` unchanged. The SDK
+  from the demosdk 4.0.35 `sign()` result as JSON. Keep `content` unchanged. The SDK
   writes the latest block height to `content.reference_block` before hashing.
   The journal checks that this height, when present, is a nonnegative safe
   integer. Omit the top-level `status`, `blockNumber` and `ed25519_signature`.
