@@ -13,7 +13,7 @@ const DIAGNOSTIC_CODES = new Set([
   'party_vet_writer_failed', 'party_vet_store_failed',
   'seller_policy_ledger_unreadable', 'seller_policy_sign_authorization_failed',
   'conflict', 'binding-changed', 'indeterminate', 'invalid', 'buyer_access_closed',
-  'not-pending', 'not-authorized', 'journal-capacity', 'journal-busy',
+  'not-pending', 'not-authorized', 'journal-capacity', 'journal-busy', 'seller_wallet_journal_full',
   'seller_vet_receipt_invalid', 'seller_presentation_indeterminate',
   'data_directory_unsafe', 'data_directory_parent_missing', 'seller_identity_unavailable',
   // The refusals of the effect pass a Vet signature runs in, which a failed Vet step keeps.
