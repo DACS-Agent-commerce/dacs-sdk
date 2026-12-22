@@ -2747,9 +2747,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedWallet({sourceCapability,address:operation.terms.buyer.wallet,hash,nativeOnly:true});
     },
-    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal only
-    // (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
-    // without a native payment and source, and payment_recovery_uncertain for any evidence it cannot trust.
+    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal and, for one
+    // withheld before its send, the node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses
+    // dacs_protocol_unavailable without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
     readIssuedPaymentForHandoff:async(operation,coordinates)=>{
       if(!nativePayment||!sourceCapability)throw unavailable();
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
