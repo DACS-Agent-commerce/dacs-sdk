@@ -151,12 +151,16 @@ export interface DacsPayDemPaymentNoticeV1 {
   }>;
 }
 
+/**
+ * What a host's `reconcile` found for one signed transfer. There is no way to
+ * report that the transfer will never execute: until it is found it stays
+ * `indeterminate` or stops for an operator, and the wallet hold is kept.
+ */
 export type DacsPayDemBuyerChainReconciliationV1 = Readonly<
   | {
       status: "completed";
       settlement: Readonly<PayDemReconciledSettlement & { execution: "executed" }>;
     }
-  | { status: "absent"; absenceProofHash: string }
   | { status: "indeterminate"; reasonCode: string; retryAt?: number }
   | { status: "operator-action"; reasonCode: string }
 >;
@@ -757,7 +761,7 @@ export function loadDacsPayDemBuyerPaymentForOrderV1(
 function captureChainReconciliation(
   value: unknown,
   payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
-): Readonly<DacsLiveEffectReconciliationV1<DacsPayDemBuyerPaymentResultV1>> {
+): Exclude<DacsLiveEffectReconciliationV1<DacsPayDemBuyerPaymentResultV1>, { status: "absent" }> {
   if (!plainObject(value) || typeof value.status !== "string") {
     throw new DacsPayDemBuyerPaymentError("pay-dem-reconciliation-invalid");
   }
@@ -779,9 +783,11 @@ function captureChainReconciliation(
     }
     return Object.freeze({ status: "completed", result: result(captured) });
   }
-  if (value.status === "absent" && exactKeys(value, ["status", "absenceProofHash"]) &&
-      typeof value.absenceProofHash === "string" && HASH_RE.test(value.absenceProofHash)) {
-    return Object.freeze({ status: "absent", absenceProofHash: value.absenceProofHash });
+  // Whatever an `absent` answer carries, the payment stays uncertain and its
+  // wallet hold is left alone.
+  if (value.status === "absent") {
+    return Object.freeze({ status: "indeterminate",
+      reasonCode: "pay-dem-absence-not-accepted" });
   }
   if (value.status === "indeterminate" &&
       exactKeys(value, ["status", "reasonCode"], ["retryAt"]) &&
@@ -882,6 +888,15 @@ export function createDacsPayDemBuyerPaymentTrackV1(
       async execute({ input, fence }) {
         const payment = capturePaymentInput(input);
         await fence.assertCurrent();
+        // A payment whose stored effect carries an absence proof is not signed.
+        // The effect store keeps this stop, also over a restart.
+        if (database.loadEffect("payment", fence.effectId)?.absenceProofHash !== undefined) {
+          return Object.freeze({
+            effectControlVersion: "1" as const,
+            status: "operator-action" as const,
+            reasonCode: "pay-dem-earlier-transfer-unresolved",
+          });
+        }
         const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
         const reservation = walletReservation(payment, wallet);
@@ -1021,11 +1036,10 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           });
         }
         const captured = await readChain(payment, fence);
-        const reservation = walletReservation(payment, wallet);
         if (captured.status === "completed") {
           try {
             await walletSpendAuthority.reconcile(
-              reservation,
+              walletReservation(payment, wallet),
               walletSettlement(payment, captured.result.settlement),
             );
             await options.publishNotice({
@@ -1042,26 +1056,12 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             });
           }
         }
-        if (captured.status === "absent") {
-          await walletSpendAuthority.reconcile(reservation, Object.freeze({
-            disposition: "terminal-absent",
-            evidenceHash: captured.absenceProofHash,
-          }));
-        }
         return captured;
       },
       // A completed payment is read from the node again before it is reported.
-      // This only reads: no wallet accounting and no notice. The payment is
-      // already recorded as made, so a read that shows no transfer is not proof
-      // the transfer never happened: it stays unconfirmed and is read again.
+      // This only reads: no wallet accounting and no notice.
       async reauthenticate({ input, fence }) {
-        const captured = await readChain(capturePaymentInput(input), fence);
-        return captured.status === "absent"
-          ? Object.freeze({
-              status: "indeterminate" as const,
-              reasonCode: "pay-dem-recorded-transfer-unconfirmed",
-            })
-          : captured;
+        return readChain(capturePaymentInput(input), fence);
       },
     },
     projectResult(value) {

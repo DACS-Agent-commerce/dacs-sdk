@@ -5161,19 +5161,15 @@ function testnetAuthorityReadme(options: LiveProjectTemplateOptions): string {
    this buyer.
    ` : ""}${payDem ? `The DEM lane counts a payment only when the chain shows that transfer
    executed: from the buyer's Demos wallet, to the agreed payee, for the exact
-   amount, with the fee the confirmed record shows. A DEM transfer carries no
-   expiry, so the DEM lane never releases a hold by time or on a claim alone.
-   At reserve it records the buyer wallet's next Demos transaction number, and
-   the buyer never sends a payment for that hold with any other number. If a
-   DEM purchase was interrupted and its payment never landed, send two
-   transactions from the buyer's Demos wallet (a 1 DEM transfer to itself is
-   the smallest). The first uses that number and the second moves the wallet
-   past it. The buyer then asks the service to release the hold. The service
-   releases it only when the chain shows the wallet past that number and the
-   transaction at that number pays nothing to the seller. Otherwise the hold
-   stays, and DEM buying waits until you start a new lineage (point 6). If the
-   service prints \`hold-needs-operator\` with a \`wallet-spend-dem-\` code,
-   check that transfer before buying again.
+   amount, with the fee the confirmed record shows. Only a payment found this
+   way ends a DEM hold. At reserve it records the buyer wallet's next Demos
+   transaction number, and the buyer never sends a payment for that hold with
+   any other number. If a DEM payment may have been sent and is not found, the
+   buyer's Demos wallet stays locked until the payment is found. That can take
+   a long time. Do not start another purchase from this wallet, and do not
+   start a new lineage (point 6) while it is locked. Nothing is sent again. If
+   the service prints \`hold-needs-operator\` with a \`wallet-spend-dem-\` code,
+   the hold stays.
    ` : ""}Never reuse an epoch.
 ${both ? `8. One service on one address serves both lanes, because the buyer uses one
    authority connection for both rails. Both lanes share the token, id, epoch
@@ -5296,11 +5292,12 @@ authority covering every generated service-payment and its rail network fee. It
 reserves the exact x402 token debit, or the native DEM service amount plus
 maximum network fee, before the irreversible boundary. It enforces per-order,
 reserve, rolling, cumulative, counterparty and concurrency limits from the
-\`DACS_*_WALLET_*\` settings. A settled debit remains permanently accounted; a
-retry is possible only after the same rail cryptographically establishes
-terminal absence. Generated backup/restore covers actor state only and never
-the authority database. Setup/doctor disposable wallets and unrelated Demos
-storage/anchor fees remain outside this authority claim.
+\`DACS_*_WALLET_*\` settings. A settled debit remains permanently accounted. An
+x402 retry is possible only after that rail cryptographically establishes
+terminal absence. A DEM payment that may have been sent is not sent again, and
+the wallet stays locked until it is found. Generated backup/restore covers actor
+state only and never the authority database. Setup/doctor disposable wallets and
+unrelated Demos storage/anchor fees remain outside this authority claim.
 
 The purchase request file is closed, versioned JSON:
 
