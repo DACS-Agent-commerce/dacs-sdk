@@ -3,7 +3,7 @@
 // The caller supplies independently trusted pins, the actual transport owner
 // and an existing durable public journal. Tests may supply labelled TEST
 // authority; that is not provided live authority or independent validation.
-import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from '../public-admission.mjs';
+import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
 import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';

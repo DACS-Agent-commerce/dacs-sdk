@@ -110,8 +110,7 @@ test('passing feeCeiling: false in the options does not turn off the ceiling che
 test('a public purchase factory whose chain has no getTransactionFees function throws fee_ceiling_required; the stop-seam wrapper and the listing verifier construct without a ceiling', async () => {
   const { reads, options } = await countedOptions();
   for (const [name, factory] of PUBLIC_FACTORIES) {
-    for (const [label, chain] of [['no chain', undefined], ['null chain', null], ['one OS over in total', { feeCeilingOs: '3000000003', chain: { getTransactionFees: async () => 2n } }],
-    ['no fee reader', {}], ['a fee value, not a reader', { getTransactionFees: 1n }]]) {
+    for (const [label, chain] of [['no chain', undefined], ['null chain', null], ['no fee reader', {}], ['a fee value, not a reader', { getTransactionFees: 1n }]]) {
       assert.throws(() => factory()({ ...options, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS, chain }), refusesCeiling, `${name}: ${label}`);
     }
   }

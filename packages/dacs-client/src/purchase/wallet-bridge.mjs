@@ -16,14 +16,14 @@ const refuse = (message) => { throw new DemosSr2BridgeError('wallet-required', m
  * capability as the same objects, the journal being the buyer wallet's shared atomic journal),
  * and `requestWallet({ anchorJournal })` returns this operation's packaged wallet
  * `{ request, getPublicAccount, getWriteProfile }`. An optional `obtainPaidWritePermit(request,
- * { preparePaidWrite, authorizePaidWrite })` is passed to the inner bridge: before the handoff is
+ * { preparePaidWrite, authorizePaidWrite, feeCeilingOs? })` is passed to the inner bridge: before the handoff is
  * issued, `anchor` hands it the frozen request it will send and returns its refusal codes
  * (`paid-write-callback-required`, `paid-write-permit-required`, `paid-write-request-changed`).
  * Other members of the result are ignored.
  *
- * @returns {{ anchor(input: object): Promise<object>, resume(input: object): Promise<object>,
+ * @returns {{ anchor(input: object, feeCeilingOs?: string): Promise<object>, resume(input: object): Promise<object>,
  *   verifyReceipt(input: object): Promise<'valid' | 'invalid' | 'indeterminate'> }} frozen; each member
- *   passes its argument to the inner bridge's member of the same name and returns its result unchanged.
+ *   passes its arguments to the inner bridge's member of the same name and returns its result unchanged.
  * @throws {DemosSr2BridgeError} code `wallet-required` when `walletFactory` is not a function, its result is
  *   not an object or has no `requestWallet` function, or `requestWallet` returns no packaged wallet. The inner
  *   bridge's other refusals (such as `profile-held` for the source capability, `journal-required`, or
@@ -39,7 +39,7 @@ export function createPurchaseWalletBridge({ walletFactory } = {}) {
   const { rpcUrl, network, journal, sourceCapability, requestWallet, obtainPaidWritePermit } = configuration;
   const inner = createDemosSr2WalletBridge({ rpcUrl, network, journal, sourceCapability, walletFactory: requestWallet, obtainPaidWritePermit });
   return Object.freeze({
-    anchor: (input) => inner.anchor(input),
+    anchor: (input, feeCeilingOs) => inner.anchor(input, feeCeilingOs),
     resume: (input) => inner.resume(input),
     verifyReceipt: (input) => inner.verifyReceipt(input),
   });

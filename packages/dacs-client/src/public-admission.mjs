@@ -2,6 +2,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
 import { PURCHASE_ADMISSION } from './dacs/purchase-admission-state.mjs';
+import { SDK_GAS_OS, signedFeeOs, signedFeesOs } from './wallet/signed-write-fees.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from './host-stop.mjs';
 
 const ADMITTED_STATE = 'testnet-tp1';
@@ -17,24 +18,6 @@ export const POSITIVE_OS_AMOUNT = /^[1-9][0-9]*$/;
 
 /** The storage fee held for a buyer Agreement CREATE, in OS: the native wallet bounds a CREATE at 24 KiB, charged 1 DEM per 10 KiB, so three chunks. The client root re-exports it. */
 export const CREATE_STORAGE_RESERVE_OS = '3000000000';
-
-const OS_PER_DEM = 1_000_000_000n;
-/** Gas charged by the SDK for one signed transaction in OS. */
-export const SDK_GAS_OS = OS_PER_DEM;
-/** The three signed fees also reported in a confirmation's gas operation. */
-export const FEE_MEMBERS = Object.freeze(['network_fee', 'rpc_fee', 'additional_fee']);
-
-/** Returns canonical OS text for a signed OS string or whole DEM number, or null for an unreadable amount. */
-export function signedFeeOs(value) {
-  if (typeof value === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value)) return value;
-  return Number.isSafeInteger(value) && value >= 0 ? String(BigInt(value) * OS_PER_DEM) : null;
-}
-
-/** Returns the signed fees in OS without gas, or null if a member is unreadable. */
-export function signedFeesOs(transactionFee) {
-  const fees = FEE_MEMBERS.map((member) => signedFeeOs(transactionFee?.[member]));
-  return fees.includes(null) ? null : fees.reduce((sum, fee) => sum + BigInt(fee), 0n);
-}
 
 /** Returns the cost of both writes at the quoted fee plus the maximum Agreement storage, in OS. */
 export function expectedPurchaseChargeOs(fee) {

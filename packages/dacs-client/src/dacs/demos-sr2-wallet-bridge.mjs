@@ -16,7 +16,7 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
-import { bindCreateFeeCeiling } from '../wallet/paid-approval.mjs';
+import { bindCreateFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -277,7 +277,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     const target = { planId: plan.planId, walletAddress: address, network };
     if (!obtainPaidWritePermit && paidApprovalView) fail('paid-write-callback-required', 'this wallet sends a paid write only with the host paid-write callback');
     let handoff, answer;
-    if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target));
+    if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
     else {
       handoff = await adapter.takeStorageAnchorHandoff(target);
       const request = sendRequest(input, kind, handoff);

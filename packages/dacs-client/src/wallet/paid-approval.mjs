@@ -5,15 +5,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
-import { POSITIVE_OS_AMOUNT, SDK_GAS_OS, signedFeesOs } from '../public-admission.mjs';
-
-// Bind the storage reservation to this bridge request only. An ordinary CREATE still checks its full debit.
-const createLimits = new WeakMap();
-
-/** Records the gas and fee limit for a purchase CREATE without changing the bytes sent to the wallet. */
-export function bindCreateFeeCeiling(request, feeCeilingOs) {
-  createLimits.set(request, feeCeilingOs);
-}
+import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
+import { createFeeCeilingOf, SDK_GAS_OS, signedFeesOs } from './signed-write-fees.mjs';
 
 const PAID_JSON_MAX_DEPTH = 64;
 const PAID_JSON_MAX_BYTES = 256 * 1024;
@@ -127,7 +120,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
-    const createLimit = createLimits.get(request);
+    const createLimit = createFeeCeilingOf(request);
     if (createLimit !== undefined && createLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
     const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
@@ -171,7 +164,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (!record) throw refusePaid('paid_approval_required');
     if (record.state !== 'authorized') throw refusePaid('paid_approval_used');
     const requestCanonical = strictPaidJson(request);
-    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || createLimits.get(request) !== record.createLimit) throw refusePaid('paid_approval_mismatch');
+    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || createFeeCeilingOf(request) !== record.createLimit) throw refusePaid('paid_approval_mismatch');
     return record;
   }
   async function enter(viewToken, send, request, options) {

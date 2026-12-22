@@ -742,8 +742,8 @@ const { challenge, buyerVetRef, sellerVetRef, agreementCreateTxHash,
   paymentTxHash, deliverable, jobId: recordedJob } = transcript;
 ```
 
-`authorizePaidSend(request, { feeCeilingOs })` receives the payment's fee limit. Use it for the permit and for the wallet pass.
-When a handoff has no `paymentFeeCeilingOs`, the driver passes `{ feeCeilingOs: undefined }`.
+authorizePaidSend gets the request and an object whose feeCeilingOs is the payment's fee limit. Use that limit for the permit and for the wallet pass.
+When a handoff has no paymentFeeCeilingOs, feeCeilingOs is undefined.
 
 The buyer signs the begin proof, delegation, identity presentation, Agreement and purchase approval.
 The seller keeps the session key. Each payment needs a permit for that request.
