@@ -72,7 +72,7 @@ const closeOnce = (close) => { let closing = null; return () => (closing ??= Pro
 /**
  * Builds the world. `handoffTtlMs` is the operations store's handoff lifetime; with `fileBacked` the purchase database is a
  * file beside the journal, so `restart()` reopens both. `pinVersion` is the source's pin label, `ownRpc: false` gives the purchase
- * flow a source without `rpc`, and `signedLane` is the protocol's relay reader. Returns the stores, both public factories, counters (stop reads,
+ * flow a source without `rpc`, and `signedLane` is the protocol's relay reader. Returns the stores, `verifier`, both public factories, counters (stop reads,
  * buyer access, seller lookups, identity reads, journal gets, source journal `entries()` calls, broadcasts), the authority
  * fixture, `seedCommitted`, `handOff` (approval and handoff) and `issue(key, {createNonce})` (also the one-time guard),
  * `compose(options)` and `serviceWith(protocol)` for other compositions over the same stores, `holdJournalGet()`,
@@ -94,7 +94,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   const holds = { journalGet: null, entries: null, nodeRead: null, failEntries: false };
   const answers = new Map();
   let applyNode = () => {}, handles = [];
-  const world = { accountId: null, wallet, seller, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, authority };
+  const world = { accountId: null, wallet, seller, verifier: null, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, authority };
   const closeHandles = async () => { for (const close of handles) await close(); };
   t.after(async () => {
     for (const hold of [holds.journalGet, holds.entries, holds.nodeRead]) hold?.release();
@@ -105,8 +105,9 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   // eligibility read and its discovery read, so `sellerLookups` counts the fresh reads.
   const verifier = { verify: async (query) => {
     if (query.fresh) counters.sellerLookups++;
-    return { transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } };
+    return { transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, anchor: { kind: 'storage-program', locator: 'TEST-locator' }, checks: [], evidence: { chainMode: 'public-chain-read' } };
   } };
+  world.verifier = verifier;
   const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY });
 
   // Opens the journal (`mode`) and the purchase database, closing the journal again when the database cannot open.

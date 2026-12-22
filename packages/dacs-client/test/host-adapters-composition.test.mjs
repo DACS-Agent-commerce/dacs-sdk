@@ -5,11 +5,14 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { resolve as discoveryConnector } from './helpers/discovery-connector-loader.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 // Before any client source loads: the seller's discovery reads reach the world's stand-in seller.
 registerHooks({ resolve: discoveryConnector });
 installPurchaseAdmissionHook();
+const standIns = installRetainedReadbackStandIns();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
 const { compositionWorld, NOW, HANDOFF_TTL_MS } = await import('./helpers/public-composition-world.mjs');
 const { isPurchaseOperationId, OperationError } = await import('../src/index.mjs');
 
@@ -53,9 +56,9 @@ test('status reads a prepared purchase with the token handoffTokenFor recomputes
 });
 
 test('approval runs through the public purchase service on the shipped adapters: issueApprovalChallenge, a wallet signature over the returned text and approve record one approval, and a second approve is refused invalid_state with no second approval or charge', async (t) => {
-  admitted(t);
-  const world = await compositionWorld(t, { shippedAdapters: true });
-  const { operation, token } = world.seed({ status: 'awaiting_approval', key: 'TEST-approval', currentListing: true });
+  const world = await retainedLaneWorld(t, standIns);
+  const purchase = await world.seedCommitted('TEST-approval');
+  const operation = world.operation(purchase), { token } = purchase;
   const challenge = await world.service.issueApprovalChallenge({ operationId: operation.id, token, address: world.wallet.address });
   const signature = world.wallet.signHex(challenge.message);
   const approval = { operationId: operation.id, token, challengeId: challenge.challengeId, signature };
@@ -71,28 +74,26 @@ test('approval runs through the public purchase service on the shipped adapters:
   assert.equal(consumed.consumed_by, operation.id);
 
   // The control runs on its own world: the first handoff left this wallet a payment in flight, which refuses another.
-  const controlWorld = await compositionWorld(t, { shippedAdapters: true });
-  const control = controlWorld.seed({ status: 'approved', key: 'TEST-control', currentListing: true });
-  assert.equal(first, await outcome(controlWorld.service.prepareHandoff({ operationId: control.operation.id, token: control.token })),
+  const controlWorld = await retainedLaneWorld(t, standIns);
+  const control = await controlWorld.seedCommitted('TEST-control', { status: 'approved' });
+  assert.equal(first, await outcome(controlWorld.service.prepareHandoff({ operationId: control.operationId, token: control.token })),
     'the approval\'s handoff settles as a purchase seeded approved does');
 
-  const broadcasts = world.chain.broadcasts;
+  const broadcasts = world.sends();
   const status = world.ops.get(world.accountId, operation.id).status;
   await assert.rejects(world.service.approve(approval), refused('invalid_state'));
   assert.equal(count(world, 'approvals'), 1);
   assert.equal(approvedEvents().length, 1);
   assert.deepEqual(savedRow(world, 'challenges', 'id', challenge.challengeId), consumed);
   assert.equal(world.ops.get(world.accountId, operation.id).status, status);
-  assert.equal(world.chain.broadcasts, broadcasts);
+  assert.equal(world.sends(), broadcasts);
 });
 
-test('an approved purchase without native payment still receives its payment payload from prepareHandoff: the seller receipt check applies only to native payment', async (t) => {
+test('an approved purchase without native payment receives no payment payload from prepareHandoff: it refuses agreement_required, saves no coordinates and leaves the purchase approved', async (t) => {
   admitted(t);
   const world = await compositionWorld(t, { shippedAdapters: true });
   const { operation, token } = world.seed({ status: 'approved', key: 'TEST-non-native', currentListing: true });
-  const result = await world.service.prepareHandoff({ operationId: operation.id, token });
-  assert.ok(result.payload, 'the payment payload is offered');
-  assert.equal(result.refused, undefined);
-  assert.equal(world.ops.get(world.accountId, operation.id).status, 'payment_handoff');
-  assert.equal(world.ops.history(operation.id).some((event) => event.type === 'handoff_refused'), false);
+  await assert.rejects(world.service.prepareHandoff({ operationId: operation.id, token }), refused('agreement_required'));
+  assert.equal(world.ops.get(world.accountId, operation.id).status, 'approved');
+  assert.equal(world.coordinates.get(operation.id), null);
 });
