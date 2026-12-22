@@ -99,7 +99,10 @@ test('the seller test registry has three entries: every test/*.test.mjs except t
  const [node20,...moreNode20]=stepsRunning('npm run seller:node20-root-import');assert.deepEqual(moreNode20,[]);assert.equal(node20.id,'seller-node20-import');
  const [templates,...moreTemplates]=stepsRunning('npm run seller:templates-test');assert.deepEqual(moreTemplates,[]);assert.equal(templates.id,'seller-templates');
  assert.match(templates.step.run,/ --caddy /);assert.doesNotMatch(templates.step.run,/--test-name-pattern/);
- for(const field of['if','continue-on-error'])assert.equal(Object.hasOwn(templates.step,field)||Object.hasOwn(templates.job,field),false,field);
+ for(const field of['if','continue-on-error'])assert.equal(Object.hasOwn(templates.step,field),false,field);
+ assert.equal(Object.hasOwn(templates.job,'continue-on-error'),false);
+ // The job's only condition: it is skipped when the merge queue already passed the pushed commit.
+ assert.equal(templates.job.if,'${{ !cancelled() && !needs.build-test-plan.outputs.passed-run-id }}');
  assert.equal(existsSync(join(root,'test/seller/standalone.test.ts')),false);
 });
 
