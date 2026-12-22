@@ -37,12 +37,7 @@ import {
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
-import {
-  recordUnsentTransfer,
-  requireReadableDemBalance,
-  unsentTransferProof,
-  WALLET_BALANCE_UNAVAILABLE,
-} from "./payDemUnreadableBalance.js";
+import { requireReadableDemBalance } from "./payDemUnreadableBalance.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -863,7 +858,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
     role: "buyer",
     track: "payment",
     workerId: options.workerId,
-    rebuildInputForRetry: true,
     async buildInput(operation) {
       const retained = loadDacsLiveOrderInputForTrackV1(operation, database);
       const authority = captureAuthority(
@@ -894,8 +888,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         let claim: Extract<WalletSpendReservationClaimV1, { status: "reserved" }> |
           undefined;
         let claimFailure: DacsLiveEffectExecutionControlV1 | undefined;
-        let balanceUnavailable = false;
-        let preparedHash: string | undefined;
         // The rail type makes the pre-broadcast hook optional. A failure is
         // named "before broadcast" only when the hook was entered and did not
         // pass; a rail that skipped the hook may already have broadcast.
@@ -913,7 +905,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           }
           if (next.status !== "reserved") {
             claimFailure = walletClaimControl(next);
-            balanceUnavailable = next.status === "denied" && next.reason === "balance-unavailable";
             throw new DacsPayDemBuyerPaymentError(
               "pay-dem-wallet-reservation-unavailable",
             );
@@ -983,7 +974,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
               const captured = capturePrepared(rawPrepared, payment);
               await fence.checkpoint(PREPARED_CHECKPOINT, captured);
               preparedNonce = captured.nonce;
-              preparedHash = captured.txHash;
             },
             assertCurrentBeforeBroadcast: async () => {
               broadcastHookEntered = true;
@@ -1009,12 +999,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             fence,
           });
         } catch {
-          if (balanceUnavailable && claim === undefined && preparedHash !== undefined) {
-            // Without a hold the pre-broadcast hook never passed, so this signed
-            // transfer was not sent. Reconciliation drops it and the purchase retries.
-            await recordUnsentTransfer(fence, preparedHash);
-            return control(WALLET_BALANCE_UNAVAILABLE);
-          }
           if (claimFailure !== undefined) return claimFailure;
           // Still indeterminate either way: a prepared checkpoint may exist and
           // only reconciliation can retire it. The reason says how far it got.
@@ -1035,11 +1019,6 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             status: "operator-action" as const,
             reasonCode: WALLET_POLICY_MISMATCH,
           });
-        }
-        const unsentProof = unsentTransferProof(database, fence.effectId, PREPARED_CHECKPOINT);
-        if (unsentProof !== undefined) {
-          // No hold was granted either, so there is none to release.
-          return Object.freeze({ status: "absent" as const, absenceProofHash: unsentProof });
         }
         const captured = await readChain(payment, fence);
         const reservation = walletReservation(payment, wallet);

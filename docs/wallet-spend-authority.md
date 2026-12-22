@@ -69,12 +69,10 @@ A retry with stored input and no carried permit reconciles without sending.
 `balance-unavailable` means the authority could not read the balance. It is not a
 refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
 until its deadline. Every other denied reason, including a balance that was read
-and is too low, ends the purchase. The DEM track also checks that the balance can
-be read before it signs. If the balance becomes unreadable between signing and
-the hold, the signed transfer is not sent. With the SDK's own DEM rail the next
-attempt signs a new one; with a custom DEM rail the purchase stops for an operator.
-A purchase whose authority request times out cannot tell whether a hold was taken,
-so it waits until that is settled.
+and is too low, ends the purchase. The DEM track checks that the balance can be
+read before it signs, so it waits with nothing signed. If the balance becomes
+unreadable after signing, no hold is granted, the transfer is not broadcast and
+the purchase stops for an operator. It never signs another transfer by itself.
 
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.

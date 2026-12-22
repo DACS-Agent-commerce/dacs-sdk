@@ -141,11 +141,8 @@ async function scriptedAdapter(script: NodeScript) {
   return { adapter, reads, broadcast };
 }
 
-/** A wallet journal holding one native self-transfer, as recorded; broadcast unless `stage` says otherwise. */
-async function journalledTransfer(
-  write: RecordedWrite,
-  stage: "prepared" | "broadcast-intent" = "broadcast-intent",
-): Promise<DemosWriteJournalLease> {
+/** A wallet journal holding one broadcast native self-transfer, as recorded. */
+async function journalledTransfer(write: RecordedWrite): Promise<DemosWriteJournalLease> {
   const journal = createInMemoryDemosWriteJournal();
   const lease = await journal.acquire({ chainIdentity: CHAIN, wallet: SENDER });
   const payer = SENDER.replace(/^0x/, "");
@@ -154,7 +151,7 @@ async function journalledTransfer(
     generation: lease.generation,
     kind: "native-transfer",
     operation: "transfer",
-    stage,
+    stage: "broadcast-intent",
     logicalName: "pay-dem:pay-dem:job:0",
     programName: "native-dem-transfer",
     owner: payer,
@@ -304,22 +301,6 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
     expectUnresolved(await reconcile(adapter, lease), writes.L);
     expect(stages(lease)).toEqual(["broadcast-intent"]);
-    expect(broadcast).not.toHaveBeenCalled();
-    await lease.release();
-  });
-
-  it("a signed transfer that was never sent does not block the wallet", async () => {
-    const { writes, rounds } = late;
-    const { adapter, reads, broadcast } = await scriptedAdapter({
-      reads: [rounds.B1.L],
-      nonces: [rounds.B1.getAddressNonce],
-      lastBlock: rounds.B1.getLastBlockNumber,
-    });
-    const lease = await journalledTransfer(writes.L, "prepared");
-
-    expect(await reconcile(adapter, lease)).toBeUndefined();
-    expect(stages(lease)).toEqual(["prepared"]);
-    expect(reads).toEqual([]);
     expect(broadcast).not.toHaveBeenCalled();
     await lease.release();
   });
