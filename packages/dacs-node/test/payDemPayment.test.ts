@@ -1400,6 +1400,174 @@ describe("native DEM buyer payment track", () => {
     await retained.release();
   });
 
+  describe("when the wallet's balance cannot be read", () => {
+    /** The order of balance reads: one before signing, one when the hold is asked for. */
+    type BalanceRead = "ok" | "unreadable" | "too-low";
+    const FIRST_TRANSFER = "1".repeat(64);
+
+    /**
+     * One purchase whose balance reads answer from `reads`, then stay readable.
+     * The rail signs a new transfer each time. `restart` reopens the database
+     * under a new worker.
+     */
+    async function purchase(reads: BalanceRead[]) {
+      const directory = root();
+      const signed: string[] = [];
+      const sent: string[] = [];
+      const wallet = { ...createAccountingTestWalletSpendAuthorityV1({
+        wallet: PAYER_WALLET,
+        chainId: "demos",
+        asset: "DEM",
+        readBalance: async () => {
+          const read = reads.shift() ?? "ok";
+          if (read === "unreadable") throw new Error("balance read failed");
+          return read === "too-low" ? "1" : "999999999999";
+        },
+      }) };
+      const innerRail: PayDemRail = {
+        address: PAYER,
+        async settle(input) {
+          const txHash = String(signed.length + 1).repeat(64);
+          signed.push(txHash);
+          await input.journalPreparedTransfer!({
+            txHash,
+            nonce: 8,
+            payer: PAYER,
+            payee: PAYEE,
+            amountOs: AUTHORITY.amountOs,
+            denomination: "os",
+            network: "demos",
+            maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+            confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+            recovery: input.recovery!,
+          });
+          await input.assertCurrentBeforeBroadcast!();
+          sent.push(txHash);
+          return {
+            ok: true,
+            execution: "executed",
+            txHash,
+            chainId: "demos",
+            payer: PAYER,
+            payee: PAYEE,
+            finality: { model: "bft-final" },
+            blockNumber: 42,
+            txRefKind: "demos",
+            networkFeeOs: "1000000000",
+          };
+        },
+      };
+      const rail = markDacsSdkPreparedPayDemRailV1(innerRail);
+      let starts = 0;
+      const start = async () => {
+        starts += 1;
+        const database = await open(join(directory, "buyer.sqlite"));
+        if (starts === 1) putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
+        const coordinator = createFixedPricePayDemBuyerCoordinator({
+          store: database.createPayDemCoordinatorStore("buyer"),
+          workerId: `buyer-coordinator-${starts}`,
+          operations: {
+            agreement: success,
+            payment: createDacsPayDemBuyerPaymentTrackV1({
+              walletSpendAuthority: wallet,
+              database,
+              workerId: `buyer-dem-${starts}`,
+              rail,
+              resolveAuthority: () => AUTHORITY,
+              reconcile: () => ({ status: "indeterminate", reasonCode: "chain-not-yet" }),
+              publishNotice: vi.fn(),
+              retryDelayMs: 1,
+            }),
+          },
+        });
+        if (starts === 1) {
+          await coordinator.startOrder(ORDER);
+          await coordinator.runPending({ limit: 1 });
+        }
+        return { database, coordinator };
+      };
+      let current: Awaited<ReturnType<typeof start>> | undefined;
+      return {
+        signed, sent, wallet,
+        start: async () => { current = await start(); },
+        restart: async () => {
+          current!.database.close();
+          databases.splice(databases.indexOf(current!.database), 1);
+          current = await start();
+        },
+        /** Runs the payment once more and returns how its track stands. */
+        next: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          await current!.coordinator.runPending({ limit: 1 });
+          return (await current!.coordinator.getOrderStatus(JOB_ID))?.tracks.payment;
+        },
+      };
+    }
+
+    const paid = { state: "final", outcome: "success" };
+
+    it.each([
+      ["", false],
+      [", also after a restart", true],
+    ])("waits with nothing signed or held, then pays once%s", async (_label, restarts) => {
+      const order = await purchase(["unreadable", "unreadable"]);
+      await order.start();
+
+      for (let pass = 0; pass < 2; pass += 1) {
+        expect(await order.next()).toMatchObject({
+          state: "pending-retry", reasonCode: "wallet-spend-balance-unavailable",
+        });
+        if (restarts) await order.restart();
+      }
+      expect(order.signed).toEqual([]);
+      expect(await order.wallet.inspect()).toMatchObject({ retainedReservations: 0 });
+
+      expect(await order.next()).toMatchObject(paid);
+      expect(order.sent).toEqual([FIRST_TRANSFER]);
+    });
+
+    it("waits when the wallet authority does not answer before signing", async () => {
+      const order = await purchase([]);
+      vi.spyOn(order.wallet, "inspect").mockRejectedValueOnce(new Error("authority unreachable"));
+      await order.start();
+
+      expect(await order.next()).toMatchObject({
+        state: "pending-retry", reasonCode: "wallet-spend-authority-unavailable",
+      });
+      expect(order.signed).toEqual([]);
+      expect(await order.next()).toMatchObject(paid);
+      expect(order.sent).toEqual([FIRST_TRANSFER]);
+    });
+
+    it("ends the purchase when the balance was read and is too low", async () => {
+      const order = await purchase(["too-low", "too-low"]);
+      await order.start();
+
+      expect(await order.next()).toMatchObject({
+        state: "operator-action", reasonCode: "wallet-spend-insufficient-reserve",
+      });
+      expect(order.sent).toEqual([]);
+    });
+
+    it.each([
+      ["without a restart", false],
+      ["after a restart", true],
+    ])("never signs again when the balance becomes unreadable after signing, %s", async (_label, restarts) => {
+      const order = await purchase(["ok", "unreadable"]);
+      await order.start();
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        expect(await order.next()).toMatchObject({
+          state: "operator-action", reasonCode: "wallet-spend-balance-unavailable",
+        });
+        expect(order.signed).toEqual([FIRST_TRANSFER]);
+        expect(order.sent).toEqual([]);
+        if (restarts) await order.restart();
+      }
+      expect(await order.wallet.inspect()).toMatchObject({ retainedReservations: 0 });
+    });
+  });
+
   it("keeps a reserved row fail-closed when beginEffect acknowledgement fails", async () => {
     const database = await open(join(root(), "buyer.sqlite"));
     const secondJobId = "01J8ME0SXKQ4T9V2RC5HJ6WX7G";
