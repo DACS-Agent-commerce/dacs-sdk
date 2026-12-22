@@ -117,6 +117,11 @@ export interface DacsLiveEffectTrackOptionsV1<
   buildInput(
     input: Readonly<OperationInput>,
   ): Promise<Readonly<Input>> | Readonly<Input>;
+  /**
+   * Run `buildInput` before every new attempt, not only the first, so its checks
+   * also stop a retry. It must return the stored input again.
+   */
+  rebuildInputForRetry?: boolean;
   adapter: Readonly<DacsLiveEffectAdapterV1<Input, Result>>;
   projectResult(
     result: Readonly<Result>,
@@ -484,6 +489,7 @@ export function createDacsLiveEffectTrackV1<
   const track = options.track;
   const kind = options.kind;
   const buildInput = options.buildInput.bind(options);
+  const rebuildInputForRetry = options.rebuildInputForRetry === true;
   const projectResult = options.projectResult.bind(options);
   const execute = options.adapter.execute.bind(options.adapter);
   const reconcile = options.adapter.reconcile.bind(options.adapter);
@@ -503,8 +509,10 @@ export function createDacsLiveEffectTrackV1<
     let effectInput: Readonly<Input>;
     try {
       const retained = database.loadEffectInput(kind, effectId);
+      const build = retained === undefined ||
+        (rebuildInputForRetry && database.loadEffect(kind, effectId)?.state === "intent");
       effectInput = canonicalSnapshot(
-        retained === undefined ? await buildInput(operationInput) : retained,
+        build ? await buildInput(operationInput) : retained,
         "effect-input",
       ) as Readonly<Input>;
     } catch (error) {

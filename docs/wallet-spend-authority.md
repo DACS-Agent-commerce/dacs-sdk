@@ -66,6 +66,16 @@ has no record for the payment. The hold uses `x402BuyerUnsignedIntentHash()` to 
 terms before signing; the stored settlement intent still binds the signed bytes.
 A retry with stored input and no carried permit reconciles without sending.
 
+`balance-unavailable` means the authority could not read the balance. It is not a
+refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
+until its deadline. Every other denied reason, including a balance that was read
+and is too low, ends the purchase. The DEM track also checks that the balance can
+be read before it signs. If the balance becomes unreadable between signing and
+the hold, the signed transfer is not sent. With the SDK's own DEM rail the next
+attempt signs a new one; with a custom DEM rail the purchase stops for an operator.
+A purchase whose authority request times out cannot tell whether a hold was taken,
+so it waits until that is settled.
+
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.
 `authority.reconcile()` releases it only after the injected rail authenticator
@@ -180,8 +190,8 @@ runtime user that owns the secret files:
 5. Start the roles and run `npm run dacs:doctor -- --phase post-start --for buy`
    (`--rail x402` or `--rail pay-dem` in a dual-rail project). Buy on a rail
    only when its `x402.service-limit` or `pay-dem.service-limit` check passes:
-   a buyer whose pins differ from the service refuses the answer only after the
-   service has recorded a hold.
+   a buyer whose pins differ from the service cannot pay, and an x402 purchase
+   refuses the answer only after the service has recorded a hold.
 6. A changed wallet limit, wallet or rail asset changes the policy: write it
    again and start a new lineage (a new data directory and epoch), whose spend
    totals start from zero. Both lanes share one epoch, so in a dual-rail project
