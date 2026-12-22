@@ -303,8 +303,10 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
   const ops = createOperationStore({ db, handoffSecret: 'TEST-only-wallet-bridge-secret-000000000', now: () => T0 });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
+  // The purchase stays inside its approval window on the wall clock as well as on the T0 service clock.
+  const expiresAt = new Date(Math.max(T0, Date.now()) + 3600000).toISOString();
   const seller = artifact.parties.find(party => party.role === 'seller').primaryClaim, payout = artifact.terms.payoutBindings[0];
-  const terms = { approvalExpiresAt: new Date(T0 + 3600000).toISOString(), buyer: { wallet: '0x' + input.writer.slice('did:demos:agent:'.length) }, seller: { claim: seller, payee: payout.payeeAddress },
+  const terms = { approvalExpiresAt: expiresAt, buyer: { wallet: '0x' + input.writer.slice('did:demos:agent:'.length) }, seller: { claim: seller, payee: payout.payeeAddress },
     price: { amountOs: '1000000000' }, listing: { ...artifact.listingRef }, network: walletAgreement.network, rail: payout.railId,
     protocol: { transportBinding: walletAgreement.sourceCapability.transportBinding, jobId: artifact.jobId, profile: OFFLINE_AGREEMENT_PROFILE, wireProfile: 'TEST-wire-profile',
       sellerAgent: 'https://seller.invalid', sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: 'public-signed-create', sellerTransport: sellerTransport.declaration } };
@@ -316,7 +318,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
     sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
-    state: { protocol }, expiresAt: new Date(T0 + 3600000).toISOString() }).operation;
+    state: { protocol }, expiresAt }).operation;
   seedApproval(db, op, offlineBinding, T0);
   return { db, ops, op };
 }
