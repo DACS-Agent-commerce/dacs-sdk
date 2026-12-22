@@ -337,11 +337,13 @@ test('a keyless purchase source cancels a prepared transfer once through the lan
   assert.equal((await cancelledEntries(w, address)).length, 1);
   assert.deepEqual(await source.cancelNativeTransfer(request), { cancelled: true, claimed: null }, 'a repeated cancel answers the same');
   assert.equal((await cancelledEntries(w, address)).length, 2, 'each admitted call appends under the lane lock');
-  // Two calls at once: the second waits for the lane lock, so their writes never interleave.
+  // Two calls at once: the lane lock lets one run at a time and promises no order. Either may go first; the other starts only after it has ended.
   const order = [];
-  const timed = label => ({ ...request, unissued: async () => { order.push(`${label}-start`); await new Promise(resolve => setImmediate(resolve)); order.push(`${label}-end`); return true; } });
-  await Promise.all([source.cancelNativeTransfer(timed('first')), source.cancelNativeTransfer(timed('second'))]);
-  assert.deepEqual(order, ['first-start', 'first-end', 'second-start', 'second-end']);
+  const timed = label => ({ ...request, unissued: async () => { order.push(`${label}-start`); await new Promise(resolve => setTimeout(resolve, 50)); order.push(`${label}-end`); return true; } });
+  const answers = await Promise.all([source.cancelNativeTransfer(timed('first')), source.cancelNativeTransfer(timed('second'))]);
+  assert.deepEqual(answers, [{ cancelled: true, claimed: null }, { cancelled: true, claimed: null }]);
+  const turns = order[0] === 'first-start' ? ['first', 'second'] : ['second', 'first'];
+  assert.deepEqual(order, turns.flatMap(label => [`${label}-start`, `${label}-end`]), 'the two cancels never overlap');
   assert.equal((await cancelledEntries(w, address)).length, 4);
   const claimedAnswer = await source.cancelNativeTransfer({ ...request, payload: w.request.params[0] });
   assert.equal(claimedAnswer.cancelled, false);
