@@ -183,7 +183,7 @@ for (const { label, change, cause } of ADMISSION_REFUSALS) {
     setPurchaseAdmission('testnet-tp1');
     holdAfter(t);
     const world = await compositionWorld(t);
-    const { operation, token } = world.seed({ status: 'awaiting_approval', key: 'TEST-challenge', protocolTerms: {}, currentListing: true });
+    const { operation, token } = world.seed({ status: 'awaiting_approval', key: 'TEST-challenge', protocolTerms: world.nativeTerms, currentListing: true });
     const before = world.rows();
     refuseAfterReads(world, 2, change);
     await assert.rejects(world.service.issueApprovalChallenge({ operationId: operation.id, token, address: world.wallet.address }), refusedAdmission(cause));
@@ -195,19 +195,20 @@ for (const { label, change, cause } of ADMISSION_REFUSALS) {
     setPurchaseAdmission('testnet-tp1');
     holdAfter(t);
     const world = await compositionWorld(t);
-    const { operation, token } = world.seed({ status: 'approved', key: 'TEST-handoff', protocolTerms: {}, currentListing: true });
+    const { operation, token } = world.seed({ status: 'approved', key: 'TEST-handoff', protocolTerms: world.nativeTerms, currentListing: true });
     const before = world.rows();
-    refuseAfterReads(world, 2, change);
+    // The service call reads the authority first, then the payment lane, then the commitment recheck inside that lane.
+    refuseAfterReads(world, 3, change);
     await assert.rejects(world.service.prepareHandoff({ operationId: operation.id, token }), refusedAdmission(cause));
     assert.equal(world.rows(), before);
     assert.equal(world.coordinates.get(operation.id), null);
   });
 
-  test(`${label} inside a wrapped protocol call: prepareHandoff re-entry of a payment_handoff purchase at its nonce fence rejects profile_not_admitted and records neither a refusal nor a reissue`, async (t) => {
+  test(`${label} inside a wrapped protocol call: prepareHandoff re-entry of a payment_handoff purchase rejects profile_not_admitted and records nothing`, async (t) => {
     setPurchaseAdmission('testnet-tp1');
     holdAfter(t);
     const world = await compositionWorld(t);
-    const { operation, token } = world.seed({ status: 'payment_handoff', key: 'TEST-reissue', protocolTerms: {}, handoff: true });
+    const { operation, token } = world.seed({ status: 'payment_handoff', key: 'TEST-reentry', protocolTerms: world.nativeTerms, handoff: true });
     const before = world.rows();
     refuseAfterReads(world, 2, change);
     await assert.rejects(world.service.prepareHandoff({ operationId: operation.id, token }), refusedAdmission(cause));
@@ -261,13 +262,13 @@ test('a protocol refusal that is not an admission refusal is still recorded: com
   setPurchaseAdmission('testnet-tp1');
   holdAfter(t);
   const world = await compositionWorld(t);
-  const challenge = world.seed({ status: 'awaiting_approval', key: 'TEST-guard-challenge', protocolTerms: {}, currentListing: true });
+  const challenge = world.seed({ status: 'awaiting_approval', key: 'TEST-guard-challenge', protocolTerms: world.nativeTerms, currentListing: true });
   await assert.rejects(world.service.issueApprovalChallenge({ operationId: challenge.operation.id, token: challenge.token, address: world.wallet.address }),
     (error) => error instanceof Error && error.code !== undefined && error.code !== 'profile_not_admitted');
   const recorded = world.ops.history(challenge.operation.id).find((event) => event.type === 'commitment_recheck_refused');
   assert.ok(recorded, 'the refusal is recorded');
   assert.notEqual(recorded.data.reason, 'profile_not_admitted');
-  const handoff = world.seed({ status: 'approved', key: 'TEST-guard-handoff', protocolTerms: {}, currentListing: true });
+  const handoff = world.seed({ status: 'approved', key: 'TEST-guard-handoff', protocolTerms: world.nativeTerms, currentListing: true });
   const result = await world.service.prepareHandoff({ operationId: handoff.operation.id, token: handoff.token });
   assert.equal(result.payload, null);
   assert.ok(result.refused && result.refused !== 'profile_not_admitted');
