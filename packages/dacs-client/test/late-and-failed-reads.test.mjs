@@ -232,3 +232,20 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
   }
   assert.equal(w.commandSends(PATHS.payments).length, asked, 'the seller is not asked for what the purchase kept');
 });
+
+test('a purchase that lost its copy of the seller\'s commitment write gets it back from the saved answer and is paid once', async (t) => {
+  const { w, next, payments } = await readsWorld(t);
+  const x = await next();
+  await x.submit();
+  const { chainReadback, revision } = protocolOf(x);
+  assert.ok(chainReadback[finalityCommitmentAddress(x.p.jobId)], 'the purchase kept the seller\'s signed commitment write');
+  w.seedProtocol(x.p.id, { chainReadback: {} });
+  w.restart();
+  const sent = w.commandSends().length;
+  const question = await x.challenge();
+  assert.deepEqual([protocolOf(x).chainReadback, protocolOf(x).revision], [chainReadback, revision], 'it is kept again, and no step counts as new');
+  assert.ok((await x.approve(question)).payload);
+  assert.equal(w.commandSends().length, sent, 'the seller is not asked again');
+  await x.report();
+  assert.deepEqual([protocolOf(x).stage, payments()], ['delivered', 1]);
+});
