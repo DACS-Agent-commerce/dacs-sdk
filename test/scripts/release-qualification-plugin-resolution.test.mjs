@@ -102,13 +102,20 @@ test("a failed record publication preserves the original refusal", async t => {
   assert.equal(world.record().status, "failed");
 });
 
+// The observer sends its prepare step through the same launcher. This makes the child folders and passes on only the run call.
+const runLauncher = onRun => async spec => {
+  if (spec.command === "prepare") for (const path of spec.args) await files.mkdir(path, { mode: 0o700 });
+  else return onRun(spec);
+  return { exitCode: 0, signal: null, timedOut: false, cause: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+};
+
 test("the regression command comes from the suite with the qualification reporter and no name, skip or only pattern", async t => {
   const world = await pluginWorld(t), { host, input, observe, checked } = await world.adapter();
   const calls = [];
-  host.launcher = async spec => {
+  host.launcher = runLauncher(spec => {
     calls.push(spec);
     return { exitCode: 0, signal: null, timedOut: false, cause: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
-  };
+  });
   await assert.rejects(observe(input), { code: "test_run_incomplete" });
   assert.equal(calls.length, 1);
   const [{ command, args, cwd, seconds }] = calls;
@@ -123,7 +130,7 @@ test("the regression environment drops the test context and loads only the recor
   const world = await pluginWorld(t), helper = t.mock.fn(regressionEnvironment);
   const { host, input, observe } = await world.adapter({ pluginDeps: { regressionEnvironment: helper } });
   let child;
-  host.launcher = async ({ env }) => { child = env; return { exitCode: 1 }; };
+  host.launcher = runLauncher(({ env }) => { child = env; return { exitCode: 1 }; });
   await assert.rejects(observe(input), { reason: "process-exit" });
   const { result, arguments: [args] } = helper.mock.calls[0];
   assert.deepEqual(result, { ...args.env, PATH: args.runner.pathDirectory + ":" + args.env.PATH,
@@ -230,7 +237,10 @@ async function observedPublication(t) {
     try { return await attempt.run(async input => replay ?? (observed = await observe(input))); }
     finally { attempt.check(); }
   }
-  return { ...world, publish };
+  // The five retained files in the order they are published.
+  const retained = () => Object.entries({ suite: ".json", report: ".jsonl", stderr: ".log", resolution: ".jsonl", proof: ".json" })
+    .map(([name, extension]) => hash(observed[name + "Bytes"]) + extension);
+  return { ...world, publish, retained };
 }
 
 test("a repeated run id with a different outcome is refused and the first record stays", async t => {
@@ -252,24 +262,32 @@ test("a repeated run id with a different outcome is refused and the first record
 
 test("a crash before the run record leaves retained files and no record, and a rerun with the same run id publishes it", async t => {
   if (!await hasHooks(t)) return;
-  const { model, path, publish, record, options } = await observedPublication(t);
+  const { model, path, publish, record, retained, options } = await observedPublication(t);
   model.intercept = (op, target) => { if (op === "link" && target === path) throw model.kill(); };
   await assert.rejects(publish());
   model.intercept = undefined;
   model.powerLoss();
   assert.throws(record);
-  assert.equal(model.listDurable(join(options.evidence, "test-runs")).length, 5);
+  const directory = join(options.evidence, "test-runs"), names = model.listDurable(directory);
+  assert.equal(names.length, 6);
+  // The proof is published last, so no later directory sync made the removal of its staging name durable.
+  const [staging, ...others] = names.filter(name => name.startsWith(".staging-"));
+  assert.deepEqual(others, []);
+  assert.deepEqual(names.filter(name => name !== staging), retained().sort());
+  assert.equal(hash(model.read(join(directory, staging))) + ".json", retained().at(-1));
   await publish();
   assert.equal(record().status, "passed");
 });
 
 test("a failure publishing any retained file leaves no run record", async t => {
   if (!await hasHooks(t)) return;
-  const { model, publish, record } = await observedPublication(t);
-  for (let cut = 1; cut <= 5; cut++) {
-    let count = 0;
-    model.intercept = op => { if (op === "link" && ++count === cut) throw new Error("link"); };
+  const { model, path, publish, record, retained, options } = await observedPublication(t);
+  // Five cuts stop at a retained file. The sixth stops at the run record's own link.
+  for (let cut = 1; cut <= 6; cut++) {
+    let count = 0, stopped;
+    model.intercept = (op, target) => { if (op === "link" && ++count === cut) { stopped = target; throw new Error("link"); } };
     await assert.rejects(publish(), { code: "evidence_write_failed" });
+    assert.equal(stopped, [...retained().map(name => join(options.evidence, "test-runs", name)), path][cut - 1]);
     assert.throws(record);
   }
   model.intercept = undefined;
