@@ -27,7 +27,7 @@ const DIAGNOSTIC_CODES = new Set([
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
   'listing_publication_held', 'listing_terms_differ_from_attempt', 'listing_pin_capacity', 'listing_evidence_unavailable', 'listing_evidence_invalid',
-  'deployment_unqualified',
+  'listing_too_large', 'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
@@ -77,6 +77,8 @@ const CONTEXT_VALUES = Object.freeze({
     'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
   reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent'],
 });
+// Context reported as a positive integer: a ledger line, and the sizes a Listing refused listing_too_large has and may have.
+const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes'];
 
 /**
  * Returns a bounded public diagnostic: an allowlisted code and validated
@@ -94,8 +96,10 @@ export function sellerDiagnostic(code, context) {
     const value = valueOf(name);
     if (typeof value === 'string' && values.includes(value)) diagnostic[name] = value;
   }
-  const ledgerLine = valueOf('ledgerLine');
-  if (Number.isSafeInteger(ledgerLine) && ledgerLine > 0) diagnostic.ledgerLine = ledgerLine;
+  for (const name of POSITIVE_INTEGERS) {
+    const value = valueOf(name);
+    if (Number.isSafeInteger(value) && value > 0) diagnostic[name] = value;
+  }
   // The approval ids an ambiguous approval names: at most one directory's worth, each a v4 uuid, or none at all.
   const ids = valueOf('approvalIds');
   if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];

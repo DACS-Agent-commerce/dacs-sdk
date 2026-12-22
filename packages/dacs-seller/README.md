@@ -1897,6 +1897,13 @@ must send the public `Host`, or it is answered 421.
   The provider's `resolveBuyer`, `recoverBuyer` and `resolveSeller` and each
   method of the kit client `createSellerAgentClient` check the kit operation
   guard at each call.
+- One storage CREATE carries the signed Listing in at most 16,384 canonical
+  bytes, and the signature takes 225 of them. `createDevnetDemoListingPublisher`
+  refuses a larger Listing with `listing_too_large` before it reads the history,
+  signs or asks for approval. The error's `details` are `{ unsignedBytes,
+  signedBytes, limitBytes }`. Shorten the Listing's text, or publish the long
+  text elsewhere and name it in `offering.extendedDescriptionUrl` with
+  `offering.extendedDescriptionHash`.
 - `openVerifiedEnrollmentReader` (`src/devnet-demo/seller-enrollment-reader.mjs`,
   a root export) is a `participantImplementations` source that the operator's node
   signs. It takes the node connection (`endpoint`, `transportAuthority`,
@@ -1980,6 +1987,9 @@ only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
+`listing_too_large{unsignedBytes, signedBytes, limitBytes}` (the signed Listing
+would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
+the Listing's text in seller.json and run the command again),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
 detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,

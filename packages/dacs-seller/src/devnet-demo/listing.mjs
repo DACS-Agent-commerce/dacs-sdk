@@ -1,5 +1,5 @@
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
-import { logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
+import { assertListingFitsStorage, logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { LISTING_RESUME_ACTION } from './artifact-anchor.mjs';
@@ -77,7 +77,9 @@ export async function authenticatedListingReceipt({anchor,logicalAddress,listing
  * resolves with its `readback` (`{ reference, receipt, signedProjection }`); without it, through `anchor.read`.
  * `currentAuthorization` (optional) replaces the operator stop check before the signature and in both passes. `earlyCheck`
  * (optional) replaces it at the checks made outside a pass's synchronous tail: at the start, around the signer call and before
- * the CREATE. Throws a TypeError for a missing option or a runCreate the kit did not issue.
+ * the CREATE. Throws a TypeError for a missing option or a runCreate the kit did not issue. The publication rejects
+ * `listing_too_large` (assertListingFitsStorage) for a Listing too large to store once signed, before it reads the history,
+ * signs, or calls the anchor.
  */
 export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate,reader=null,currentAuthorization:running=null,earlyCheck=null}) {
   const readMethod=reader===null?typeof anchor?.read:typeof reader.readPublishedListing;
@@ -86,14 +88,17 @@ export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,lo
   if(running!==null && typeof running!=='function') throw new TypeError('currentAuthorization must be a function');
   if(earlyCheck!==null && typeof earlyCheck!=='function') throw new TypeError('earlyCheck must be a function');
   if(!isSellerCreatePass(runCreate)) throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
-  return async(draft)=>{
+  return async(callerDraft)=>{
     assertKitOperationAdmitted('createDevnetDemoListingPublisher');
     // This one publication's check: the signature's pass and the CREATE's pass ask it last before the signature and each
     // transmission, so a stop requested meanwhile signs and sends nothing more. A Listing has no job; its pass class is job-create.
     const currentAuthorization=running ?? runningAuthorization();
     const checkRunning=earlyCheck ?? running ?? assertRunning;
     checkRunning();
+    // The size check awaits, so it and the publication work on one copy that the caller cannot change meanwhile.
+    const draft=structuredClone(callerDraft);
     const seller=draft.seller.identity.presentedBy;
+    await assertListingFitsStorage(draft);
     let signedListing=null, readback=null;
     const publication=await publishListingCore(draft,{
       sign:async(bytes)=>{
