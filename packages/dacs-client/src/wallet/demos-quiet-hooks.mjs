@@ -8,7 +8,7 @@
 // other URL passes through untouched. Nothing here assigns `console`, `process.stdout` or
 // `process.stderr`.
 //
-// Reviewed diagnostics in the npm build of demosdk 4.0.34.
+// Reviewed diagnostics in the npm build of demosdk 4.0.35.
 // GCRGeneration.js lines 254, 378, 381, 382 and demosclass.js lines 907, 2393, 2399, 2460-2462.
 // The last warning spans three lines. The Node wallet documents this chain trust requirement in its README.
 import { createHash } from 'node:crypto';
