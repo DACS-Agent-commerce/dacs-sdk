@@ -573,13 +573,13 @@ function purchasesFor({ share: { db, ops }, coordinates, service: protocol }) {
     purposes: { APPROVE_PURCHASE: 'TEST' }, now: () => T0 });
 }
 
-async function endablePurchase(t, world, { jobId, answer = () => null, sending, expired, direct } = {}) {
+async function endablePurchase(t, world, { jobId, answer = () => null, sending, expired, direct, unlocked } = {}) {
   const { w, walletAgreement } = world, host = paidHost(answer), input = await agreementInput(w, jobId);
   const operation = direct ? newOperation() : paidBridge(w, walletAgreement, host, sending);
   let bridges = 0;
   const config = direct
     ? { ...walletAgreement, walletFactory: recordingWallet(w, operation), obtainPaidWritePermit: host.obtain }
-    : { ...walletAgreement, bridgeFor: () => { bridges++; return operation.bridge; } };
+    : { ...walletAgreement, ...(unlocked ? { journal: withoutLocks(w.journal) } : {}), bridgeFor: () => { bridges++; return operation.bridge; } };
   const purchase = purchaseService(t, config, input, { allowRefusal: true, expiresAt: new Date(expired ? T0 : 8e12).toISOString() });
   const service = purchasesFor(purchase);
   const { accountId, id: operationId } = purchase.get(), request = { accountId, operationId };
@@ -687,9 +687,34 @@ async function cancelOpenPage(t, approve = false) {
   return { ...p, finish };
 }
 
+// The same page, but its host was killed before an answer, so nothing after the question ran. Retirement runs on the locked journal.
+async function killedOpenPage(t) {
+  const prompt = openPrompt(), p = await endablePurchase(t, await paidWalletWorld(t), { answer: prompt.obtain, unlocked: true });
+  // Never settles, as in the restart test above.
+  void p.submit();
+  await prompt.asked;
+  await p.cancel();
+  return { ...p, retire: (call = usingJournal(t, p, {})) => p.retire(call) };
+}
+
+test('a purchase cancelled while its approval page was open is freed when the page answers, and a retirement then changes nothing', async t => {
+  for (const approve of [false, true]) {
+    const p = await cancelOpenPage(t, approve), plan = await p.plan();
+    assert.equal(plan.stage, 'prepared');
+    await p.finish();
+    assert.equal(p.purchase.get().status, 'cancelled');
+    assert.equal(p.purchase.get().state.protocol.walletAnchor, null);
+    assert.deepEqual(droppedIntents(p.purchase, p.purchase.get()), ['handoff-not-issued']);
+    assert.deepEqual(await p.plan(), retiredPlan(plan));
+    assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT);
+    const after = await p.snapshot();
+    assert.deepEqual(await p.retire(), retired);
+    assert.equal(await p.snapshot(), after);
+  }
+});
+
 test('a purchase cancelled while its approval page was open is settled and freed by one call', async t => {
-  const p = await cancelOpenPage(t);
-  await p.finish();
+  const p = await killedOpenPage(t);
   assert.ok(p.purchase.get().state.protocol.walletAnchor);
   assert.equal((await p.plan()).stage, 'prepared');
   assert.deepEqual(await p.retire(), retired);
@@ -705,8 +730,7 @@ function usingJournal(t, p, overrides) {
 }
 
 test('a stop between the purchase record and the plan write is finished by a repeat', async t => {
-  const p = await cancelOpenPage(t);
-  await p.finish();
+  const p = await killedOpenPage(t);
   const before = await p.snapshot(), { db } = p.purchase.share;
   db.exec("CREATE TRIGGER stop_record BEFORE INSERT ON operation_events BEGIN SELECT RAISE(ABORT, 'record failed'); END");
   await assert.rejects(p.retire(), /record failed/);
@@ -866,15 +890,24 @@ test('a retirement and an open approval page in two processes never both win', a
     const p = await cancelOpenPage(t, approve), before = await p.snapshot();
     assert.equal((await p.retire(await openRetirer(t, p))).code, 'journal-busy');
     assert.equal(await p.snapshot(), before);
+    // The purchase closed first, so the page's answer issues nothing, a yes included, and the plan is already retired.
     await p.finish();
-    assert.equal(p.marks().requests, approve ? 1 : 0);
+    assert.equal(p.marks().requests, 0);
     const after = await p.snapshot();
-    const result = await p.retire(await openRetirer(t, p));
-    if (approve) {
-      assert.equal(result.code, 'agreement_handoff_issued');
-      assert.equal(await p.snapshot(), after);
-    } else assert.deepEqual(result, { answer: retired, writes: 1 });
+    assert.deepEqual(await p.retire(await openRetirer(t, p)), { answer: retired, writes: 0 });
+    assert.equal(await p.snapshot(), after);
   }
+  // The page's yes came first: its handoff is issued, and the other process is refused.
+  const issued = await endablePurchase(t, await paidWalletWorld(t), { answer: permit => permit(), sending: { loseAnswer: true } });
+  await issued.submit();
+  assert.equal(issued.marks().requests, 1);
+  await issued.cancel();
+  const kept = await issued.snapshot();
+  assert.equal((await issued.retire(await openRetirer(t, issued))).code, 'agreement_handoff_issued');
+  assert.equal(await issued.snapshot(), kept);
+  // The page never answered: the other process retires the plan.
+  const killed = await killedOpenPage(t);
+  assert.deepEqual(await killed.retire(await openRetirer(t, killed)), { answer: retired, writes: 1 });
   const p = await cancelled(t), before = await p.snapshot(), retire = await openRetirer(t, p);
   await p.w.journal.withWalletLock(laneFor(p, await p.plan()), async () => {
     assert.equal((await p.retire(retire)).code, 'journal-busy');
