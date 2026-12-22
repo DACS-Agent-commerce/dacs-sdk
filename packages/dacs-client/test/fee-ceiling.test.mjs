@@ -1,4 +1,4 @@
-// The host's per-write fee ceiling on the two purchase factories: the construction check, and the check made at each paid
+// The host's fee ceiling for a purchase and each write on the two purchase factories: the construction check, and the check made at each paid
 // write (the payment handoff, its re-offer, the cancel release and the buyer's Agreement CREATE) before anything is saved,
 // moved, offered to the wallet or sent to the seller. The hold is lifted through the test resolve hook.
 import test, { beforeEach } from 'node:test';
@@ -110,7 +110,8 @@ test('passing feeCeiling: false in the options does not turn off the ceiling che
 test('a public purchase factory whose chain has no getTransactionFees function throws fee_ceiling_required; the stop-seam wrapper and the listing verifier construct without a ceiling', async () => {
   const { reads, options } = await countedOptions();
   for (const [name, factory] of PUBLIC_FACTORIES) {
-    for (const [label, chain] of [['no chain', undefined], ['null chain', null], ['no fee reader', {}], ['a fee value, not a reader', { getTransactionFees: 1n }]]) {
+    for (const [label, chain] of [['no chain', undefined], ['null chain', null], ['one OS over in total', { feeCeilingOs: '3000000003', chain: { getTransactionFees: async () => 2n } }],
+    ['no fee reader', {}], ['a fee value, not a reader', { getTransactionFees: 1n }]]) {
       assert.throws(() => factory()({ ...options, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS, chain }), refusesCeiling, `${name}: ${label}`);
     }
   }
@@ -171,6 +172,19 @@ test('a cancel whose network fee is over the ceiling refuses write-fee-cap and l
   assert.equal(world.ops.get(ACCOUNT_ID, purchase.operation.id).status, 'payment_handoff');
 });
 
+test('a cancel release at the per-write limit is offered after a payment at the same limit', async (t) => {
+  const world = await worldWithFee(t, 18_000_000_000n);
+  const purchase = world.seed({ status: 'approved', key: 'TEST-release', currentListing: true });
+  const { payload, expectedNonce } = await world.service.prepareHandoff(handoffRequest(purchase));
+  assert.ok(payload);
+  const request = { accountId: ACCOUNT_ID, operationId: purchase.operation.id };
+  world.chain.getTransactionFees = async () => 18_000_000_001n;
+  await assert.rejects(world.service.cancel(request), refusesWriteFee);
+  world.chain.getTransactionFees = async () => 18_000_000_000n;
+  const { release } = await world.service.cancel(request);
+  assert.equal(release.content.nonce, expectedNonce);
+});
+
 test('a cancel whose release transfer is above the ceiling offers the release when the network fee is equal to the ceiling', async (t) => {
   const world = await worldWithFee(t, 2n, { feeCeilingOs: TINY_CEILING_OS });
   const purchase = world.seed({ status: 'payment_handoff', key: 'TEST-cancel-allowed', handoff: true });
@@ -207,8 +221,22 @@ test('a network fee over the ceiling is refused write-fee-cap at protocol start,
   assert.equal(world.ops.get(ACCOUNT_ID, operation.id).state.protocol.planned, undefined, 'no Agreement plan');
 });
 
-test('a listing priced above the ceiling starts the protocol when the network fee is equal to the ceiling', async (t) => {
-  const world = await worldWithFee(t, 2n, { feeCeilingOs: TINY_CEILING_OS });
+test('a purchase starts when both writes and the storage reserve add up to exactly the ceiling and refuses one OS over, before any seller request', async (t) => {
+  for (const [fee, feeCeilingOs] of [[7_500_000_000n, '17999999999'], [7_500_000_001n, '18000000000'], [2n, '3000000003']]) {
+    const world = await worldWithFee(t, fee, { feeCeilingOs });
+    const { operation } = await world.prepare();
+    const token = world.ops.handoffTokenFor(operation.id);
+    const snapshot = () => [world.rows(), world.counters.sellerLookups, world.native.calls.length, world.native.writes.length];
+    const before = snapshot();
+    await assert.rejects(world.service.agreementIdentity({ operationId: operation.id, token, address: world.wallet.address }), refusesWriteFee);
+    assert.deepEqual(snapshot(), before);
+  }
+  const exact = await worldWithFee(t, 7_500_000_000n);
+  assert.ok((await exact.preparedWithIdentity()).signature);
+});
+
+test('the listing price is excluded when two fees and the storage reserve exactly reach the ceiling', async (t) => {
+  const world = await worldWithFee(t, 2n, { feeCeilingOs: '3000000004' });
   assert.ok((await world.preparedWithIdentity()).signature, 'the buyer is asked to sign');
 });
 
@@ -237,8 +265,9 @@ const sellerCommands = (flow) => flow.commandSends().map(({ requestId }) => flow
 const eventCount = (flow) => flow.p.db.prepare('SELECT count(*) AS n FROM operation_events').get().n;
 const failingFees = { getTransactionFees: async () => { throw new Error('TEST-fee-unavailable'); } };
 
-test('a buyer Agreement write whose network fee is over the ceiling refuses before signatures are saved, the seller is asked or a CREATE intent is kept; one at the ceiling proceeds; a missing or unreadable fee refuses', async (t) => {
+test('an Agreement submission refuses an excessive or unreadable fee before seller contact and accepts the exact purchase ceiling', async (t) => {
   for (const [label, factoryOptions] of [['over the ceiling', { chain: { getTransactionFees: async () => 3n }, feeCeilingOs: TINY_CEILING_OS }],
+    ['one OS over in total', { feeCeilingOs: '3000000003', chain: { getTransactionFees: async () => 2n } }],
     ['no fee reader', { chain: {} }], ['unreadable fee', { chain: failingFees }]]) {
     const { error, flow, service } = await agreementSubmission(t, factoryOptions);
     assert.ok(refusesWriteFee(error), label);
@@ -250,17 +279,34 @@ test('a buyer Agreement write whose network fee is over the ceiling refuses befo
     assert.equal(flow.p.get().state.protocol.walletAnchor, undefined, label);
     assert.deepEqual([sellerCommands(flow).length, flow.w.signatures() - flow.initialSignatures], [0, 0], `${label}: no seller request`);
   }
-  const { error, flow } = await agreementSubmission(t, { feeCeilingOs: TINY_CEILING_OS, chain: { getTransactionFees: async () => 2n } });
+  const { error, flow } = await agreementSubmission(t, { feeCeilingOs: '3000000004', chain: { getTransactionFees: async () => 2n } });
   assert.equal(error, undefined);
   assert.deepEqual(sellerCommands(flow).filter(({ route }) => route === PROPOSALS).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the real host answered one seller proposal');
   assert.equal(flow.w.host.counts.baseCalls.receiveProposal, 1);
 });
 
-test('an Agreement write ceiling at the CREATE network fee but far below the 3 DEM storage reserve proceeds', async (t) => {
+test('an Agreement write refuses a ceiling that covers only the network fee and leaves no room for storage', async (t) => {
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: '1', chain: { getTransactionFees: async () => 1n } });
-  assert.equal(error, undefined);
-  assert.deepEqual(sellerCommands(flow).filter(({ route }) => route === PROPOSALS).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the real host answered one seller proposal');
-  assert.equal(flow.w.host.counts.baseCalls.receiveProposal, 1);
+  assert.ok(refusesWriteFee(error));
+  assert.deepEqual(sellerCommands(flow), []);
+  assert.equal(flow.p.get().state.protocol.walletAnchor, undefined);
+});
+
+test('a new Agreement CREATE is refused when the whole purchase would be over the ceiling, and a kept one is still read back', async (t) => {
+  for (const [fee, feeCeilingOs] of [[7_500_000_000n, '17999999999'], [7_500_000_001n, '18000000000']]) {
+    const options = { feeCeilingOs, chain: { getTransactionFees: async () => fee } };
+    const { error, flow } = await agreementSubmission(t, options);
+    assert.ok(refusesWriteFee(error));
+    assert.deepEqual(sellerCommands(flow), []);
+    assert.equal(flow.w.signatures(), flow.initialSignatures);
+    assert.equal(flow.p.get().state.protocol.walletAnchor, undefined);
+    const { calls, bridge } = recordingBridge(() => ({ status: 'indeterminate' }));
+    assert.equal((await resumeRetainedIntent(t, options, bridge)).error, undefined);
+    assert.deepEqual(calls, ['resume']);
+  }
+  const exact = await agreementSubmission(t, { feeCeilingOs: '18000000000', chain: { getTransactionFees: async () => 7_500_000_000n } });
+  assert.equal(exact.error, undefined);
+  assert.equal(exact.flow.w.host.counts.baseCalls.receiveProposal, 1);
 });
 
 // The retained intent `anchorAgreement` expects for this purchase's Agreement.

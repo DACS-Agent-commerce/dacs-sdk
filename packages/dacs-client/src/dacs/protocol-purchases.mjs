@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
-import { purchaseActionsAdmitted, assertWriteWithinFeeCeiling } from '../public-admission.mjs';
+import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
 import { findIssuedNativeTransfer, observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
@@ -847,7 +847,7 @@ function closedResumeWindow(head) {
 // that need one refuse with buyer_access_closed).
 // `stopped` is the host's synchronous stop check (host-stop.mjs): every place that reads the hold also reads it, so
 // while it answers stopped no seller command is sent.
-// `feeCeilingOs` is the host's per-write fee ceiling and `chain.getTransactionFees()` reads the fee it is compared with;
+// `feeCeilingOs` limits each write and the purchase total. `chain.getTransactionFees()` reads the fee for one write.
 // a missing ceiling or fee refuses the buyer's Agreement write.
 // `receiptFeeCeilings` and `buyerMandateCapOs` are the host's explicit seller receipt inputs; a native payment composition needs both.
 // `listingVerifier` is the host's trusted `createListingVerifier` instance, the one its prepare uses, and `service` its local TP-1
@@ -2084,7 +2084,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     // Until a CREATE intent is retained this submission can issue the buyer's Agreement CREATE, a paid write whose network
     // fee must fit the host's ceiling. A retained intent is only read back through the bridge's resume.
-    if (!operation.state.protocol.walletAnchor) await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
+    let createFeeCeilingOs;
+    if (!operation.state.protocol.walletAnchor) {
+      const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
+      assertWithinFeeCeiling(feeCeilingOs, expectedPurchaseChargeOs(fee));
+      createFeeCeilingOs = String(BigInt(feeCeilingOs) - BigInt(CREATE_STORAGE_RESERVE_OS) - fee);
+    }
     let current = operation;
     const p = current.state.protocol;
     if (agreementSignature || anchorSignature) {
@@ -2098,10 +2103,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     requireStage(current, 'agreement-signing', 'agreement-anchored');
     if (!current.state.protocol.signatures) throw new OperationError('invalid_state', 'sign the Agreement first');
-    return continueAgreement(current);
+    return continueWalletAgreement(current, createFeeCeilingOs);
   }
-
-  const continueAgreement = (operation) => continueWalletAgreement(operation);
 
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
@@ -2172,7 +2175,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return { pending: [error?.code, error?.answerCode ?? error?.cause?.code, String(error?.message ?? error)].filter(Boolean).join(': ') };
     }
   }
-  async function continueWalletAgreement(operation) {
+  async function continueWalletAgreement(operation, createFeeCeilingOs) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
     const walletBridgeForOperation = walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge;
@@ -2212,7 +2215,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (previous && canonicalize(previous) !== canonicalize(expected)) return { disposition: 'rejected', reason: 'retained CREATE scope differs from the signed Agreement' };
         if (!previous) current = save(current, { walletAnchor: expected }, { event: 'protocol_wallet_anchor_intent', data: { logicalAddress, agreementHash: input.agreementHash } });
         let result;
-        try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected); }
+        try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected, createFeeCeilingOs); }
         catch (error) {
           // In the pinned adapter `wallet-fenced` precedes any new
           // plan/handoff/wallet request, so a fresh intent is discarded for it.
@@ -2225,6 +2228,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           dropUnissuedIntent(error);
           return bridgeError(error);
         }
+        // A fee refusal leaves the purchase pending and cancellable. The issued intent remains readback-only.
+        if (result.code === 'write-fee-cap') return { disposition: 'indeterminate', reason: result.code };
         return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'wallet CREATE outcome is unknown' };
       },
       reconcileAgreementAnchor: async (input) => {
@@ -2912,7 +2917,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const current = ops.get(operation.accountId, operation.id);
         if (current.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
         // The fee is read now, so the debit the wallet is about to sign is held within the receipt and the host's ceiling.
-        assertSellerReceiptReservation(current, await assertWriteWithinFeeCeiling(feeCeilingOs, chain));
+        const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
+        assertWithinFeeCeiling(feeCeilingOs, retainedCreateChargeOs(current) + fee);
+        assertSellerReceiptReservation(current, fee);
         const record = await nativePayment.readLane(current, key);
         // Consume before releasing this read to the packaged wallet. A lost
         // response or rejected/unknown wallet result never grants another send.

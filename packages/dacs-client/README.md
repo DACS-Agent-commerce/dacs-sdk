@@ -94,12 +94,15 @@ The read-only option: `passiveOnly: true` on `createProtocolPurchases` and `crea
 - The service's `status`, `portalOperation`, `portalEvidence` and `verifyDeal` return the diagnostic projection on every call, also after the hold lifts: `portalOperation` reports an elapsed approval as `expired` without saving it, `status` and `portalEvidence` give no approval link, and `verifyDeal` returns diagnostic readback without attaching a hash, settling or continuing the purchase. `nativePaymentLaneRead` has no projection and returns its retained lane readback record, and `verifyDealPassive` answers `unavailable`.
 - `stopped` stays optional, and no reader calls it in this mode. The protocol's source readers and `chainReadback` change no journal record and send only read-only node calls. Each node read takes and releases the source journal's `devnet/source-read/<bindingId>` lock, which advances the journal's lock fence and leaves no lock row.
 
-The fee ceiling option: unless `passiveOnly` is set, `createProtocolPurchases` and `createPurchaseService` require `feeCeilingOs`, the host's per-write fee ceiling as a positive decimal OS amount string, and a `chain` with a `getTransactionFees()` function. There is no default. The root exports `PAID_WRITE_FEE_CEILING_OS`, the testnet value `"18000000000"` OS (18 DEM), for a host to pass explicitly.
+The fee ceiling option: unless `passiveOnly` is set, `createProtocolPurchases` and `createPurchaseService` require `feeCeilingOs`, the host's fee ceiling as a positive decimal OS amount string, and a `chain` with a `getTransactionFees()` function. There is no default. The root exports `PAID_WRITE_FEE_CEILING_OS`, the testnet value `"18000000000"` OS (18 DEM), for a host to pass explicitly.
 - Construction throws `TypeError('fee_ceiling_required')` for a missing or malformed ceiling (`"0"`, a sign, a point, a leading zero, a number) or a `chain` with no `getTransactionFees`, after the `passiveOnly` check and before the factory runs. Construction never calls the fee reader.
-- Each paid write is checked before anything is saved, moved, offered to a wallet or sent to a seller: the payment handoff and its re-offer, the cancel release transfer, the buyer's Agreement CREATE, and the protocol start that precedes them. Only the network fee from `getTransactionFees()` is compared with the ceiling; the price and the Agreement storage reserve are not part of that check, and the buyer's balance check covers them. A fee equal to the ceiling passes. Over it, or with a fee that cannot be read, the action rejects `OperationError('write-fee-cap')` and the purchase stays as it was. Reading back an Agreement CREATE already issued, and a cancel whose nonce slot already holds another transaction of the wallet, are not checked: neither makes a new write.
+- Each paid write is checked before anything is saved, moved, offered to a wallet or sent to a seller: the payment handoff and its re-offer, the cancel release transfer, the buyer's Agreement CREATE, and the protocol start that precedes them. The per-write check compares the fee from `getTransactionFees()` with the ceiling; the price and the Agreement storage reserve are not part of that check, and the buyer's balance check covers them. A fee equal to the ceiling passes. Over it, or with a fee that cannot be read, the action rejects `OperationError('write-fee-cap')` and the purchase stays as it was. Reading back an Agreement CREATE already issued, and a cancel whose nonce slot already holds another transaction of the wallet, are not checked: neither makes a new write.
+- The ceiling is also the most a buyer pays on top of the price for a whole purchase: network, RPC and additional fees, the SDK's 1 DEM gas per transaction, and the storage of the Agreement record. The start and the Agreement CREATE need room for the CREATE, with 3 DEM reserved for its storage, and the payment. The payment needs room beside what the CREATE signed, which is read from the saved purchase. A repeated send of the same signed transaction counts once. A cancel release replaces the payment. A payment handoff carries `paymentFeeCeilingOs`; use it as the fee ceiling of that payment's approval and pass. `paymentFeeAllowanceOs(operation, feeCeilingOs)` gives the same limit without gas, for a relay that compares the three signed fees.
+- A new CREATE keeps room for the payment at the quoted fee. The bridge gives the paid write callback the remaining gas and fee limit as `feeCeilingOs` alongside the wallet methods. Use that limit in the approval and pass. The wallet verifies storage separately against the reserve.
+- A malformed ceiling or too little left for payment gas makes the allowance throw `OperationError('write-fee-cap')`. A row that is not a purchase or has an unreadable CREATE gives the same error with reason `agreement_fee_unreadable`.
 
 The Agreement CREATE reserve and the anchor write record:
-- The root exports `CREATE_STORAGE_RESERVE_OS`, `"3000000000"` OS (3 DEM): the storage reserve the buyer funds check at `prepare` holds for the buyer's Agreement CREATE. The CREATE's fee ceiling check does not add it. It is the largest CREATE the native wallet allows (three 10 KiB chunks at 1 DEM each), not what the CREATE is charged.
+- The root exports `CREATE_STORAGE_RESERVE_OS`, `"3000000000"` OS (3 DEM): the storage reserve the buyer funds check at `prepare` holds for the buyer's Agreement CREATE. The purchase total reserves it until the signed CREATE supplies the actual storage charge. It is the largest CREATE the native wallet allows (three 10 KiB chunks at 1 DEM each), not what the CREATE is charged.
 - `prepare` for a protocol purchase reads the buyer wallet's account nonce after the funds check and saves an anchor write record in the purchase's state, in the same insert as the purchase, before anything is signed: `state.protocol.anchorWrite` is `{ kind: 'agreement-create', network, from, nonceFence, expectedNonce, jobId, reservedWriteId }`. A nonce read that fails or answers anything but a non-negative safe integer refuses `OperationError('anchor_nonce_unavailable')` and nothing is created. A replayed `prepare` returns the saved purchase without reading the nonce again.
 - `readAnchorReservedWriteId(operation)` returns the record's `reservedWriteId`, 64 lowercase hex derived from the other six members. It is an intent id, not write evidence: `expectedNonce` is only the nonce read at `prepare` plus one, and the wallet plans the CREATE at the nonce it reads then. Match CREATE evidence to the record by `jobId`, `from` and `network`, never by `expectedNonce`. The read refuses `OperationError('anchor_write_unsaved')` for a missing operation, one that is not a protocol purchase or one with no record, and `OperationError('anchor_write_invalid')` (with `details.member`) when the record does not match the purchase's network, buyer wallet and job id or its id does not recompute. It reads and writes nothing else; nothing in the client releases, spends or changes the record.
 
@@ -155,7 +158,7 @@ The seller's signed ordinary commit answer carries `sellerReceipt: { agreementHa
 - `reservedMaximumOs` is no more than the price plus both of this buyer's fee ceilings;
 - `reservedMaximumOs` is no more than the mandate cap.
 
-The ceilings are the buyer's own limits. They need not equal the seller's, but a seller whose receipt is above them is refused. When the seller's two fee ceilings together are below the network fee, every Pay is refused. A composition without native payment always refuses. `prepareHandoff` reads the network fee once. It checks the receipt against that fee before the payment nonce is read, and again on the saved row before the coordinates are written. `readNativePaymentLane` reads the fee again and applies the per-write fee ceiling and the receipt check before the one-time wallet guard is issued; a fee that cannot be read refuses `write-fee-cap`. A refused handoff stays `approved` and offers no payload; a refused lane read leaves the guard unissued.
+The ceilings are the buyer's own limits. They need not equal the seller's, but a seller whose receipt is above them is refused. When the seller's two fee ceilings together are below the network fee, every Pay is refused. A composition without native payment always refuses. `prepareHandoff` reads the network fee once. It checks the receipt against that fee before the payment nonce is read, and again on the saved row before the coordinates are written. `readNativePaymentLane` reads the fee again and checks the per-write ceiling, the purchase total and the receipt before the one-time wallet guard is issued; a fee that cannot be read refuses `write-fee-cap`. A refused handoff stays `approved` and offers no payload; a refused lane read leaves the guard unissued.
 
 ### createPurchaseService
 
@@ -640,7 +643,7 @@ Pass `buyerAccess`, `receiptFeeCeilings` and `buyerMandateCapOs` at the top leve
 
 Both receipt fees use `PAID_WRITE_FEE_CEILING_OS`. A different host ceiling rejects with `receipt_fee_ceiling_mismatch`.
 Supply the mandate cap as decimal OS text with at most 78 digits and no leading zeros except for zero itself.
-Allow for the Listing price plus both fee ceilings. The protocol checks the receipt against this cap at use.
+Allow for the Listing price plus both fee ceilings: this bounds what the seller's receipt may name. What the buyer pays on top of the price stays within one ceiling. The protocol checks the receipt against this cap at use.
 A missing or malformed cap rejects with `buyer_mandate_cap_required` or `buyer_mandate_cap_malformed`.
 Invalid options reject with `TypeError`, including `session_wallet_invalid` for an unreadable wallet address.
 Admission errors propagate. The synchronous `buyerAccess.assertWallet` throws `OperationError` with code
@@ -724,7 +727,7 @@ Use `driveCompletedPublicPurchase` with the purchase service, protocol, wallet a
 Pass the seller’s canonical public HTTPS origin and a verified Listing with a positive integer version.
 The service verifies the Listing again before creating a purchase.
 The protocol needs a seller-held session, an Agreement context and native payment and delivery readers.
-Supply the local account ID, the operations store’s token function and an authorizer bound to this wallet and fee ceiling.
+Supply the local account ID, the operations store’s token function and an authorizer bound to this wallet.
 The Agreement bridge needs its own paid write callback.
 
 ```js
@@ -736,6 +739,9 @@ const { jobId, transcript } = await driveCompletedPublicPurchase({
 const { challenge, buyerVetRef, sellerVetRef, agreementCreateTxHash,
   paymentTxHash, deliverable, jobId: recordedJob } = transcript;
 ```
+
+`authorizePaidSend(request, { feeCeilingOs })` receives the payment's fee limit. Use it for the permit and for the wallet pass.
+When a handoff has no `paymentFeeCeilingOs`, the driver passes `{ feeCeilingOs: undefined }`.
 
 The buyer signs the begin proof, delegation, identity presentation, Agreement and purchase approval.
 The seller keeps the session key. Each payment needs a permit for that request.

@@ -16,6 +16,7 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
+import { bindCreateFeeCeiling } from '../wallet/paid-approval.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -120,7 +121,9 @@ function snapshot(input) {
 // `obtainPaidWritePermit(request, { preparePaidWrite, authorizePaidWrite })` is the
 // host's paid-write callback. Before the handoff is issued, `anchor` hands it the
 // deeply frozen `{ method: 'sendTransaction', params: [createRequest] }` it will send
-// and the two paid-write members of the wallet view; it sends that object once with
+// and the two paid-write members of the wallet view. For a purchase CREATE the
+// members also carry the gas and fee limit as feeCeilingOs. Use it for both
+// the prepared write and the pass. The bridge sends the approved request once with
 // `{ paidApproval: permit }`. A paid-approval view with no callback refuses
 // `paid-write-callback-required`; a callback that throws or returns no object refuses
 // `paid-write-permit-required` (its error is the cause). Both leave the plan prepared.
@@ -241,9 +244,10 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     artifactKind: input.artifactKind ?? input.artifact.artifactType, jobId: input.artifact.jobId, logicalAddress: input.logicalAddress,
     contentHash: handoff.contentHash, envelopeHash: handoff.envelopeHash, transaction: handoff.unsignedTransaction }] });
 
-  async function permitFor(request) {
+  async function permitFor(request, feeCeilingOs) {
     let permit;
-    const members = Object.freeze({ preparePaidWrite: wallet.preparePaidWrite, authorizePaidWrite: wallet.authorizePaidWrite });
+    const members = Object.freeze({ preparePaidWrite: wallet.preparePaidWrite, authorizePaidWrite: wallet.authorizePaidWrite,
+      ...(feeCeilingOs === undefined ? {} : { feeCeilingOs }) });
     try { permit = await obtainPaidWritePermit(request, members); } catch (cause) { fail('paid-write-permit-required', 'the host paid-write callback gave no permit', { cause }); }
     if (permit === null || typeof permit !== 'object') fail('paid-write-permit-required', 'the host paid-write callback gave no permit');
     return permit;
@@ -251,15 +255,16 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
 
   // The host approves a read-only preview while the plan is still prepared, so a refusal burns nothing. The handoff is
   // issued only after that, and the previewed object is sent only when the issued handoff yields the same request.
-  async function sendWithPermit(input, kind, target) {
+  async function sendWithPermit(input, kind, target, feeCeilingOs) {
     const request = deepFreeze(sendRequest(input, kind, await adapter.previewStorageAnchorHandoff(target)));
-    const permit = await permitFor(request);
+    if (feeCeilingOs !== undefined) bindCreateFeeCeiling(request, feeCeilingOs);
+    const permit = await permitFor(request, feeCeilingOs);
     const handoff = await adapter.takeStorageAnchorHandoff(target);
     if (canonicalize(sendRequest(input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved');
     return { handoff, answer: await wallet.request(request, { paidApproval: permit }) };
   }
 
-  async function anchor(raw) {
+  async function anchor(raw, feeCeilingOs) {
     const input = snapshot(raw);
     const kind=kindFor(input);
     const address = owner(input);
@@ -275,7 +280,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target));
     else {
       handoff = await adapter.takeStorageAnchorHandoff(target);
-      answer = await wallet.request(sendRequest(input, kind, handoff));
+      const request = sendRequest(input, kind, handoff);
+      if (feeCeilingOs !== undefined) bindCreateFeeCeiling(request, feeCeilingOs);
+      answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
     }
     if (!answer?.success) {
       // An unknown outcome remains unknown even when a fixture may have

@@ -398,3 +398,53 @@ test('a paid native transfer signs only exactly the agreed amount: another amoun
   refusedWith(await wallet.request(w.native(plusOs(PRICE_OS, 1)), { agreedAmountOs: PRICE_OS }), 'paid_amount_mismatch');
   w.node.intercept = null;
 });
+
+test('the payment is signed and sent only within the limit its handoff carried', async (t) => {
+  // The node quotes whole DEM. Moving the limit down one OS puts the same finalized debit one OS over.
+  for (const feeCeilingOs of ['9000000000', '8999999999']) {
+    const w = await paidWorld(t), calls = [];
+    w.spy.viewWrap = recordingView(calls);
+    w.node.intercept = (row) => messageOf(row) === 'getNetworkParameters' ? jsonAnswer({ networkFee: 7, rpcFee: 1, additionalFee: 0 }) : null;
+    const before = w.marks();
+    const sent = await w.factory()().request(w.native(), { agreedAmountOs: PRICE_OS, feeCeilingOs });
+    if (feeCeilingOs === '9000000000') {
+      assert.equal(sent.success, true, JSON.stringify(sent));
+      assert.equal(w.marks().signed, before.signed + 1);
+      assert.equal(w.marks().broadcasts, before.broadcasts + 1);
+    } else {
+      refusedWith(sent, 'write-fee-cap');
+      assert.deepEqual(w.marks(), before);
+    }
+    const [, authorize, request] = calls;
+    assert.equal(authorize.content.content.feeCeilingOs, feeCeilingOs);
+    assert.equal(request.option.paidApproval, authorize.permit);
+    assert.equal(w.passes[0].feeCeilingOs, feeCeilingOs);
+  }
+});
+
+test('the CREATE pass allows its full gas and fee budget with storage already reserved and refuses a higher fee', async (t) => {
+  for (const networkFee of [1, 2]) {
+    const w = await paidWorld(t), calls = [];
+    w.spy.viewWrap = recordingView(calls);
+    const raw = (await agreementRequest(w, { complete: true, jobId: '01M5YKPJG0248H248H248H24AH' })).params[0];
+    w.node.intercept = (row) => {
+      if (messageOf(row) === 'searchStoragePrograms') return jsonAnswer([]);
+      if (messageOf(row) === 'getNetworkParameters') return jsonAnswer({ networkFee, rpcFee: 0, additionalFee: 0 });
+      return null;
+    };
+    const bridge = createDemosSr2WalletBridge({ rpcUrl: w.owner.local.endpoint, network: w.session.wallet.getWriteProfile().network,
+      journal: w.journal, sourceCapability: w.session.transport, fetchImpl: w.node.fetch, now: w.clock.now, walletFactory: w.factory() });
+    const before = w.marks();
+    const result = await bridge.anchor({ writer: raw.owner, artifactKind: 'Agreement', logicalAddress: raw.logicalAddress,
+      artifact: raw.transaction.content.data[1].data }, '2000000000');
+    assert.equal(calls[1].content.content.feeCeilingOs, '2000000000');
+    assert.equal(w.passes[0].feeCeilingOs, '2000000000');
+    if (networkFee === 1) {
+      assert.equal(w.marks().signed, before.signed + 1);
+      assert.equal(w.marks().broadcasts, before.broadcasts + 1);
+    } else {
+      assert.equal(result.code, 'write-fee-cap');
+      assert.deepEqual(w.marks(), before);
+    }
+  }
+});

@@ -5,13 +5,22 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
-import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
+import { POSITIVE_OS_AMOUNT, SDK_GAS_OS, signedFeesOs } from '../public-admission.mjs';
+
+// Bind the storage reservation to this bridge request only. An ordinary CREATE still checks its full debit.
+const createLimits = new WeakMap();
+
+/** Records the gas and fee limit for a purchase CREATE without changing the bytes sent to the wallet. */
+export function bindCreateFeeCeiling(request, feeCeilingOs) {
+  createLimits.set(request, feeCeilingOs);
+}
 
 const PAID_JSON_MAX_DEPTH = 64;
 const PAID_JSON_MAX_BYTES = 256 * 1024;
 const RETAINED_NATIVE_STAGES = ['observed', 'failed'];
 const RETAINED_CREATE_STAGE = 'broadcast-accepted';
 const REFUSALS = Object.freeze({
+  'write-fee-cap': 'the finalized CREATE fee is unreadable or the debit is above the session ceiling',
   paid_approval_required: 'a keystore paid write needs a one-use approval of its prepared content; nothing was signed or sent',
   paid_approval_used: 'this paid-write approval was already used; nothing was signed or sent',
   paid_approval_stale: 'the chain height changed during approval, prepare and approve a new preview',
@@ -118,6 +127,8 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
+    const createLimit = createLimits.get(request);
+    if (createLimit !== undefined && createLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
     const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
     const address = session.getPublicAccount()?.address, transaction = copy.params[0];
@@ -133,7 +144,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(approvalContent(projection.callback, feeCeilingOs, referenceBlock));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, referenceBlock, state: 'prepared' });
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, createLimit, referenceBlock, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -160,7 +171,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (!record) throw refusePaid('paid_approval_required');
     if (record.state !== 'authorized') throw refusePaid('paid_approval_used');
     const requestCanonical = strictPaidJson(request);
-    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical) throw refusePaid('paid_approval_mismatch');
+    if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || createLimits.get(request) !== record.createLimit) throw refusePaid('paid_approval_mismatch');
     return record;
   }
   async function enter(viewToken, send, request, options) {
@@ -198,6 +209,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       let signedCanonical;
       try { signedCanonical = strictPaidJson(content); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
       if (signedCanonical !== record.signedCanonical) throw refusePaid('paid_approval_mismatch', new Error('the finalized Demos content differs from the prepared content'));
+      if (record.createLimit !== undefined) {
+        // The purchase already reserved maximum storage. The finalized CREATE matches the approved edits above.
+        const fees = signedFeesOs(content.transaction_fee);
+        if (fees === null || BigInt(debit.totalDebitOs) > BigInt(sessionCeilingOs)) throw refusePaid('write-fee-cap');
+        return { ...debit, feeDebitOs: String(fees + SDK_GAS_OS), requiredCeilingOs: record.createLimit };
+      }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
   });

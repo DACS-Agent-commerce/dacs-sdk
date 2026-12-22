@@ -192,7 +192,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
 
   const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
   let operation = null, completed, token = null, operationId = null;
-  let delegationMessage = null, identityMessage = null, agreementRequest = null, handoffPayload = null;
+  let delegationMessage = null, identityMessage = null, agreementRequest = null, handoff = null;
   let beginMessage = null, presentationSignature = null;
   let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
@@ -355,14 +355,15 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           currentStep = 'payment-approval';
           const challenge = await activeCall(() => buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress }));
           const signature = await sign(challenge.message);
-          const handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
+          handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
           if (handoff?.payload === undefined || handoff.payload === null) throw refusalError(handoff?.refused ?? 'payment_handoff_refused', 'the purchase service returned no payment payload');
-          operation = handoff.operation; handoffPayload = handoff.payload;
+          operation = handoff.operation;
           stepOf('payment-approval'); completed = 'approve';
         } else if (next === 'paymentHandoff') {
           currentStep = 'payment-handoff';
           assertActive();
-          const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoffPayload] }, { agreedAmountOs: operation?.terms?.price?.amountOs });
+          const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoff.payload] },
+            { agreedAmountOs: operation?.terms?.price?.amountOs, feeCeilingOs: handoff.paymentFeeCeilingOs });
           if (sent?.success !== true) throw refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not send the payment');
           const txHash = sent.data?.hash;
           if (typeof txHash !== 'string' || !CREATE_HASH.test(txHash)) throw refusalError('wallet_result_invalid', 'the wallet reported no transaction hash');

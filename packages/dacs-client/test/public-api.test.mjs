@@ -49,7 +49,7 @@ const ROOT = {
     'canonicalize', 'contentHash', 'normalizeDemAmount', 'logicalListingAddress', 'verifyComponent', 'buildUnsignedIdentityBundle', 'normalizeDemosAddress', 'fundingHelpSentence',
     'createDemDeliveryContext', 'createDemDeliveryContextRouteCaller', 'createNativeDemDeliveryCapability', 'createNativePaymentEvidenceConsumer', 'createSourceDemoSellerTransport',
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
-    'driveCompletedPublicPurchase',
+    'driveCompletedPublicPurchase', 'paymentFeeAllowanceOs',
     'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId',
     'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
     'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment'],
@@ -66,7 +66,7 @@ const modules = {
   "seams/purchase-store-not-wired.mjs": "createSqlitePurchaseStore",
   "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel",
   "dacs/protocol-purchases.mjs": "createProtocolPurchases protocolView usesAgreementContext usesNativeDemDelivery StaleProtocolCheck OFFLINE_AGREEMENT_MODE isOfflineWalletAgreement readAnchorReservedWriteId",
-  "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS",
+  "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS paymentFeeAllowanceOs",
   "dacs/delivery-deadline-watch.mjs": "createDeliveryDeadlineWatch",
   "dacs/wallet-transactions.mjs": "createCoordinateStore deriveStorageAddress",
   "dacs/directory.mjs": "createDirectoryClient",
@@ -148,7 +148,7 @@ test('the root exports no seller session key creator and no package path reaches
   }
 });
 
-test('the root exports the testnet per-write fee ceiling as the positive decimal OS amount string 18000000000', async () => {
+test('the root exports the testnet fee ceiling as the positive decimal OS amount string 18000000000', async () => {
   const { PAID_WRITE_FEE_CEILING_OS } = await import('@kynesyslabs/dacs-client');
   assert.equal(typeof PAID_WRITE_FEE_CEILING_OS, 'string');
   assert.equal(PAID_WRITE_FEE_CEILING_OS, '18000000000');
@@ -263,7 +263,7 @@ test('root import never loads SQLite', () => {
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
-// The per-write fee ceiling and the chain fee reader both purchase factories require.
+// The ceiling for one write and the purchase total and the chain fee reader both purchase factories require.
 const FEE_CEILING = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
 
 test('public refusals retain the exported error identity', async () => {

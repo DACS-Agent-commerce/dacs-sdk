@@ -174,7 +174,11 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   // A native purchase in `status` with its retained Agreement and seller commitment, as commitment readback leaves it,
   // and its CREATE's broadcast-accepted wallet lane at `createNonce`.
   world.seedCommitted = async (key, { status = 'awaiting_approval', createNonce = 1, expiresAt = iso(NOW + 1_800_000) } = {}) => {
-    const jobId = generateCanonicalJobId(), logicalAddress = fixedPriceAgreementLogicalAddress(jobId), txHash = sha256Hex(`TEST-create:${key}`);
+    const jobId = generateCanonicalJobId(), logicalAddress = fixedPriceAgreementLogicalAddress(jobId);
+    const debit = { type: 'balance', operation: 'remove', account: wallet.address, amount: 1 };
+    const content = { from: wallet.address, nonce: createNonce, to: logicalAddress, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 },
+      gcr_edits: [debit, { type: 'storageProgram' }, debit, { type: 'nonce', operation: 'add', amount: 1 }] };
+    const txHash = sha256Hex(JSON.stringify(content));
     const receipt = anchorReceipt({ logicalAddress, writer: wallet.claim, txHash, nonce: createNonce });
     const terms = { buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: PRICE, network: 'testnet', rail: 'demos-native:DEM',
       listing: { listingId: 'TEST-listing', version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
@@ -182,7 +186,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     const commitmentAddress = finalityCommitmentAddress(jobId);
     const sellerCommitment = { address: commitmentAddress, contentHash: sha256Hex(`TEST-commitment:${key}`), signer: seller.claim, committedAt: iso(NOW - 90_000), verifiedAt: iso(NOW - 60_000), substrate: 'source-native-one-node' };
     const agreement = { artifact: { jobId }, hash: receipt.contentHash, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: receipt.contentHash },
-      anchorReceipt: receipt, signedProjection: { hash: txHash }, terms: { payee: seller.address, price: { amountOs: PRICE.amountOs } } };
+      anchorReceipt: receipt, signedProjection: { hash: txHash, content }, terms: { payee: seller.address, price: { amountOs: PRICE.amountOs } } };
     const state = { preparedVerification: { evidence: { chainMode: 'public-chain-read' } },
       protocol: { stage: 'seller-committed', agreement, commitment: sellerCommitment, chainReadback: { [commitmentAddress]: { hash: sha256Hex(`TEST-commit-create:${key}`) } },
       sellerReceipt: { agreementHash: receipt.contentHash, reservedMaximumOs: String(BigInt(PRICE.amountOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.payFeeCeilingOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.anchorFeeCeilingOs)) } } };
@@ -190,7 +194,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     standIns.agreements.set(logicalAddress, receipt);
     standIns.commitments.set(jobId, { contentHash: sellerCommitment.contentHash, signer: sellerCommitment.signer, committedAt: sellerCommitment.committedAt });
     const lane = walletLane({ network: 'testnet', chainIdentity: IDENTITY, address: wallet.address });
-    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content: { from: wallet.address, nonce: createNonce } } });
+    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
     world.chainNonce = createNonce;
     return { operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), key: lane, txHash, createNonce };
   };
