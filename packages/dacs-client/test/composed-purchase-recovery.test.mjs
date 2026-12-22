@@ -200,12 +200,19 @@ test('the buyer\'s test wallet signs a CREATE only within the fee limit it is gi
 for (const commitOnSignature of MODES) {
   test(`a wallet that keeps no fee limit is refused before a CREATE and still reads back one already sent (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     const world = await composedWorld(t, { commitOnSignature }), a = await start(world, 'TEST-a');
-    await plan(world, a);
     const own = world.buyerWallet.factory, creates = () => world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length;
     let asked = 0;
     const limitless = (options) => ({ ...own(options), enforcesFeeCeiling: undefined, request: async () => { asked++; throw new Error('TEST the wallet was asked'); } });
     const useWallet = (factory) => { world.buyerWallet.factory = factory; world.restart(); };
 
+    // The plan is refused before the Agreement message exists, so the buyer signs nothing and the seller gets no proposal.
+    useWallet(limitless);
+    await assert.rejects(plan(world, a), { code: 'paid-write-limit-unsupported' });
+    assert.deepEqual([a.purchase.get().state.protocol.planned, world.sent(PATHS.proposals).length], [undefined, 0]);
+
+    // A purchase planned with another wallet is still refused before its CREATE.
+    useWallet(own);
+    await plan(world, a);
     useWallet(limitless);
     await submit(world, a);
     const pending = a.purchase.get(), { protocol } = pending.state;

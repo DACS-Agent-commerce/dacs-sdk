@@ -36,6 +36,7 @@ import { purchaseListingPin } from './retained-seller-continuation.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
+import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { createDemosSr2WalletBridge, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
@@ -887,6 +888,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   if(sourceCapability && !isDevnetAgreementTransport(sourceCapability)) throw new TypeError('opaque Agreement source capability required');
   const sourceTerms = (op) => Boolean(sourceCapability && canonicalize(op.terms.protocol.transportBinding) === canonicalize(sourceCapability.transportBinding));
   const walletBridge = walletConfig && !walletConfig.bridgeFor ? createDemosSr2WalletBridge({ ...walletConfig, fetchImpl, now }) : null;
+  const bridgeOf = (operation) => (walletConfig?.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge);
   const walletAvailable = Boolean((walletBridge || typeof walletConfig?.bridgeFor === 'function') && readListingEligibility);
   const available = Boolean(walletAvailable && sourceCapability);
   const supportsMode = (mode) => mode === OFFLINE_AGREEMENT_MODE && available;
@@ -1925,6 +1927,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     requireStage(operation, 'identity', 'agreement-signing');
     const p = operation.state.protocol;
+    // Such a wallet would be refused at the Agreement CREATE; refused here, the Agreement is not signed and the seller gets no proposal.
+    if (!p.signatures && bridgeOf(operation)?.keepsFeeLimit?.() === false) {
+      throw new OperationError('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; the Agreement was not signed and no proposal was sent');
+    }
     if (p.planned) return { operation, request: signRequest(operation) };
     if (!p.identity) throw new OperationError('invalid_state', 'present your wallet identity first');
     const delegated = Boolean(operation.terms.protocol.sellerTransport?.delegation);
@@ -2245,7 +2251,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function continueWalletAgreement(operation, createFeeCeilingOs) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
-    const walletBridgeForOperation = walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge;
+    const walletBridgeForOperation = bridgeOf(operation);
     let current = operation;
     const p = current.state.protocol;
     const writer = buyerClaim(current);
@@ -2280,6 +2286,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const expected = { logicalAddress, artifact: plainJson(input.artifact), writer, artifactKind: 'Agreement', jobId, receiptContentHash: agreementHash };
         const previous = retainedInput();
         if (previous && canonicalize(previous) !== canonicalize(expected)) return { disposition: 'rejected', reason: 'retained CREATE scope differs from the signed Agreement' };
+        if (createFeeCeilingOs !== undefined) bindRequestFeeCeiling(expected, createFeeCeilingOs);
         if (!previous) current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         let result;
         try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected, createFeeCeilingOs); }

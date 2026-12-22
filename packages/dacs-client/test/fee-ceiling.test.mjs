@@ -128,6 +128,7 @@ test('a passiveOnly purchase composition without a fee ceiling constructs and it
   assert.doesNotThrow(() => world.protocol.supportsMode(operation));
 });
 
+// Regression coverage: the per-write check that was there before the purchase total.
 test('a payment handoff whose network fee is over the ceiling refuses write-fee-cap with nothing saved, moved or offered', async (t) => {
   const world = await worldWithFee(t, 3n, { feeCeilingOs: TINY_CEILING_OS });
   const purchase = world.seed({ status: 'approved', key: 'TEST-over', currentListing: true });

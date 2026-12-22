@@ -153,7 +153,8 @@ export const createPublicSellerClient = admitPublicFactory(buildPublicSellerClie
 export const createProtocolPurchases = admitPublicFactory(createInternalProtocolPurchases,
   { purchase: true, hostStop: true, feeCeiling: true, passive: PASSIVE_PROTOCOL_METHODS, onCreated: registerPlanFlightReader });
 /** driveCompletedPublicPurchase({sellerOrigin,purchaseService,protocolPurchases,wallet,chain,listing,accountId,handoffTokenFor,authorizePaidSend})
- * calls authorizePaidSend(request, { feeCeilingOs }) with the payment limit from the handoff or undefined if absent.
+ * calls authorizePaidSend(request, { feeCeilingOs }) with the payment limit from the handoff. A payment handoff without that limit is
+ * refused with OperationError(paid_send_not_authorized) before authorizePaidSend is called.
  * It returns a Promise of the verified jobId and transcript. It rejects TypeError for malformed inputs, OperationError for a refused
  * or unresolved purchase, or the underlying service error. A repeated call authenticates the retained purchase before readback. */
 export { driveCompletedPublicPurchase } from './drive-completed-public-purchase.mjs';

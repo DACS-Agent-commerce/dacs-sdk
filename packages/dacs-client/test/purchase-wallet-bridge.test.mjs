@@ -31,6 +31,7 @@ const { createSourceDemoSellerTransport } = await import('../src/dacs/source-dem
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await import('./helpers/keystore-world.mjs');
 const { PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { bindRequestFeeCeiling } = await import('../src/wallet/signed-write-fees.mjs');
 
 const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
 const bridgeCode = code => error => error instanceof DemosSr2BridgeError && error.code === code;
@@ -163,7 +164,7 @@ test('the installed purchase wallet bridge subpath exports createPurchaseWalletB
       transportOwner: { getContext: refuse, acquireConnectionFence: refuse } });
     const wallet = { request: refuse, getPublicAccount: refuse, getWriteProfile: refuse };
     const bridge = entry.createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: pins.endpoint, network: pins.network, journal, sourceCapability, requestWallet: () => wallet }) });
-    assert.deepEqual(Object.keys(bridge), ['anchor', 'resume', 'verifyReceipt']);
+    assert.deepEqual(Object.keys(bridge), ['keepsFeeLimit', 'anchor', 'resume', 'verifyReceipt']);
     assert.ok(Object.isFrozen(bridge));
   `);
   run(process.execPath, ['bridge.mjs'], app);
@@ -521,6 +522,47 @@ test('a wallet without paid approval keeps the purchase CREATE limit up to the s
       assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), false, 'no signed bytes were kept');
     }
   }
+});
+
+test('the limit bound to the request holds when a host wallet gives another limit or drops it', async t => {
+  const limit = '2000000000';
+  for (const [networkFee, given, sent] of [[1, undefined, true], [2, undefined, false], [2, { feeCeilingOs: '18000000000' }, false], [1, { feeCeilingOs: '18000000000' }, false]]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept, label = `${networkFee} DEM, ${JSON.stringify(given)}`;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    const bridge = createPurchaseWalletBridge({ walletFactory: () => ({ ...walletAgreement, requestWallet: options => {
+      const wallet = w.session.walletFactory(options);
+      return { ...wallet, request: request => (given ? wallet.request(request, given) : wallet.request(request)) };
+    } }) });
+    const result = await bridge.anchor(input, limit);
+    assert.deepEqual([result.status, result.code], sent ? ['native-read-visible', undefined] : ['rejected', 'write-fee-cap'], label);
+    assert.equal(w.node.broadcasts.length - before, sent ? 1 : 0, label);
+    assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), sent, label);
+  }
+});
+
+test('a wallet that says it keeps the limit and signs above it cannot save the CREATE, so it is not sent', async t => {
+  for (const [networkFee, limit, fits] of [[1, '2000000000', true], [1, '1999999999', false]]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    // This wallet copies the request and drops the limit, so nothing in the wallet itself knows it.
+    const bridge = createPurchaseWalletBridge({ walletFactory: () => ({ ...walletAgreement, requestWallet: options => {
+      const wallet = w.session.walletFactory(options);
+      return { ...wallet, request: request => wallet.request(structuredClone(request)) };
+    } }) });
+    const result = await bridge.anchor(input, limit);
+    assert.deepEqual([result.status, result.code], fits ? ['native-read-visible', undefined] : ['rejected', 'write-fee-cap']);
+    assert.equal(w.node.broadcasts.length - before, fits ? 1 : 0);
+    assert.equal((await w.journal.entries()).some(([key, value]) => key.startsWith('sr2/wallet/') && value?.signedTransaction), fits, 'a CREATE above its limit is not kept');
+  }
+});
+
+test('a host bridge that passes on only the input still gives the wallet the limit bound to it', async t => {
+  const { w, walletAgreement } = await walletWorld(t), input = await agreementInput(w), operation = operationBridge(w, walletAgreement);
+  bindRequestFeeCeiling(input, '1999999999');
+  const result = await operation.bridge.anchor(input);
+  assert.deepEqual([result.status, result.code, operation.options], ['rejected', 'write-fee-cap', [[{ feeCeilingOs: '1999999999' }]]]);
 });
 
 test('a CREATE sent without a limit is read back through a wallet that keeps none, and the wallet is not asked again', async t => {

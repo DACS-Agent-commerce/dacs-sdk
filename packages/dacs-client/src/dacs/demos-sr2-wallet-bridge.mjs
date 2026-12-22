@@ -16,7 +16,7 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
-import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
+import { bindRequestFeeCeiling, requestFeeCeilingOf, signedGasAndFeesOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -170,13 +170,27 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) fail('invalid', 'an explicit fixture network label is required');
   if (obtainPaidWritePermit !== undefined && typeof obtainPaidWritePermit !== 'function') fail('invalid', 'obtainPaidWritePermit must be a function when it is given');
   const { laneKey, adapterJournal, exactPut } = planLane({ network, journal, sourceCapability });
-  const walletJournal = createWalletLaneView({ journal });
+  // The limited CREATEs the wallet is asked for now, by logical address. A wallet saves its signed CREATE in this journal
+  // before it sends it, so one above its limit is refused here, whatever the wallet says about keeping the limit.
+  const limitedCreates = new Map();
+  const laneView = createWalletLaneView({ journal });
+  const walletJournal = { ...laneView, put: async (lane, record) => {
+    const content = record?.signedTransaction?.content;
+    const limited = limitedCreates.get(content?.data?.[1]?.metadata?.logicalAddress);
+    if (limited) {
+      const fees = signedGasAndFeesOs(content.transaction_fee);
+      limited.refused = fees === null || fees > BigInt(limited.feeCeilingOs);
+      if (limited.refused) fail('write-fee-cap', 'the signed CREATE costs more gas and fees than its limit; it was not saved and must not be sent');
+    }
+    return laneView.put(lane, record);
+  } };
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability, fetchImpl, now });
   const receiptCheck = (receipt, input) => verifyReceiptWithCause(adapter, { receipt, logicalAddress: input.logicalAddress, artifact: input.artifact,
     expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding: input.deliveryBinding });
   const wallet = walletFactory({ anchorJournal: walletJournal });
   if (!wallet || ['request', 'getPublicAccount', 'getWriteProfile'].some((k) => typeof wallet[k] !== 'function')) fail('wallet-required', 'the packaged wallet contract is unavailable');
   const paidApprovalView = typeof wallet.preparePaidWrite === 'function' && typeof wallet.authorizePaidWrite === 'function';
+  const keepsFeeLimit = () => paidApprovalView || wallet.enforcesFeeCeiling === true;
 
   function owner(input) {
     const account = wallet.getPublicAccount();
@@ -280,7 +294,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     return { handoff, answer: await wallet.request(request, { paidApproval: permit }) };
   }
 
-  async function anchor(raw, feeCeilingOs) {
+  async function anchor(raw, givenCeilingOs) {
+    // A host bridge that passes on only the input still carries the limit bound to it.
+    const feeCeilingOs = givenCeilingOs ?? requestFeeCeilingOf(raw);
     const input = snapshot(raw);
     const kind=kindFor(input);
     const address = owner(input);
@@ -292,17 +308,22 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     }
     const target = { planId: plan.planId, walletAddress: address, network };
     if (!obtainPaidWritePermit && paidApprovalView) fail('paid-write-callback-required', 'this wallet sends a paid write only with the host paid-write callback');
-    if (feeCeilingOs !== undefined && !paidApprovalView && wallet.enforcesFeeCeiling !== true) {
+    if (feeCeilingOs !== undefined && !keepsFeeLimit()) {
       fail('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; nothing was issued');
     }
+    const limited = { feeCeilingOs, refused: false };
+    if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
     let handoff, answer;
-    if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
-    else {
-      handoff = await adapter.takeStorageAnchorHandoff(target);
-      const request = sendRequest(input, kind, handoff);
-      if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
-      answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
-    }
+    try {
+      if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
+      else {
+        handoff = await adapter.takeStorageAnchorHandoff(target);
+        const request = sendRequest(input, kind, handoff);
+        if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
+        answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
+      }
+    } catch (error) { if (!limited.refused) throw error; } finally { limitedCreates.delete(input.logicalAddress); }
+    if (limited.refused) return result('rejected', { plan: handoff ?? plan, code: 'write-fee-cap' });
     if (!answer?.success) {
       // An unknown outcome remains unknown even when a fixture may have
       // applied it. An explicit later anchor/resume performs readback only.
@@ -338,7 +359,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       } });
   }
 
-  return { wallet, evidenceMode: mode, anchor, resume, retireDenied,
+  return { wallet, evidenceMode: mode, keepsFeeLimit, anchor, resume, retireDenied,
     read: (logicalAddress, options) => adapter.read(logicalAddress, options),
     verifyReceipt: (input) => adapter.verifyReceipt(input) };
 }
