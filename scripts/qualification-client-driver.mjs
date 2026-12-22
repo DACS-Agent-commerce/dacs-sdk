@@ -33,6 +33,8 @@ const exact = (value, names) => record(value) && Object.keys(value).length === n
 const origin = value => typeof value === "string" && value.startsWith("https://") && new URL(value).origin === value;
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 function refuse(code, cause) { throw Object.assign(new Error(code, { cause }), { code }); }
+// The composition errors raised while no stop was requested. A stop that arrives during their cleanup must not report them as a clean stop.
+const failedBeforeStop = new WeakSet();
 
 function childInput(raw) {
   try {
@@ -260,7 +262,11 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     const purchase = { sellerOrigin: input.sellerOrigin, purchaseService, protocolPurchases, wallet: adapters.walletForCall,
       chain, listing, accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend: adapters.authorizeForCall };
     return { purchase, feeChain, session, owner, journal, ...adapters, close };
-  } catch (error) { await close().catch(() => {}); throw error; }
+  } catch (error) {
+    if (!stopped()) failedBeforeStop.add(error);
+    await close().catch(() => {});
+    throw error;
+  }
 }
 
 /** Returns the confirmed gas and component fees in OS, or null for incomplete or ambiguous evidence. */
@@ -311,7 +317,7 @@ async function main() {
     const completed = await driveCompletedPublicPurchase(purchase);
     await report(completed, feeChain);
   } catch (cause) {
-    if (flag) emit({ event: "stopped", operationId });
+    if (flag && !failedBeforeStop.has(cause)) emit({ event: "stopped", operationId });
     else error = cause;
   } finally {
     try { await dispose([() => step?.close(), () => buyer?.close()]); } catch (cause) { error ??= cause; }

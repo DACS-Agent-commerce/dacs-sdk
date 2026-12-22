@@ -657,6 +657,36 @@ caseTest("one stop flag preserves the first operation id and stops cleanly befor
   }
 });
 
+caseTest("an error before a stop keeps its failure code when the stop arrives during cleanup", async t => {
+  const omitted = ["createBuyerProtocolInputs({ hostInputs, ", "createBuyerProtocolInputs({ "];
+  const stop = 'await new Promise(done => { process.once("SIGTERM", () => setImmediate(done)); process.kill(process.pid, "SIGTERM"); }); ';
+  const cleanup = "await close().catch(() => {});", inputs = "const inputs = await createBuyerProtocolInputs(";
+  const failed = await setup(t, { edits: [omitted, [cleanup, stop + cleanup]] });
+  refusal(await failed.run(), "host_inputs_invalid");
+  assert.deepEqual(failed.checkpoint(), noWrites);
+  const stopped = await setup(t, { edits: [omitted, [inputs, stop + inputs]] });
+  const answer = await stopped.run();
+  assert.equal(answer.exitCode, 0, answer.stderr);
+  assert.deepEqual(answer.lines, [{ event: "stopped", operationId: null }]);
+  assert.deepEqual(stopped.checkpoint(), noWrites);
+});
+
+caseTest("the seller session refuses a purchase whose approval is missing or belongs to another purchase", async t => {
+  const reader = "return Object.freeze({ endpoint, approval:";
+  for (const [edit, code] of [
+    [["purchaseId: operation.id", 'purchaseId: "pur_anotherpurchase_"'], "approval_missing"],
+    [["accountId: accounts.accountId,\n        purchaseId", 'accountId: "another",\n        purchaseId'], "approval_missing"],
+    [[reader, "return Object.freeze({ endpoint, withoutApproval:"], "seller_agent_unavailable"],
+  ]) {
+    const w = await setup(t, { trace: true, edits: [edit] });
+    refusal(await w.run(), code);
+    assert.ok(w.trace().some(row => row.name === "delegated"), code);
+    assert.deepEqual(w.checkpoint(), noWrites);
+    assert.equal(w.asked().filter(paid).length, 0);
+    assert.ok(!w.node.routes.some(route => route.origin === w.input.sellerOrigin && route.path === "/dacs/v1/sessions/commands"));
+  }
+});
+
 caseTest("the protocol takes the delivery context unchanged and refuses a separate resolver", async t => {
   const w = await setup(t, { trace: true });
   await completed(await w.run());
