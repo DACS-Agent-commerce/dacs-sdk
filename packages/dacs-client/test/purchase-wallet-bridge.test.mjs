@@ -523,6 +523,20 @@ test('a wallet without paid approval keeps the purchase CREATE limit up to the s
   }
 });
 
+test('a CREATE sent without a limit is read back through a wallet that keeps none, and the wallet is not asked again', async t => {
+  const { w, walletAgreement } = await walletWorld(t);
+  const input = await agreementInput(w), before = w.node.broadcasts.length;
+  const sent = operationBridge(w, walletAgreement, { loseAnswer: true, enforcesFeeCeiling: undefined });
+  const lost = await sent.bridge.anchor(input);
+  assert.deepEqual([lost.status, lost.code], ['indeterminate', 'outcome_unknown']);
+  const later = operationBridge(w, walletAgreement, { enforcesFeeCeiling: undefined });
+  for (const read of [() => later.bridge.anchor(input, '2000000000'), () => later.bridge.resume(input)]) {
+    const again = await read();
+    assert.equal(again.status, 'native-read-visible', JSON.stringify(again));
+  }
+  assert.deepEqual([sent.requests.length, later.requests.length, w.node.broadcasts.length - before], [1, 0, 1]);
+});
+
 test('a wallet session without paid approval sends with one argument and needs no callback', async t => {
   const { w, walletAgreement } = await walletWorld(t);
   const nonceReads = () => w.node.calls.filter(row => row.body?.params?.[0]?.message === 'getAddressNonce').length;
