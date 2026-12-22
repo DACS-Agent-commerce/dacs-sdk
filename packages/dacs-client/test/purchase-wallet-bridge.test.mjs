@@ -265,8 +265,9 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
 // anchors through the service's own anchor adapter and then reads the CREATE back through it. `share` (the `share` of an
 // earlier call) reads that call's row instead of creating one. `allowRefusal` hands an anchor answer other than `submitted`
 // back to the service; `reconcileFirst` reads the anchor back before anchoring, as the SDK exchange does, and hands any answer
-// other than `absent` back. `feeReads()` counts the service's fee reads.
-function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} } } = {}) {
+// other than `absent` back. `feeCeilingOs` is the purchase's fee limit and `quotedFeeOs` the fee it reads for one write.
+// `feeReads()` counts the service's fee reads.
+function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} }, feeCeilingOs = '50000000000', quotedFeeOs = 1n } = {}) {
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
   // The exchange below stands in for the seller, and the seller command client answers the commit command offline.
   const sessionKey = 'a'.repeat(64);
@@ -300,7 +301,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   // The exchange above also stands in for the Listing reads: none is made.
   const listingVerifier = { verify: () => assert.fail('no Listing read') };
   const service = createProtocolPurchases({ db, ops, admission, coordinates, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport },
-    listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess, now: () => T0, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => { feeReads += 1; return 1n; } } });
+    listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess, now: () => T0, feeCeilingOs, chain: { getTransactionFees: async () => { feeReads += 1; return quotedFeeOs; } } });
   return { service, ops, share, coordinates, feeReads: () => feeReads, get: () => ops.get(op.accountId, op.id) };
 }
 
@@ -688,6 +689,32 @@ async function secondCapture(t, first, fenced = false) {
     assert.deepEqual(second.host.calls.map(c => c.request.params[0].logicalAddress), [second.input.logicalAddress]);
     assert.deepEqual(sendMarks(second.w, second.counts, second.operation), NOTHING_SENT);
   };
+}
+
+for (const route of ['the bridge the service builds', "the host's bridge for each purchase"]) {
+  test(`through ${route}, a fee that rises after the quote cannot take the CREATE above what the purchase has left`, async t => {
+    t.mock.method(Date, 'now', () => T0);
+    // Of 18 DEM, the quote keeps 3 for the payment's fee and 3 for storage, so 12 are left for the CREATE: its network fee and 1 DEM of gas.
+    for (const [networkFee, sent] of [[2, true], [11, true], [12, false]]) {
+      const { w, counts, reads, walletAgreement } = await paidWalletWorld(t), input = await agreementInput(w);
+      const host = paidHost(approve => { reads.networkFee = networkFee; return approve(); });
+      const operation = route.startsWith('the bridge') ? newOperation() : paidBridge(w, walletAgreement, host);
+      const config = operation.bridge ? { bridgeFor: () => operation.bridge }
+        : { walletFactory: recordingWallet(w, operation, { inPass: true, passCeilingOs: host.ceilingOs }), obtainPaidWritePermit: host.obtain };
+      const purchase = purchaseService(t, { ...walletAgreement, ...config }, input, { allowRefusal: true, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, quotedFeeOs: 3_000_000_000n });
+      await purchase.service.submitAgreement(purchase.get());
+      const name = `network fee ${networkFee} DEM`, row = purchase.get();
+      assert.equal(host.calls[0].members.feeCeilingOs, '12000000000', name);
+      assert.equal(host.previews[0].content.content.feeCeilingOs, '12000000000', name);
+      assert.deepEqual(sendMarks(w, counts, operation), sent
+        ? { requests: 1, signed: 1, effects: ['confirmTx', 'broadcastTx'], broadcasts: 1 } : { ...NOTHING_SENT, requests: 1 }, name);
+      if (sent) continue;
+      assert.equal(row.status, 'agreement_pending');
+      assert.match(row.state.protocol.attempts.at(-1).reason, /write-fee-cap/);
+      const ended = await purchasesFor(purchase).cancel({ accountId: row.accountId, operationId: row.id });
+      assert.equal(ended.cancelled, true, 'the refused purchase can still be cancelled');
+    }
+  });
 }
 
 test('a declined Agreement page frees the wallet once the purchase is cancelled, and a second purchase reaches its own capture', async t => {
