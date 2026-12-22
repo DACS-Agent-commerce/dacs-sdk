@@ -94,7 +94,9 @@ const handoffEvidence = new Set(["payment_handoff", "broadcast_reported", "repor
   "payment_failed", "payment_mismatch", "settled_verified", "superseded", "handoff_readback_only", "handoff_reissued",
   "handoff_nonce_consumed", "readback_refused", "cancel_deferred", "cancel_refused", "native_supersession_resolved",
   "native_supersession_pending", "native_nonce_resolved", "native_nonce_pending", "protocol_native_transfer_observed",
-  "protocol_native_wallet_guard_issued"]);
+  "protocol_native_wallet_guard_issued", "protocol_native-evidence", "protocol_delivery", "protocol_chain-readback",
+  "protocol_chain_readback_held", "protocol_delivery_deadline_overdue", "protocol_seller_resume_unresolved",
+  "protocol_seller_resume_restored", "protocol_seller_resume_included"]);
 
 function history(input: Evidence, value: RecoveryValue) {
   const { binding, pointer, retained, sourceEvent, purchaseExpected } = input;

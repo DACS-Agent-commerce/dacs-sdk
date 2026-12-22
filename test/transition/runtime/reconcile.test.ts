@@ -318,14 +318,38 @@ test.each(["payment_handoff", "broadcast_reported", "reported_hash_replaced", "p
   "payment_failed", "payment_mismatch", "settled_verified", "superseded", "handoff_readback_only", "handoff_reissued",
   "handoff_nonce_consumed", "readback_refused", "cancel_deferred", "cancel_refused", "native_supersession_resolved",
   "native_supersession_pending", "native_nonce_resolved", "native_nonce_pending", "protocol_native_transfer_observed",
-  "protocol_native_wallet_guard_issued"])("%s contradicts a stop before handoff", type => {
+  "protocol_native_wallet_guard_issued", "protocol_native-evidence", "protocol_delivery", "protocol_chain-readback",
+  "protocol_chain_readback_held", "protocol_delivery_deadline_overdue", "protocol_seller_resume_unresolved",
+  "protocol_seller_resume_restored", "protocol_seller_resume_included"])("%s contradicts a stop before handoff", type => {
   for (const id of ["no-send", "refusal"]) {
     const sample = setup(id), { input, operation } = sample, seq = operation.events.length + 1;
     operation.events.push({ seq, type, data: { expectedNonce: 7, txHash: issuedHash } });
     input.operationExport = sql(operation);
     const { result, tuple } = inspect(sample, "journal");
-    assert.deepEqual(tuple, ["possible", "unresolved", "blocked", type === "settled_verified" ? "unresolved" : "blocked"]);
+    assert.deepEqual(tuple, ["possible", "unresolved", type === "protocol_delivery" ? "unresolved" : "blocked",
+      type === "settled_verified" ? "unresolved" : "blocked"]);
     assert.equal(result.trace.at(-2)?.outcome, "inconsistent_observation");
+  }
+});
+// The client writes the first 13 both before and after a handoff, and the rest only without one.
+test.each(["cancelled", "handoff_refused", "commitment_recheck_refused", "wallet_error", "seller_request_recorded",
+  "seller_request_failed", "seller_suspended", "seller_resumed", "seller_dispatch_recorded", "protocol_seller_command_saved",
+  "protocol_seller_command_answered", "protocol_check_not_saved", "protocol_chain_pointer_kept",
+  "created", "approved", "expired", "terms_changed", "protocol_identity_requested", "protocol_identity_presented",
+  "protocol_context-challenge", "protocol_agreement-context", "protocol_agreement-context-readback", "protocol_agreement",
+  "protocol_agreement_identity_kept", "protocol_agreement_planned", "protocol_agreement_signed",
+  "protocol_agreement_public_projection_retained", "protocol_proposal_result_saved", "protocol_commit-request",
+  "protocol_commitment", "protocol_wallet_anchor_intent", "protocol_wallet_anchor_not_issued", "protocol_seller_agreement_bound",
+  "protocol_seller_context_accepted", "protocol_seller_context_challenged", "protocol_seller_session_requested",
+  "protocol_seller_session_refused", "protocol_seller_session_delegated", "protocol_seller_session_message_saved",
+  "protocol_seller_session_begun", "protocol_seller_session_begin_requested", "protocol_seller_session_begin_signed",
+  "protocol_seller_session_capability_saved"])("%s does not contradict a stop before handoff", type => {
+  for (const id of ["no-send", "refusal"]) {
+    const sample = setup(id), { input, operation } = sample, { events } = operation;
+    if (!events.some(event => event.type === type)) events.push({ seq: events.length + 1, type, data: {} });
+    input.operationExport = sql(operation);
+    const { tuple, permittedCalls } = inspect(sample);
+    assert.deepEqual([tuple, permittedCalls], [stopped, none]);
   }
 });
 test("journal quarantine preserves validated exposure and separate histories", () => {

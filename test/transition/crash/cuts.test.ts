@@ -1,46 +1,21 @@
 import { deepStrictEqual } from "node:assert";
 import { fork, type ChildProcess } from "node:child_process";
 import { on, once } from "node:events";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { isBuiltin } from "node:module";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { afterAll, expect, test } from "vitest";
 import { runGuardScenario } from "../../testkit/recovery/v1/model.js";
+import {
+  calls, checkSchedule, checkStarted, cuts, needSqlite, refusesReopen, type Cut, type Schedule,
+} from "./schedule.js";
+import { points, type Point } from "./stops.js";
 
 type Pilot = typeof import("../../adapters/store/sqlite/pilot/commit.js");
-const cuts = [
-  "BEFORE_COMMIT", "COMMITTED", "GRANTED", "BEFORE_DISPATCH", "MARKED", "DISPATCHED", "OBSERVED",
-] as const;
-type Cut = typeof cuts[number];
-type Schedule = { id: string; scenario: string; cut: Cut | null; checks: string[] };
 const schedules: Schedule[] = JSON.parse(readFileSync(new URL("./schedules.json", import.meta.url), "utf8"));
 
-function schedule(scenario: string, cut: Cut | null = null): Schedule {
-  const checks = [];
-  if (cut) checks.push("readOnlyRestart");
-  checks.push("atMostOneEffect");
-  if (scenario !== "Old database returns") checks.push("resourceSurvival");
-  if (scenario === "Different streams compete" || scenario === "Old owner returns" ||
-      (scenario === "New owner stops" && cut !== "BEFORE_COMMIT")) checks.push("staleFence");
-  if (scenario === "Old database returns") checks.push("restoredFileBlocked");
-  if (cut || scenario === "Old database returns") checks.push("unresolvedBlocked");
-  return { id: cut ? `${scenario} at ${cut}` : scenario, scenario, cut, checks };
-}
-
 // Validate the entire manifest before registering tests used by the JSON reporter.
-deepStrictEqual(schedules, [
-  ...cuts.map(cut => schedule("First owner stops", cut)),
-  ...cuts.map(cut => schedule("New owner stops", cut)),
-  schedule("First owner finishes"),
-  schedule("Same request repeats"),
-  schedule("Request digest changes"),
-  schedule("Same stream competes"),
-  schedule("Different streams compete"),
-  schedule("Old owner returns"),
-  schedule("Used slot changes owner"),
-  schedule("Old database returns"),
-]);
+checkSchedule(schedules);
 
 const slot = "wallet:w";
 const owners = {
@@ -139,7 +114,11 @@ function start(fixture: Fixture, role: Owner | "repeat" | "recover") {
   }
 
   async function stop(kill = false) {
-    if (kill) expect(child.kill("SIGKILL")).toBe(true);
+    if (kill) {
+      // A child its time limit has already signalled is not evidence of this kill.
+      expect(child.killed).toBe(false);
+      expect(child.kill("SIGKILL")).toBe(true);
+    }
     expect(await exit).toEqual(kill ? [null, "SIGKILL"] : [0, null]);
     expect((await messages.next()).done).toBe(true);
   }
@@ -230,6 +209,59 @@ async function crash(fixture: Fixture, cut: Cut) {
   }
 }
 
+// Reads every file by name without opening the database. SQLite may drop or keep its own journal at the next open.
+function filesOnDisk({ dir }: Fixture) {
+  const names = readdirSync(dir).filter(name => name !== "pilot-journal");
+  return Object.fromEntries(names.map(name => [name, readFileSync(join(dir, name), "latin1")]));
+}
+
+// What a stop leaves beside the unchanged database, given the sequence that never committed.
+function counterFiles(point: Point, next: string) {
+  if (point === "C4") return { "pilot.highwater.tmp": "" };
+  if (point === "C5") return { "pilot.highwater.tmp": next };
+  return point === "C6" || point === "C7" ? { "pilot.highwater": next } : {};
+}
+
+// Pauses the owner whose next pilot call is the one to interrupt.
+async function approach(fixture: Fixture) {
+  const { scenario } = fixture.row;
+  if (scenario === "observation") {
+    const { worker } = await pause(fixture, "A");
+    await worker.advance("MARKED");
+    await worker.advance("DISPATCHED");
+    return worker;
+  }
+  // The previous owner is gone before the takeover starts, so no other process holds the store open.
+  if (scenario === "takeover") await (await pause(fixture, "A")).worker.stop(true);
+  const worker = start(fixture, scenario === "takeover" ? "B" : "A");
+  await worker.prepare();
+  return worker;
+}
+
+async function interrupt(fixture: Fixture, point: Point) {
+  const { scenario } = fixture.row;
+  const worker = await approach(fixture);
+  const state: State = scenario === "claim" ? {} : { holder: "A" };
+  if (scenario === "observation") state.dispatched = "A";
+  const before = snapshot(fixture, state);
+  const stopped = { ...filesOnDisk(fixture), ...counterFiles(point, String(before.view.highWater + 1)) };
+  const passed = points.slice(0, points.indexOf(point) + 1);
+  await worker.advance({ barrier: "HELD", call: calls[scenario], passed });
+  await worker.stop(true);
+  // SQLite removes its journal at COMMIT and at ROLLBACK, so finding one shows that neither had happened.
+  // At C1 there is none, because nothing has been written yet.
+  expect(existsSync(fixture.path + "-journal")).toBe(point !== "C1");
+  expect(filesOnDisk(fixture)).toEqual(stopped);
+  // The recovery worker must be the first to open the store. After a refusal nothing opens it again.
+  if (refusesReopen(point)) {
+    await recover(fixture, { reason: "restored-file" });
+  } else {
+    await recover(fixture, { view: before.view });
+    expect(snapshot(fixture, state)).toEqual(before);
+  }
+  expect(filesOnDisk(fixture)).toEqual(stopped);
+}
+
 async function compete(fixture: Fixture) {
   const a = start(fixture, "A");
   const rival = start(fixture, "R");
@@ -284,7 +316,10 @@ async function restore(fixture: Fixture, first: Worker) {
 
 async function run(fixture: Fixture) {
   const { scenario, cut } = fixture.row;
-  if (cut) return crash(fixture, cut);
+  const barrier = cuts.find(name => name === cut);
+  if (barrier) return crash(fixture, barrier);
+  const point = points.find(name => name === cut);
+  if (point) return interrupt(fixture, point);
   if (scenario === "Same stream competes" || scenario === "Different streams compete") return compete(fixture);
   const first = await pause(fixture, "A");
   snapshot(fixture, { holder: "A" });
@@ -305,9 +340,16 @@ async function run(fixture: Fixture) {
   expect(snapshot(fixture, completed("A"))).toEqual(before);
 }
 
+const started: string[] = [];
+afterAll(() => {
+  // A row that was skipped, filtered out or never registered leaves no failure of its own.
+  if (process.env.CI) checkStarted(started);
+});
+
 for (const row of schedules) {
   test(row.id, async ({ skip }) => {
-    if (!isBuiltin("node:sqlite")) skip("node:sqlite unavailable on this Node");
+    needSqlite(skip);
+    started.push(row.id);
     const pilot = await import("../../adapters/store/sqlite/pilot/commit.js");
     const dir = mkdtempSync(join(tmpdir(), "pilot-crash-"));
     const fixture: Fixture = { pilot, dir, path: join(dir, "pilot"), row, children: [] };

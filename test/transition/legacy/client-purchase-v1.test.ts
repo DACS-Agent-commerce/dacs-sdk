@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { expect, test, vi } from "vitest";
 import { readPurchaseExport } from "../../adapters/legacy/client-purchase-v1/read.js";
 import * as decoder from "../../contracts/src/recovery/v1/decode.js";
@@ -180,19 +180,19 @@ function sample(id: Id) {
   return { ...after, raw, sql, original: bytes(sql) };
 }
 
-test("the purchase reader stays outside the five workspaces and leaves package inputs unchanged", async () => {
-  const assert: typeof import("node:assert").strict = (await import("node:assert")).strict, fs = await import("node:fs"), root = new URL("../../../", import.meta.url);
-  const reader = "test/adapters/legacy/client-purchase-v1", children = ["create-dacs-agent", "dacs-client", "dacs-node", "dacs-seller", "dev-workspace-links"];
-  for (const dir of ["packages", "test", "test/adapters", "test/adapters/legacy", reader]) assert.ok(fs.lstatSync(new URL(dir, root)).isDirectory(), dir);
-  assert.deepEqual(fs.readdirSync(new URL("packages", root), { withFileTypes: true }).map(dir => dir.isDirectory() && dir.name).sort(), children);
-  const manifests = ["package.json", ...children.map(name => `packages/${name}/package.json`)];
-  for (const path of [...manifests, "package-lock.json", `${reader}/read.ts`]) assert.ok(fs.lstatSync(new URL(path, root)).isFile() && read(`../../../${path}`).length, path);
-  assert.deepEqual(JSON.parse(read("../../../package.json").toString()).workspaces, ["packages/*"]);
-  const records = manifests.map(path => `${path}\t${sha(read(`../../../${path}`))}\n`).join("");
-  assert.equal(sha(Buffer.from(records)), "fde9b1cbfc326ac6e7e9ea47c85a49eb0de8f974dbe90ea182f4ea25a4d871f8");
-  assert.equal(sha(read("../../../package-lock.json")), "b3760e5abbdbd9badaf5803c25d40e9e387aa3559cf9a305ca31f51450bd9a84");
+test("the purchase adapters join no workspace and ship in no package", () => {
+  const at = (path: string) => new URL("../../../" + path, import.meta.url), { files, workspaces } = JSON.parse(readFileSync(at("package.json"), "utf8"));
+  const children = ["create-dacs-agent", "dacs-client", "dacs-node", "dacs-seller", "dev-workspace-links"];
+  const manifests = ["package.json", ...children.map(name => "packages/" + name + "/package.json")], lock = "package-lock.json";
+  for (const path of [...manifests, lock, "test/adapters/legacy/client-purchase-v1/read.ts"]) expect(realpathSync(at(path))).toBe(realpathSync(at(".")) + "/" + path);
+  const paths = [...readdirSync(at("test")), ...readdirSync(at("test/adapters"), { recursive: true, encoding: "utf8" })];
+  const own = (path: string) => path.endsWith("package.json"), reaches = (entry: string) => /^(\W|test)|\.\.|[*?[{]/.test(entry);
+  const records = manifests.map(path => path + "\t" + sha(readFileSync(at(path))) + "\n").join("");
+  expect(sha(Buffer.from(records))).toBe("fde9b1cbfc326ac6e7e9ea47c85a49eb0de8f974dbe90ea182f4ea25a4d871f8");
+  expect(sha(readFileSync(at(lock)))).toBe("b3760e5abbdbd9badaf5803c25d40e9e387aa3559cf9a305ca31f51450bd9a84");
+  expect([readdirSync(at("packages")).sort(), workspaces, paths.filter(own), files.filter(reaches)]).toEqual([children, ["packages/*"], [], []]);
+  expect([[...paths, "legacy/package.json"].filter(own), [...files, "test/adapters"].filter(reaches)]).toEqual([["legacy/package.json"], ["test/adapters"]]);
 });
-
 test("the pinned inventory binds eight distinct exports to matching independent recovery views", () => {
   expect(inventory).toMatchObject({ format: "dacs-transition-cases", version: 1,
     pins: { sdk: "20d88ce8d20d74b1ea052f7c82c313b6ebee81c5", profile: profileId } });

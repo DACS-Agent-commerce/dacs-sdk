@@ -6,15 +6,32 @@ import {
 } from "../../adapters/store/sqlite/pilot/commit.ts";
 
 const [path, entry, role] = process.argv.slice(2);
-const { scenario } = JSON.parse(entry);
+const { scenario, cut } = JSON.parse(entry);
 const resource = "wallet:w";
 const grants = new WeakMap();
+const interrupted = { claim: commit, takeover: take, observation: appendObservation }[scenario];
 
 async function barrier(signal) {
   const reply = once(process, "message");
   process.send(signal);
   const [command] = await reply;
   if (command !== "CONTINUE") throw new Error("Unexpected barrier command");
+}
+
+// Runs a pilot call. If the schedule stops inside this call, the process reports the point and then blocks, so no
+// rollback, result or later barrier can follow before the parent kills it. The wait is longer than the parent's 15 s
+// limit for a worker, so only a worker whose parent has died outlasts it, and that worker exits.
+async function runCall(call, db, input) {
+  if (call !== interrupted) return call(db, input);
+  const { watch } = await import("./stops.ts");
+  const passed = [];
+  return watch(db, () => call(db, input), point => {
+    passed.push(point);
+    if (point !== cut) return;
+    process.send({ barrier: "HELD", call: call.name, passed });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20_000);
+    process.exit(1);
+  });
 }
 
 function recover() {
@@ -103,7 +120,7 @@ async function live(db) {
   const tx = transaction(db);
   if (!tx) return { kind: "blocked" };
   await barrier("BEFORE_COMMIT");
-  const result = role === "B" ? take(db, tx) : commit(db, tx);
+  const result = await runCall(role === "B" ? take : commit, db, tx);
   if (result.kind !== "fresh") return result;
   await barrier("COMMITTED");
   const { right, rev, resourceRev, generation } = result;
@@ -124,7 +141,7 @@ async function live(db) {
   }
   if (outcome.kind !== "dispatched") return outcome;
   await barrier("DISPATCHED");
-  const recorded = appendObservation(db, observation);
+  const recorded = await runCall(appendObservation, db, observation);
   if (recorded.kind !== "observed") return recorded;
   await barrier("OBSERVED");
 }
