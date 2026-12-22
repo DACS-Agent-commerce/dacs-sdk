@@ -244,14 +244,6 @@ export function selfTransferRecord(hash: string, nonce: number): Record<string, 
   return record;
 }
 
-/** A history row for an incoming transfer from another account. */
-export function inboundHistoryRow(hash: string): Record<string, unknown> {
-  const sender = `0x${"cd".repeat(32)}`;
-  return { hash, status: "confirmed", blockNumber: CONFIRMED_BLOCK, content: {
-    type: "native", from: sender, from_ed25519_address: sender, to: DEMOS_WALLET, nonce: "3",
-  } };
-}
-
 const ok = (response: unknown) => ({ status: 200, body: { result: 200, response } });
 
 /** A confirmed block that lists every served record included at that height. */
