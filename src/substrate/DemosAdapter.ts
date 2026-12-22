@@ -2872,11 +2872,18 @@ export class DemosAdapter implements SubstrateAdapter {
           ctx,
           retained.nonce,
         );
-        const current = { ...retained, generation: lease.generation };
+        // Only a transfer found as executed ends its row. A failed record keeps
+        // the row as it is, so no later write of this wallet is signed.
         if (terminal === "failed") {
-          await lease.put({ ...current, stage: "canonical-failed", updatedAt: Date.now() });
-          continue;
+          throw this.unresolvedWrite(
+            ctx,
+            retained.txRef,
+            retained.nonce,
+            await this.readLastBlock(ctx),
+            "the DEM transfer is recorded as failed",
+          );
         }
+        const current = { ...retained, generation: lease.generation };
         const finality = await this.authenticateCanonicalNativeTransfer(current, ctx);
         await lease.put({
           ...current,
