@@ -1,13 +1,13 @@
 // Public ESM boundary. Also runnable from an empty packed-package consumer.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
-// The in-process cases run with purchase actions held, set through the test seam, whatever the shipped constant says. The two
-// cases that install the packed archives run the shipped constant.
+// The in-process cases hold purchase actions through the test seam. Packed installs
+// use the shipped client unless the test explicitly packs a held copy.
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
@@ -534,6 +534,17 @@ test('createPublicSellerClient refuses a timeoutMs outside 1000 through 300000 a
   assert.equal('commitOnSignature' in build({ commitOnSignature: false }), false);
   assert.equal('commitOnSignature' in build({}), false);
   assert.equal(typeof build({ commitOnSignature: true }).commitOnSignature, 'function');
+});
+
+test('the default packed buyer install omits better-sqlite3 without requiring it in the lock', (t) => {
+  const { app } = installPackedPair(t);
+  const { packages } = JSON.parse(readFileSync(join(app, 'package-lock.json'), 'utf8'));
+  const host = 'node_modules/@kynesyslabs/dacs-node';
+  const sqlite = 'node_modules/better-sqlite3';
+  assert.ok(packages[host], 'the buyer lock includes dacs-node');
+  assert.ok(existsSync(join(app, host, 'package.json')), 'dacs-node is installed');
+  if (Object.hasOwn(packages, sqlite)) assert.equal(packages[sqlite].optional, true, 'the buyer lock must not require better-sqlite3');
+  assert.equal(existsSync(join(app, sqlite)), false, 'better-sqlite3 is absent');
 });
 
 test('an archive installed outside the checkout exports createPublicSellerClient, constructs the held client and loads without SQLite, with no checkout-relative import', (t) => {
