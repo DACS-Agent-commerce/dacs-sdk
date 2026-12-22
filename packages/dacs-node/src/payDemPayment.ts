@@ -37,7 +37,7 @@ import {
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
-import { requireReadableDemBalance } from "./payDemUnreadableBalance.js";
+import { requireFreeDemWallet } from "./payDemWalletWait.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -871,7 +871,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         operation,
         rail,
       );
-      await requireReadableDemBalance(walletSpendAuthority);
+      await requireFreeDemWallet(walletSpendAuthority);
       return capturePaymentInput({
         ...authority,
         paymentInputVersion: "1",

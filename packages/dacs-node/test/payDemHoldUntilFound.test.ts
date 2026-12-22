@@ -87,6 +87,7 @@ const SIGNED = [
 ] as const;
 /** Longer than the service's hold lease of five minutes, so each pass finds every lease ended. */
 const BETWEEN_PASSES_MS = 6 * 60_000;
+const RETRY_DELAY_MS = 1;
 
 function orderInput(jobId: string): FixedPricePayDemOrderInput {
   return {
@@ -187,10 +188,10 @@ interface BuyerOptions {
 }
 
 /** A wallet authority of a host that believes every claim it is given; `reserve` and `reconcile` record their calls. */
-function believingAuthority() {
-  const authority = createWalletSpendAuthorityV1(demosPolicy(), {
+function believingAuthority(policy = demosPolicy(), balance = "12000000000") {
+  const authority = createWalletSpendAuthorityV1(policy, {
     store: createInMemoryWalletSpendStateStore(),
-    readBalance: async () => "12000000000",
+    readBalance: async () => balance,
     authenticateRecovery: async () => true,
     now: () => Date.now(),
     owner: "host-authority",
@@ -252,7 +253,7 @@ async function buyer(options: Readonly<BuyerOptions> = {}) {
           resolveAuthority: options.resolveAuthority ?? (({ operation }) => paymentAuthority(operation.order.jobId)),
           reconcile,
           publishNotice: () => undefined,
-          retryDelayMs: 1,
+          retryDelayMs: RETRY_DELAY_MS,
         }),
         "payment-evidence": success,
         "buyer-received": success,
@@ -283,6 +284,17 @@ async function buyer(options: Readonly<BuyerOptions> = {}) {
       for (let done = 0; done < count; done += 1) {
         vi.setSystemTime(Date.now() + BETWEEN_PASSES_MS);
         await coordinator.runPending({ limit: 1 });
+      }
+    },
+    /** Runs every order whose next try is due, once each. The store's own clock decides what is due. */
+    async cycle(count = 1) {
+      for (let done = 0; done < count; done += 1) {
+        const startedAt = database.readTime();
+        while (database.readTime() <= startedAt + RETRY_DELAY_MS) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        vi.setSystemTime(Date.now() + BETWEEN_PASSES_MS);
+        await coordinator.runPending({ limit: 10 });
       }
     },
     /** Closes the database and opens it again for a new worker. */
@@ -532,5 +544,110 @@ describe("a DEM payment that never left the process", { timeout: 60_000 }, () =>
     expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject({ state: "final", outcome: "success" });
     expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [CONFIRMED_HASH] });
     expect(subject.hold(LATER_JOB_ID)).toMatchObject({ stage: "settled", evidenceHash: CONFIRMED_HASH });
+  });
+});
+
+/** The recorded transfer as the wallet's second one: the same parties and amount under its own hash and nonce. */
+function showLaterExecuted(node: DemosNodeState): void {
+  const record = recordedTransaction(CONFIRMED_HASH);
+  const later = SIGNED[1];
+  record.hash = later.txHash;
+  (record.content as { nonce: string }).nonce = String(later.nonce);
+  node.records.set(later.txHash, record);
+}
+
+describe("a DEM payment behind another payment of its wallet", { timeout: 60_000 }, () => {
+  const HELD = { state: "pending-retry", reasonCode: "wallet-spend-concurrency-limit" };
+  const PAID = { state: "final", outcome: "success" };
+  const UNREADABLE = { state: "pending-retry", reasonCode: "wallet-spend-balance-unavailable" };
+
+  /** The first payment is handed over and not found, so it holds the wallet; then the later purchase starts. */
+  async function overlapping(options: Readonly<BuyerOptions> = {}) {
+    const subject = await buyer(options);
+    showLaterExecuted(subject.node);
+    await subject.start();
+    await subject.start(LATER_JOB_ID);
+    await subject.cycle();
+    return subject;
+  }
+
+  /** The node shows the first payment, and the wallet's next nonce is the later transfer's. */
+  function findFirst(node: DemosNodeState): void {
+    showExecuted(node);
+    node.accountNonce = SIGNED[1].nonce - 1;
+  }
+
+  it.each([
+    { during: "without a restart", interrupt: async () => undefined },
+    { during: "over a restart", interrupt: (subject: Buyer) => subject.restartBuyer() },
+    {
+      during: "with the balance unreadable for a while",
+      interrupt: async (subject: Buyer) => {
+        const { balance } = subject.node;
+        subject.node.balance = null;
+        await subject.cycle();
+        expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(UNREADABLE);
+        subject.node.balance = balance;
+      },
+    },
+  ])("waits unsigned while the first holds the wallet, $during, then pays once", async ({ interrupt }) => {
+    const subject = await overlapping();
+    expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(HELD);
+    await interrupt(subject);
+    await subject.cycle(2);
+    expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(HELD);
+    expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [CONFIRMED_HASH] });
+    expect(subject.hold(LATER_JOB_ID)).toBeUndefined();
+
+    findFirst(subject.node);
+    await subject.cycle(3);
+    expect(await subject.paymentTrack()).toMatchObject(PAID);
+    expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(PAID);
+    const transfers = SIGNED.map(({ txHash }) => txHash);
+    expect(subject.record).toEqual({ signed: transfers, sent: transfers });
+    expect(subject.hold(LATER_JOB_ID)).toMatchObject({ stage: "settled", evidenceHash: SIGNED[1].txHash });
+  });
+
+  it.each([
+    { when: "while the wallet is still held", change: () => undefined },
+    { when: "as the wallet becomes free", change: findFirst },
+  ])("ends unsigned when its deadline passes $when", async ({ change }) => {
+    let deadline = Number.MAX_SAFE_INTEGER;
+    const subject = await overlapping({
+      resolveAuthority: ({ operation }) => {
+        if (Date.now() > deadline) {
+          throw new DacsLiveEffectInputControlError("operator-action", "pay-dem-payment-authority-invalid");
+        }
+        return paymentAuthority(operation.order.jobId);
+      },
+    });
+    expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(HELD);
+
+    deadline = Date.now();
+    change(subject.node);
+    await subject.cycle(2);
+    expect(await subject.paymentTrack(LATER_JOB_ID))
+      .toMatchObject({ state: "operator-action", reasonCode: "pay-dem-payment-authority-invalid" });
+    expect(subject.record.signed).toEqual([CONFIRMED_HASH]);
+    expect(subject.hold(LATER_JOB_ID)).toBeUndefined();
+  });
+
+  it("does not wait while the wallet has room for another hold", async () => {
+    const wallet = believingAuthority(demosPolicy({ maximumConcurrentEffects: 2 }), "24000000000");
+    const subject = await overlapping({ hostAuthority: wallet });
+    expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(PAID);
+    expect(await subject.paymentTrack()).toMatchObject(PENDING);
+  });
+
+  it("ends when a spending limit refuses it", async () => {
+    const [asset] = demosPolicy().assets;
+    if (asset === undefined) throw new Error("expected the DEM asset policy");
+    const wallet = believingAuthority(demosPolicy({ assets: [{ ...asset, maximumPerOrderDebit: CONFIRMED_AMOUNT }] }));
+    const subject = await buyer({ hostAuthority: wallet });
+    await subject.start();
+    await subject.cycle(2);
+    expect(await subject.paymentTrack())
+      .toMatchObject({ state: "operator-action", reasonCode: "wallet-spend-per-order-limit" });
+    expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [] });
   });
 });

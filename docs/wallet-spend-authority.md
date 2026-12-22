@@ -66,15 +66,18 @@ has no record for the payment. The hold uses `x402BuyerUnsignedIntentHash()` to 
 terms before signing; the stored settlement intent still binds the signed bytes.
 A retry with stored input and no carried permit reconciles without sending.
 
-`balance-unavailable` means the authority could not read the balance. It is not a
-refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
-until its deadline. Every other denied reason, including a balance that was read
-and is too low, ends the purchase. The DEM track checks that the balance can be
-read before it stores the payment's input, so it waits with nothing signed. It
-does not check again after that. If the balance is unreadable when the hold is
-asked for, no hold is granted, the transfer is not broadcast and the purchase
-stops for an operator. It never signs another transfer by itself. A custom DEM
-rail asks for the hold before signing, so there the purchase stops with nothing
+`balance-unavailable` means the authority could not read the balance, and
+`concurrency-limit` means that other purchases hold the wallet. Both can pass
+without an operator. The DEM buyer track looks for both before it stores the
+payment's input, so it waits with nothing signed and tries again until the
+purchase's deadline. The x402 buyer track waits the same way for
+`balance-unavailable` only: `concurrency-limit` ends its purchase, with nothing
+signed. Every other denied reason, including a balance that was read and is too
+low, ends the purchase on both tracks. The DEM track does not look again once
+the input is stored. If the authority then refuses the hold, for whatever
+reason, no hold is granted, the transfer is not broadcast and the purchase stops
+for an operator. It never signs another transfer by itself. A custom DEM rail
+asks for the hold before signing, so there the purchase stops with nothing
 signed.
 
 If a process fails after `beginEffect()`, the reservation remains charged at its
