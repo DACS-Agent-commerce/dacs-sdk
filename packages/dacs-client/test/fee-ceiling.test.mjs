@@ -17,6 +17,7 @@ const { admitPublicFactory, assertWithinFeeCeiling, assertWriteWithinFeeCeiling 
 const { createPurchaseService: createInternalPurchaseService } = await import('../src/purchases.mjs');
 const { DemosSr2BridgeError } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { claimForAddress } = await import('../src/signatures.mjs');
+const { fakeNode } = await import('./helpers/public-demos-reader-node.mjs');
 
 // The composed price is 2.5 DEM, the cancel release is 1 DEM and the chain double's fee is 1 OS. A tiny ceiling is below both amounts, so a
 // write that passes it shows the check ignores the amount; the fee decides alone.
@@ -251,6 +252,41 @@ test('a purchase starts when both writes and the storage reserve add up to exact
 test('the listing price is excluded when two fees and the storage reserve exactly reach the ceiling', async (t) => {
   const world = await worldWithFee(t, 2n, { feeCeilingOs: '3000000004' });
   assert.ok((await world.preparedWithIdentity()).signature, 'the buyer is asked to sign');
+});
+
+// A world whose fee reads go through the shipped public reader to a node that answers `node.fees`.
+async function worldWithNodeFees(t) {
+  const world = await admittedWorld(t), node = { fees: { networkFee: 1, rpcFee: 1, additionalFee: 0 } };
+  const reader = fakeNode({ answer: ({ message }) => (message === 'getNetworkParameters' ? node.fees : undefined) }).reader();
+  world.chain.getTransactionFees = (options) => reader.getTransactionFees(options);
+  const effects = () => [world.rows(), world.counters.sellerLookups, world.counters.challengesIssued, world.native.calls.length, world.native.writes.length];
+  return { world, node, effects };
+}
+const refusesAdditionalFee = (error) => error?.code === 'additional_fee_unsupported';
+
+test('a purchase does not start while the node asks for an additional fee, and the same request starts once it is gone', async (t) => {
+  const { world, node, effects } = await worldWithNodeFees(t), before = effects();
+  for (const [additionalFee, refused] of [[1, refusesAdditionalFee], ['1', (error) => error?.code === 'buyer_balance_unavailable'], [null, (error) => error?.code === 'buyer_balance_unavailable']]) {
+    node.fees = { networkFee: 1, rpcFee: 1, additionalFee };
+    await assert.rejects(world.prepare(), refused, String(additionalFee));
+    assert.deepEqual(effects(), before, 'nothing saved, sent or offered');
+  }
+  node.fees = { networkFee: 1, rpcFee: 1, additionalFee: 0 };
+  assert.equal((await world.prepare()).created, true);
+  const other = await worldWithNodeFees(t);
+  other.node.fees = { networkFee: 1, rpcFee: 1 };
+  assert.equal((await other.world.prepare()).created, true, 'a node that names no additional fee is unchanged');
+});
+
+test('an additional fee that appears after the purchase was prepared refuses its protocol start, and a cancel is still offered', async (t) => {
+  const { world, node, effects } = await worldWithNodeFees(t), { operation } = await world.prepare();
+  const token = world.ops.handoffTokenFor(operation.id), before = effects();
+  node.fees = { networkFee: 1, rpcFee: 1, additionalFee: 1 };
+  await assert.rejects(world.service.agreementIdentity({ operationId: operation.id, token, address: world.wallet.address }), refusesAdditionalFee);
+  assert.deepEqual(effects(), before, 'nothing saved, sent or offered');
+  const paid = await worldWithNodeFees(t), { operation: issued } = paid.world.seed({ status: 'payment_handoff', key: 'TEST-paid', handoff: true });
+  paid.node.fees = node.fees;
+  assert.ok((await paid.world.service.cancel({ accountId: ACCOUNT_ID, operationId: issued.id })).release);
 });
 
 test('the buyer balance check still refuses a protocol start whose price and fee exceed the buyer\'s funds, with a fee under the ceiling', async (t) => {

@@ -42,7 +42,7 @@ import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
 import { OutboundError } from './util/http.mjs';
-import { nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
+import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
 import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
@@ -302,9 +302,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function assertBuyerFunds(wallet, price) {
     let balance, fee;
     try {
-      [balance, fee] = await Promise.all([chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding }), chain.getTransactionFees()]);
+      [balance, fee] = await Promise.all([chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding }), chain.getTransactionFees({ refuseAdditionalFee: true })]);
       if (typeof balance !== 'bigint' || balance < 0n || typeof fee !== 'bigint' || fee < 0n) throw new Error('invalid funds read');
     } catch (error) {
+      if (error?.code === ADDITIONAL_FEE_UNSUPPORTED) throw new OperationError(ADDITIONAL_FEE_UNSUPPORTED, 'The network asks for an additional fee, which the buyer wallet does not pay. The purchase cannot start while it does; no seller write or wallet approval was requested.');
       // The refusal stays generic; the operator log keeps the cause (kind,
       // code and message only, with any hex address in the message elided).
       logger?.warn('buyer_funds_read_failed', { kind: error?.kind ?? null, errorCode: error?.code ?? null, message: String(error?.message ?? error).replace(/0x[0-9a-f]{8,}/gi, '0x…') });
