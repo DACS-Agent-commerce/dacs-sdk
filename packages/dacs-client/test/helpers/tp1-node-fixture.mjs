@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
@@ -14,25 +14,56 @@ export const api = await import('../../src/wallet/node-wallet-session.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { buildNativeTransferPayload } = await import('../../src/dacs/wallet-transactions.mjs');
 export const T0 = 1793102400000;
+/** The stop check and fee ceiling every session construction needs. */
+export const finalization = Object.freeze({ stopped: () => false, feeCeilingOs: '50000000000' });
 export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(new Uint8Array(32).fill(3), wordlist));
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
+/** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
+export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
 export function scriptedNode() {
   const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null };
+  // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
+  // transactions, and for the name page one recorded row per applied storage CREATE of that name.
+  const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
+  const recordedBlock = number => {
+    const answer = recordedAnswer('getBlockByNumber');
+    Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
+    Object.assign(answer.response.content, { timestamp: Math.floor(T0 / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    return answer;
+  };
+  const recordedNamePage = ({ query, options } = {}) => {
+    // Only the exact-name search the production reader sends was recorded; nothing is guessed for any other search.
+    if (typeof query !== 'string' || options?.exactMatch !== true || !Number.isSafeInteger(options.limit) || options.limit < 1
+      || !Number.isSafeInteger(options.offset) || options.offset < 0) throw new Error('TEST-unscripted-node-read:searchStoragePrograms');
+    const answer = recordedAnswer('searchStoragePrograms'), [row] = answer.response;
+    answer.response = [...node.applied.values()]
+      .filter(tx => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM' && tx.content.data[1].programName === query)
+      .slice(options.offset, options.offset + options.limit).map(tx => ({ ...row, programName: query, storageAddress: tx.content.to }));
+    return answer;
+  };
   node.fetch = async (url, init) => {
-    const body = JSON.parse(init.body), call = body.params[0];
+    const body = init.body === undefined ? null : JSON.parse(init.body), call = body?.params[0];
     const row = { url: String(url), body, headers: { ...init.headers }, redirect: init.redirect };
     node.calls.push(row);
     const intercepted = await node.intercept?.(row);
     if (intercepted) return intercepted;
     let answer;
-    if (body.method === 'nodeCall') {
+    if (body === null) {
+      // The storage program read: the program an applied storage CREATE made, or a 404.
+      const address = new URL(url).pathname.split('/storage-program/')[1];
+      const created = [...node.applied.values()].find(tx => tx.content.to === address && tx.content.data?.[0] === 'storageProgram');
+      if (!created) return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+      const operation = created.content.data[1];
+      answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
+    } else if (body.method === 'nodeCall') {
       const { message, data } = call;
-      if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0
-        ? { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }
-        : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] } });
+      if (message === 'getBlockByNumber') answer = data.blockNumber === 0
+        ? ok({ number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }) : recordedBlock(data.blockNumber);
+      else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
-      else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true } } });
+      else if (message === 'getLastBlockNumber') answer = ok(1);
+      else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
       else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 }) : { result: 400, response: 'error' };
       else throw new Error('TEST-unscripted-node-read:' + message);
@@ -57,7 +88,7 @@ export function scriptedNode() {
   };
   return node;
 }
-export async function world(t, { held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {} } = {}) {
+export async function world(t, { held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {}, sessionOptionsFor = async () => ({}) } = {}) {
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
   const dir = mkdtempSync(join(tmpdir(), 'node-wallet-session-')), path = join(dir, 'journal.sqlite');
   const node = scriptedNode(), authority = createAuthorityFixture(), key = mnemonicBytes();
@@ -73,7 +104,7 @@ export async function world(t, { held = false, journalWrap = x => x, ownerWrap =
     // A seller composition requires the host's proof that it owns the state directory and its payment-evidence approval ledger.
     const sellerInputs = createSession === api.createNodeSellerComposition
       ? { stateOwnership: { directory: dir, held: () => true }, paymentEvidenceApproval: recordingApproval() } : {};
-    session = await createSession({ admission, owner, journal: journalWrap(journal), key: mnemonicBytes(), approve: async () => true, clock, ...sellerInputs, ...sessionOptions });
+    session = await createSession({ admission, owner, journal: journalWrap(journal), key: mnemonicBytes(), approve: async () => true, clock, ...finalization, ...sellerInputs, ...sessionOptions, ...await sessionOptionsFor(admission) });
     sessions.push(session);
     return { owner, admission };
   }
@@ -86,17 +117,24 @@ export async function world(t, { held = false, journalWrap = x => x, ownerWrap =
     lane: async () => (await journal.entries()).find(([k]) => k.startsWith('devnet/native-wallet/'))?.[1],
     restart: async () => { await session.close(); journal.close(); return start(); } };
 }
-export async function agreementRequest(w) {
+// With `complete`, the Agreement also carries the members the bridge's own planning requires.
+export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG0248H248H248H248H' } = {}) {
   const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
   const { createPrivateKey, createPublicKey, sign } = await import('node:crypto');
   const { deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
   const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'), Buffer.alloc(32,2)]), format:'der', type:'pkcs8' });
   const seller = 'did:demos:agent:' + Buffer.from(createPublicKey(privateKey).export({format:'jwk'}).x,'base64url').toString('hex');
   const address = w.session.wallet.getPublicAccount().address, owner = 'did:demos:agent:' + address.slice(2);
-  const jobId = '01M5YKPJG0248H248H248H248H', logicalAddress = 'dacs3:agreement:' + jobId;
+  const logicalAddress = 'dacs3:agreement:' + jobId;
   const scope = { payeeBoundAgreementVersion:'1', derivedFromPattern:'fixed-price', jobId,
     parties:[{role:'buyer',primaryClaim:owner},{role:'seller',primaryClaim:seller}],
     terms:{price:{currency:'DEM',amount:'1'},rail:{railId:'demos-native:DEM',railVersion:1},payoutBindings:[{payeeAddress:'0x'+seller.slice('did:demos:agent:'.length),phaseIndex:2,railId:'demos-native:DEM'}]} };
+  if (complete) {
+    scope.listingRef = { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) };
+    scope.generatedAt = T0;
+    Object.assign(scope.terms, { deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline: T0 + 60_000 });
+    for (const party of scope.parties) Object.assign(party, { bundleHash: 'e'.repeat(64), vetRecordRef: { anchor: { kind: 'https', locator: 'https://example.invalid/vet' }, contentHash: 'f'.repeat(64) } });
+  }
   const contentHash = sha256Hex(canonicalize(scope)), message = 'dacs-payee-bound-agreement:v1:' + contentHash;
   const signed = await w.session.wallet.request({method:'sign',params:[message]});
   assert.equal(signed.success,true,JSON.stringify(signed));

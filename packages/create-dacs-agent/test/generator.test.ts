@@ -13,13 +13,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { createDacsAgentProject } from "../src/index.js";
+import coreManifest from "../../../package.json" with { type: "json" };
+import { CREATE_DACS_AGENT_VERSION, createDacsAgentProject } from "../src/index.js";
 import { parseCreateDacsAgentArguments } from "../src/cli.js";
 import { publishCompleteStagingDirectory } from "../src/publication.js";
 
+const demosdkPeer = coreManifest.peerDependencies["@kynesyslabs/demosdk"];
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
@@ -68,20 +71,12 @@ describe("create-dacs-agent", () => {
       prepack: "npm run clean && npm run build:with-core",
       prepublishOnly: "npm run clean && npm run build:with-core",
     });
-    const corePackage = JSON.parse(
-      await readFile(new URL("../../../package.json", import.meta.url), "utf8"),
-    ) as { scripts?: Record<string, string> };
-    expect(corePackage.scripts).toMatchObject({
+    expect(coreManifest.scripts).toMatchObject({
       prepack: "npm run clean && npm run build",
     });
   });
 
-  test("generated projects declare the SDK's Node engines and build on its lowest supported Node", async () => {
-    const core = JSON.parse(
-      await readFile(new URL("../../../package.json", import.meta.url), "utf8"),
-    ) as { engines: { node: string } };
-    const floor = /^\^(\d+\.\d+\.\d+) /.exec(core.engines.node)?.[1];
-    expect(floor).toBeDefined();
+  test("generated projects declare their own Node range and build on its lowest supported Node", async () => {
     const parent = await temporaryDirectory();
     const offline = join(parent, "offline");
     const live = join(parent, "live");
@@ -96,11 +91,11 @@ describe("create-dacs-agent", () => {
     });
     for (const target of [offline, live]) {
       const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
-      expect(manifest.engines, target).toEqual({ node: core.engines.node });
+      expect(manifest.engines, target).toEqual({ node: "^22.22.2 || ^24.15.0" });
       const images = (await readFile(join(target, "Dockerfile"), "utf8")).match(/^FROM \S+/gm);
       expect(images, target).toEqual([
-        `FROM node:${floor}-bookworm-slim`,
-        `FROM node:${floor}-bookworm-slim`,
+        "FROM node:22.22.2-bookworm-slim",
+        "FROM node:22.22.2-bookworm-slim",
       ]);
     }
   });
@@ -142,8 +137,8 @@ describe("create-dacs-agent", () => {
     ]);
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
     });
     const generatedSources = await Promise.all(
       (await filesBelow(target)).map((file) => readFile(join(target, file), "utf8")),
@@ -230,6 +225,24 @@ describe("create-dacs-agent", () => {
     ).rejects.toThrow(/symbolic link/);
   });
 
+  test("the generated upgrade tests derive their newer registry release from the installed version", async () => {
+    const target = join(await temporaryDirectory(), "live-agent");
+    await createDacsAgentProject({
+      targetDirectory: target,
+      mode: "live-demos",
+      profile: "dacs-sdk:fixed-price-x402:v1",
+      role: "buyer",
+      deployment: "docker",
+      rails: "both",
+      install: false,
+    });
+    const source = await readFile(join(target, "test/live-bootstrap.test.ts"), "utf8");
+    expect(source).toContain(`const NEWER_REGISTRY_VERSION = "${CREATE_DACS_AGENT_VERSION}.1";`);
+    expect(source.match(/readRegistryManifest: async/gu)).toHaveLength(2);
+    expect(source.match(/version: NEWER_REGISTRY_VERSION,/gu)).toHaveLength(2);
+    expect(source).not.toMatch(/version: "\d+\.\d+\.\d+[^"]*"/u);
+  });
+
   test("generates a guarded authority-separated dual-rail Docker bootstrap", async () => {
     const parent = await temporaryDirectory();
     const target = join(parent, "live-agent");
@@ -276,9 +289,9 @@ describe("create-dacs-agent", () => {
     }
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
+      "@kynesyslabs/demosdk": demosdkPeer,
       "@x402/core": "2.15.0",
       "@x402/evm": "2.15.0",
       "@x402/fetch": "2.15.0",
@@ -286,7 +299,7 @@ describe("create-dacs-agent", () => {
       "viem": "2.55.19",
     });
     expect(packageSource.dacs).toEqual({
-      generatorVersion: "0.1.0-alpha.0",
+      generatorVersion: "0.1.0-alpha.1",
       releaseMetadataVersion: 1,
       standardRevision: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
       configSchemaVersion: 1,
@@ -516,9 +529,9 @@ describe("create-dacs-agent", () => {
     expect(result).toMatchObject({ rails: "pay-dem", installed: false });
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.0",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/dacs": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
+      "@kynesyslabs/demosdk": demosdkPeer,
       "better-sqlite3": "12.6.2",
     });
     const config = await readFile(join(target, "dacs.config.ts"), "utf8");
@@ -552,6 +565,8 @@ describe("create-dacs-agent", () => {
       rails: "x402",
       install: false,
     });
+    const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
+    expect(manifest.dependencies["@kynesyslabs/demosdk"]).toBe(demosdkPeer);
     const environment = await readFile(join(target, ".env.example"), "utf8");
     const compose = await readFile(join(target, "compose.yaml"), "utf8");
     for (const source of [environment, compose]) {
@@ -701,5 +716,268 @@ describe("create-dacs-agent", () => {
       role: "verifier" as never,
       install: false,
     })).rejects.toThrow(/demo-all, buyer or seller/);
+  });
+});
+
+type Rails = "x402" | "pay-dem" | "both";
+
+const AUTHORITY_SCRIPTS = Object.freeze({
+  "dacs:authority": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/cli.js authority",
+  "dacs:authority:policy":
+    "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/cli.js authority-policy",
+});
+const NEW_AUTHORITY_SETTINGS = Object.freeze([
+  "DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE",
+  "DACS_WALLET_AUTHORITY_DATA_DIRECTORY",
+  "DACS_WALLET_AUTHORITY_POLICY_FILE",
+]);
+/** The DEM lane's own settings the generator adds; the lane also reads DACS_DEMOS_RPC_URL. */
+const DEM_AUTHORITY_SETTINGS = Object.freeze([
+  "DACS_PAY_DEM_WALLET_AUTHORITY_DATA_DIRECTORY",
+  "DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE",
+]);
+/** Settings only the x402 lane reads. */
+const X402_ONLY_AUTHORITY_SETTINGS = Object.freeze([
+  "DACS_WALLET_AUTHORITY_DATA_DIRECTORY",
+  "DACS_WALLET_AUTHORITY_POLICY_FILE",
+  "DACS_EVM_RPC_URL",
+]);
+const NODE_SOURCE = new URL("../../dacs-node/src/", import.meta.url);
+
+/** Reads one export of a node package source module; the core package must be built for its imports. */
+async function nodeSourceExport<T>(module: string, name: string): Promise<T> {
+  const loaded = await import(fileURLToPath(new URL(module, NODE_SOURCE))) as Record<string, unknown>;
+  if (!(name in loaded)) throw new Error(`${module} does not export ${name}`);
+  return loaded[name] as T;
+}
+
+async function generatedLiveProject(
+  rails: Rails,
+  deployment: "local" | "docker" = "docker",
+): Promise<string> {
+  const target = join(await temporaryDirectory(), `${rails}-agent`);
+  await createDacsAgentProject({
+    targetDirectory: target,
+    mode: "live-demos",
+    profile: "dacs-sdk:fixed-price-x402:v1",
+    role: "buyer",
+    deployment,
+    rails,
+    install: false,
+  });
+  return target;
+}
+
+/** The `NAME=value` lines of a generated `.env.example`. */
+function environmentLines(text: string): Map<string, string> {
+  const lines = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const [, name, value] = /^([A-Z0-9_]+)=(.*)$/.exec(line) ?? [];
+    if (name !== undefined && value !== undefined) lines.set(name, value);
+  }
+  return lines;
+}
+
+/** The lines of one Compose service's `environment` block. */
+function composeEnvironment(compose: string, service: "buyer" | "seller"): string[] {
+  const lines = compose.split("\n");
+  const start = lines.indexOf(`  ${service}:`);
+  const environment = lines.indexOf("    environment:", start);
+  const volumes = lines.indexOf("    volumes:", environment);
+  if (start < 0 || environment < 0 || volumes < 0) throw new Error(`no ${service} environment`);
+  return lines.slice(environment + 1, volumes);
+}
+
+// The first import of the node package source transforms it, which takes several seconds.
+describe("generated testnet wallet-spend authority wiring", { timeout: 60_000 }, () => {
+  test("generated projects get the authority scripts, settings and README for their rails", async () => {
+    const settingNames = (name: string) => nodeSourceExport<readonly string[]>("walletSpendTestnetSettings.ts", name);
+    const x402Names = await settingNames("DACS_WALLET_SPEND_TESTNET_AUTHORITY_SETTING_NAMES");
+    const commonNames = await settingNames("DACS_WALLET_SPEND_TESTNET_AUTHORITY_COMMON_SETTING_NAMES");
+    const demNames = await settingNames("DACS_WALLET_SPEND_TESTNET_AUTHORITY_PAY_DEM_SETTING_NAMES");
+    expect([x402Names.length, commonNames.length, demNames.length]).toEqual([10, 6, 3]);
+    for (const rails of ["x402", "pay-dem", "both"] as const) {
+      const x402 = rails !== "pay-dem";
+      const payDem = rails !== "x402";
+      const target = await generatedLiveProject(rails);
+      const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8")) as {
+        scripts: Record<string, string>;
+      };
+      expect(manifest.scripts, rails).toMatchObject(AUTHORITY_SCRIPTS);
+
+      const environment = environmentLines(await readFile(join(target, ".env.example"), "utf8"));
+      const listed = [...commonNames, ...(x402 ? x402Names : []), ...(payDem ? demNames : [])];
+      expect(new Set(listed).size, rails).toBe({ x402: 10, "pay-dem": 9, both: 13 }[rails]);
+      for (const name of listed) expect(environment.has(name), `${rails} ${name}`).toBe(true);
+      const added = [
+        "DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE",
+        ...(x402 ? NEW_AUTHORITY_SETTINGS : []),
+        ...(payDem ? DEM_AUTHORITY_SETTINGS : []),
+      ];
+      for (const name of added) expect(environment.get(name), `${rails} ${name}`).toBe("");
+      const otherRail = [...(x402 ? [] : X402_ONLY_AUTHORITY_SETTINGS), ...(payDem ? [] : DEM_AUTHORITY_SETTINGS)];
+      for (const name of otherRail) expect(environment.has(name), `${rails} ${name}`).toBe(false);
+
+      const readme = (await readFile(join(target, "secrets", "README.md"), "utf8")).replace(/\s+/g, " ");
+      for (const expected of [
+        ...Object.keys(AUTHORITY_SCRIPTS),
+        ...commonNames,
+        "npm run dacs:authority -- --print-witness-public-key",
+        "npm run dacs:doctor -- --phase post-start --for buy",
+        "hold-needs-operator",
+        ...(x402 ? [...x402Names, "eip155:84532", "x402.service-limit", "wallet-spend-chain-nonce-used-unmatched"] : []),
+        ...(payDem ? [
+          ...demNames, "(`demos`)", "pay-dem.service-limit", "wallet-spend-testnet-authority-demos-network-mismatch",
+          "wallet-spend-dem-",
+        ] : []),
+        ...(rails === "both" ? ["--rail x402", "--rail pay-dem"] : []),
+      ]) {
+        expect(readme, `${rails} ${expected}`).toContain(expected);
+      }
+      for (const absent of [...otherRail, ...(x402 ? [] : ["eip155:84532"]), "refuses the `pay-dem` policy"]) {
+        expect(readme, `${rails} ${absent}`).not.toContain(absent);
+      }
+    }
+  });
+
+  test("generation writes no secret", async () => {
+    for (const rails of ["x402", "pay-dem", "both"] as const) {
+      const target = await generatedLiveProject(rails);
+      const files = await filesBelow(target);
+      expect(files, rails).not.toContain(".env");
+      for (const file of files) {
+        expect(file, rails).not.toMatch(/(?:^|\/)[^/]*(?:token|seed|\.key|\.pem|\.wallet|\.mnemonic)[^/]*$/i);
+        const text = await readFile(join(target, file), "utf8");
+        // Raw private keys, witness seeds and 32-byte secrets are written as 64 hexadecimal characters.
+        expect(text, `${rails} ${file}`).not.toMatch(/(?<![0-9A-Za-z])(?:0x)?[0-9a-fA-F]{64}(?![0-9A-Za-z])/);
+      }
+      const environment = environmentLines(await readFile(join(target, ".env.example"), "utf8"));
+      for (const name of [
+        "DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE",
+        "DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY",
+        ...(rails === "pay-dem" ? [] : NEW_AUTHORITY_SETTINGS),
+      ]) {
+        expect(environment.get(name), `${rails} ${name}`).toBe("");
+      }
+    }
+  });
+
+  test("existing script and container assertions still pass", async () => {
+    for (const rails of ["x402", "pay-dem", "both"] as const) {
+      const target = await generatedLiveProject(rails);
+      const manifest = JSON.parse(await readFile(join(target, "package.json"), "utf8")) as {
+        scripts: Record<string, string>;
+      };
+      for (const command of Object.values(manifest.scripts)) {
+        if (command.includes("dist/src/") || command.includes("dist/test/")) {
+          expect(command, rails).toContain("node --import @kynesyslabs/dacs-node/demos-loader");
+        }
+      }
+      const dockerfile = await readFile(join(target, "Dockerfile"), "utf8");
+      expect(dockerfile, rails).toContain(
+        'CMD ["node", "--import", "@kynesyslabs/dacs-node/demos-loader", "dist/src/service.js"]',
+      );
+      const compose = await readFile(join(target, "compose.yaml"), "utf8");
+      expect(compose, rails).not.toMatch(/^ {2}[a-z-]*authority[a-z-]*:/m);
+      expect(compose, rails).not.toContain("DACS_WALLET_AUTHORITY_DATA_DIRECTORY");
+      expect(dockerfile, rails).not.toContain("authority");
+    }
+  });
+
+  test("the generated buyer signs authorizations no longer than the service's expiry bound", async () => {
+    const bound = await nodeSourceExport<number>(
+      "walletSpendTestnetRecovery.ts", "DACS_WALLET_SPEND_TESTNET_HOLD_EXPIRY_SECONDS",
+    );
+    const target = await generatedLiveProject("x402");
+    const windows: number[] = [];
+    for (const file of (await filesBelow(target)).filter((path) => path.startsWith("src/"))) {
+      const text = await readFile(join(target, file), "utf8");
+      for (const match of text.matchAll(/maxTimeoutSeconds:\s*(\d+)/g)) windows.push(Number(match[1]));
+    }
+    expect(windows.length).toBeGreaterThan(0);
+    for (const window of windows) expect(window).toBeLessThanOrEqual(bound);
+  });
+
+  test("buyer containers receive every wallet limit their rails' policies read", async () => {
+    for (const rails of ["x402", "pay-dem", "both"] as const) {
+      const target = await generatedLiveProject(rails);
+      const config = await readFile(join(target, "src", "config.ts"), "utf8");
+      // The limit settings read between two declarations of the generated config, with their fallbacks.
+      const limitsBetween = (from: string, to: string) => {
+        const start = config.indexOf(from);
+        const end = config.indexOf(to);
+        expect(start, `${rails} ${from}`).toBeGreaterThan(0);
+        expect(end, `${rails} ${to}`).toBeGreaterThan(start);
+        return [...config.slice(start, end).matchAll(
+          /(?:positiveIntegerEnvironment\(\s*"([A-Z0-9_]+)",\s*(\d+)|decimalEnvironment\(\s*"([A-Z0-9_]+)",\s*"([^"]+)")/g,
+        )].map((match) => ({ name: match[1] ?? match[3] ?? "", fallback: match[2] ?? match[4] ?? "" }));
+      };
+      const shared = limitsBetween("function walletPolicyLimits", "export function configuredX402WalletSpendPolicy");
+      const x402 = limitsBetween(
+        "export function configuredX402WalletSpendPolicy", "export function configuredPayDemWalletSpendPolicy",
+      );
+      const payDem = limitsBetween(
+        "export function configuredPayDemWalletSpendPolicy", "export function configuredFundedDoctorAuthority",
+      );
+      expect([shared.length, x402.length, payDem.length], rails).toEqual([4, 4, 4]);
+      const limits = [...shared, ...(rails === "pay-dem" ? [] : x402), ...(rails === "x402" ? [] : payDem)];
+      const compose = await readFile(join(target, "compose.yaml"), "utf8");
+      const buyer = composeEnvironment(compose, "buyer");
+      const seller = composeEnvironment(compose, "seller").join("\n");
+      const environment = environmentLines(await readFile(join(target, ".env.example"), "utf8"));
+      for (const { name, fallback } of limits) {
+        expect(buyer, `${rails} ${name}`).toContain(`      ${name}: \${${name}:-${fallback}}`);
+        expect(seller, `${rails} ${name}`).not.toContain(name);
+        expect(environment.get(name), `${rails} ${name}`).toBe(fallback);
+      }
+      if (rails === "x402") expect(buyer.join("\n")).not.toContain("DACS_PAY_DEM_WALLET_");
+      if (rails === "pay-dem") expect(buyer.join("\n")).not.toContain("DACS_X402_WALLET_");
+    }
+  });
+
+  test("the docs list the testnet service's commands, settings and named codes", async () => {
+    const settingNames = await nodeSourceExport<readonly string[]>(
+      "walletSpendTestnetSettings.ts", "DACS_WALLET_SPEND_TESTNET_AUTHORITY_SETTING_NAMES",
+    );
+    const demSettingNames = await nodeSourceExport<readonly string[]>(
+      "walletSpendTestnetSettings.ts", "DACS_WALLET_SPEND_TESTNET_AUTHORITY_PAY_DEM_SETTING_NAMES",
+    );
+    const docs = await readFile(new URL("../../../docs/wallet-spend-authority.md", import.meta.url), "utf8");
+    for (const expected of [
+      ...settingNames,
+      ...demSettingNames,
+      "eip155:84532",
+      "`demos`",
+      "wallet-spend-testnet-authority-network-missing",
+      "wallet-spend-testnet-authority-demos-network-mismatch",
+      "wallet-spend-testnet-authority-demos-node-unavailable",
+      "wallet-spend-testnet-authority-demos-rpc-url-refused",
+      "wallet-spend-dem-absence-refused",
+      "wallet-spend-dem-release-nonce-pending",
+      "wallet-spend-dem-release-paid",
+      "wallet-spend-dem-release-unproven",
+      "npm run dacs:authority",
+      "npm run dacs:authority:policy",
+      "npm run dacs:authority -- --print-witness-public-key",
+      "hold-needs-operator",
+      "wallet-spend-testnet-authority-setting-missing",
+      "wallet-spend-testnet-authority-network-refused",
+      "wallet-spend-testnet-authority-witness-key-mismatch",
+      "wallet-spend-testnet-authority-listen-failed",
+      "wallet-spend-continuity-policy-mismatch",
+      "wallet-spend-file-witness-record-damaged",
+      "wallet-spend-testnet-authority-token-invalid",
+      "wallet-spend-testnet-authority-witness-seed-invalid",
+      "secret-file-owner-mismatch",
+    ]) {
+      expect(docs, expected).toContain(expected);
+    }
+    const slugs = new Set(docs.split("\n")
+      .filter((line) => /^#{1,6} /.test(line))
+      .map((line) => line.replace(/^#+ /, "").trim().toLowerCase()
+        .replace(/[^a-z0-9 -]/g, "").replace(/ /g, "-")));
+    const anchors = [...docs.matchAll(/\]\(#([^)]+)\)/g)].map((match) => match[1] ?? "");
+    expect(anchors).toContain("run-the-testnet-service");
+    for (const anchor of anchors) expect(slugs, anchor).toContain(anchor);
   });
 });

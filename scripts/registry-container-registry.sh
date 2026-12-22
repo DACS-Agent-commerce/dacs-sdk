@@ -93,11 +93,12 @@ build_release_set() {
   npm_bin=$(command -v npm) || return
   export npm_config_prefix
   npm_config_prefix=$(cd "$(dirname "$npm_bin")/.." && pwd -P) || return
-  run_logged "$artifact_stage/release-set.log" run_bounded npm run conformance:sync || return
   run_logged "$artifact_stage/release-set.log" \
-    run_bounded npm run release:set:verify -- --output-dir "$release_set" || return
+    run_bounded npm --prefix "$repo_root" run conformance:sync || return
+  run_logged "$artifact_stage/release-set.log" \
+    run_bounded npm --prefix "$repo_root" run release:set:verify -- --output-dir "$release_set" || return
 
-  version=$(node -p "require('./package.json').version") || return
+  version=$(node -p 'require(process.argv[1]).version' -- "$repo_root/package.json") || return
   node - "$release_set/release-provenance.json" "$version" <<'NODE' || return
 const fs = require("node:fs");
 const provenance = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
@@ -114,14 +115,19 @@ start_registry() {
   docker buildx version >/dev/null || return
   registry_image=verdaccio/verdaccio@sha256:fcb86134563534e2f634752e6c6c3edcdb78242ec16578c73ce39d1dadbaa801
   consumer_image=node:22.22.2-bookworm-slim@sha256:f3a68cf41a855d227d1b0ab832bed9749469ef38cf4f58182fb8c893bc462383
+  # The builder container is created from this image when it first boots; pull it with the bounded retry here so the image
+  # build boots from the local copy instead of fetching it under its own single deadline.
+  buildkit_image=moby/buildkit:buildx-stable-1
   run_logged "$registry_log" pull_bounded --quiet "$registry_image" || return
   run_logged "$registry_log" pull_bounded --quiet "$consumer_image" || return
+  run_logged "$registry_log" pull_bounded --quiet "$buildkit_image" || return
   network_started=1
   docker network create "$registry_network" >/dev/null || return
   registry_builder="$registry_network"
   builder_started=1
   docker buildx create --name "$registry_builder" --driver docker-container \
     --driver-opt "network=$registry_network" \
+    --driver-opt "image=$buildkit_image" \
     --buildkitd-flags '--allow-insecure-entitlement network.host' >/dev/null || return
   registry_started=1
   docker run --detach \
@@ -161,17 +167,25 @@ start_registry() {
   esac
 }
 
-# Waits up to 30 bounded pings for Verdaccio; exits 1 with its log otherwise.
+# Waits up to 30 bounded pings for Verdaccio. Otherwise appends its container
+# log, curl's last error line and the retry-exhaustion line to $registry_log and
+# exits with curl's final status (1 when the last reply was not a ready one), so
+# the failure classifier can tell a refused connection from other causes.
 wait_for_registry() {
   stage=registry-ready
   require_bounded_http || return 1
   ready=0
-  local ping
-  for attempt in $(seq 1 30); do
+  local ping ping_status=0 ping_error_line
+  local max_attempts=30 max_error_bytes=1024
+  for attempt in $(seq 1 "$max_attempts"); do
+    ping_status=0
+    # curl is silent on success, so `ping` is the body then and, after a failure,
+    # holds curl's error message (--show-error) for the log below.
+    ping=$(curl "${http_json_curl[@]}" "$host_registry/-/ping" 2>&1) || ping_status=$?
     # Verdaccio answers its ping with a JSON object; a 200 carrying anything else
     # (an empty or malformed body from an intermediary) is not readiness. `--`
     # keeps a reply that starts with `-` an argument instead of a node option.
-    if ping=$(curl "${http_json_curl[@]}" "$host_registry/-/ping") &&
+    if [ "$ping_status" -eq 0 ] &&
       node -e 'const value = JSON.parse(process.argv[1]);
         if (!value || typeof value !== "object" || Array.isArray(value)) process.exit(1)' -- "$ping"; then
       ready=1
@@ -181,7 +195,14 @@ wait_for_registry() {
   done
   if [ "$ready" -ne 1 ]; then
     docker logs "$registry_container" 2>&1 | tee -a "$registry_log" >&2
-    exit 1
+    {
+      if [ "$ping_status" -ne 0 ]; then
+        ping_error_line=$(printf '%s\n' "$ping" | grep -o 'curl: ([0-9]*) .*' | tail -n 1 | head -c "$max_error_bytes" || true)
+        if [ -n "$ping_error_line" ]; then printf '%s\n' "$ping_error_line"; fi
+      fi
+      echo "registry ping did not succeed within $max_attempts attempts"
+    } | tee -a "$registry_log" >&2
+    exit "$((ping_status == 0 ? 1 : ping_status))"
   fi
 }
 
@@ -220,7 +241,7 @@ publish_release_set() {
     test -f "$package" || return
     # The publisher also proves the registry serves only this candidate version.
     DACS_LOCAL_REGISTRY_TOKEN="$auth_token" \
-      run_logged "$registry_log" node scripts/publish-exact-local-registry.mjs "$package" "$host_registry" ||
+      run_logged "$registry_log" node "$repo_root/scripts/publish-exact-local-registry.mjs" "$package" "$host_registry" ||
       return
   done
 }

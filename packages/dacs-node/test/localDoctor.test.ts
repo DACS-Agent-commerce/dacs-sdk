@@ -21,7 +21,7 @@ import {
 
 const BUYER = `did:demos:agent:${"a".repeat(64)}`;
 const SELLER = `did:demos:agent:${"b".repeat(64)}`;
-const SDK_VERSION = "0.1.0-alpha.0";
+const SDK_VERSION = "0.1.0-alpha.1";
 
 describe("built-in local doctor probes", () => {
   const roots: string[] = [];
@@ -147,7 +147,7 @@ describe("built-in local doctor probes", () => {
     });
   });
 
-  it("passes Node only inside the package's engines range", async () => {
+  it("passes Node only inside the local doctor's own range", async () => {
     const parent = root();
     const actors = [await actor(parent, "buyer"), await actor(parent, "seller")];
     const check = (nodeVersion: string) =>

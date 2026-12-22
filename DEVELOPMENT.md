@@ -64,9 +64,10 @@ src/
   index.ts           public entry point (subpaths: see "exports" in package.json)
 packages/
   dacs-node/         Node.js host contracts and adapters (SQLite, Postgres)
-  dacs-client/       buyer purchase services (private, not published)
-  dacs-seller/       self-hosted seller kit with test authorities (private, not published)
+  dacs-client/       buyer purchase services (not yet published)
+  dacs-seller/       self-hosted seller kit with test authorities (not yet published)
   create-dacs-agent/ project generator
+  dev-workspace-links/ private member that only links the core into the workspace
 test/                one folder per src/ area, plus conformance/, integration/,
                      e2e/, package-consumer/ and scripts/
 scripts/

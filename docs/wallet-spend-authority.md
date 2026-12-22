@@ -54,10 +54,24 @@ a settlement-generation fence. `executeWalletSpendEffectV1()` implements the
 reserve/begin/execute/account sequence for adapters whose finality result can be
 projected into an authenticated debit observation.
 
+For the x402 buyer track, `bindAuthorizationValidBefore` supplies the hold's
+expiry in Unix seconds from chain time. Preparation reserves the hold before
+signing and signs with that value. An authority without this hook denies the
+request with `authorization-window-unsupported` before taking a hold. A refusal
+raised after the hold is reported as retryable, never as operator action, so a
+later attempt can release a hold whose signed input was never stored. That
+release needs the hold to be unbegun with its lease expired, and the SDK's x402
+recovery authenticator accepts its evidence only while the x402 settlement store
+has no record for the payment. The hold uses `x402BuyerUnsignedIntentHash()` to bind the selected
+terms before signing; the stored settlement intent still binds the signed bytes.
+A retry with stored input and no carried permit reconciles without sending.
+
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.
 `authority.reconcile()` releases it only after the injected rail authenticator
-accepts an exact finalized settlement or authoritative absence proof.
+accepts an exact finalized settlement or authoritative absence proof. For an
+absence it passes the authenticator the stored hold's generation and expiry, and
+the release applies only while both are still the stored ones.
 
 ## Durable stores
 
@@ -132,8 +146,146 @@ Generated funded buyers instead use the remote authority client described in
 `wallet-budget-authority-design.md`. They hold only an endpoint and role-scoped
 token plus operator-controlled authority-id, epoch and witness-public-key pins.
 They speak only remote protocol V2 and do not fall back to V1 or this filesystem
-store. The service owns PostgreSQL access, stable wallet/chain lineage,
+store. The production service owns PostgreSQL access, stable wallet/chain lineage,
 provisioning, migration, authenticated balances/recovery and transitions; every
 authorization and status read is fenced by the independently rollback-resistant
-continuity witness. The included in-memory witness is deterministic test/reference
-code only and is not production topology, durability or failover evidence.
+continuity witness. The testnet-only file-backed service in
+`@kynesyslabs/dacs-node` is not that service: its witness and state share one
+directory, it uses no PostgreSQL, and it does not detect a restored old copy.
+See [Run the testnet service](#run-the-testnet-service). The included in-memory
+witness is deterministic test/reference code only and is not production
+topology, durability or failover evidence.
+
+## Run the testnet service
+
+For testnets only, `@kynesyslabs/dacs-node` includes a file-backed authority
+service that a generated buyer project runs on a loopback address. It serves
+each rail the project uses in its own lane, with its own policy file, data
+directory and lineage: the x402 policy on Base Sepolia (`eip155:84532`) and the
+`pay-dem` policy on the Demos testnet (`demos`). It starts the DEM lane only
+when the Demos node's identity is the approved Demos testnet. It is not the
+production authority: its witness and state share one directory, it uses no
+PostgreSQL, and it does not detect a restored old copy. Run each step as the
+runtime user that owns the secret files:
+
+1. Create two private files outside the project, mode 0600: a bearer token of at
+   least 32 characters and a witness seed of 64 hexadecimal characters.
+2. Fill in the settings below for the project's rails, with a new epoch,
+   `DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK=1`, and a new data directory
+   for each lane, outside the role data directories and apart from each other.
+3. Run `npm run dacs:authority -- --print-witness-public-key` and put the
+   printed key in `DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY`.
+4. Run `npm run dacs:authority:policy`, which writes the buyer's own policy for
+   each of its rails as canonical JSON, then `npm run dacs:authority`.
+5. Start the roles and run `npm run dacs:doctor -- --phase post-start --for buy`
+   (`--rail x402` or `--rail pay-dem` in a dual-rail project). Buy on a rail
+   only when its `x402.service-limit` or `pay-dem.service-limit` check passes:
+   a buyer whose pins differ from the service refuses the answer only after the
+   service has recorded a hold.
+6. A changed wallet limit, wallet or rail asset changes the policy: write it
+   again and start a new lineage (a new data directory and epoch), whose spend
+   totals start from zero. Both lanes share one epoch, so in a dual-rail project
+   a new lineage needs new data directories for both. With Docker, restart the
+   buyer too.
+7. The x402 lane counts a payment only when the chain shows the purchase's
+   authorization nonce used in a final transaction that moves exactly the
+   agreed amount to the agreed payee. Holds for one job phase on different
+   rails share that nonce, so a payment counts for one of them only: a new
+   settlement of a hold is refused while another rail's hold for the same job
+   phase is held or settled. A retry of the hold that already settled is not
+   refused; it is answered `existing` from its record.
+   When it records a hold, it sets the
+   authorization's `validBefore` from the chain's time, at most 24 hours later;
+   the generated buyer asks for 120 seconds. An interrupted purchase keeps its
+   hold until a block 64 blocks deep (about two minutes) shows the
+   authorization cancelled, or has a time past that `validBefore` with the
+   authorization unused, and the 5-minute hold lease has ended; the buyer's
+   next request then releases it. The buyer's declared finality cannot lower
+   that depth, so a short reorg cannot undo a release. A hold that declares a
+   finality deeper than 4,096 blocks is refused before it is recorded.
+   The DEM lane counts a payment only when the chain shows that transfer
+   executed from the policy wallet to the agreed payee for the exact amount,
+   with the fee the chain record shows, and it keeps one claim per transfer in
+   its data directory's `transfers/` folder, so a transfer settles one hold even
+   across restarts. A DEM transfer carries no expiry, so the
+   DEM lane never releases a hold on the buyer's word alone or by time. At
+   reserve it records the wallet's next account nonce, and the buyer refuses to
+   broadcast a payment for that hold signed with any other nonce. To free the
+   hold of an interrupted DEM purchase whose payment never landed, send two
+   transactions from the buyer's Demos wallet (a 1 DEM transfer to itself is the
+   smallest): the first takes that nonce and the second moves the wallet past
+   it. The buyer's next reconciliation asks for the release, and the service
+   grants it only when the chain shows the account nonce past the recorded one,
+   the buyer's prepared transfer not on chain, and the wallet's own transaction
+   at that nonce paying the payee nothing. Never reuse an epoch.
+8. In a dual-rail project one service on one address serves both lanes, because
+   the buyer uses one authority connection for both rails. The lanes share the
+   token, id, epoch and witness key.
+
+| Setting | Lane | Meaning |
+|---|---|---|
+| `DACS_WALLET_AUTHORITY_URL` | common | `http://127.0.0.1:<port>/` the service listens on and the buyer calls |
+| `DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE` | common | private file holding the buyer's bearer token |
+| `DACS_WALLET_AUTHORITY_ID` | common | the authority id both sides pin |
+| `DACS_WALLET_AUTHORITY_EPOCH` | common | the lineage epoch; new for every new data directory |
+| `DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY` | common | the witness key printed in step 3 |
+| `DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE` | common | private file holding the witness seed |
+| `DACS_WALLET_AUTHORITY_DATA_DIRECTORY` | x402 | the x402 lane's state and witness directory |
+| `DACS_WALLET_AUTHORITY_POLICY_FILE` | x402 | the x402 policy written in step 4 |
+| `DACS_EVM_RPC_URL` | x402 | the Base Sepolia RPC the lane reads balances and payments from |
+| `DACS_X402_AUTHORIZATION_SEARCH_FROM_BLOCK` | x402 | the first block searched for this wallet's authorizations |
+| `DACS_PAY_DEM_WALLET_AUTHORITY_DATA_DIRECTORY` | DEM | the DEM lane's state and witness directory |
+| `DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE` | DEM | the DEM policy written in step 4 |
+| `DACS_DEMOS_RPC_URL` | DEM | the `https` Demos node the lane reads balances and transfers from |
+
+A start refusal exits with one named code and serves nothing. The likely ones:
+
+- `wallet-spend-testnet-authority-setting-missing`: the named setting is empty.
+- `wallet-spend-testnet-authority-network-missing`: neither lane's data
+  directory or policy file is set.
+- `wallet-spend-testnet-authority-network-refused`: the x402 policy is not for
+  `eip155:84532`, or the DEM policy is not for `demos`.
+- `wallet-spend-testnet-authority-demos-network-mismatch`: the Demos node's
+  identity is not the approved Demos testnet.
+- `wallet-spend-testnet-authority-demos-node-unavailable`: the Demos node did
+  not answer the identity check.
+- `wallet-spend-testnet-authority-demos-rpc-url-refused`: `DACS_DEMOS_RPC_URL`
+  is not an address the service accepts, or carries a user or password.
+- `wallet-spend-testnet-authority-witness-key-mismatch`: the seed does not
+  match the pinned witness key.
+- `wallet-spend-testnet-authority-listen-failed`: the port is taken.
+- `wallet-spend-continuity-policy-mismatch`: the policy changed over an existing
+  data directory; start a new lineage (step 6).
+- `wallet-spend-file-witness-record-damaged`: a witness record is damaged.
+- `wallet-spend-testnet-authority-token-invalid` or
+  `wallet-spend-testnet-authority-witness-seed-invalid`: the file is missing,
+  malformed or unsafe, often owned by another user (`secret-file-owner-mismatch`).
+
+While running, the service prints a `hold-needs-operator` line on stderr, with
+a `wallet-spend-chain-` code for the x402 lane or a `wallet-spend-dem-` code for
+the DEM lane. In each case the hold stays.
+
+- `wallet-spend-chain-nonce-used-unmatched`: the chain shows a hold's nonce
+  used in a transaction that does not pay the agreed amount to the agreed
+  payee. That nonce paid for something else, and the wallet key should be
+  treated as in use elsewhere.
+- `wallet-spend-dem-absence-refused`: the buyer reported that a DEM payment
+  never happened for a hold with no recorded nonce. The DEM lane never releases
+  such a hold.
+- `wallet-spend-dem-release-paid`: the buyer asked to release a DEM hold, but
+  the claimed transfer is on chain, or the transaction at the recorded nonce
+  pays the payee. Settle the hold with that transfer instead.
+- `wallet-spend-dem-release-unproven`: the buyer asked to release a DEM hold,
+  but the chain does not show which transaction took the recorded nonce, for
+  example because it is not on the wallet's newest history page, or because
+  the node's transaction record has no block or another block than the history
+  row.
+- `wallet-spend-dem-transfer-mismatch`: the transfer the buyer named does not
+  move the hold's amount from the policy wallet to the hold's payee, or does
+  not carry the hold's recorded nonce.
+- `wallet-spend-dem-evidence-reused`: the transfer the buyer named is already
+  counted for another hold.
+
+A release asked for before the wallet's account nonce is past the recorded one
+is refused with `wallet-spend-dem-release-nonce-pending` and prints no line;
+the buyer asks again later.

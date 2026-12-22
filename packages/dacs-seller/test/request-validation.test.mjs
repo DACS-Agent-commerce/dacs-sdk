@@ -6,13 +6,13 @@ import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchas
 import { address,seller,buyer,pin,agreementHash,sourceBinding,artifactAuthority,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor,confirmationFor,realPurchaseResolver,draftPurchaseResolver } from './helpers/d5-policy-fixtures.mjs';
 
 const outsider=`did:demos:agent:${'2'.repeat(64)}`;
-const projection=(change={})=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash,amountOs:'1000000000',paymentObserved:false,paymentTxRef:null,prePaymentOpen:true,...change});
+const projection=(change={})=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash,amountOs:'1000000000',paymentObserved:false,paymentTxRef:null,prePaymentOpen:true,...change});
 const paidProjection=(change={})=>projection({paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:null,...change});
 // Purchase resolver answers, one per purchase state.
 const STATES={
   none:()=>null,
   'buyer-access-closed':()=>false,
-  draft:()=>projection({agreementHash:null,sourceBinding:null,paymentObserved:null,prePaymentOpen:null}),
+  draft:()=>projection({agreementHash:null,sourceBinding:null,verifiedAgreementBinding:null,paymentObserved:null,prePaymentOpen:null}),
   'agreed-open':()=>projection(),
   'agreed-cancellation-unknown':()=>projection({prePaymentOpen:null}),
   paid:()=>paidProjection(),
@@ -145,7 +145,7 @@ test('a Vet record with no seller record of its job is held',async()=>{
 // Named regressions of earlier review findings.
 test('there is no manual approval option or caller total: an over-cap or malformed request refuses with them (D-1, D-2)',async()=>{
   const options={manualApproved:true,countedTotal:0n,confirmedTotal:0n},malformed=requestFor();malformed.content.exactCreate='{';
-  assert.equal(await refusal(requestFor({rpcFeeDem:'10'}),approvable(false),options),'write-fee-cap');
+  assert.equal(await refusal(requestFor({rpcFeeDem:'48'}),approvable(false),options),'write-fee-cap');
   assert.equal(await refusal(malformed,approvable(false),options),'create-bytes');
 });
 for(const [label,mutate] of [
@@ -367,12 +367,30 @@ test('the real seller projection of a qualified Agreement buyer holds a finality
   assert.equal(await refusal(r,policy(resolve)),'cancellation-unknown');
 });
 
-// The Agreement's transport binding is the policy's, every member (D-2).
-for(const key of [...Object.keys(sourceBinding),'TEST'])test(`a purchase whose transport binding has ${key==='TEST'?'an extra member':`another ${key}`} refuses at every check (D-2)`,async()=>{
-  const binding={...sourceBinding,[key]:`${sourceBinding[key]??''}0`};
-  const before=requestFor({artifactKind:'FinalityCommitmentRecord'}),after=requestFor(),open=policy(()=>projection({sourceBinding:binding})),paid=policy(()=>paidProjection({sourceBinding:binding}));
-  assert.equal(await refusal(before,open),'purchase');assert.equal(await stillOpenBeforePayment(before,open),'purchase');
-  assert.equal(await refusal(after,paid),'purchase');assert.equal(await stillAuthorizedToSign(after,paid),'purchase');
+// The buyer's Agreement binding shares the network, chain identity, pin version and binding version with the policy's source
+// binding; its other members are the buyer's own. The four checks are preparation and the last check before signing, each
+// before and after payment.
+const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
+// The four purchase answers for a buyer whose verified Agreement CREATE signed `binding`.
+async function purchaseAnswers(binding){
+  const signed={sourceBinding:binding,verifiedAgreementBinding:binding};
+  const before=requestFor({artifactKind:'FinalityCommitmentRecord'}),after=requestFor(),open=policy(()=>projection(signed)),paid=policy(()=>paidProjection(signed));
+  return [await refusal(before,open),await stillOpenBeforePayment(before,open),await refusal(after,paid),await stillAuthorizedToSign(after,paid)];
+}
+const withoutMember=(record,name)=>Object.fromEntries(Object.entries(record).filter(([key])=>key!==name));
+test('a changed, missing or non-string shared tuple member refuses purchase at every check',async()=>{
+  for(const key of SHARED_BINDING_MEMBERS){
+    for(const [form,binding] of [['changed',{...sourceBinding,[key]:`${sourceBinding[key]}0`}],['missing',withoutMember(sourceBinding,key)],['not a string',{...sourceBinding,[key]:7}]]){
+      assert.deepEqual(await purchaseAnswers(binding),['purchase','purchase','purchase','purchase'],`${form} ${key}`);
+    }
+  }
+});
+test('actor-local and extra buyer binding members do not block the shared-tuple purchase',async()=>{
+  const publication={artifactKind:'SettlementEvidence',authority:'TEST-buyer-settlement',phase:'pay-dem',phaseIndex:2};
+  for(const [label,binding] of [...['source','bindingId','endpoint','transportAuthority'].map(key=>[`another ${key}`,{...sourceBinding,[key]:`${sourceBinding[key]}0`}]),
+    ['an extra member',{...sourceBinding,TEST:'TEST-extra'}],['a publication member',{...sourceBinding,settlementPublication:publication}]]){
+    assert.deepEqual(await purchaseAnswers(binding),[null,null,null,null],label);
+  }
 });
 
 // Payment evidence names the transaction the observer verified (D-3).
@@ -405,7 +423,7 @@ for(const [label,change] of [
   assert.equal(await refusal(requestFor(payment),p),'purchase');assert.equal(await refusal(requestFor({artifactKind:'FinalityCommitmentRecord'}),p),'purchase');
 });
 test('a draft naming a payment transaction is indeterminate (D-3)',async()=>{
-  const p=policy(()=>projection({agreementHash:null,sourceBinding:null,paymentObserved:null,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:null}));
+  const p=policy(()=>projection({agreementHash:null,sourceBinding:null,verifiedAgreementBinding:null,paymentObserved:null,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:null}));
   assert.equal(await refusal(requestFor({artifactKind:'CompositeVerificationRecord'}),p),'purchase');
 });
 

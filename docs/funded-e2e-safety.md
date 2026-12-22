@@ -66,15 +66,17 @@ wallets and a new run id. Marker outcomes are write-once only through this
 helper, remain owner-editable files, and are diagnostics rather than settlement
 or DACS proof.
 
-For direct, non-funded use of the rail, `createPayDemRail`'s
+For direct, non-funded use of the low-level rail, `createPayDemRail`'s
 `journalPreparedTransfer` hook is optional. Omitting it does not make an
 individual call retry; the rail still submits once and observes inclusion by its
 precomputed canonical hash. It does mean the low-level rail has no durable
 hash/nonce recovery record after process loss. Cross-process at-most-once use
-must wrap it with `payDemSettle` and supply a durable `SettlementIdempotencyStore`, and
-read-only reconciliation needs an application-owned durable journal or
-equivalent rail record. The bridge refuses construction without a supplied
-settlement store.
+must wrap it with `payDemSettle` and supply a durable `SettlementIdempotencyStore`.
+The bridge refuses construction without a supplied settlement store, and
+refuses a rail built without the hook unless the caller passes
+`allowUnjournaled: true`. The hook makes read-only recovery possible; it does
+not stop a plain retry from paying again after the settlement store is lost or
+not shared.
 The `settleFromRail` convenience path exposes these dependencies through its
 `payDem` options. Calls made through `payDemSettle` also attach the exact rail,
 job, phase index, derived settlement key, network, payer, payee and OS amount to
@@ -92,22 +94,23 @@ the execution guide; it must omit successful execution and finality.
 `payDemSettle` keeps an intent held unless reconciliation authenticates one of
 these definitive outcomes (see
 [the pay-dem execution gate](./pay-dem-execution.md)). After restart, even a
-cached success is reconciled before reuse. An authoritative `null` proves only
+cached success is reconciled before reuse. A success for a hash from recovery
+history, a repeat of a success the bridge remembers, a durable success it
+re-authenticates after a restart, and a success the store reconciles for an
+unfinished payment whose lease has expired each need the journal entry, read
+through `readPreparedTransfers`, and the bridge's own node read, showing the
+payer's debit, to agree. An authoritative `null` proves only
 that no transfer has landed yet; it cannot revoke a possibly-live old process
 or signed transaction and does not authorize a new native transfer.
 Non-observation, absence without an independent replay fence, or an ambiguous
 transaction must never cause an automatic broadcast.
 
-Hash-first observation has a finite wait even when demosdk's broadcast promise
-or a status call never settles. A pending JavaScript promise alone does not keep
-Node alive, but demosdk 4.0.16 does not expose cancellation or a request timeout
-for the underlying Axios broadcast, status, or nonce reads. An active socket may
-outlive the SDK result and keep the process open. The operator may terminate
-that process after preserving the durable records; termination never authorizes
-a rerun. One SDK broadcast invocation may also contain demosdk's internal
-retries of the same signed transaction on selected transport errors. Those
-attempts retain one hash and nonce; the SDK does not invoke broadcast again
-after ambiguity.
+Hash-first observation has its own deadline. Demos SDK 4.0.34 defaults to
+120 seconds per HTTP attempt and can retry reads. It never retries
+`broadcastTx`. A request may still be in flight when observation ends.
+If the acknowledgement is lost, preserve the durable records and reconcile
+the original transaction hash with read-only queries. Terminating the
+process never authorizes a rerun.
 
 All persisted inputs, including operation, run id and marker details, must be
 public reconciliation facts. Never pass private keys, mnemonics, credentials,

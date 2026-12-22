@@ -1,41 +1,53 @@
 // Narrow HTTP transport for the seller agent (seller-agent.mjs) and the
 // buyer-side client the plugin uses to reach it.
 //
-// Server/client stay loopback-only. Existing unauthenticated fixture callers
-// remain supported. Supplying an authentication adapter enables signed peer
-// requests, independently signed seller responses and a durable intent journal.
-// Only an authenticated definite refusal becomes SellerRefusedError in that
-// mode; unsigned, malformed, interrupted or ambiguous answers are unavailable.
-// With the `wire` option, every route but the challenge and the context step opens
-// each request and signs each answer through `./wire` (seller-wire-requests.mjs); the
-// wire journal owns their effects, the reservation coordinator accounts for them, the completion port ends each
+// The server runs behind the host's listener policy (`listener`, see host.mjs): the right `Host`, and in proxy mode a loopback socket. Without
+// a policy it answers loopback sockets only and checks no `Host`. The client stays loopback-only. The server's only authenticator is the wire context (`wire`, made by
+// createWireContext in seller-wire-requests.mjs): it opens each request and signs each answer through `./wire`.
+// The delegated session routes (`sessionRoutes`) are the exception: their buyer proves its wallet inside the body, and their answers
+// carry the session answer proof.
+// The wire journal owns the effects of the routes, the reservation coordinator accounts for them, the completion port ends each
 // attempt (by the rule of the route's row in seller-effect-routes.mjs, where it has one), and read routes reserve nowhere.
-// With `context` and `wire` together the challenge is on the wire too (`context.challengeOnWire`),
-// before any Agreement and with no journal. A `context` that also carries `handleContext`
-// (`createWireSellerContextRoute`) serves the context step on the wire as well and signs its answer here;
-// without it the context step keeps the old server auth, and so does the challenge of a handler
-// composed without `wire`. Each request has one authenticator, chosen by its route.
-import { completeWireEffect, DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
+// With `context`, the challenge (`context.challengeOnWire`) is on the wire too, before any Agreement and with no journal; so is the
+// context step when `context.handleContext` (from `createWireSellerContextRoute`) is given, and without it that path is not found.
+// The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
+import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
-import { admitRawJson, canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
-import { SELLER_CONTEXT_PATH, SELLER_CONTEXT_CHALLENGE_PATH, SELLER_TRANSPORT_HEADER, SELLER_TRANSPORT_MAX_RESPONSE, SellerTransportError } from './seller-transport-auth.mjs';
-import { signedDiscovery } from './seller-wire-discovery.mjs';
-import { WIRE_ROUTE_PATHS, wireAuthenticator } from './seller-wire-requests.mjs';
+import { readStopPredicate } from '../kill-switch.mjs';
+import { OperationError } from '../operations.mjs';
+import { admitRawJson, isCanonicalJobId } from '@kynesyslabs/dacs';
+import { SellerTransportError } from './seller-transport-auth.mjs';
+import { wireAuthenticator } from './seller-wire-requests.mjs';
 import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
+import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
+import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
+import { createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
+import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
+import { signedProjectionOfText } from './commit-on-signature.mjs';
+export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
 const MAX_BODY = 64 * 1024;
+/** How many requests one handler serves at once unless its `maxConcurrent` says otherwise; the host bounds its live bootstrap scopes by it too. */
+export const SELLER_HTTP_MAX_CONCURRENT = 8;
 const MAX_RESPONSE_LIST = 256;
-// A refusal whose string `cause` names what the buyer can act on carries it in its answer.
+// A refusal whose string `cause` names what the buyer can act on carries it in its answer's message.
 const CAUSE_ANSWERED_REFUSALS = new Set(['context_challenge_failed', 'seller_stopped', 'seller_source_unavailable']);
-// The longest client deadline `boundedCall` accepts (Node's timers hold at most 2^31 - 1 ms).
+/** A refusal answer's `message`: `message`, then ` (cause: <cause>)` when there is a cause. The read-only role signs a refusal body of exactly `{ error, message }`. */
+export const refusalMessage = (message, cause) => (cause === undefined ? message : `${message} (cause: ${cause})`);
+// The longest client deadline a Node timer holds (2^31 - 1 ms).
 const MAX_CLIENT_TIMEOUT_MS = 2 ** 31 - 1;
 // How long a wire route waits for the agent's settlement-credit check before it withholds a signed 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+// A request that repeats one of these is refused before its body is read: Node joins or drops the later copies in `req.headers`.
+const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER, EXPLICIT_RESUME_SCOPE_HEADER]);
+const DEFAULT_HTTPS_PORT = 443;
+// The header that carries a session route answer's seller-signed proof (seller-session-answer.mjs).
+const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
 export const loopbackSocket = (address) => address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
 export { SELLER_PRE_EFFECT_REFUSALS } from './seller-agent.mjs';
 // Unfinished proposals (`waiting` or `indeterminate`) retain their retry
@@ -60,13 +72,30 @@ const PROPOSAL_PATH = '/dacs/v1/agreements/proposals';
 const PAYMENT_PATH = '/dacs/v1/payments';
 const COMMITMENT_PATH = '/dacs/v1/commitments';
 const COMMITMENT_SIGNATURE_PATH = '/dacs/v1/commitments/signature';
+// The refusal of an answer whose signed CREATE pointer cannot be looked up because the seller's store cannot be read.
+const SIGNED_CREATE_UNAVAILABLE = 'signed_create_unavailable';
+// The answer a dispatched command's Base route writes in place of an HTTP response: unsigned and undecorated (the command signs
+// it), with whether a 200's credit check passed and the co-signature pass the answer carries, which the command mount runs.
+class DispatchedAnswer {
+  destroyed = false; writableEnded = false; headersSent = false; status = null; text = null; creditOk = false; pass = null;
+  writeHead(status) { this.status = status; this.headersSent = true; }
+  end(text) { this.text = text; this.writableEnded = true; }
+}
+// What a concluded attempt whose answer was not written sends.
+const unsentAnswer = (error) => (error instanceof SellerTransportError && error.code === SIGNED_CREATE_UNAVAILABLE
+  ? { status: 503, value: { error: error.code, message: error.message } } : { status: 503, value: UNCERTAIN });
 const retainsPayment = (agent, jobId) => { try { return agent.retainsPaymentWork?.(jobId) !== false; } catch { return true; } };
-const reportsDeliveryReady = (text) => {
-  try { const answer = JSON.parse(text); return answer?.status === 'payment-evidenced' && ['delivery-ready','delivered'].includes(answer.delivery?.status); } catch { return false; }
-};
 // A proposal effect is released only on the agent's proof that it signed and kept nothing.
 const retainsProposal = (agent, jobId) => { try { return agent.retainsProposalWork?.(jobId) !== false; } catch { return true; } };
 const retainedBy = (agent, path, jobId) => path === PAYMENT_PATH ? retainsPayment(agent, jobId) : path === PROPOSAL_PATH && retainsProposal(agent, jobId);
+// The answer pass of a completed proposal answer served from the cache, when that answer carries the Agreement
+// co-signature: the one the agent names for the same proposal. A co-signature the agent no longer names is refused.
+function cachedCosignature(agent, path, { status, text }, body) {
+  if (path !== PROPOSAL_PATH || status !== 200 || typeof JSON.parse(text)?.contribution?.signature?.value !== 'string') return undefined;
+  const cosignature = agent.agreementState(body.transportIdentity)?.[COSIGNATURE_ANSWER];
+  if (cosignature === undefined) throw new SellerTransportError('cosignature_answer_unavailable', 409);
+  return cosignature;
+}
 
 // What the agent holds for a table route's job, for the row's end rule. The agent settles inside its job lock, so a route
 // that retains nothing has no worker either. A route the agent cannot answer for is `unknown`, never `none`.
@@ -79,27 +108,47 @@ function routeEvidence(agent, path, jobId, outcome) {
     if (path === PAYMENT_PATH && work === false) work = agent.retainsPaymentWork?.(jobId);
   } catch { work = undefined; }
   const retained = work === true ? 'work' : work === false ? 'none' : 'unknown';
+  // A delegated payment whose Deliverable CREATE the journal proves was withheld before any broadcast was invoked.
+  let withheldNeverInvoked = false;
+  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId) === true; } catch { /* not proved */ }
   return Object.freeze({ retained, workerQuiescent: retained === 'none', signatureIntent: path === PROPOSAL_PATH && retained === 'work', createIntent: commitment && retained === 'work',
-    final: outcome.status === 200 && !outcome.retry && !outcome.noEffect });
+    final: outcome.status === 200 && !outcome.retry && !outcome.noEffect, withheldNeverInvoked });
 }
 
 const ROUTES = {
   '/dacs/v1/agreements/proposals': (agent, body, options) => agent.receiveProposal(body, options),
-  '/dacs/v1/agreements/state': (agent, body) => agent.agreementState(body.transportIdentity),
-  '/dacs/v1/commitments': (agent, body, options) => agent.commit(body, options),
+  // A state answer with a proposal also carries, on the same object, the read-only hint of the job's one withheld CREATE.
+  '/dacs/v1/agreements/state': async (agent, { transportIdentity }) => {
+    const state = agent.agreementState(transportIdentity), hint = state?.proposal ? await agent.resumeHint?.(transportIdentity) : null;
+    return hint ? Object.assign(state, { resumeHint: hint }) : state;
+  },
+  '/dacs/v1/commitments': (agent, body, options) => agent.commit(commitmentBody(body), options),
   '/dacs/v1/payments': (agent, body, options) => agent.submitPayment(body, options),
   '/dacs/v1/bundles/request': (agent, body, options) => agent.bundleRequest(body, options),
   '/dacs/v1/bundles/countersignature': (agent, body, options) => agent.countersign(body, options),
   '/dacs/v1/bundles/buyer-copy': (agent, body, options) => agent.confirmBuyerCopy(body, options),
 };
-// The routes whose successful answers carry publicSignedCreates (chain readback on).
-// The buyer takes pointers only from these answers. It never reads the answer to
-// /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it without
-// waiting); its commitment pointer comes with the ordinary commit answer that
-// follows its own Agreement readback, so the early route is not pointed.
+// The routes whose successful answers may carry publicSignedCreates. The buyer
+// takes pointers only from these answers. The host's callback adds the
+// commitment's signed CREATE to the commit answer, and the Deliverable's and the
+// delivery evidence's to a payments answer that reports its delivery ready
+// (public-signed-creates.mjs).
+// The buyer never reads the
+// answer to /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it
+// without waiting); its commitment pointer comes with the ordinary commit answer
+// that follows its own Agreement readback, so the early route is not pointed.
 const POINTED_ROUTES = new Set(['/dacs/v1/commitments', '/dacs/v1/payments']);
+// A commitment route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
+// its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
+// other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
+function commitmentBody(body) {
+  if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
+  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
+  if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
+  return { ...rest, signedProjection };
+}
 // Registered only with DACS_COMMIT_ON_SIGNATURE=on; off keeps main's route table.
-const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(body, options) };
+const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(commitmentBody(body), options) };
 
 // The ordinary completion port. A port is made for one journal and store; a receipt is issued by that port for one coordinator-issued
 // effect. Both are known only by these maps, so a copy or a look-alike object is not accepted.
@@ -220,64 +269,81 @@ function readRequest(req, timeoutMs) {
 
 // `context` (seller-context-route.mjs, seller context route) mounts the
 // Vet and Agreement-context route. Without it the route table is unchanged.
-// `wire` (a createWireContext context) moves the mounted routes of WIRE_ROUTE_PATHS onto `./wire`, with
-// the raw transport store as their only journal, and, when the context has a `publicEndpoint`, serves the signed discovery
-// document at DACS_SELLER_DISCOVERY_PATH. It needs `authentication`, naming the same seller and delegation rule and
-// made over the context's store, for the challenge and the context step; the context must be made for this `agent`.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = 8, commitOnSignature = false, publicSignedCreates = null, context = null, wire = null } = {}) {
+// `wire` (a createWireContext context made for this `agent`) is the only authenticator. It opens each request and signs each
+// answer of the routes of WIRE_ROUTE_PATHS through `./wire`, with the raw transport store as their only journal. Its signer names the seller
+// and its `requireDelegation` the delegation rule; the listing pin is the agent's own. Throws a TypeError for the removed
+// `authentication` option, and for a `wire` that createWireContext did not make for this agent.
+// `publicRoutes` (createPublicRoutes) serves the paths it names (discovery, `/health`, `/ready`, `/status`) unsigned, after the Host and
+// duplicate-header checks and before the POST-only checks: another method is refused 405 and a request with a body 413. Without it
+// those paths answer 404.
+// `listener` is the host's policy, `{ mode: 'proxy' | 'tls', expectedHost }`: `expectedHost` is the authority of the Listing's endpoint, the
+// one `Host` served (with `:443` added when it names no port), and `tls` mode serves non-loopback sockets. `now` reads the clock of the rate window.
+// A request is refused before its body is read, in this order: a non-loopback socket (no policy or proxy mode), the rate and concurrency
+// limits, a missing, repeated or other `Host` (421), a repeated content-type, content-encoding or peer header (400), then route and method.
+// With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on a public route, the
+// context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
+// the agent a one-use `admitResume`, the context step hands the header to its route (which uses it only to recover an accepted
+// admission), and every other request ignores it. Without it the header is neither read nor refused.
+// `sessionRoutes` (createDelegatedSessionRoutes) serves each exact path its `handlers` name after the checks above, the method, content
+// type and encoding, and the body limit and deadline, and before any wire envelope is read. A handler's answer is written with its status,
+// exact body and `x-dacs-session-answer` proof; its SellerTransportError is written unsigned, and any other error as 503
+// seller_session_unavailable. A connection that closes first aborts the handler's signal. Without it those paths answer 404.
+// `delegatedCommands` ({ command, handlers }, seller-delegated-commands.mjs) makes the handler a delegated host's and needs a `wire`
+// made with `requireDelegation: true` (else a TypeError). A direct request to any Base route other than the public ones is then refused
+// 403 seller_session_identity_required after route and method admission, unsigned, and POST /dacs/v1/sessions/commands serves the
+// command, which reaches a Base route only through its dispatch. Without it that path answers 404.
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
-  if (wire !== null && !authentication) throw new Error('the wire routes need the old authentication of the routes still on it');
-  if (wire !== null && ['retainsPaymentWork', 'assertSettlementCredit'].some((name) => typeof agent[name] !== 'function')) throw new TypeError('the wire routes need the agent\'s retainsPaymentWork and assertSettlementCredit');
+  if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
+  if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
+  if (typeof now !== 'function') throw new TypeError('now must be a function');
+  if (['retainsPaymentWork', 'assertSettlementCredit'].some((name) => typeof agent[name] !== 'function')) throw new TypeError('the wire routes need the agent\'s retainsPaymentWork and assertSettlementCredit');
+  const auth = wireAuthenticator(wire, agent);
   if (![bodyTimeoutMs, maxRequestsPerWindow, rateWindowMs, maxConcurrent].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error('seller transport limits must be positive integers');
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
   const routes = commitOnSignature ? SIGNATURE_ROUTES : ROUTES;
   const effectRoutes = createSellerEffectRoutes({ commitOnSignature });
-  if (authentication && (authentication.seller !== agent.claim || canonicalize(authentication.listingPin) !== canonicalize(agent.listingPin))) throw new Error('seller transport identity must match the independently configured agent');
-  if (authentication?.requireDelegation && typeof agent.transportAgreementOf !== 'function') throw new Error('delegated seller transport needs retained Agreement scope');
-  if (context !== null && (!authentication || context?.path !== SELLER_CONTEXT_PATH || context?.challengePath !== SELLER_CONTEXT_CHALLENGE_PATH || typeof authentication.store?.classify !== 'function' || !['challenge', 'reserve', 'perform', 'settled', 'reconcile'].every((name) => typeof context[name] === 'function'))) throw new Error('the seller context route needs the authenticated transport and its admission');
-  if (wire !== null && context !== null && (typeof wire.stopped !== 'function' || typeof context.challengeOnWire !== 'function')) throw new TypeError('the wire challenge route needs the host\'s stop predicate (wire.stopped) and the context route\'s challengeOnWire');
-  if (context?.handleContext !== undefined && (wire === null || typeof context.handleContext !== 'function')) throw new TypeError('the wire context route (context.handleContext) needs the wire option');
+  if (wire.signer.claim !== agent.claim) throw new Error('seller transport identity must match the independently configured agent');
+  if (wire.requireDelegation && typeof agent.transportAgreementOf !== 'function') throw new Error('delegated seller transport needs retained Agreement scope');
+  if (context !== null && (context?.path !== DACS_SELLER_HTTP_PATHS.context || context?.challengePath !== DACS_SELLER_HTTP_PATHS.contextChallenge || typeof context.challengeOnWire !== 'function' || (context.handleContext !== undefined && typeof context.handleContext !== 'function'))) throw new TypeError('the seller context route needs its paths and its wire challenge (challengeOnWire), and its context step (handleContext) must be a function when given');
+  if (typeof wire.stopped !== 'function') throw new TypeError('the wire routes need the host\'s stop predicate (wire.stopped)');
   if (publicSignedCreates !== null && typeof publicSignedCreates !== 'function') throw new Error('publicSignedCreates must be the seller\'s signed CREATE pointer function');
-  // DACS_BUYER_CHAIN_READBACK=on: a successful commit or payment answer (the
-  // only answers the buyer takes pointers from) also names the seller's
-  // current verified signed CREATEs for its job, including an answer replayed
-  // from the effect cache. The retained effect and its bytes are unchanged; a
-  // pointer that cannot be looked up, or that would make the answer too large
-  // to send, is left out, never an error. Other routes are sent as they are,
-  // and never run the seller's in-answer readback.
+  if (sessionRoutes !== null && (sessionRoutes?.handlers === null || typeof sessionRoutes?.handlers !== 'object' || !Object.values(sessionRoutes.handlers).every((handler) => typeof handler === 'function'))) {
+    throw new TypeError('sessionRoutes must be { handlers: { [path]: handler } }');
+  }
+  if (delegatedCommands !== null && wire.requireDelegation !== true) throw new TypeError('delegatedCommands needs a wire context made with requireDelegation: true');
+  // With `publicSignedCreates`, a successful commit or payment answer (the
+  // only answers the buyer takes pointers from) is offered to the callback,
+  // `(jobId, answer, path)`, which may add the seller's current verified
+  // signed CREATEs for its job, also to an answer replayed from the effect
+  // cache. Only the sent text carries them; the stored answer is unchanged. A
+  // record the callback does not find is left out, and so is an entry that
+  // would make the answer too large to send. A callback that throws (the
+  // seller's store cannot be read) refuses the answer with
+  // `signed_create_unavailable`. Other routes are sent as they are.
   const pointed = async (status, text, jobId, path) => {
     if (!publicSignedCreates || status !== 200 || !POINTED_ROUTES.has(path)) return text;
-    try {
-      const answer = JSON.parse(text), decorated = await publicSignedCreates(jobId, answer);
-      if (decorated === answer) return text;
-      const pointedText = JSON.stringify(decorated);
-      return Buffer.byteLength(pointedText) > SELLER_TRANSPORT_MAX_RESPONSE ? text : pointedText;
-    } catch { return text; }
+    const answer = JSON.parse(text);
+    let decorated;
+    try { decorated = await publicSignedCreates(jobId, answer, path); } catch (cause) { throw new SellerTransportError(SIGNED_CREATE_UNAVAILABLE, 503, { cause }); }
+    if (decorated === answer) return text;
+    const pointedText = JSON.stringify(decorated);
+    return Buffer.byteLength(pointedText) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes ? text : pointedText;
   };
-  let windowStart = Date.now();
+  const servedHosts = listener === undefined ? null : new Set([listener.expectedHost, ...(new URL(`https://${listener.expectedHost}`).port === '' ? [`${listener.expectedHost}:${DEFAULT_HTTPS_PORT}`] : [])]);
+  // `headersDistinct` keeps every copy of a header; `headers.host` keeps only the first.
+  const hostServed = (req) => { const hosts = req.headersDistinct.host; return hosts?.length === 1 && servedHosts.has(hosts[0].toLowerCase()); };
+  const repeatsSingleValueHeader = (req) => SINGLE_VALUE_HEADERS.some((name) => req.headersDistinct[name]?.length > 1);
+  let windowStart = now();
   let requests = 0;
   let active = 0;
-  // The two authenticators. Each opens a request (`{ body, read, readbackOnly(), reserveOptions }`), signs an answer
-  // (`undefined` sends it unsigned), encodes the text a stored answer keeps, and names the store that journals the route.
-  const oldAuth = authentication && Object.freeze({
-    store: authentication.store,
-    encode: (text) => text,
-    open: ({ header, onOpened, ...input }) => {
-      const request = authentication.readRequest(header);
-      onOpened(request);
-      authentication.validate(request, { ...input, agreement: agent.transportAgreementOf?.(request.jobId) });
-      return { body: input.body, read: false, readbackOnly: () => authentication.readbackOnly?.(request) === true, reserveOptions: undefined };
-    },
-    sign: (request, status, text) => authentication.responseHeader(request, status, text),
-  });
-  const wireAuth = wire === null ? null : wireAuthenticator(wire, agent, authentication);
-  // The headers of one answer, signed over its exact text by `auth` (the request's authenticator) when there is an authenticated request.
-  const signedHeaders = async (auth, status, text, request, close = false) => {
+  // The headers of one answer, signed over its exact text by the wire when there is an authenticated request.
+  const signedHeaders = async (status, text, request, close = false) => {
     const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', ...(close ? { connection: 'close' } : {}) };
-    if (Buffer.byteLength(text) > SELLER_TRANSPORT_MAX_RESPONSE) throw new SellerTransportError('seller_response_too_large', 503);
-    if (auth && request) {
+    if (Buffer.byteLength(text) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) throw new SellerTransportError('seller_response_too_large', 503);
+    if (request) {
       const signature = await auth.sign(request, status, text);
-      if (signature !== undefined) headers[SELLER_TRANSPORT_HEADER] = signature;
+      if (signature !== undefined) headers[DACS_SELLER_HTTP_HEADER] = signature;
     }
     return headers;
   };
@@ -286,246 +352,296 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     res.writeHead(status, headers);
     res.end(text);
   };
-  // A wire route sends a signed 200 only once the agent's credit check has settled within its deadline. A failure, a rejection or
+  // What a request whose own answer cannot be sent gets: 503 operation_uncertain, unsigned, never a definite refusal.
+  const writeUncertain = (res) => {
+    if (!res.headersSent && !res.destroyed) { res.writeHead(503, { 'content-type': 'application/json', connection: 'close' }); res.end('{"error":"operation_uncertain"}'); }
+  };
+  // An answer that carries the Agreement co-signature is written only inside its answer pass, by the pass's last synchronous
+  // check: the response must still be open and, unless the signature's earlier transmission was already acknowledged (this
+  // send is then a readback of it), the request's context session must not have ended. The answer may already be stored
+  // then; a refusal leaves it stored, unacknowledged and unwritten, and only the refusal is sent.
+  const assertAnswerable = (res, request) => ({ readback = false } = {}) => {
+    if (res.destroyed || res.writableEnded) throw new SellerTransportError('response_closed', 503);
+    if (!readback) auth.store.assertSession(request);
+  };
+  // A route sends a signed 200 only once the agent's credit check has settled within its deadline. A failure, a rejection or
   // a missed deadline throws, and a result that comes later releases nothing.
-  const creditHeld = (jobId) => boundedCall(() => agent.assertSettlementCredit(jobId), { timeoutMs: SETTLEMENT_CREDIT_TIMEOUT_MS });
-  // Sends one answer: signed, then for a 200 the credit check, then written.
-  const sender = (auth) => async (res, status, body, request, { close = false, text = JSON.stringify(body) } = {}) => {
-    const headers = await signedHeaders(auth, status, text, request, close);
-    if (status === 200 && request) {
-      if (auth && auth === wireAuth) await creditHeld(request.jobId);
-      else if (!res.destroyed && !res.writableEnded) agent.assertSettlementCredit?.(request.jobId);
+  // A dispatched answer records that its check passed.
+  const creditHeld = async (jobId, res) => {
+    await boundedCall(() => agent.assertSettlementCredit(jobId), { timeoutMs: SETTLEMENT_CREDIT_TIMEOUT_MS });
+    if (res instanceof DispatchedAnswer) res.creditOk = true;
+  };
+  // A dispatched answer is signed by its command, so its route signs nothing.
+  const signerOf = (res, request) => (res instanceof DispatchedAnswer ? null : request);
+  // Writes an answer inside its co-signature pass; a dispatched answer is written at once and keeps the pass for the command mount.
+  const writeThroughPass = (res, request, cosignature, writeAnswer) => {
+    if (!(res instanceof DispatchedAnswer)) return cosignature.send({ recheck: assertAnswerable(res, request), write: writeAnswer });
+    res.pass = cosignature;
+    writeAnswer();
+  };
+  // Sends one answer: signed, then for a 200 the credit check, then written. An answer that carries the Agreement
+  // co-signature is written inside its answer pass (`cosignature`), right after the pass's checks; a refusal writes nothing.
+  const send = async (res, status, body, request, { close = false, text = JSON.stringify(body), cosignature } = {}) => {
+    const headers = await signedHeaders(status, text, signerOf(res, request), close);
+    if (status === 200 && request) await creditHeld(request.jobId, res);
+    if (cosignature === undefined) write(res, status, headers, text);
+    else await writeThroughPass(res, request, cosignature, () => write(res, status, headers, text));
+  };
+  // An unsigned refusal: a SellerTransportError's or WireError's own status and code, anything else 503 operation_uncertain.
+  const refuseUnsigned = (res, error, options) => {
+    const known = error instanceof SellerTransportError || error instanceof WireError;
+    return send(res, known ? error.status : 503, known ? { error: error.code, message: error.message } : UNCERTAIN, null, options);
+  };
+  // The public routes carry no response envelope (the discovery document is signed as a document); only a GET with no body is served.
+  const servePublic = async (req, res) => {
+    if (req.method !== 'GET') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
+    if ((req.headers['content-length'] ?? '0') !== '0' || req.headers['transfer-encoding'] !== undefined) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
+    const { status, bytes } = await publicRoutes.answer(req.url);
+    write(res, status, await signedHeaders(status, bytes, null), bytes);
+  };
+  // A session route's answer and proof within their bounds, or its refusal unsigned; the handler's signal aborts if the connection closes first.
+  const serveSession = async (handler, res, rawBody, body) => {
+    const controller = new AbortController();
+    const abortOnClose = () => { if (!res.writableFinished) controller.abort(); };
+    res.once('close', abortOnClose);
+    try {
+      const { status, bodyBytes, proofHeader } = await handler({ rawBody, body, signal: controller.signal });
+      const headers = await signedHeaders(status, bodyBytes, null);
+      if (Buffer.byteLength(proofHeader) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) throw new SellerTransportError('seller_response_too_large', 503);
+      write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
+    } catch (error) {
+      const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
+      await send(res, refusal.status, { error: refusal.code, message: refusal.message }, null);
+    } finally {
+      res.off('close', abortOnClose);
     }
-    write(res, status, headers, text);
   };
-  // The discovery document is public, so it is signed as a document and carries no response envelope; a GET with a body is refused.
-  const serveDiscovery = async (req, res) => {
-    const unsent = sender(null);
-    if (req.method !== 'GET') return await unsent(res, 405, { error: 'method_not_allowed' }, null, { close: true });
-    if ((req.headers['content-length'] ?? '0') !== '0' || req.headers['transfer-encoding'] !== undefined) return await unsent(res, 413, { error: 'body_too_large' }, null, { close: true });
-    const text = Buffer.from(await signedDiscovery(wire, agent.listingPin)).toString('utf8');
-    write(res, 200, await signedHeaders(null, 200, text, null), text);
-  };
-  return async (req, res) => {
-    // One authenticator per route, chosen here: the wire's for the routes it opens, the old server auth for every other.
-    const wireChallenge = wireAuth !== null && context !== null && req.url === SELLER_CONTEXT_CHALLENGE_PATH;
-    const wireContextStep = wireAuth !== null && typeof context?.handleContext === 'function' && req.url === SELLER_CONTEXT_PATH;
-    const auth = wireChallenge || wireContextStep || (wireAuth !== null && WIRE_ROUTE_PATHS.includes(req.url)) ? wireAuth : oldAuth;
-    const send = sender(auth);
+  // The public routes, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
+  const refuseMisplacedResume = (resumeHeader) => { if (resumeHeader !== null) throw new SellerTransportError('explicit_resume_mismatch', 409); };
+  // The Base route of an exact request path, if any: its table entry, or the context challenge or context step.
+  const baseRouteOf = (path, table = routes) => ({ route: table[path], contextChallenge: context !== null && path === DACS_SELLER_HTTP_PATHS.contextChallenge,
+    contextStep: typeof context?.handleContext === 'function' && path === DACS_SELLER_HTTP_PATHS.context });
+  // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
+  // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, table }) => {
     let request;
     let reservation;
-    let body;
-    let settled = null;
-    let fenced = null;
-    let counted = false;
-    // A wire attempt is answered once, in this order: sign its exact bytes, await the credit check of a 200, end the attempt
+    let body = admittedBody;
+    let bootstrapScope;
+    const { route, contextChallenge, contextStep } = baseRouteOf(path, table);
+    // An attempt is answered once, in this order: sign its exact bytes, await the credit check of a 200, end the attempt
     // through `end` (which first checks the attempt is still current), write. Nothing is awaited between that check and the write.
-    const wired = wireAuth !== null && auth === wireAuth;
     // Only the routes the wire serves have table rows, looked up by their exact path.
-    const rowOfRoute = () => (wired ? effectRoutes[req.url] : undefined);
+    const rowOfRoute = () => effectRoutes[path];
     let concluded = false, delivered = false;
     // A payment's final answer is stored and signed only after its sources are read again, passively. A failure throws before anything
     // is concluded: the attempt stays open and the refusal is answered with its cause.
     const revalidateFinalPayment = async (outcome) => {
       const row = rowOfRoute();
-      if (row === undefined || req.url !== PAYMENT_PATH || outcome.status !== 200) return;
+      if (row === undefined || path !== PAYMENT_PATH || outcome.status !== 200) return;
       let text;
       try { text = auth.encode(JSON.stringify(outcome.value)); } catch { return; /* an answer that cannot be stored is refused below */ }
-      if (row.endAfter({ ...outcome, text }, routeEvidence(agent, req.url, request.jobId, outcome)).kind === 'outcome') {
+      if (row.endAfter({ ...outcome, text }, routeEvidence(agent, path, request.jobId, outcome)).kind === 'outcome') {
         await row.revalidate({ agent, jobId: request.jobId, outcome: { status: outcome.status, text } });
       }
     };
-    const conclude = async (outcome, end) => {
+    // The answer pass of a stored answer that carries the Agreement co-signature, set by `conclude` and run by `transmitted`
+    // once the agent's job lock is released, so the buyer's next request does not meet a job the pass still holds.
+    let transmit = null, written = false;
+    // A refusal that withheld an answer carrying the Agreement co-signature (the reservation check's before it is stored, or
+    // the answer pass's): the refusal is answered, with its own code and status.
+    const answerWithheld = (error) => send(res, Number.isSafeInteger(error.status) ? error.status : 503, { error: String(error.code ?? 'answer_withheld'), message: String(error.message) }, request);
+    let withheld = null;
+    // Runs that pass, whose own checks decide whether the answer goes out: it is written to the response inside the pass,
+    // after the pass's checks and before its acknowledgement. A refusal withholds it: the stored answer is sent only through
+    // a later pass. Once written, a lost acknowledgement record leaves the history at `dispatch-started`, which reads as unknown.
+    const transmitted = async () => {
+      const pass = transmit;
+      if (pass === null) return;
+      transmit = null;
+      try { await pass(); } catch (error) { if (!written) await answerWithheld(error); }
+    };
+    const conclude = async (outcome, end, recheck = () => {}) => {
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       await revalidateFinalPayment(outcome);
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       concluded = true;
-      const text = auth.encode(JSON.stringify(outcome.value)), sent = await pointed(outcome.status, text, request.jobId, req.url);
-      const headers = await signedHeaders(auth, outcome.status, sent, request);
-      if (outcome.status === 200) await creditHeld(request.jobId);
+      // A dispatched answer is not pointed here: its command decorates it.
+      const text = auth.encode(JSON.stringify(outcome.value)), sent = res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
+      const headers = await signedHeaders(outcome.status, sent, signerOf(res, request));
+      if (outcome.status === 200) await creditHeld(request.jobId, res);
+      // An answer that carries the co-signature is that signature's transmission: it is stored here, after its reservation check,
+      // and written only by its answer pass (`transmitted`), as a repeat served from the cache and a state read are.
+      const cosignature = outcome.status === 200 ? outcome.value?.[COSIGNATURE_ANSWER] : undefined;
+      if (cosignature === undefined) { end(text); delivered = true; write(res, outcome.status, headers, sent); return; }
+      try { recheck(); } catch (error) { withheld = error; throw error; }
       end(text);
-      settled = outcome; delivered = true;
-      write(res, outcome.status, headers, sent);
+      delivered = true;
+      transmit = () => writeThroughPass(res, request, cosignature, () => { write(res, outcome.status, headers, sent); written = true; });
     };
     // The options an answer is stored with: its classification and, for a route with a row, the row's end decision for the exact text.
     const endOptions = (outcome, text) => {
       const row = rowOfRoute();
-      return { noEffect: outcome.noEffect, retry: outcome.retry, ...(row === undefined ? {} : { decision: row.endAfter({ ...outcome, text }, routeEvidence(agent, req.url, request.jobId, outcome)) }) };
+      return { noEffect: outcome.noEffect, retry: outcome.retry, ...(row === undefined ? {} : { decision: row.endAfter({ ...outcome, text }, routeEvidence(agent, path, request.jobId, outcome)) }) };
     };
-    const finishWith = (outcome) => {
-      if (wired) return conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)));
-      if (authentication) auth.store.finish(reservation, outcome.status, auth.encode(JSON.stringify(outcome.value)), { noEffect: outcome.noEffect, retry: outcome.retry });
-      return (settled = outcome);
-    };
+    const finishWith = (outcome) => conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)), () => auth.store.assertPending(reservation));
     try {
-      if (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress)) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
-      if (Date.now() - windowStart >= rateWindowMs) { windowStart = Date.now(); requests = 0; }
+      // Before the wire opens the request: the buyer's own signature (refused here before any authority read), then a scope for this request only.
+      bootstrapScope = wire.bootstrap?.enter(header);
+      // The context step answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
+      if (contextStep) {
+        const answer = await context.handleContext({ rawBody, header, method, path, resumeHeader });
+        if (answer.request) onOpened(answer.request);
+        return await send(res, answer.status, null, answer.request, { text: answer.text });
+      }
+      const opening = (authenticated) => { request = authenticated; onOpened(authenticated); };
+      if (contextChallenge) {
+        refuseMisplacedResume(resumeHeader);
+        const answer = await context.challengeOnWire(wire, { header, method, path, rawBody, body, onOpened: opening });
+        return await send(res, 200, answer, request, { text: auth.encode(JSON.stringify(answer)) });
+      }
+      const opened = await auth.open({ header, method, path, rawBody, body, onOpened: opening });
+      body = opened.body;
+      // The one-use explicit resume of this request, made only for a route that can resume a CREATE; it verifies nothing until used.
+      const admitResume = () => (resumeHeader !== null && resumeRouteKinds(path).length > 0
+        ? { admitResume: explicitResume.admitterFor({ header: resumeHeader, request, delegation: opened.delegation }) } : {});
+      // A signed read reserves and completes nowhere: it answers from the agent's current state.
+      if (opened.read) {
+        refuseMisplacedResume(resumeHeader);
+        const outcome = transportOutcome(path, { answer: await route(agent, body, {}) }, { retained: false });
+        // A read that carries the Agreement co-signature transmits it too, inside its answer pass.
+        return await send(res, outcome.status, outcome.value, request, { cosignature: outcome.value?.[COSIGNATURE_ANSWER] });
+      }
+      // A stopped host (shutdown or KILL) answers every effect route with a signed refusal before it reserves or runs anything,
+      // replays and uncertain reconciliations included.
+      const stop = readStopPredicate(wire.stopped);
+      if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+      // Payment evidence is taken only on an assembled settlement profile.
+      if (path === PAYMENT_PATH) agent.assertAuthenticatedPayment?.();
+      // A commitment whose projection text cannot be read is refused before anything is reserved.
+      if (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH) commitmentBody(body);
+      reservation = await auth.store.reserve(request);
+      const readbackOnly = opened.readbackOnly();
+      if (reservation.disposition === 'cached') {
+        // A completed answer is signed again only after its sources are read again; a refusal withholds it and rewrites nothing.
+        // A payment replay is rechecked on a fresh clock first, unless an expired delegation admitted it for stored readback only.
+        // A completed payment answers only the claim it was made for: another transaction or payer is refused, as the payment itself refuses it.
+        if (path === PAYMENT_PATH) {
+          if (!readbackOnly) await opened.recheck();
+          if (agent.retainsPaymentWork(request.jobId) && !agent.retainsPaymentClaim(request.jobId, body)) throw new SellerTransportError('payment_already_recorded', 409);
+        }
+        await rowOfRoute()?.revalidate({ agent, jobId: request.jobId, outcome: { status: reservation.status, text: reservation.text } });
+        const text = res instanceof DispatchedAnswer ? reservation.text : await pointed(reservation.status, reservation.text, request.jobId, path);
+        return await send(res, reservation.status, null, request, { text, cosignature: cachedCosignature(agent, path, reservation, body) });
+      }
+      if (reservation.disposition === 'uncertain') {
+        // A request its expired delegation admits only for readback reconciles read only.
+        const readOnly = opened.readbackOnly();
+        // One fenced recovery (seller-agent.mjs reconcileTransport): the
+        // agent claims this exact effect inside its job fence before it
+        // restores or runs anything, and settles it there. Only an answer
+        // the store settled is sent; anything else stays uncertain.
+        let claimed = null;
+        const reconcile = (outcome) => (text) => auth.store.reconcile(claimed, request, outcome.status, text, endOptions(outcome, text));
+        const transport = Object.freeze({
+          claim: () => (claimed = auth.store.claim(reservation, request, { live: !readOnly })),
+          settle: (outcome) => {
+            if (!claimed) throw new SellerTransportError('peer_reconciliation_conflict', 503);
+            return conclude(outcome, reconcile(outcome), () => claimed.check());
+          },
+        });
+        if (typeof agent.reconcileTransport === 'function') {
+          // The stored request keeps its body as received; the agent takes a commitment's projection text parsed.
+          const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH ? commitmentBody(body) : body;
+          await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume }));
+        }
+        if (delivered) return await transmitted();
+        return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
+      }
+      // One classification (seller-agent.mjs transportOutcome). An agent run checks its reservation inside its job fence before
+      // any work and settles there, so the attempt is answered where it is settled.
+      const classified = (result) => transportOutcome(path, result, { retained: retainedBy(agent, path, request?.jobId ?? body?.jobId) });
+      const transport = Object.freeze({ path, check: () => auth.store.assertPending(reservation), settle: finishWith });
+      const answer = await route(agent, body, { transport, ...admitResume() });
+      if (!delivered) await finishWith(classified({ answer }));
+      await transmitted();
+    } catch (error) {
+      if (delivered) return await transmitted();
+      if (withheld !== null) return await answerWithheld(withheld);
+      const beforeEffect = !reservation || reservation.disposition !== 'perform';
+      // A refusal keeps its code, status and cause, never `operation_uncertain`. After the effect started, only the
+      // refusal to store an unsignable answer and a source that cannot confirm a final answer do; any other error leaves the effect uncertain.
+      const refusal = !concluded && (error instanceof SellerTransportError || error instanceof WireError) && (beforeEffect || ['outgoing_body_rejected', 'seller_source_unavailable'].includes(error.code));
+      // An attempt whose answer failed before it was written (a superseded attempt, a failed signer or credit check) never sends that
+      // answer: its outcome is uncertain. An answer whose signed CREATE could not be looked up is refused with that code instead; it is
+      // not stored either, and the attempt stays open.
+      const outcome = concluded ? unsentAnswer(error) : (refusal ? { status: error.status, value: { error: error.code, message: refusalMessage(error.message, CAUSE_ANSWERED_REFUSALS.has(error.code) && typeof error.cause === 'string' ? error.cause : undefined) } }
+        : transportOutcome(path, { error }, { retained: retainedBy(agent, path, request?.jobId ?? body?.jobId) }));
+      let { status, value: answer } = outcome;
+      if (reservation?.disposition === 'perform' && !concluded) {
+        try { return await finishWith(outcome); } catch { if (delivered) return; ({ status, value: answer } = { status: 503, value: UNCERTAIN }); }
+      }
+      const close = status === 408 || status === 413;
+      try { return await send(res, status, answer, request, { close }); } catch {
+        // A refusal before any effect that cannot be signed still goes out as itself, unsigned: its cause is never lost.
+        try { if (refusal && beforeEffect && request) return await send(res, status, answer, null, { close }); } catch { /* the 503 below */ }
+        // A failed seller signer or journal cannot turn into a definite refusal.
+        writeUncertain(res);
+      }
+    } finally {
+      bootstrapScope?.end();
+    }
+  };
+  // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry; the ordinary route keeps the direct one.
+  const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
+  // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
+  const runBaseRoute = async ({ path, header, rawBody, body, onOpened }) => {
+    const answer = new DispatchedAnswer();
+    await runRoute(answer, { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes });
+    return answer;
+  };
+  const delegated = delegatedCommands === null ? null
+    : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
+  return async (req, res) => {
+    let counted = false;
+    try {
+      if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
+      if (now() - windowStart >= rateWindowMs) { windowStart = now(); requests = 0; }
       if (++requests > maxRequestsPerWindow || active >= maxConcurrent) return await send(res, 429, { error: 'seller_rate_limited' }, null, { close: true });
       active++; counted = true;
-      if (wire?.publicEndpoint != null && req.url === DACS_SELLER_DISCOVERY_PATH) return await serveDiscovery(req, res);
+      if (servedHosts !== null && !hostServed(req)) return await send(res, 421, { error: 'host_not_served' }, null, { close: true });
+      if (repeatsSingleValueHeader(req)) return await send(res, 400, { error: 'duplicate_header' }, null, { close: true });
+      const resumeHeader = explicitResume === null ? null : carryResumeHeader(req.headers);
+      if (publicRoutes?.serves(req.url)) { refuseMisplacedResume(resumeHeader); return await servePublic(req, res); }
       // Match the raw request target exactly: query strings, alternate paths
       // and encoded aliases cannot evade the path authenticated by the peer.
-      const contextChallenge = context !== null && req.url === SELLER_CONTEXT_CHALLENGE_PATH;
-      const contextStep = context !== null && req.url === SELLER_CONTEXT_PATH;
-      const route = contextChallenge ? () => {} : contextStep ? (_agent, body) => context.perform(body) : routes[req.url];
-      if (!route) return await send(res, 404, { error: 'not_found' }, null, { close: true });
+      const { route, contextChallenge, contextStep } = baseRouteOf(req.url);
+      const sessionHandler = sessionRoutes !== null && Object.hasOwn(sessionRoutes.handlers, req.url) ? sessionRoutes.handlers[req.url] : null;
+      const commandRoute = delegated !== null && req.url === DELEGATED_COMMANDS_PATH;
+      if (!route && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await send(res, 404, { error: 'not_found' }, null, { close: true });
       if (req.method !== 'POST') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
+      // A delegated host serves a Base route only to a dispatched command, never to a direct request; the refusal leaves the body unread.
+      if (delegated !== null && sessionHandler === null && !commandRoute) {
+        try { delegated.admitDelegatedBasePath({ path: req.url, dispatch: null }); } catch (error) { return await refuseUnsigned(res, error, { close: true }); }
+      }
+      // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
+      // scope pointer, before the command is admitted.
+      let explicitResumeScope = null;
+      if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); }
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await send(res, 415, { error: 'json_required' }, null, { close: true });
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
       const rawBody = await readRequest(req, bodyTimeoutMs);
+      let body;
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
-      if (authentication) {
-        // The context step on the wire answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
-        if (wireContextStep) {
-          const answer = await context.handleContext({ rawBody, header: req.headers[SELLER_TRANSPORT_HEADER], method: req.method, path: req.url });
-          return await send(res, answer.status, null, answer.request, { text: answer.text });
-        }
-        if (wireChallenge) {
-          const answer = await context.challengeOnWire(wire, { header: req.headers[SELLER_TRANSPORT_HEADER], method: req.method, path: req.url, rawBody, body, onOpened: (authenticated) => { request = authenticated; } });
-          return await send(res, 200, answer, request, { text: auth.encode(JSON.stringify(answer)) });
-        }
-        let opened;
-        try {
-          opened = await auth.open({ header: req.headers[SELLER_TRANSPORT_HEADER], method: req.method, path: req.url, rawBody, body, onOpened: (authenticated) => { request = authenticated; },
-            ...(contextStep && context.onRejectedBody ? {onRejectedBody:()=>context.onRejectedBody(request,body,authentication.store)} : {}) });
-        } catch (error) { if (contextStep && request) context.attemptRefused?.(request, error?.code); throw error; }
-        body = opened.body;
-        // A signed read reserves and completes nowhere: it answers from the agent's current state.
-        if (opened.read) {
-          const outcome = transportOutcome(req.url, { answer: await route(agent, body, {}) }, { retained: false });
-          return await send(res, outcome.status, outcome.value, request);
-        }
-        // Payment evidence is taken only on an assembled settlement profile, whichever auth opened the request.
-        if (req.url === PAYMENT_PATH) agent.assertAuthenticatedPayment?.();
-        if (contextChallenge) return await send(res, 200, await context.challenge(request, body, authentication.store), request);
-        // The context step reads the journal first and runs its admission only
-        // for new work, recording the start in the reserve transaction. A wire request's
-        // reservation keeps the job's TP-1 tuple in the same transaction.
-        reservation = contextStep ? await context.reserve(request, body, authentication.store) : await auth.store.reserve(request, body, opened.reserveOptions);
-        if (reservation.disposition === 'cached' && !wired) agent.assertSettlementCredit?.(request.jobId);
-        if (reservation.disposition === 'cached' && reservation.status === 200 && rowOfRoute() === undefined && ['/dacs/v1/commitments','/dacs/v1/commitments/signature'].includes(req.url)) {
-          // Without a table row (a handler composed without the wire), the commitment is already anchored: a failed readback (closed buyer access, an Agreement
-          // not readable now) cannot refuse it, so it answers retryable, never as a definite refusal.
-          let answer;
-          try { answer = await agent.readCommitment({jobId:request.jobId,signedProjection:body.signedProjection,
-            signatureAgreement:req.url==='/dacs/v1/commitments/signature'?body.agreement:undefined}); }
-          catch (cause) { throw new SellerTransportError('commitment_readback_required',503,{cause}); }
-          if (!['committed','commitment-held'].includes(answer?.status)) throw new SellerTransportError('commitment_readback_required',503);
-          return await send(res,200,answer,request,{text:await pointed(200,JSON.stringify(answer),request.jobId,req.url)});
-        }
-        const readbackOnly = opened.readbackOnly();
-        if (reservation.disposition === 'cached' && req.url === PAYMENT_PATH && !wired && reportsDeliveryReady(reservation.text)) {
-          // Without the wire, a cached completed answer is only a record of it. Under a live
-          // delegation the agent authenticates the payment evidence and reads
-          // the Deliverable again, and what it answers now is sent, never the
-          // saved success. An expired delegation admits journaled readback
-          // only, so that refresh (which may publish new delivery evidence)
-          // never runs; the saved answer alone authenticates nothing, so the
-          // claim is held instead of replayed as delivered.
-          if (readbackOnly) {
-            const answer = { status: 'held', reason: 'peer_delegation_expired: a completed delivery answer is authenticated only under a live session delegation' };
-            return await send(res, 200, answer, request, { text: await pointed(200, JSON.stringify(answer), request.jobId, req.url) });
-          }
-          // A cached refresh owns no pending reservation. Recheck its live
-          // authority inside the agent's job fence, including after restore.
-          const transport = Object.freeze({ check: () => authentication.assertLive(request) });
-          const answer = await route(agent, body, { transport }), text = JSON.stringify(answer);
-          return await send(res, 200, answer, request, { text: await pointed(200, text, request.jobId, req.url) });
-        }
-        if (reservation.disposition === 'cached') {
-          // A completed answer of a table route is signed again only after its sources are read again; a refusal withholds it and rewrites nothing.
-          // A wire payment replay is rechecked on a fresh clock first, unless an expired delegation admitted it for stored readback only.
-          // A completed payment answers only the claim it was made for: another transaction or payer is refused, as the payment itself refuses it.
-          if (wired && req.url === PAYMENT_PATH) {
-            if (!readbackOnly) await opened.recheck();
-            if (agent.retainsPaymentWork(request.jobId) && !agent.retainsPaymentClaim(request.jobId, body)) throw new SellerTransportError('payment_already_recorded', 409);
-          }
-          await rowOfRoute()?.revalidate({ agent, jobId: request.jobId, outcome: { status: reservation.status, text: reservation.text } });
-          return await send(res, reservation.status, null, request, { text: await pointed(reservation.status, reservation.text, request.jobId, req.url) });
-        }
-        if (reservation.disposition === 'uncertain') {
-          // A request its expired delegation admits only for readback reconciles read only.
-          const readOnly = opened.readbackOnly();
-          if (!contextStep) {
-            // One fenced recovery (seller-agent.mjs reconcileTransport): the
-            // agent claims this exact effect inside its job fence before it
-            // restores or runs anything, and settles it there. Only an answer
-            // the store settled is sent; anything else stays uncertain.
-            let claimed = null;
-            const reconcile = (outcome) => (text) => auth.store.reconcile(claimed, request, outcome.status, text, endOptions(outcome, text));
-            const transport = Object.freeze({
-              claim: () => (claimed = auth.store.claim(reservation, request, { live: !readOnly })),
-              settle: (outcome) => {
-                if (!claimed || settled) throw new SellerTransportError('peer_reconciliation_conflict', 503);
-                if (wired) return conclude(outcome, reconcile(outcome));
-                reconcile(outcome)(auth.encode(JSON.stringify(outcome.value)));
-                settled = outcome;
-              },
-            });
-            if (typeof agent.reconcileTransport === 'function' && typeof auth.store.claim === 'function') {
-              const row = rowOfRoute();
-              await (row === undefined ? agent.reconcileTransport({ request, body, rawBody, readOnly, transport }) : row.recover({ agent, request, body, rawBody, transport }));
-            }
-            if (delivered) return;
-            if (!settled) return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
-            return await send(res, settled.status, settled.value, request, { text: await pointed(settled.status, JSON.stringify(settled.value), request.jobId, req.url) });
-          }
-          if (authentication.store.contextHoldState?.({ jobId: request.jobId, effect: reservation.effectKey }) === 'pending') return await send(res, 503, { error: 'operation_uncertain', message: 'The retained context still has a pending owner.' }, request);
-          const proof = typeof authentication.store.reconcile === 'function' ? await context.reconcile({ request, body, rawBody, ...(readOnly ? { readOnly } : {}) }) : null;
-          if (proof?.disposition === 'present') {
-            const text = JSON.stringify(proof.value);
-            authentication.store.reconcile(reservation, request, 200, text);
-            await context.settled({ jobId: request.jobId, hold: reservation.effectKey });
-            return await send(res, 200, proof.value, request, { text: await pointed(200, text, request.jobId, req.url) });
-          }
-          // The second exception: the context route proved a shutdown cut its step
-          // before anything of it was signed or sent; the same effect runs
-          // again below under the reservation the journal hands back.
-          const resumed = !readOnly && contextStep && proof?.disposition === 'resume' && typeof context.resume === 'function' ? await context.resume(reservation, request, authentication.store, proof) : null;
-          if (resumed?.disposition !== 'perform') return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; it was not performed again.' }, request);
-          reservation = resumed;
-        }
-      }
-      // One classification (seller-agent.mjs transportOutcome). An agent run
-      // checks its reservation inside its job fence before any work and
-      // settles there; a route without the fence is classified here when it
-      // returns. A resumed context step has written before: no answer of it deletes its records.
-      // A wire attempt is answered where it is settled, inside the fence when there is one.
-      const classified = (result) => transportOutcome(req.url, result, { retained: retainedBy(agent, req.url, request?.jobId ?? body?.jobId), resumed: reservation?.resumed === true });
-      const transport = authentication && !contextStep ? Object.freeze({ path: req.url, check: () => auth.store.assertPending(reservation), settle: (outcome) => wired ? finishWith(outcome) : void (fenced = finishWith(outcome)) }) : undefined;
-      const answer = await route(agent, body, { transport });
-      if (wired) { if (!delivered) await finishWith(classified({ answer })); return; }
-      const outcome = settled ?? finishWith(classified({ answer }));
-      if (contextStep) await context.settled(reservation.contextHold);
-      return await send(res, outcome.status, outcome.value, request, { text: await pointed(outcome.status, JSON.stringify(outcome.value), request?.jobId ?? body.jobId, req.url) });
+      // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
+      if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
+      if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope);
+      return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
-      if (delivered) return;
-      const beforeEffect = !reservation || reservation.disposition !== 'perform';
-      // A wire refusal keeps its code, status and cause, never `operation_uncertain`. After the effect started, only the
-      // refusal to store an unsignable answer and a source that cannot confirm a final answer do; any other error leaves the effect uncertain.
-      const refusal = !concluded && (error instanceof SellerTransportError || error instanceof WireError) && (beforeEffect || ['outgoing_body_rejected', 'seller_source_unavailable'].includes(error.code));
-      // A refusal the agent settled inside its fence is answered as settled. A wire attempt whose answer failed before it was
-      // written (a superseded attempt, a failed signer or credit check) never sends that answer: its outcome is uncertain.
-      const outcome = concluded ? { status: 503, value: UNCERTAIN } : fenced ?? (refusal ? { status: error.status, value: { error: error.code, message: error.message, ...(CAUSE_ANSWERED_REFUSALS.has(error.code) && typeof error.cause === 'string' ? { cause: error.cause } : {}) } }
-        : transportOutcome(req.url, { error }, { retained: retainedBy(agent, req.url, request?.jobId ?? body?.jobId), resumed: reservation?.resumed === true }));
-      let { status, value: answer } = outcome;
-      if (wired && reservation?.disposition === 'perform' && !concluded) {
-        try { return await finishWith(outcome); } catch { if (delivered) return; ({ status, value: answer } = { status: 503, value: UNCERTAIN }); }
-      } else if (authentication && reservation?.disposition === 'perform' && !settled) {
-        try { auth.store.finish(reservation, status, auth.encode(JSON.stringify(answer)), { noEffect: outcome.noEffect, retry: outcome.retry }); } catch { /* durable intent remains uncertain */ }
-        // The context step has ended either way: its unused write reservation
-        // is released (its writes keep their own rows; it runs again only as a resume).
-        if (context !== null && req.url === SELLER_CONTEXT_PATH) try { await context.settled(reservation.contextHold); } catch { /* retain the uncertain hold; still answer below */ }
-      }
-      const close = status === 408 || status === 413;
-      try { return await send(res, status, answer, request, { close }); } catch {
-        // A wire refusal before any effect that cannot be signed still goes out as itself, unsigned: its cause is never lost.
-        try { if (refusal && beforeEffect && auth === wireAuth && request) return await send(res, status, answer, null, { close }); } catch { /* the 503 below */ }
-        // A failed seller signer or journal cannot turn into a definite refusal.
-        if (!res.headersSent && !res.destroyed) { res.writeHead(503, { 'content-type': 'application/json', connection: 'close' }); res.end('{"error":"operation_uncertain"}'); }
-      }
+      // A request refused before its route ran was never opened: its refusal goes out unsigned.
+      try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
     } finally {
       if (counted) active--;
     }
@@ -563,7 +679,6 @@ const TLS_CODES = new Set(['CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO
 const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_SOCKET']);
 const TIMEOUT_CODES = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 function failureCause(error, phase, signal) {
-  if (phase === 'client-sign') return 'client-sign';
   if (signal?.aborted) return 'timeout';
   // Node fetch wraps TLS/socket errors in `cause`. Inspect only bounded
   // machine codes, never error messages, peer metadata or certificate bytes.
@@ -585,48 +700,30 @@ export class SellerRefusedError extends Error {
   }
 }
 
-/**
- * Waits for a response verification (an adapter's value or Promise) for at most `timeLeftMs` whole milliseconds, and returns its
- * result. Throws its rejection unchanged, or a `TimeoutError` at the deadline: a result that comes later releases nothing and is
- * never an unhandled rejection. With no time left (a response that arrived at or after the deadline) it throws that
- * `TimeoutError` without starting the verification. A synchronous adapter that throws is the same refusal as an asynchronous one.
- */
-function verifiedWithin(verify, timeLeftMs) {
-  if (timeLeftMs <= 0) return Promise.reject(new DOMException('the response arrived after the client deadline', 'TimeoutError'));
-  return boundedCall(verify, { timeoutMs: timeLeftMs });
-}
-
 export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, timeoutMs = 15000, authentication, commitOnSignature = false }) {
   assertKitOperationAdmitted('createSellerAgentClient');
+  if (authentication !== undefined) throw new OperationError('seller_client_signing_unsupported', 'the kit client sends unsigned requests only; a buyer that signs uses the client package');
   const base = new URL(String(url).replace(/\/$/, ''));
   if (!LOOPBACK_HOSTS.has(base.hostname) || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error('seller agent endpoint must be loopback without credentials, query or fragment');
   }
-  // The deadline sizes the bounded verification wait, so it must be a duration that wait accepts.
+  // The deadline is a Node timer, so it must be a duration a timer holds.
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_CLIENT_TIMEOUT_MS) throw new TypeError('timeoutMs must be an integer from 1 to 2^31 - 1');
   const origin = base.origin;
   const prefix = base.pathname.replace(/\/$/, '');
-
-  if (authentication && prefix) throw new Error('authenticated seller transport uses the exact /dacs/v1 paths');
-  let lastFailureCause, lastFailureDispatched, hasDispatched = false;
+  let lastFailureCause;
 
   async function post(path, body) {
     lastFailureCause = undefined;
-    lastFailureDispatched = undefined;
     let phase = 'other', signal;
     try {
       const text = JSON.stringify(body);
       if (Buffer.byteLength(text) > MAX_BODY) throw new Error('request exceeds byte limit');
-      phase = 'client-sign';
-      const signed = authentication ? await authentication.request(path, body, text) : null;
-      phase = 'other';
       signal = AbortSignal.timeout(timeoutMs);
-      const deadline = Date.now() + timeoutMs;
-      hasDispatched = true;
-      const response = await fetchImpl(`${origin}${prefix}${path}`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', ...(signed ? { [SELLER_TRANSPORT_HEADER]: signed.header } : {}) }, body: text, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal });
+      const response = await fetchImpl(`${origin}${prefix}${path}`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: text, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal });
       phase = 'response-auth';
       const declared = response.headers.get('content-length');
-      if (declared !== null && Number(declared) > SELLER_TRANSPORT_MAX_RESPONSE) { await response.body?.cancel().catch(() => {}); throw new Error('response exceeds byte limit'); }
+      if (declared !== null && Number(declared) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) { await response.body?.cancel().catch(() => {}); throw new Error('response exceeds byte limit'); }
       const chunks = [];
       let size = 0;
       if (response.body) {
@@ -635,7 +732,7 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
           const { done, value } = await reader.read();
           if (done) break;
           size += value.byteLength;
-          if (size > SELLER_TRANSPORT_MAX_RESPONSE) { await reader.cancel().catch(() => {}); throw new Error('response exceeds byte limit'); }
+          if (size > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) { await reader.cancel().catch(() => {}); throw new Error('response exceeds byte limit'); }
           chunks.push(value);
         }
       }
@@ -647,19 +744,13 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
         if(Array.isArray(member)&&member.length>MAX_RESPONSE_LIST)throw new Error('response collection exceeds item limit');
         if(member&&typeof member==='object')for(const value of Object.values(member))pending.push(value);
       }
-      const answerText = new TextDecoder('utf-8', { fatal: true }).decode(responseBytes);
-      // Unsigned 429/404/415/503 answers cannot authenticate their status.
-      // Verify first: these failures stay response-auth, including signer fallback 503.
-      // The verification is awaited, over the exact received bytes, within what is left of the client's deadline.
-      if (authentication) await verifiedWithin(() => authentication.verifyResponse(signed.payload, { header: response.headers.get(SELLER_TRANSPORT_HEADER), status: response.status, text: answerText, responseBytes }), deadline - Date.now());
       if (response.status >= 500 && response.status <= 599) phase = 'status-5xx';
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(response.headers.get('content-type') ?? '')) throw new Error('response did not return JSON');
       if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw new Error('response JSON is not an object');
-      if (((response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)) || (authentication && response.status === 503 && answer.error === 'peer_job_capacity')) && typeof answer.error === 'string') throw new SellerRefusedError(answer.error, typeof answer.message === 'string' ? answer.message.slice(0, 200) : answer.error, response.status);
+      if (response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status) && typeof answer.error === 'string') throw new SellerRefusedError(answer.error, typeof answer.message === 'string' ? answer.message.slice(0, 200) : answer.error, response.status);
       if (!response.ok) throw new Error('seller did not return success');
       return answer;
     } catch (error) {
-      if (phase === 'client-sign' && preDispatchFailures.has(error)) { lastFailureCause = 'tls'; lastFailureDispatched = false; throw error; }
       if (error instanceof SellerRefusedError) throw error;
       lastFailureCause = failureCause(error, phase, signal);
       throw new SellerUnavailableError('seller agent response is unavailable or unauthenticated; the operation outcome may be unknown', lastFailureCause);
@@ -671,21 +762,17 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
     // The durable Agreement coordinator retains only disposition/reason.
     // Its caller records the last failed HTTP call's bounded cause separately.
     get failureCause() { return lastFailureCause; },
-    // An Agreement coordinator can make several calls with this client. A
-    // refusal of its last call cannot hide an earlier dispatched proposal.
-    get failureDispatched() { return lastFailureDispatched === false && !hasDispatched ? false : undefined; },
-    propose: (body) => post('/dacs/v1/agreements/proposals', body),
-    agreementState: (transportIdentity) => post('/dacs/v1/agreements/state', { transportIdentity }),
-    // The existing authentication signs the complete serialized body, including
-    // this optional public CREATE. Omission preserves legacy fixture requests.
-    commit: (jobId, { signedProjection } = {}) => post('/dacs/v1/commitments', { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }),
-    ...(commitOnSignature ? { commitOnSignature: (jobId, agreement, signedProjection) => post('/dacs/v1/commitments/signature', { jobId, agreement, signedProjection }) } : {}),
-    submitPayment: (body) => post('/dacs/v1/payments', body),
-    bundleRequest: (jobId) => post('/dacs/v1/bundles/request', { jobId }),
-    countersign: (jobId, buyerSignature) => post('/dacs/v1/bundles/countersignature', { jobId, buyerSignature }),
-    confirmBuyerCopy: (jobId) => post('/dacs/v1/bundles/buyer-copy', { jobId }),
+    // Each method checks the kit operation guard when it is called, so a client built while admitted sends nothing after a re-hold.
+    propose: (body) => { assertKitOperationAdmitted('sellerAgentClient.propose'); return post('/dacs/v1/agreements/proposals', body); },
+    agreementState: (transportIdentity) => { assertKitOperationAdmitted('sellerAgentClient.agreementState'); return post('/dacs/v1/agreements/state', { transportIdentity }); },
+    commit: (jobId, { signedProjection } = {}) => { assertKitOperationAdmitted('sellerAgentClient.commit'); return post('/dacs/v1/commitments', { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }); },
+    ...(commitOnSignature ? { commitOnSignature: (jobId, agreement, signedProjection) => { assertKitOperationAdmitted('sellerAgentClient.commitOnSignature'); return post('/dacs/v1/commitments/signature', { jobId, agreement, signedProjection }); } } : {}),
+    submitPayment: (body) => { assertKitOperationAdmitted('sellerAgentClient.submitPayment'); return post('/dacs/v1/payments', body); },
+    bundleRequest: (jobId) => { assertKitOperationAdmitted('sellerAgentClient.bundleRequest'); return post('/dacs/v1/bundles/request', { jobId }); },
+    countersign: (jobId, buyerSignature) => { assertKitOperationAdmitted('sellerAgentClient.countersign'); return post('/dacs/v1/bundles/countersignature', { jobId, buyerSignature }); },
+    confirmBuyerCopy: (jobId) => { assertKitOperationAdmitted('sellerAgentClient.confirmBuyerCopy'); return post('/dacs/v1/bundles/buyer-copy', { jobId }); },
     // Only a seller that mounts the context route answers this (seller-context-route.mjs).
-    agreementContext: (body) => post(SELLER_CONTEXT_PATH, body),
-    contextChallenge: (body) => post(SELLER_CONTEXT_CHALLENGE_PATH, body),
+    agreementContext: (body) => { assertKitOperationAdmitted('sellerAgentClient.agreementContext'); return post(DACS_SELLER_HTTP_PATHS.context, body); },
+    contextChallenge: (body) => { assertKitOperationAdmitted('sellerAgentClient.contextChallenge'); return post(DACS_SELLER_HTTP_PATHS.contextChallenge, body); },
   };
 }

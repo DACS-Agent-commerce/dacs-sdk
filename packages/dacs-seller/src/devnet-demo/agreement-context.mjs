@@ -1,10 +1,15 @@
 import { isProvenUnsignedAbsence, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
+import { withNativeObservationEvidence } from '../dacs/native-observation-evidence.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
 import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
 import { compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { runExplicitResume } from '../dacs/explicit-resume.mjs';
+import { sellerContextScopeHash } from '../dacs/seller-transport-auth.mjs';
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
+import { currentAuthorizationFor, isSellerCreatePass } from './create-pass.mjs';
+import { signInPass, signRetainedInPass } from './wallet-signature-pass.mjs';
 import { OperationError } from '../operations.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -91,14 +96,34 @@ function partyVetState(store,writer) {
 }
 
 const rejectedAuthorization=verdict=>({status:'authorization-rejected',reason:['fenced','expired','indeterminate'].includes(verdict?.reason)?verdict.reason:'indeterminate'});
-// A retained signing step whose signer provably never ran (no bytes written ahead) or whose signature is kept.
-// Bytes without a signature are an unknown outcome and are never recoverable.
-const signingRecoverable=(old,entry)=>entry?.signedBytes?Boolean(entry.signature):old.state==='pending';
+// One execution's observation log is bounded; past either bound its coverage is unknown and the step is held.
+const PROVENANCE_MAX_ENTRIES=256,PROVENANCE_MAX_BYTES=1048576;
+// A cause is kept only as its closed diagnostic code, never as error text or a raw code; no decision reads it.
+const storedCause=error=>({code:sellerDiagnostic(error?.code).code});
+const closureAt=(entries,stage)=>entries.some(entry=>entry.result.kind==='closure'&&(stage===undefined||entry.stage===stage));
+// The log of a failed step, only when it is this exact step's and this execution's and covers the whole path; else null.
+const failureLog=(old,role)=>{
+  const {provenance}=old;
+  return provenance?.operationHash===old.operationHash&&provenance.inputHash===old.inputHash&&provenance.role===role
+    &&provenance.owner===old.owner&&provenance.coverage==='complete'&&Array.isArray(provenance.entries)?provenance.entries:null;
+};
+// What a retained failed signing step permits. Written-ahead bytes without a signature are held unless the log shows
+// the final guard stopped the run before the signer; a kept signature or a closure lets the step be taken over.
+const signingVerdict=(entry,log)=>{
+  if(entry?.signedBytes&&!entry.signature&&!(log&&closureAt(log,'signing-after-write-ahead')))return'held';
+  return entry&&(entry.signature||(log&&closureAt(log)))?'reconsider':'replay';
+};
+// What a retained failed anchor step permits. A refusal the provider proved, or a log that exists and holds no
+// callback at all (the SDK refused before any source contact), replays; any other complete log is reconsidered
+// from fresh evidence; no log is held. The SDK's error text, code and category decide nothing.
+const anchorVerdict=log=>!log?'held':log.length===0||log.some(entry=>entry.result.kind==='refusal')?'replay':'reconsider';
 
-// Reserve before execution. Completed results/failures replay; an interrupted
+// Reserve before execution. Completed results replay; an interrupted
 // pending step holds for authoritative reconciliation and never executes again.
 // With `reconcile` (the orchestrator Vet mode) a pending or failed step is taken over instead
-// when its retained evidence proves where it stopped (see `reclaim`).
+// when its retained evidence proves where it stopped (see `reclaim`). A failed step keeps the
+// log of its execution, and that log alone decides whether the failure replays, is reconsidered
+// or is held (see `signingVerdict` and `anchorVerdict`); without `reconcile` every failure replays.
 // Signing context belongs to this async invocation, including concurrent keys.
 function durableOperationStore(state,job,role,{now,clock,wait={pending:false},reconcile}) {
   const own=(current)=>{if(!liveJob(current,job))fail('binding-changed','the job\'s party Vet binding changed; nothing was written');return current.ops[role];};
@@ -109,16 +134,23 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
     const {operationKey,operationHash,inputHash,step,execute,authorize}=input;
     const key=canonicalize({operationKey,step}),owner=randomUUID();
     const identity={operationHash,inputHash};
-    const kept=old=>{
+    // What a failed step permits: the orchestrator reads the provider's own provenance; the counterparty mode replays.
+    const verdictOf=(old,entry)=>!reconcile?'replay':step===SIGNING_STEP?signingVerdict(entry,failureLog(old,role)):anchorVerdict(failureLog(old,role));
+    const takeable=(old,entry)=>old.state==='pending'?step!==SIGNING_STEP||!entry?.signedBytes||Boolean(entry.signature):verdictOf(old,entry)==='reconsider';
+    const kept=(old,entry)=>{
       if(old.operationHash!==operationHash||old.inputHash!==inputHash)fail('conflict','party Vet effect key conflict');
-      if(old.state==='failed')throw replayFailure(old.error);
+      if(old.state==='failed'){
+        if(verdictOf(old,entry)!=='replay')fail('indeterminate','the retained party Vet step failed with a cause that is not proven final; authoritative reconciliation is required');
+        throw replayFailure(old.error);
+      }
       if(old.state==='complete'||(old.state===undefined&&Object.hasOwn(old,'value')))return clone(old.value);
       fail('indeterminate','the retained party Vet step has an unknown outcome; authoritative reconciliation is required');
     };
     const done=value=>authorized?{status:'complete',value}:value;
     // Orchestrator mode only. Takes over a pending or failed step whose retained evidence proves where it stopped:
-    // a signing step with a kept signature (reused) or with no bytes written ahead (the signer cannot have run),
-    // an anchor step whose record reads back finalized (completed from the readback) or is proven unsigned.
+    // a signing step with a kept signature (reused), with no bytes written ahead (the signer cannot have run) or
+    // whose log shows a closed purchase check stopped it before the signer, an anchor step whose record reads back
+    // finalized (completed from the readback) or is proven unsigned. A failed step is taken over only if its log allows it.
     // Authorization comes first and writes nothing if refused. One transaction then moves the step and its signing
     // entry to this owner, only while the whole row is still the revision that was classified; otherwise it reads again.
     // Answers null (reserve or replay as usual), {answer} (done: completed or authorization refused) or {owned} (run it).
@@ -127,7 +159,8 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
         const observed=await state.read(job.jobId),ops=own(observed),old=ops.steps[key],entry=ops.signing[key]??null;
         if(!old||!['pending','failed'].includes(old.state))return null;
         if(old.operationHash!==operationHash||old.inputHash!==inputHash||entry&&(entry.operationHash!==operationHash||entry.inputHash!==inputHash))fail('conflict','party Vet effect key conflict');
-        const decision=step===SIGNING_STEP?(signingRecoverable(old,entry)?{}:null):await reconcile({step,inputHash,checkpoints:ops.checkpoints});
+        const decision=!takeable(old,entry)?null:step===SIGNING_STEP?{}:await reconcile({step,inputHash,checkpoints:ops.checkpoints});
+        if(decision?.refused){if(old.state==='failed')throw replayFailure(old.error);return null;}
         if(!decision)return null;
         if(authorized){const verdict=await authorize();if(verdict?.status!=='authorized')return{answer:rejectedAuthorization(verdict)};}
         let taken=false;
@@ -148,7 +181,7 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
       let replay=false,value;
       if(!taken)await state.update(job.jobId,current=>{
         const ops=own(current),old=ops.steps[key];
-        if(old){value=kept(old);replay=true;return undefined;}
+        if(old){value=kept(old,ops.signing[key]);replay=true;return undefined;}
         if(step===SIGNING_STEP&&ops.signing[key])fail('indeterminate','a legacy written-ahead signing step requires authoritative reconciliation');
         ops.steps[key]={...identity,state:'pending',owner};return current;
       });
@@ -173,8 +206,8 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
         });
         view=Object.freeze({key,generatedAt:at});
       }else await state.update(job.jobId,current=>{fenced(own(current));});}catch(error){try{await clear();}catch(cause){throw Object.assign(new AggregateError([error,cause],'party Vet preparation cleanup failed',{cause}),{code:'indeterminate'});}throw error;}
-      const signer={called:false};
-      const scope=Object.freeze({state,jobId:job.jobId,role,key,owner,clock,view,signer});
+      const signer={called:false},log={entries:[],bytes:0,coverage:'complete'};
+      const scope=Object.freeze({state,jobId:job.jobId,role,key,owner,clock,view,signer,log});
       const finish=outcome=>retryStoreWrite(()=>state.update(job.jobId,current=>{const ops=own(current);fenced(ops);ops.steps[key]={...identity,...outcome};return current;}));
       // Before the signer ran, only a busy or full store left the step open; after it,
       // only the wallet's own refusal proves nothing was signed. Both leave a way back.
@@ -187,7 +220,8 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
           throw error;
         }
         const failure=terminalFailure(error);
-        try{await finish({state:'failed',error:failure});}
+        // The failure and the execution's whole log are kept in one update, so neither survives without the other.
+        try{await finish({state:'failed',error:failure,owner,provenance:{...identity,owner,role,coverage:log.coverage,entries:log.entries}});}
         catch(cause){throw Object.assign(new AggregateError([error,cause],'party Vet failure could not be durably retained',{cause}),{code:'indeterminate'});}
         throw replayFailure(failure,error);
       }
@@ -226,7 +260,16 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
   };
   // Called right before the signer, so a failed step knows whether one may have signed.
   const markSignerCall=()=>{signingScope().signer.called=true;};
-  return{writeAhead,recordSignature,markSignerCall,operationStore:{
+  // Appends one entry to the running step's log, when this call runs inside that step's execution; the step keeps the
+  // log only if it fails. An entry that would pass a bound marks the log's coverage unknown instead.
+  const record=(stage,phase,result)=>{
+    const scope=signingContext.getStore();
+    if(scope?.state!==state||scope.jobId!==job.jobId||scope.role!==role)return;
+    const entry={stage,phase,result},size=JSON.stringify(entry).length,log=scope.log;
+    if(log.entries.length>=PROVENANCE_MAX_ENTRIES||log.bytes+size>PROVENANCE_MAX_BYTES){log.coverage='unknown';return;}
+    log.entries.push(entry);log.bytes+=size;
+  };
+  return{writeAhead,recordSignature,markSignerCall,record,operationStore:{
     load:async(key)=>{const value=own(await state.read(job.jobId)).checkpoints[key];return value===undefined?null:clone(value);},
     compareAndSet:async({operationKey,expected,next})=>{
       let changed=false;
@@ -257,8 +300,15 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
 // here and cannot be changed by a request, a bundle or the Listing. Any other
 // value, or an anchor composed in another mode, throws a TypeError before the
 // store is used. The returned capability exposes the mode.
-export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),log=(line)=>process.stderr.write(line)}) {
+// runCreate: the wallet-session port's `runCreate` (or another runCreate
+// createSellerCreatePass issued); any other value throws a TypeError after the
+// guard check. Each Vet component signature and the identity presentation is
+// made in its pass, right after the effect boundary's final checks, and the
+// presentation is retained in the job's effect history. resolveBuyer,
+// recoverBuyer and resolveSeller check the kit operation guard at each call.
+export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,runCreate,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),monotonicNow=()=>performance.now(),log=(line)=>process.stderr.write(line)}) {
   assertKitOperationAdmitted('createDevnetDemoAgreementContextProvider');
+  if(!isSellerCreatePass(runCreate))throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
   if(sellerFulfilmentVetModeOf(anchor?.vetMode)!==vetMode) throw new TypeError('the native anchor and the Vet provider are composed in different Vet modes');
@@ -277,6 +327,8 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   const sellerPresentedBy=listing.seller.identity.presentedBy;
   const ownTerms=t=>Boolean((!orchestrator||purchaseSupport(listing).supported)&&t?.listingPin&&t.price&&same(t.listingPin,listingPin(listing))&&t.seller===wallet.claim&&t.payee===addressForClaim(wallet.claim)&&same(t.price,purchaseSupport(listing).price));
   const contexts=new Map(),invocations=[],vets=new Map(),running=new Map(),drops=new Set(),releasing=new Map();
+  // The explicit Vet resumes running now, by job id; a release or sweep of the job revokes them (evict).
+  const resumes=new Map();
   const rememberInvocation=value=>{invocations.push(value);if(invocations.length>INVOCATION_DIAGNOSTIC_LIMIT)invocations.shift();};
   const verifier={isSignerAuthorized:(_artifact,signature)=>signature.signer===wallet.claim,resolvePublicKey:(signature)=>signature.signer===wallet.claim?signature.signer:null,verify:({signedBytes,signature})=>verifyComponent({signedBytes,signature})};
   // This profile admits a parsed single-claim bundle before Vet and invokes no
@@ -384,18 +436,24 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     catch(cause){return Object.assign(new AggregateError([error,cause],'the seller presentation reservation could not be restored; it stays held',{cause}),{code:'indeterminate'});}
   }
   // The checks before the signer run again after the reservation (the purchase
-  // or the challenge may have ended while it was written); a failing check, or
-  // the wallet's definitive refusal, restores the reservation: nothing was signed.
+  // or the challenge may have ended while it was written); a failing check, a
+  // pass refusal before the wallet is called, or the wallet's definitive
+  // refusal, restores the reservation: nothing was signed. The signature is
+  // made in a pass of runCreate and retained under the reservation's operation.
   async function signUnderReservation(job,kept,request) {
     try{
       guard(job,'seller presentation');await authorizeEffect(job);
       if(!usableChallenge(kept.challenge))fail('seller_challenge_expired','seller challenge expired before presentation');
       guard(job,'seller presentation');
     }catch(error){throw await restoredOrHeld(job,request.reservation,error);}
-    let raw;
-    try{raw=await wallet.signBytes(Buffer.from(request.signedBytes,'hex'),request);}
-    catch(error){throw DEFINITIVE_REFUSAL_CODES.has(error?.code)?await restoredOrHeld(job,request.reservation,error):error;}
-    return typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
+    let called=false;
+    const signValue=async()=>{
+      called=true;
+      const raw=await wallet.signBytes(Buffer.from(request.signedBytes,'hex'),request);
+      return typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
+    };
+    try{return await signRetainedInPass({runCreate,operationId:`presentation-${request.reservation}`,lane:`job-${job.jobId}`,...vetCreatePass(job)},signValue);}
+    catch(error){throw !called||DEFINITIVE_REFUSAL_CODES.has(error?.code)?await restoredOrHeld(job,request.reservation,error):error;}
   }
   async function signPresentation(job,kept) {
     const completed=retainedPresentation(kept);if(completed)return completed;
@@ -446,10 +504,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // deadline. Any record it returns is still strictly verified by the caller.
   const READ_POLL_MS=25;
   async function readRecordSettled(request) {
-    const deadline=Date.now()+COUNTERPARTY_TIMEOUT_MS;
+    const deadline=monotonicNow()+COUNTERPARTY_TIMEOUT_MS;
     for(;;){
       const read=await callCounterparty('readRecord',request);
-      if(read?.status!=='indeterminate'||Date.now()>=deadline)return read;
+      if(read?.status!=='indeterminate'||monotonicNow()>=deadline)return read;
       await new Promise((resolve)=>setTimeout(resolve,READ_POLL_MS));
     }
   }
@@ -604,10 +662,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     // The native anchor caches verified readbacks briefly, and that cache is
     // per provider instance. Returning success on a repeat therefore needs a
     // fresh read and a fresh receipt verification, not cached evidence.
-    let read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord',fresh:true});
+    let read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord',fresh:true},PASSIVE_RETAINED_READ);
     if(read.status!=='present'){
       guard(job,'counterparty anchor');await markWrite(job);
-      read=await anchor.publish({logicalAddress,artifact:record,artifactKind:'CompositeVerificationRecord',verifier:authority,authorize:()=>authorizeEffect(job),authorizeSigning:authorizeSigningFor(job),awaitInclusion:true});
+      read=await anchor.publish({logicalAddress,artifact:record,artifactKind:'CompositeVerificationRecord',verifier:authority,authorize:()=>authorizeEffect(job),authorizeSigning:authorizeSigningFor(job),awaitInclusion:true,...vetCreatePass(job)});
       // A returned refusal and an unknown submission are different outcomes:
       // keep the anchor's own reason and its retryable/terminal class.
       if(read?.status!=='present'){
@@ -643,6 +701,9 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   function authorizeSigningFor(job) {
     return ()=>{guard(job,'signature');return true;};
   }
+  // A Vet CREATE's pass check is the same synchronous purchase check, asked last before it signs and before each
+  // transmission. The durable row is read asynchronously, so it stays authorize's (awaited before the intent).
+  const vetCreatePass=(job)=>({operationClass:'job-create',currentAuthorization:currentAuthorizationFor({held:authorizeSigningFor(job),revision:null})});
   // The durable lifecycle is shared by every provider, unlike job.open().
   async function authorizeEffect(job) {
     const row=await state.read(job.jobId);
@@ -679,6 +740,24 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         throw error;
       }
     };
+    // The step's log: what each source call returned or threw, kept at the callback boundary, before the status is
+    // mapped to null, the verdict to a boolean or the error replaced by the SDK. Local refusal proofs the native
+    // anchor establishes during the call make its entry a refusal; everything else a source error is only a source entry.
+    let published=false;
+    const observed=async(stage,work)=>{
+      const proofs=[],phase=published?'recovery':'initial';
+      if(stage==='publish')published=true;
+      const cause=error=>proofs.length?{kind:'refusal',proof:proofs[0],cause:error?storedCause(error):{code:null}}:{kind:'source',status:null,cause:storedCause(error)};
+      let out;
+      try{out=await withNativeObservationEvidence(proof=>proofs.push(proof),work);}
+      catch(error){durable.record(stage,phase,cause(error));throw error;}
+      durable.record(stage,phase,proofs.length?cause(null):{kind:'returned',status:typeof out==='string'?out:out?.status??null});
+      return out;
+    };
+    const anchorRead=(stage,work)=>anchorCall(()=>observed(stage,work));
+    // A closure is the provider's own purchase check refusing; the error is rethrown unchanged.
+    const closure=(stage,error)=>{if(error?.code==='not-pending')durable.record(stage,'local',{kind:'closure',cause:storedCause(error)});return error;};
+    const guardAt=stage=>{try{guard(job,'signature');}catch(error){throw closure(stage,error);}};
     // Orchestrator mode: a cut anchor step is reconciled from the party's retained record (its
     // composite-submitting checkpoint) and the anchor itself. Finalized and strictly valid: complete
     // from that readback. Proven unsigned (no intent included): run it again. Anything else stays held.
@@ -690,22 +769,27 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       if(inputHash!==sha256Hex(canonicalize({logicalAddress:address,artifactHash:sha256Hex(canonicalize(artifact))})))fail('conflict','party Vet anchor evidence conflict');
       const out=await anchor.readRetained({logicalAddress:address,artifactKind:'CompositeVerificationRecord',fresh:true,proofOfNoIntent:true},PASSIVE_RETAINED_READ);
       if(isProvenUnsignedAbsence(out))return{};
-      if(out?.status!=='present'||!same(out.artifact,artifact)||(await strictRecord(artifact,{jobId,bundle:identityBundle,requirement,authority:wallet.claim})).status!=='valid'
-        ||!await validReceipt(out,address,artifact,wallet.claim,{fresh:true}))return null;
+      if(out?.status!=='present'||!await validReceipt(out,address,out.artifact,wallet.claim,{fresh:true}))return null;
+      // The chain's own authenticated record at this address is not the retained one, or the retained one does not verify: a refusal, not a wait.
+      if(!same(out.artifact,artifact)||(await strictRecord(artifact,{jobId,bundle:identityBundle,requirement,authority:wallet.claim})).status!=='valid')return{refused:true};
       return{value:{ref:{anchor:{kind:'storage-program',locator:out.receipt.nativeAddress},contentHash:contentHash(artifact),signer:wallet.claim},receipt:out.receipt}};
     }:undefined;
     const durable=durableOperationStore(state,job,role,{now,clock,wait,reconcile:reconcileAnchorStep});
     const sign=async(bytes)=>{
       let stored;
-      try{guard(job,'signature');await markWrite(job);stored=await durable.writeAhead(bytes);await authorizeEffect(job);guard(job,'signature');}
+      try{guardAt('signing-before-mark');await markWrite(job);stored=await durable.writeAhead(bytes);await authorizeEffect(job);guardAt('signing-after-write-ahead');}
       catch(error){writerFailed(error);throw error;}
       // The purchase was read again just above, with no await before the
       // signer: one cancelled while the mark, the bytes or the durable row
       // were read signs nothing. A retained signature is replayed; an
       // interrupted reservation holds instead of calling the signer again.
+      // The wallet is called in a pass of runCreate, right after the boundary's
+      // final checks; a pass refusal comes before the mark, so the step knows
+      // nothing was signed.
       if(stored)return stored;
-      durable.markSignerCall();
-      const raw=await wallet.signBytes(bytes),signature=typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
+      const walletSign=(message)=>{durable.markSignerCall();return wallet.signBytes(message);};
+      const raw=await signInPass({runCreate,operationId:`vet-signature-${sha256Hex(bytes)}`,lane:`job-${jobId}`,...vetCreatePass(job)},walletSign,bytes);
+      const signature=typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
       try{await durable.recordSignature(bytes,signature);}catch(error){writerFailed(error);throw error;}
       return signature;
     };
@@ -721,25 +805,26 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
             // stores the intent: a purchase cancelled meanwhile stores none
             // and sends nothing. The write mark is inside anchorCall, so a busy
             // store there is a retryable wait like a busy anchor journal.
-            out=await anchorCall(async()=>{await markWrite(job);return anchor.publish({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord',authorize:()=>authorizeEffect(job),authorizeSigning:authorizeSigningFor(job),awaitInclusion:true});});
+            const authorize=async()=>{try{return await authorizeEffect(job);}catch(error){throw closure('anchor-authorize',error);}};
+            out=await anchorCall(async()=>{await markWrite(job);return observed('publish',()=>anchor.publish({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord',authorize,authorizeSigning:authorizeSigningFor(job),awaitInclusion:true,...vetCreatePass(job)}));});
           }else{
             // Readback only: a read never creates an intent.
-            out=await anchorCall(()=>anchor.read({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord'}));
-            if(out.status==='absent')fail('not-pending','the purchase is no longer pending; no new Vet write was started');
+            out=await anchorRead('publish',()=>anchor.read({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord'},PASSIVE_RETAINED_READ));
+            if(out.status==='absent')throw closure('anchor-before-publish',Object.assign(new Error('the purchase is no longer pending; no new Vet write was started'),{code:'not-pending'}));
           }
         }catch(error){writerFailed(error);throw error;}
         if(out.status!=='present'){wait.terminal=true;writerFailed(null,out);throw new Error(out.reason ?? 'Vet publication held');}
         return{ref:{anchor:{kind:'storage-program',locator:out.receipt.nativeAddress},contentHash:contentHash(artifact),signer:wallet.claim},receipt:out.receipt};
       },
-      verifyFinalizedAnchor:async({logicalAddress,artifact,receipt})=>(await anchorCall(()=>anchor.verifyReceipt({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord',receipt})))==='valid',
+      verifyFinalizedAnchor:async({logicalAddress,artifact,receipt})=>(await anchorRead('receipt',()=>anchor.verifyReceipt({logicalAddress,artifact,artifactKind:'CompositeVerificationRecord',receipt})))==='valid',
       readAnchoredJson:async(ref)=>{
-        const out=await anchorCall(()=>anchor.readRetained({logicalAddress:address,artifactKind:'CompositeVerificationRecord'}));
+        const out=await anchorRead('artifact',()=>anchor.readRetained({logicalAddress:address,artifactKind:'CompositeVerificationRecord'},PASSIVE_RETAINED_READ));
         if(out.status!=='present')return null;
         if(out.receipt.nativeAddress!==ref.anchor.locator||contentHash(out.artifact)!==ref.contentHash){wait.terminal=true;return null;}
         return out.artifact;
       },
       resolveFinalizedArtifact:async({logicalAddress,contentHash:hash})=>{
-        const out=await anchorCall(()=>anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord'}));
+        const out=await anchorRead('lookup',()=>anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord'},PASSIVE_RETAINED_READ));
         if(out.status!=='present')return null;
         if(contentHash(out.artifact)!==hash){wait.terminal=true;return null;}
         if(PENDING_RECEIPT_STATES.has(out.receipt?.state)){wait.pending=true;throw new Error(`the ${role} Vet receipt is not final yet`);}
@@ -755,7 +840,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     });
     const strict=await verifyCompositeVerificationRecord(made.record,{jobId,evaluatedParty:identityBundle.presentedBy,bundleHash:identityBundleHash(identityBundle),requirement,verifier:wallet.claim,freshness:[],dealSpecific:[]},{nowMs:now,resolve:async()=>null,resolveRecipe:async()=>null,isRecipeSignerAuthorized:()=>false,isVerifyResultSignerAuthorized:()=>false,resolvePublicKey:verifier.resolvePublicKey,verify:verifier.verify,verifyAuthorityAttestation:()=> 'unresolved'});
     if(strict.status!=='valid')throw new Error(`party Vet closure failed: ${strict.status}:${strict.code}`);
-    const logicalAddress=address,read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord'});
+    const logicalAddress=address,read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord'},PASSIVE_RETAINED_READ);
     if(read.status!=='present'||contentHash(read.artifact)!==contentHash(made.record)||!await validReceipt(read,logicalAddress,made.record,wallet.claim))throw new Error('party Vet native readback failed');
     const recordRef={anchor:{kind:'storage-program',locator:logicalAddress},contentHash:contentHash(made.record),signer:wallet.claim};
     if(made.record.overallDecision!=='pass')return{refused:nonPass(made.record)};
@@ -970,6 +1055,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   const buyerAnswer=value=>({disposition:'present',value:{scope:clone(value.scope),input:clone(value.input)}});
   // writable must re-read the caller's durable purchase state before effects.
   async function resolveBuyer({scope,buyerIdentityBundle},{writable}={}){
+    assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
     requested=true;validate(scope);
     if(typeof writable!=='function')throw new TypeError('a durable purchase-state check is required');
     if(writable()!==true)fail('not-pending','the purchase is no longer pending');
@@ -998,6 +1084,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     try{return await finish(scope.jobId,ticket,candidate);}catch(error){if(!['context_released','binding-changed','conflict'].includes(error?.code))throw error;return null;}
   }
   async function recoverBuyer({scope,buyerIdentityBundle}){
+    assertKitOperationAdmitted('agreementContextProvider.recoverBuyer');
     requested=true;
     const candidate=await readCandidate(scope,buyerIdentityBundle);return candidate?.refused??(candidate?buyerAnswer(candidate):null);
   }
@@ -1019,6 +1106,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     return{disposition:'indeterminate',reason:(held?`a retained Vet record does not read back yet (${held.status}: ${held.reason ?? 'no reason'})`:'a Vet record is not written yet, or a retained one gave no readback answer').slice(0,240)};
   }
   async function resolveSeller({jobId,listingPin:pin,buyerIdentityBundle,generatedAt}){
+    assertKitOperationAdmitted('agreementContextProvider.resolveSeller');
     requested=true;validate({jobId,generatedAt});assertAccess(buyerIdentityBundle.presentedBy);
     const row=await state.read(jobId);
     if(!row?.binding||!row.lifecycle)return{disposition:'indeterminate',reason:'buyer context is not retained'};
@@ -1094,9 +1182,46 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     const current=await state.read(scope.jobId);
     return cut&&resumableRow(current,scope,buyerIdentityBundle)&&same(cutState(current),cutState(row))?{writes}:null;
   }
+  // Whether the job holds a seller or buyer Vet CREATE withheld before any possible transmission. Passive: no lock, no write.
+  async function withheldVet({jobId}){
+    requireJobId(jobId);
+    return (await anchor.withheldCreates({jobId})).some(candidate=>candidate.artifactKind==='CompositeVerificationRecord');
+  }
+  // The explicit resume of a withheld Vet CREATE, on the orchestrator's recovering context attempt for this exact request. It
+  // answers null (the proof unused) for the counterparty mode, a row that is not admissible or a job with no withheld Vet. Before
+  // `admitResume` uses the proof it requires the route's `expectedAgreementHash` to be this scope's hash and the row to bind this
+  // request (explicit_resume_mismatch), then the job's effect authority and its Vet pass. It then sends the retained CREATE once
+  // (runExplicitResume, anchor.resumeRetained) and waits for its inclusion; refusals reject as the resume answers. Like the job's
+  // own Vet producer, the resume holds only the admission it started under: a release or sweep of the job that is running as it
+  // starts, or begins before it ends, makes each later check refuse, the reopen's last check before its broadcast included.
+  async function resumeWithheldVet({scope,buyerIdentityBundle},{writable,admitResume,expectedAgreementHash}={}){
+    assertKitOperationAdmitted('agreementContextProvider.resumeWithheldVet');
+    if(!orchestrator)return null;
+    validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
+    if(typeof writable!=='function'||typeof admitResume!=='function')throw new TypeError('a Vet resume needs the attempt\'s writable check and the request\'s resume');
+    const ending=releasing.has(scope.jobId)||drops.has(scope.jobId);
+    const job={jobId:scope.jobId,generatedAt:scope.generatedAt,binding:bindingFor(scope,buyerIdentityBundle),open:ending?()=>false:writable};
+    const live=resumes.get(job.jobId)??new Set();resumes.set(job.jobId,live.add(job));
+    try{
+      const row=await state.read(scope.jobId);
+      if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
+      const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
+      if(!candidate)return null;
+      job.incarnation=row.lifecycle.incarnation;
+      const {currentAuthorization}=vetCreatePass(job);
+      const check=()=>{
+        if(expectedAgreementHash!==sellerContextScopeHash(scope)||!same(row.binding,job.binding))fail('explicit_resume_mismatch','the resume names another context scope than the admitted one; nothing was sent');
+        return authorizeEffect(job);
+      };
+      return await runExplicitResume({check,currentAuthorization,admit:admitResume,resume:(action)=>anchor.resumeRetained({logicalAddress:candidate.logicalAddress,
+        artifactKind:'CompositeVerificationRecord',explicit:action,expectedAgreementHash,currentAuthorization,awaitInclusion:true,authorize:()=>authorizeEffect(job)})});
+    }finally{live.delete(job);if(live.size===0&&resumes.get(job.jobId)===live)resumes.delete(job.jobId);}
+  }
   const logged=(operation,jobId)=>()=>log(`party-vet-store: ${JSON.stringify(sellerDiagnostic('party_vet_store_failed',{jobId,operation}))}\n`);
   function evict(jobId,generatedAt){
     const job=vets.get(jobId);if(job){if(generatedAt===null)job.open=()=>false;job.evicted=true;if(!job.running||job.finished)forget(job);}
+    // A Vet resume is revoked when its job ends or another of the job's requests is selected.
+    for(const resume of resumes.get(jobId)??[])if(generatedAt!==resume.generatedAt)resume.open=()=>false;
     for(const [key,entry] of contexts)if(entry.input.jobId===jobId&&entry.input.generatedAt!==generatedAt)contexts.delete(key);
   }
   // A signature can be lost with no anchor intent to show for it: the signer
@@ -1148,16 +1273,17 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     void completion.then(settled,error=>{settled();logged('release',jobId)(error);});return completion;
   }
   async function sweep(ended){let deleted=0;for(const jobId of await state.jobs())if(ended(jobId)===true&&await drop(jobId))deleted++;return{deleted,usage:store.usage?.()??null};}
-  // Sets the reader resolveSeller consults for a completed route: once, before any request, and only when none was given at
-  // construction. Returns the seller presenter this provider was built for. Any other call throws a TypeError and changes nothing.
+  // Sets the reader resolveSeller consults for a completed route: once, before the first context resolution call (resolveBuyer,
+  // recoverBuyer, resolveSeller or resumableBuyer; readBackRecords does not count), and only when none was given at construction.
+  // Returns the seller presenter this provider was built for. Any other call throws a TypeError and changes nothing.
   function bindRetainedScope(reader){
     if(typeof reader!=='function')throw new TypeError('the retained scope reader must be a function');
     if(readRetainedScope)throw new TypeError('the retained scope reader is already set');
-    if(requested)throw new TypeError('the retained scope reader cannot be set after the first request');
+    if(requested)throw new TypeError('the retained scope reader cannot be set after the first context resolution call');
     readRetainedScope=reader;
     return Object.freeze({sellerBundlePresentedBy:sellerPresentedBy});
   }
-  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
+  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,withheldVet,resumeWithheldVet,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
 
 }
 

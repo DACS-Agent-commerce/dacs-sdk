@@ -9,6 +9,7 @@ import {
   canonicalize,
   contentHash,
   listingAddress,
+  logicalToStorageProgramName,
   sha256Hex,
 } from "../../src/canonical/index.js";
 import {
@@ -24,6 +25,7 @@ import {
   resolveAndRead,
   type BindingPublisher,
 } from "../../src/discovery/index.js";
+import { SubstrateError } from "../../src/errors.js";
 import type { DemosAdapter } from "../../src/substrate/DemosAdapter.js";
 
 const SELLER_SEED = Uint8Array.from(Buffer.alloc(32, 7));
@@ -431,6 +433,36 @@ describe("Agent.publishListing binding publication (#54)", () => {
     expect(publicationAttempts).toBe(2);
   });
 
+  test("an adapter that returns an empty native address fails with a coded substrate error and publishes nothing", async () => {
+    const { adapter, state } = fakeAdapter();
+    const bindings = createInMemoryBindingStore();
+    const emptyAddress = {
+      ...adapter,
+      async anchorWriteOnce() {
+        state.creates += 1;
+        return { address: "", txRef: "tx-empty" };
+      },
+    } as unknown as DemosAdapter;
+    const agent = buildAgent(emptyAddress, {
+      demosRpc: "mem",
+      wallet: "secret",
+      ...PUBLICATION_CAPABILITIES,
+      bindings: { index: bindings, publisher: bindings },
+    });
+
+    const error: unknown = await agent.publishListing(LISTING).then(() => undefined, (e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SubstrateError);
+    expect(error).toMatchObject({
+      category: "substrate",
+      code: "anchor.native_address_empty",
+      message:
+        "anchorWriteOnce returned an empty native address; the anchor may already be written, so read it back before any resend",
+    });
+    expect(state.creates).toBe(1);
+    expect(bindings.snapshot()).toEqual([]);
+  });
+
   test("does not expose a ref when the publisher acknowledges before index visibility", async () => {
     const { adapter, state } = fakeAdapter();
     const bindings = createInMemoryBindingStore();
@@ -547,5 +579,35 @@ describe("Agent.publishListing binding publication (#54)", () => {
     });
     expect(v2).toMatchObject({ status: "published", ref: "stor-2" });
     expect(state.creates).toBe(2);
+  });
+
+  test("refuses v2 over an unbound earlier-shape v1 anchor and creates nothing", async () => {
+    const { adapter, state } = fakeAdapter();
+    state.byName.set(logicalToStorageProgramName(LOGICAL), "stor-earlier-v1");
+    state.records.set("stor-earlier-v1", {
+      agentId: SELLER,
+      serviceId: "market-data",
+      name: "Earlier Market Data",
+      description: "Earlier SDK Listing",
+      claimRequirements: [],
+      supportedNegotiation: ["negotiate-fixed-price"],
+      supportedPaymentRails: ["pay-x402"],
+      supportedDelivery: ["deliver-attested-payload"],
+      listingVersion: 1,
+      signature: "earlier-signature",
+    });
+    const bindings = createInMemoryBindingStore();
+    const agent = buildAgent(adapter, {
+      demosRpc: "mem",
+      wallet: "secret",
+      ...PUBLICATION_CAPABILITIES,
+      bindings: { index: bindings, publisher: bindings },
+    });
+
+    await expect(
+      agent.publishListing({ ...LISTING, listingVersion: 2 }),
+    ).rejects.toThrow(/stor-earlier-v1 is not a readable signed Listing/);
+    expect(state.creates).toBe(0);
+    expect(bindings.snapshot()).toEqual([]);
   });
 });

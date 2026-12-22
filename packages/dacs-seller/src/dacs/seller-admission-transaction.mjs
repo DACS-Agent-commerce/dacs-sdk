@@ -1,13 +1,14 @@
 // K1's admission transaction for a context start: D2-D5 (intent, policy hold, acceptance, wire reservation), the fenced
 // completion D7/D8a-c, compensation C1-C4 with its outcome-first settlement, durable hold release, the sweep and the read-only
-// admission record. Nothing calls it until P12b1 wires the context route into it, schedules the sweep and ties `cleanupPending()` to readiness.
+// admission record. The host routes the context step through it and runs its sweep at startup and every minute.
 import { randomUUID } from 'node:crypto';
 import { canonicalize, compositeVerificationAddress, isAttestationRef, isCanonicalClaimReference, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
-import { isTp1WireProfile, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as PATHS, isTp1WireProfile, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { readStopPredicate } from '../kill-switch.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
-import { SELLER_CONTEXT_PATH, SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
+import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from './session-admission.mjs';
 
 const ACQUIRE_TIMEOUT_MS = 10_000, POLICY_HOLD_WRITES = 2;
@@ -15,6 +16,7 @@ const LIVE_STATES = ['intent', 'admitted', 'running'], HASH = /^[0-9a-f]{64}$/;
 // The rows whose context outcome a pass inspects first, and the most one sweep waits on one row's pass before it moves on.
 const OUTCOME_STATES = ['admitted', 'running', 'compensating'], SWEEP_ROW_TIMEOUT_MS = 30_000;
 const DELEGATION_GRACE_MS = 30_000;
+const DIRECT_REQUEST_LIFETIME_MS = 5 * 60 * 1000;
 // C3 kinds that prove no effect; `executed` proves one. Every other kind, absence and age included, is undetermined.
 const NO_EFFECT_KINDS = ['no-intent', 'proven-unsigned', 'never-dispatched', 'retired'];
 // K1's triggers (a) to (d) and the cause each leaves on the fenced row.
@@ -28,6 +30,12 @@ const PARTY_VET_NON_PASS = 'party_vet_non_pass';
 // `tries` counts failed releases; the next pass that finishes clears the cause, so it holds readiness false only while the failure lasts.
 const OPEN_CLEANUP = `json_extract(record, '$.cleanup.releasePending') = 1 OR json_extract(record, '$.cleanup.holdCall') = 'pending'
   OR json_extract(record, '$.cleanup.cause') IS NOT NULL`;
+
+/**
+ * The SQL condition over `kit_context_admissions` that selects rows with cleanup still open: a compensating row, a pending release, a
+ * pending policy call or a recorded cause. The live check also leaves out the intents its own running begins hold.
+ */
+export const admissionCleanupRead = () => `state = 'compensating' OR ${OPEN_CLEANUP}`;
 
 // Per transaction instance: the live-begin reader below, kept off the frozen API so that nothing outside the module can take it for authority.
 const instanceReaders = new WeakMap();
@@ -60,6 +68,26 @@ function boundedWork(work, options) {
   const result = boundedCall(() => { started = new Promise((resolve) => resolve(work())); return started; }, options);
   const settled = started.then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason }));
   return { result, settled };
+}
+// A job's stored context admission row, parsed, or null when there is none.
+function readAdmissionRow(db, jobId) {
+  const found = db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId);
+  return found ? JSON.parse(found.record) : null;
+}
+/**
+ * A read-only reader of `store`'s context admission rows, usable before the store's admission transaction exists. It returns
+ * `(jobId) => projection | null`: the frozen projection createContextAdmissionTransaction's `admissionRecord` answers, or null for
+ * a job with no row or an id that is not a canonical job id. It writes nothing. Throws sellerStoreInternals' TypeError for a value
+ * that is not a seller transport store.
+ */
+export function admissionRecordReader(store) {
+  const { db } = sellerStoreInternals(store);
+  return (jobId) => {
+    const row = isCanonicalJobId(jobId) ? readAdmissionRow(db, jobId) : null;
+    if (row === null) return null;
+    return Object.freeze({ jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: Object.freeze(row.listingPin), contextScopeHash: row.contextScopeHash,
+      nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
+  };
 }
 // The presenter of a retained bundle text, only when the text is the very presentation that was attempted.
 function bundlePresenter(text, presentationHash, nonce) {
@@ -97,7 +125,7 @@ function contextOutcomeClass(row, outcome) {
  * `policy` is `createSellerContextAdmission`'s `{ reserve, release }`; `completeWire(effect, outcome)` is synchronous and completes only
  * the wire effect handle it is given; `capacity` is the purchase capacity `createPurchaseCapacity` built on this same store (anything else
  * is a TypeError): admission checks that a whole purchase fits, its allocation runs as the first acceptance hook, and a settlement or an abort
- * returns the allocation's slots in the same transaction (a validated context returns only its own); `now` and `ready` are synchronous;
+ * returns the allocation's slots in the same transaction (a validated context returns only its own); `now`, `ready` and `stopped` are synchronous;
  * `deadlines.policyMs` bounds the policy call.
  * `inspectContextOutcome(jobId)` is the wire's synchronous, read-only operation view; `effectEvidence(row)` resolves one `{ address, kind, cause? }` per
  * Vet sink address (C3; `no-intent`, `proven-unsigned`, `never-dispatched` and `retired` on both retained presenter addresses prove no effect,
@@ -112,20 +140,28 @@ function contextOutcomeClass(row, outcome) {
  * `compensate(jobId, trigger)` fences the row for trigger `a`, `b`, `c` (only from the delegation's expiry plus 30,000 ms) or `d`, then runs C2-C4 under the
  * job mutex; it settles a completed context outcome, aborts only on proof of no effect, settles with context outcome `none` on proof that an effect happened, and otherwise keeps the row `compensating` with its cause.
  * It throws TypeError for a job that is not canonical or a trigger that is not one of those four strings; for an unknown job it writes nothing.
- * `sweep({ startup })` is K1's sweep over every unfinished row (the ledger's startup closing first when `startup`). It waits at most 10,000 ms for a
+ * `sweep({ startup })` is K1's sweep over every unfinished row (the ledger's startup closing first when `startup`). It visits a row only while
+ * `stopped()` answers false: a stopped sweep leaves the rows it did not visit as they were, and still runs the startup closing and the slot
+ * retirement, which grant no effect. A startup sweep also ends every row
+ * still running, a direct request's included, as compensation trigger `a` does; a periodic sweep ends a delegated running row only by trigger `c`. It waits at most 10,000 ms for a
  * row's lease and 30,000 ms for its pass, records a row it could not finish on that row and goes on to the next; it rejects with an AggregateError
  * after visiting every row when it could not record one. A periodic sweep called while one runs answers that one; a startup sweep rejects with
- * TypeError while a begin is live or a sweep runs, and a periodic one leaves a live begin's intent alone. `cleanupPending()` is true while a row is
- * compensating, or holds a pending release, a pending policy call or a cleanup cause. `admissionRecord(jobId)` is the frozen read-only projection, or null.
+ * TypeError while a begin is live or a sweep runs, and a periodic one leaves a live begin's intent alone. Direct admissions are fenced after
+ * five minutes from acceptance; only fresh no-effect evidence permits abort and release. `cleanupPending()` is true while a row is
+ * compensating, or holds a pending release, a pending policy call or a cleanup cause. `readinessCleanupPending()`, the host readiness's read,
+ * is the same except that a running row whose job lease is held does not count for its cause alone. `fitsNewPurchase()` is whether a new purchase's whole
+ * allotment fits, after the slot retirement admission runs first. `admissionRecord(jobId)` is the frozen read-only projection, or null.
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
-export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, deadlines }) {
+export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
   const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin } = sellerStoreInternals(store);
-  if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready].every((port) => typeof port === 'function')
+  if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped].every((port) => typeof port === 'function')
     || !Number.isSafeInteger(deadlines?.policyMs) || deadlines.policyMs <= 0 || !ownsPurchaseCapacity(store, capacity)) {
-    throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness and deadline ports');
+    throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
   }
   const mutexes = new Map(), leases = new WeakMap(), acceptanceHooks = [];
+  // The jobs whose effect lease is acquired and not yet released.
+  const heldJobs = new Set();
   // The live-begin owners: the one `begin` per job between D2's commit and the end of its D3/D4 work, late policy settlement and failure
   // recording included. Closure-private: P09bb's sweep reads `ownedIntent` from inside this closure, and no age or lease stands in for it.
   const liveBegins = new Map();
@@ -136,10 +172,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   let hooksSealed = false, sweeping = null;
   acceptanceHooks.push(({ jobId, buyer, seller, listingPin }) => { capacity.allocateWithin({ jobId, buyer, seller, listingPin }); });
 
-  const read = (jobId) => {
-    const found = db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId);
-    return found ? JSON.parse(found.record) : null;
-  };
+  const read = (jobId) => readAdmissionRow(db, jobId);
+  const admissionRecord = admissionRecordReader(store);
   // The CAS: the write lands only on the exact record that was read. A patch that names a state is a state change and so a new rev.
   function update(row, patch) {
     if (!db.inTransaction) throw new TypeError('admission rows change inside a store transaction');
@@ -167,10 +201,11 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       mutexes.set(jobId, tail);
       void tail.then(() => { if (mutexes.get(jobId) === tail) mutexes.delete(jobId); });
       await previous;
+      heldJobs.add(jobId);
       const held = { jobId, held: true, afterRelease: [] };
       const lease = Object.freeze({ release() {
         if (!held.held) return;
-        held.held = false; open();
+        held.held = false; heldJobs.delete(jobId); open();
         for (const work of held.afterRelease.splice(0)) work();
       } });
       leases.set(lease, held);
@@ -338,7 +373,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     let call = null;
     try {
       markHoldCall(input.jobId, intent.rev);
-      call = boundedWork(() => policy.reserve({ jobId: input.jobId, effect: wireOperationId({ seller: input.seller, jobId: input.jobId, path: SELLER_CONTEXT_PATH }),
+      call = boundedWork(() => policy.reserve({ jobId: input.jobId, effect: wireOperationId({ seller: input.seller, jobId: input.jobId, path: PATHS.context }),
         writes: POLICY_HOLD_WRITES, hold: intent.holdId }), { timeoutMs: deadlines.policyMs });
       await awaitHold(call);
       answer.resolve(acceptAdmission(input, intent.rev));
@@ -453,7 +488,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const allocation = capacity.allocationWithin(row.jobId);
     if (allocation?.state !== 'live') return;
     const held = { allocationId: allocation.allocationId, allocationRev: allocation.rev };
-    if (cleanup === 'all') capacity.releaseAllWithin(held); else capacity.returnRouteSlotWithin({ ...held, route: SELLER_CONTEXT_PATH });
+    if (cleanup === 'all') capacity.releaseAllWithin(held); else capacity.returnRouteSlotWithin({ ...held, route: PATHS.context });
   }
   // A transition to a closed state, with the allocation's cleanup in the same transaction.
   function closeWithin(row, patch) {
@@ -565,6 +600,26 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       if (row?.state === 'intent' && (startup || !ownedByLiveBegin(row))) fenceWithin(jobId, row.rev, new SellerTransportError(ORPHANED_INTENT_CODE, 409));
     });
   }
+  // Age permits compensation, never release: the job lease excludes live provider work and reconciliation still requires journal evidence.
+  function fenceExpiredDirect(jobId) {
+    return transaction(() => {
+      const row = read(jobId);
+      if (!['admitted', 'running'].includes(row?.state) || row.delegationExpiresAt !== null) return false;
+      const expiresAt = row.admittedAt + DIRECT_REQUEST_LIFETIME_MS;
+      if (!isUint(expiresAt)) fail('peer_clock_invalid', 503);
+      return clock() >= expiresAt && fenceWithin(jobId, row.rev, new SellerTransportError('context_direct_expired', 409));
+    });
+  }
+  // Fences a row that is still running with trigger (a), in one transaction with the read. A startup sweep runs before any begin, so a running
+  // row it finds belongs to a process that stopped, direct request or delegated. An `admitted` row is not fenced here: a direct one is ended
+  // by the age rule in fenceExpiredDirect once DIRECT_REQUEST_LIFETIME_MS has passed after admission, and a delegated one is ended by
+  // trigger (c) once its expiry plus the grace has passed.
+  function fenceRunningLeftover(jobId) {
+    return transaction(() => {
+      const row = read(jobId);
+      return row?.state === 'running' && fenceWithin(jobId, row.rev, new SellerTransportError(TRIGGER_CODES.a, 409));
+    });
+  }
   // One row of the sweep, with its own lease wait and pass deadline: a row that hangs keeps its lease and its pass, is recorded with its
   // cause, and never holds up the rows after it. Throws only when that record itself cannot be written.
   async function sweepRow(jobId, startup) {
@@ -574,7 +629,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const pass = boundedWork(async () => {
       fenceOrphanedIntent(jobId, startup);
       await reconcile(jobId);
-      if (fenceForTrigger(jobId, 'c')) await reconcile(jobId);
+      if (fenceExpiredDirect(jobId) || fenceForTrigger(jobId, 'c') || (startup && fenceRunningLeftover(jobId))) await reconcile(jobId);
     }, { timeoutMs: SWEEP_ROW_TIMEOUT_MS });
     void pass.settled.then(() => lease.release());
     try { await pass.result; } catch (cause) {
@@ -590,6 +645,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const unfinished = db.prepare(`SELECT jobId FROM kit_context_admissions WHERE state IN ('intent', 'compensating', 'admitted', 'running') OR ${OPEN_CLEANUP}`).all();
     const faults = [];
     for (const { jobId } of unfinished) {
+      // Checked before each row: a stopped host leaves the rows it has not visited as they are, for a later unstopped sweep.
+      if (readStopPredicate(stopped).stopped) break;
       try { await sweepRow(jobId, startup); } catch (fault) { faults.push(fault); }
     }
     const time = now(); if (Number.isSafeInteger(time) && time >= 0) transaction(() => retireSlotsWithin(time));
@@ -605,17 +662,25 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   }
   // A begin that is running is not unfinished cleanup; every other open compensation, release, policy call or cause is.
   function cleanupPending() {
-    return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE state = 'compensating' OR ${OPEN_CLEANUP}`).all()
+    return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
       .some((row) => !ownedByLiveBegin(row));
   }
-  function admissionRecord(jobId) {
-    const row = isCanonicalJobId(jobId) ? read(jobId) : null;
-    if (row === null) return null;
-    return Object.freeze({ jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: Object.freeze(row.listingPin), contextScopeHash: row.contextScopeHash,
-      nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
+  // The host's readiness reads this instead: a running step under its held job lease is not unfinished cleanup for its cause alone
+  // (the sweep's lease wait records one), while a pending release or policy call on it, or the cause once the lease ends, still is.
+  function readinessCleanupPending() {
+    return db.prepare(`SELECT jobId, state, rev, json_extract(record, '$.cleanup.releasePending') AS releasePending, json_extract(record, '$.cleanup.holdCall') AS holdCall
+      FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
+      .some((row) => !ownedByLiveBegin(row) && !(row.state === 'running' && heldJobs.has(row.jobId) && row.releasePending !== 1 && row.holdCall !== 'pending'));
+  }
+  // Whether a new purchase's whole allotment fits now. When it does not as the store stands, and no transaction is open, the slot
+  // retirement admission runs first is run here too, so the answer agrees with what admission would decide.
+  function fitsNewPurchase() {
+    const fits = capacity.fitsNewPurchase();
+    if (fits || db.inTransaction) return fits;
+    return transaction(() => { retireSlotsWithin(clock(), undefined, { capacity: true, jobs: [] }); return capacity.fitsNewPurchase(); });
   }
 
-  const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, admissionRecord,
+  const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,
     addAcceptanceHook(hook) {
       if (hooksSealed || typeof hook !== 'function') throw new TypeError('an acceptance hook is a synchronous function registered before the first begin');
       acceptanceHooks.push(hook);

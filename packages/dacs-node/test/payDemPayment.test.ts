@@ -444,6 +444,7 @@ describe("native DEM buyer payment track", () => {
       authority: PAYER_AUTHORITY,
       demosIdentity: secret,
       createAdapter: async (input) => {
+        if (input.writeJournal === undefined) throw new Error("expected a write journal");
         journal = input.writeJournal;
         instrumentJournal(journal, events);
         return adapter;
@@ -593,6 +594,242 @@ describe("native DEM buyer payment track", () => {
       activeEffects: 0,
       retainedReservations: 1,
       assets: [{ cumulativeSettledDebit: AUTHORITY.maxTotalDebitOs }],
+    });
+  });
+
+  describe("replaying a completed native payment", () => {
+    const RAIL_RESULT = {
+      ok: true,
+      txHash: TX_HASH,
+      chainId: "demos",
+      payer: PAYER,
+      payee: PAYEE,
+      finality: { model: "bft-final" as const },
+      blockNumber: 42,
+      txRefKind: "demos" as const,
+      networkFeeOs: "1000000000",
+      execution: "executed" as const,
+    };
+    const SETTLEMENT = { ...RAIL_RESULT, amountOs: AUTHORITY.amountOs };
+
+    async function completedPayment(
+      reconcile: DacsPayDemBuyerPaymentTrackOptionsV1["reconcile"],
+    ) {
+      const database = await open(join(root(), "buyer.sqlite"));
+      putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
+      const settle = vi.fn(async (input: Parameters<PayDemRail["settle"]>[0]) => {
+        await input.journalPreparedTransfer!({
+          txHash: TX_HASH,
+          nonce: 7,
+          payer: PAYER,
+          payee: PAYEE,
+          amountOs: AUTHORITY.amountOs,
+          network: "demos",
+          maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+          recovery: input.recovery!,
+        });
+        await input.assertCurrentBeforeBroadcast!();
+        return RAIL_RESULT as PayDemRailResult;
+      });
+      const publishNotice = vi.fn();
+      const baseWallet = createAccountingTestWalletSpendAuthorityV1({
+        wallet: PAYER_WALLET,
+        chainId: "demos",
+        asset: "DEM",
+        maximumConcurrentEffects: 1,
+      });
+      const walletReconcile = vi.fn(baseWallet.reconcile);
+      const payment = createDacsPayDemBuyerPaymentTrackV1({
+        walletSpendAuthority: { ...baseWallet, reconcile: walletReconcile },
+        database,
+        workerId: "buyer-dem-replay",
+        rail: markDacsSdkPreparedPayDemRailV1<PayDemRail>({ address: PAYER, settle }),
+        resolveAuthority: () => AUTHORITY,
+        reconcile,
+        publishNotice,
+        retryDelayMs: 1,
+      });
+      let operation: Parameters<typeof payment>[0] | undefined;
+      const coordinator = createFixedPricePayDemBuyerCoordinator({
+        store: database.createPayDemCoordinatorStore("buyer"),
+        workerId: "buyer-coordinator-replay",
+        operations: {
+          agreement: success,
+          payment: (input) => {
+            operation = input;
+            return payment(input);
+          },
+        },
+      });
+      await coordinator.startOrder(ORDER);
+      await coordinator.runPending({ limit: 2 });
+      expect((await coordinator.getOrderStatus(JOB_ID))?.tracks.payment)
+        .toMatchObject({ state: "final", outcome: "success" });
+      if (operation === undefined) throw new Error("payment was not run");
+      return {
+        replay: () => payment(operation!),
+        settle,
+        publishNotice,
+        walletReconcile,
+      };
+    }
+
+    it("reports completion when the node still shows the recorded transfer", async () => {
+      const reconcile = vi.fn(() => ({
+        status: "completed" as const,
+        settlement: SETTLEMENT,
+      }));
+      const { replay, settle, publishNotice, walletReconcile } =
+        await completedPayment(reconcile);
+      const noticesBefore = publishNotice.mock.calls.length;
+
+      await expect(replay()).resolves.toMatchObject({
+        status: "final",
+        outcome: "success",
+        reference: `demos:${TX_HASH}:42`,
+      });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith(expect.objectContaining({
+        prepared: expect.objectContaining({ txHash: TX_HASH, nonce: 7 }),
+      }));
+      expect(settle).toHaveBeenCalledTimes(1);
+      expect(publishNotice).toHaveBeenCalledTimes(noticesBefore);
+      expect(walletReconcile).not.toHaveBeenCalled();
+    });
+
+    it("keeps a recorded payment unconfirmed, not failed, when the node finds no such transfer", async () => {
+      const reconcile = vi.fn(() => ({
+        status: "absent" as const,
+        absenceProofHash: "7".repeat(64),
+      }));
+      const { replay, settle, walletReconcile } = await completedPayment(reconcile);
+
+      await expect(replay()).resolves.toMatchObject({
+        status: "indeterminate",
+        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+      });
+      expect(settle).toHaveBeenCalledTimes(1);
+      expect(walletReconcile).not.toHaveBeenCalled();
+    });
+
+    it("retries a payment that landed when one node read fails while its replay is checked", async () => {
+      const database = await open(join(root(), "buyer.sqlite"));
+      putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
+      const settle = vi.fn(async (input: Parameters<PayDemRail["settle"]>[0]) => {
+        await input.journalPreparedTransfer!({
+          txHash: TX_HASH,
+          nonce: 7,
+          payer: PAYER,
+          payee: PAYEE,
+          amountOs: AUTHORITY.amountOs,
+          network: "demos",
+          confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+          maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+          recovery: input.recovery!,
+        });
+        await input.assertCurrentBeforeBroadcast!();
+        return RAIL_RESULT as PayDemRailResult;
+      });
+      // The transfer landed, so the wallet's nonce is past the prepared nonce.
+      let nodeReply: "unavailable" | "included" = "unavailable";
+      const observe = vi.fn(async (): Promise<DemosTransferObservation> =>
+        nodeReply === "included"
+          ? {
+              status: "included",
+              execution: "executed",
+              nonce: 7,
+              txHash: TX_HASH,
+              payer: PAYER,
+              payee: PAYEE,
+              amountOs: AUTHORITY.amountOs,
+              blockNumber: 42,
+              includedAt: 1_000,
+            }
+          : { status: "unavailable" });
+      const readAccountNonce = vi.fn(async () => 8);
+      const wallet = createAccountingTestWalletSpendAuthorityV1({
+        wallet: PAYER_WALLET,
+        chainId: "demos",
+        asset: "DEM",
+        maximumConcurrentEffects: 1,
+      });
+      const paymentFor = (workerId: string) => createDacsPayDemBuyerPaymentTrackV1({
+        walletSpendAuthority: wallet,
+        database,
+        workerId,
+        rail: markDacsSdkPreparedPayDemRailV1<PayDemRail>({ address: PAYER, settle }),
+        resolveAuthority: () => AUTHORITY,
+        reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observe, readAccountNonce),
+        publishNotice: vi.fn(),
+        retryDelayMs: 1,
+      });
+
+      // The first process records the payment and stops before the coordinator
+      // records it.
+      const store = database.createPayDemCoordinatorStore("buyer");
+      const firstCoordinator = createFixedPricePayDemBuyerCoordinator({
+        store: {
+          ...store,
+          record: async (input: Parameters<typeof store.record>[0]) => {
+            if (input.track === "payment") throw new Error("process stopped");
+            return store.record(input);
+          },
+        },
+        workerId: "buyer-coordinator-first",
+        operations: { agreement: success, payment: paymentFor("buyer-payment-first") },
+        leaseDurationMs: 500,
+      });
+      await firstCoordinator.startOrder(ORDER);
+      await expect(firstCoordinator.runPending({ limit: 2 })).rejects.toThrow("process stopped");
+      expect(settle).toHaveBeenCalledTimes(1);
+
+      // After a restart and once the first coordinator's lease has run out, the
+      // recorded payment is replayed while the node does not answer.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const secondCoordinator = createFixedPricePayDemBuyerCoordinator({
+        store: database.createPayDemCoordinatorStore("buyer"),
+        workerId: "buyer-coordinator-second",
+        operations: { payment: paymentFor("buyer-payment-second") },
+      });
+      await secondCoordinator.runPending({ limit: 1 });
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(readAccountNonce).toHaveBeenCalledTimes(1);
+      const held = (await secondCoordinator.getOrderStatus(JOB_ID))?.tracks.payment;
+      expect(held).toMatchObject({
+        state: "indeterminate",
+        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+      });
+
+      // The next read succeeds: the order completes without a second payment.
+      nodeReply = "included";
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await secondCoordinator.runPending({ limit: 1 });
+      expect((await secondCoordinator.getOrderStatus(JOB_ID))?.tracks.payment)
+        .toMatchObject({ state: "final", outcome: "success" });
+      expect(settle).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not report a recorded payment complete when the node shows another block", async () => {
+      const { replay } = await completedPayment(() => ({
+        status: "completed" as const,
+        settlement: { ...SETTLEMENT, blockNumber: 99 },
+      }));
+
+      await expect(replay()).resolves.toEqual({
+        status: "operator-action",
+        reasonCode: "effect-replay-result-mismatch",
+      });
+    });
+
+    it("does not report a recorded payment complete when the node read fails", async () => {
+      const { replay } = await completedPayment(() => {
+        throw new Error("node unreachable");
+      });
+
+      await expect(replay()).resolves.toMatchObject({
+        status: "indeterminate",
+        reasonCode: "effect-reauthentication-unavailable",
+      });
     });
   });
 
@@ -958,6 +1195,76 @@ describe("native DEM buyer payment track", () => {
       txRef: TX_HASH,
     }]);
     await retained.release();
+  });
+
+  it("refuses to broadcast a DEM transfer signed with any nonce but the hold's planned nonce", async () => {
+    const signedNonce = 7;
+    /** One purchase whose rail signs `signedNonce`, against an authority that plans `plannedNonce`. */
+    const purchase = async (plannedNonce: number | undefined) => {
+      const database = await open(join(root(), "buyer.sqlite"));
+      putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
+      const ceiling = "999999999999999999999999";
+      const core = createWalletSpendAuthorityV1({
+        policyVersion: "1", policyId: "pay-dem-planned-nonce-test", wallet: PAYER_WALLET, chainId: "demos",
+        maximumConcurrentEffects: 1, maximumRetainedReservations: 10,
+        assets: [{ asset: "DEM", maximumPerOrderDebit: ceiling, maximumNetworkFeeDebit: ceiling, minimumReserve: "0",
+          rollingWindowMs: 86_400_000, maximumRollingEffects: 10, maximumRollingDebit: ceiling,
+          maximumCumulativeDebit: ceiling, maximumCounterpartyDebit: ceiling }],
+      }, {
+        store: createInMemoryWalletSpendStateStore(), readBalance: async () => ceiling,
+        authenticateRecovery: async () => false, owner: "pay-dem-planned-nonce-test", leaseDurationMs: 60_000,
+        ...(plannedNonce === undefined ? {} : { bindPlannedTransferNonce: async () => plannedNonce }),
+      });
+      let begun = 0;
+      const walletSpendAuthority: WalletSpendAuthorityV1 = Object.freeze({
+        policy: core.policy,
+        policyHash: core.policyHash,
+        reconcile: (...args: Parameters<WalletSpendAuthorityV1["reconcile"]>) => core.reconcile(...args),
+        inspect: () => core.inspect(),
+        reserve: async (...args: Parameters<WalletSpendAuthorityV1["reserve"]>) => {
+          const claim = await core.reserve(...args);
+          if (claim.status !== "reserved") return claim;
+          return { status: "reserved" as const, permit: Object.freeze({ ...claim.permit, beginEffect: async () => {
+            begun += 1;
+            await claim.permit.beginEffect();
+          } }) };
+        },
+      });
+      let broadcasts = 0;
+      const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>({
+        address: PAYER,
+        async settle(input) {
+          await input.journalPreparedTransfer!({
+            txHash: TX_HASH, nonce: signedNonce, payer: PAYER, payee: PAYEE, amountOs: AUTHORITY.amountOs,
+            denomination: "os", network: "demos", maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+            confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs, recovery: input.recovery!,
+          });
+          await input.assertCurrentBeforeBroadcast!();
+          broadcasts += 1;
+          throw new Error("broadcast answer lost");
+        },
+      });
+      const payment = createDacsPayDemBuyerPaymentTrackV1({
+        walletSpendAuthority, database, workerId: "buyer-dem-planned-nonce", rail,
+        resolveAuthority: () => AUTHORITY,
+        reconcile: () => ({ status: "indeterminate", reasonCode: "not-required" }),
+        publishNotice: vi.fn(),
+      });
+      const coordinator = createFixedPricePayDemBuyerCoordinator({
+        store: database.createPayDemCoordinatorStore("buyer"),
+        workerId: "buyer-coordinator-planned-nonce",
+        operations: { agreement: success, payment },
+      });
+      await coordinator.startOrder(ORDER);
+      await coordinator.runPending({ limit: 2 });
+      return { begun, broadcasts, track: (await coordinator.getOrderStatus(JOB_ID))?.tracks.payment };
+    };
+
+    const otherNonce = await purchase(signedNonce + 1);
+    expect(otherNonce).toMatchObject({ begun: 0, broadcasts: 0 });
+    expect(otherNonce.track).toMatchObject({ state: "indeterminate", reasonCode: "pay-dem-stopped-before-broadcast" });
+    expect(await purchase(signedNonce)).toMatchObject({ begun: 1, broadcasts: 1 });
+    expect(await purchase(undefined)).toMatchObject({ begun: 1, broadcasts: 1 });
   });
 
   it("keeps a rail that skips the pre-broadcast hook ambiguous, not stopped", async () => {

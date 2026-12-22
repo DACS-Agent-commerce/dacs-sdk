@@ -5,10 +5,10 @@
 // createPayDemSellerObserver nodeCall protocol (POST {rpc} {method:"nodeCall",
 // params:[{message,data}]} -> {result:200,response}). Transfer observation is
 // delegated to the SDK's observePayDemTransferCore.
-import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller';
+import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
-import { normalizeDemosAddress } from '../signatures.mjs';
+import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
 const CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
@@ -22,7 +22,8 @@ const TX_HASH = /^[0-9a-f]{64}$/;
 // is labelled simulated and can never be reported as live chain evidence.
 export const SIMULATION_HEADER = 'x-dacs-simulation';
 
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** True for a non-null, non-array object. */
+export const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const DEM_DECIMALS = 9;
 const OS_PER_DEM = 1_000_000_000n;
 // The most digits an exact OS amount read from the node may have (enough for
@@ -115,7 +116,21 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
-export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, fetchImpl = globalThis.fetch }) {
+// The byte limit of a node call answer, and the defaults of the identity and storage-program reads.
+const NODE_CALL_MAX_BYTES = 4 * 1024 * 1024;
+const STORAGE_PROGRAM_MAX_BYTES = 256 * 1024;
+
+/**
+ * The client's read-only Demos chain reader for `rpcUrl`. `identityMaxBytes`
+ * narrows the byte limit of each genesis block read of `networkIdentity`
+ * (at most NODE_CALL_MAX_BYTES) and `storageMaxBytes` that of each
+ * `readStorageProgram` answer (at most STORAGE_PROGRAM_MAX_BYTES); a larger
+ * value is capped at the default, never widening it. `timeoutMs` bounds each
+ * request.
+ */
+export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, identityMaxBytes = NODE_CALL_MAX_BYTES, storageMaxBytes = STORAGE_PROGRAM_MAX_BYTES, fetchImpl = globalThis.fetch }) {
+  const identityLimit = Math.min(identityMaxBytes, NODE_CALL_MAX_BYTES);
+  const storageLimit = Math.min(storageMaxBytes, STORAGE_PROGRAM_MAX_BYTES);
   const base = rpcUrl.replace(/\/$/, '');
   const origin = new URL(base).origin;
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
@@ -127,14 +142,14 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return response;
   };
 
-  function nodePayload(message, data, fetcher = observingFetch, signal) {
+  function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
     return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
       method: 'POST',
       body: { method: 'nodeCall', params: [{ message, data }] },
       timeoutMs,
-      maxBytes: 4 * 1024 * 1024,
+      maxBytes,
       expectedOrigin: origin,
     });
   }
@@ -156,7 +171,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       const response = await observingFetch(input, init);
       marked = Boolean(response.headers.get(SIMULATION_HEADER));
       return response;
-    }, signal);
+    }, signal, identityLimit);
     signal?.throwIfAborted();
     const answered = isRecord(payload) && payload.result === 200 && Object.hasOwn(payload, 'response');
     return { block: answered && isRecord(payload.response) ? payload.response : null, marked };
@@ -191,7 +206,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       body = await fetchBoundedJson(`${base}/storage-program/${locator}`, {
         fetchImpl: observingFetch,
         timeoutMs,
-        maxBytes: 256 * 1024,
+        maxBytes: storageLimit,
         expectedOrigin: origin,
       });
     } catch (error) {
@@ -292,8 +307,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // result is unavailable (never "no identities"), and the same decoded-value
   // bound is applied before returning the envelope.
   //
-  // Request headers: pinned demosdk 4.0.17 (the dacs peer range ^4.0.17 and the
-  // embedded wallet's runtime) calls rpcCall(request, demos.walletConnected),
+  // With demosdk 4.0.34 the RPC helper uses the wallet connection state,
   // so without a wallet it sends the read UNSIGNED, with the auth headers
   // present but empty: identity "ed25519:", signature "", timestamp "". This
   // reader holds no key and sends exactly that unsigned shape; it signs
@@ -321,7 +335,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return payload;
   }
 
-  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: 4 * 1024 * 1024, fetchImpl: fetcher });
+  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: NODE_CALL_MAX_BYTES, fetchImpl: fetcher });
   const observer = transferObserver(observingFetch);
 
   // Each request keeps its own timeoutMs; there is no whole-observation

@@ -1,15 +1,23 @@
-import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs';
+import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs/canonical';
 // Bounded outbound JSON requests: fixed origin, no redirects, hard timeout,
 // post-decompression byte cap, no ambient credentials. Failures are typed so
-// callers can distinguish "unavailable" from "invalid". A caller's abort
-// rejects with the caller's own reason, unchanged.
+// callers can distinguish "timeout" and "unavailable" from "invalid". A
+// deadline is kind 'timeout' with the deadline's TimeoutError as cause, at
+// every stage of the request. A caller's abort rejects with the caller's own
+// reason, unchanged. A reply over the byte limit is kind 'invalid' with `code`
+// RESPONSE_BYTE_LIMIT, set before any JSON is decoded.
 export class OutboundError extends Error {
-  constructor(kind, message, { status, cause } = {}) {
+  constructor(kind, message, { status, cause, code } = {}) {
     super(message, cause === undefined ? undefined : { cause });
-    this.kind = kind; // 'unavailable' | 'invalid' | 'not-found' | 'timeout' (observeWithDeadline)
+    this.kind = kind; // 'unavailable' | 'invalid' | 'not-found' | 'timeout'
     this.status = status;
+    if (code !== undefined) this.code = code;
   }
 }
+
+/** The `code` of the OutboundError for a reply whose declared or streamed size passes the request's byte limit. */
+export const RESPONSE_BYTE_LIMIT = 'response_byte_limit';
+const overByteLimit = () => new OutboundError('invalid', 'response exceeds byte limit', { code: RESPONSE_BYTE_LIMIT });
 
 /** Cancel a response body that will not be read. Never throws; returns nothing. */
 export function cancelResponseBody(response) {
@@ -36,12 +44,13 @@ export function settleOnAbort(pending, signal, discardLate = () => {}) {
 }
 
 const unavailable = (message, cause) => new OutboundError('unavailable', message, { cause });
+const timedOut = (cause) => new OutboundError('timeout', 'request timed out', { cause });
 
 // Every exit reports one shape: the caller's abort reason first, then this
 // request's own timeout, else the failure found at that exit.
 function settled({ signal, timeout }, error) {
   if (signal?.aborted) return signal.reason;
-  if (timeout.aborted) return unavailable('request timed out', timeout.reason);
+  if (timeout.aborted) return timedOut(timeout.reason);
   return error;
 }
 
@@ -51,7 +60,7 @@ async function readCapped(response, maxBytes, stop, cancellation) {
   const declared = response.headers.get('content-length');
   if (declared !== null && Number(declared) > maxBytes) {
     cancelResponseBody(response);
-    throw new OutboundError('invalid', 'response exceeds byte limit');
+    throw overByteLimit();
   }
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
@@ -68,7 +77,7 @@ async function readCapped(response, maxBytes, stop, cancellation) {
       total += value.byteLength;
       if (total > maxBytes) {
         void reader.cancel().catch(() => {});
-        throw new OutboundError('invalid', 'response exceeds byte limit');
+        throw overByteLimit();
       }
       chunks.push(value);
     }
@@ -99,7 +108,7 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
       signal: cancellation,
     }), cancellation, cancelResponseBody);
   } catch (error) {
-    throw settled(stop, unavailable(error?.name === 'TimeoutError' ? 'request timed out' : 'request failed', error));
+    throw settled(stop, error?.name === 'TimeoutError' ? timedOut(error) : unavailable('request failed', error));
   }
   if (cancellation.aborted) {
     cancelResponseBody(response);
@@ -139,14 +148,15 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
 
 /** Run read({ signal }) under one deadline and an optional caller signal.
  * The signal aborts on the caller's abort, on the deadline (reason
- * OutboundError 'timeout') and when the call settles. Resolves the read's
+ * OutboundError 'timeout' with `timeoutMessage`, by default 'host chain read
+ * timed out') and when the call settles. Resolves the read's
  * result; once aborted rejects with the abort reason, else with the read's own
  * error. Nothing is raced: the read must honour its signal and settle, so the
  * deadline aborts requests and stops new steps but abandons no running work.
  */
-export async function observeWithDeadline(read, { timeoutMs, signal } = {}) {
+export async function observeWithDeadline(read, { timeoutMs, signal, timeoutMessage = 'host chain read timed out' } = {}) {
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', 'host chain read timed out')), timeoutMs);
+  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', timeoutMessage)), timeoutMs);
   const cancellation = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;
   try {
     cancellation.throwIfAborted();

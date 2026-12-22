@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { assertPurchaseRuntime } from '../src/public-admission.mjs';
-import { createProtocolPurchases, createPurchaseService, createListingVerifier, createSqlitePurchaseStore, createCoordinateStore } from '../src/index.mjs';
+import { createProtocolPurchases, createPurchaseService, createListingVerifier, createPublicSellerClient, createSqlitePurchaseStore, createCoordinateStore } from '../src/index.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { openDatabase } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
@@ -27,12 +27,15 @@ function countingStandIns() {
   return { count, options: { db: standIn(), store: standIn(), ops: standIn(), coordinates: standIn(), journal: standIn(), custody: standIn(), signer: standIn() } };
 }
 
+// The per-write fee ceiling and the chain fee reader both purchase factories require.
+const FEE_CEILING = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
+
 function realOptions(t, name) {
   if (name === 'createListingVerifier') return { directory: {}, chain: {} };
-  if (name === 'createProtocolPurchases') return { store: createSqlitePurchaseStore() };
+  if (name === 'createProtocolPurchases') return { store: createSqlitePurchaseStore(), ...FEE_CEILING };
   const db = openDatabase(':memory:'); t.after(() => db.close());
   return { db, ops: createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now: () => 1 }), coordinates: createCoordinateStore({ db }),
-    chain: {}, config: {}, store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'TEST-approve' } };
+    ...FEE_CEILING, config: {}, store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'TEST-approve' } };
 }
 
 const FACTORIES = { createProtocolPurchases, createPurchaseService, createListingVerifier };
@@ -43,9 +46,8 @@ test('assertPurchaseRuntime refuses every REFUSED version and admits every ADMIT
   for (const malformed of ['', 'v22', 'node-22.22.2', undefined, 22]) assert.throws(() => assertPurchaseRuntime(malformed), { code: 'runtime_unsupported' }, String(malformed));
 });
 
-test('the purchase runtime check admits exactly the client package engines range', () => {
-  const engines = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).engines.node;
-  assert.throws(() => assertPurchaseRuntime('v1.0.0'), (error) => error.message.startsWith(`purchases need Node ${engines};`));
+test('the purchase runtime check names its own Node range', () => {
+  assert.throws(() => assertPurchaseRuntime('v1.0.0'), (error) => error.message.startsWith('purchases need Node ^22.22.2 || ^24.15.0;'));
 });
 
 test('each public purchase factory constructed with valid admission under every REFUSED process.version throws runtime_unsupported naming that version, with SQLite statements, journal, custody and signer constructed 0 times and the journal directory unchanged', async (t) => {
@@ -76,14 +78,46 @@ test('under every ADMITTED version each public purchase factory gets past the ru
   }
 });
 
+test('the public seller client refuses every REFUSED process.version with runtime_unsupported before reading its options, and constructs under every ADMITTED version', async (t) => {
+  const { binding, currentLocal } = await bindFixture();
+  restoreProcessVersionAfter(t);
+  const { count, options } = countingStandIns();
+  for (const version of REFUSED) {
+    setProcessVersion(version);
+    assert.throws(() => createPublicSellerClient({ admission: { binding, currentLocal }, publicEndpoint: 'https://seller.example.test', authentication: options.signer }), isUnsupported(version), version);
+  }
+  assert.equal(count.reads, 0);
+  const authentication = { request: async () => assert.fail('nothing is signed at construction'), verifyResponse: async () => assert.fail('nothing is verified at construction') };
+  for (const version of ADMITTED) {
+    setProcessVersion(version);
+    const client = createPublicSellerClient({ admission: { binding, currentLocal }, publicEndpoint: 'https://seller.example.test', authentication });
+    assert.equal(client.origin, 'https://seller.example.test', version);
+  }
+});
+
+const workflow = readFileSync(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+const stepStart = (name) => {
+  const start = workflow.indexOf(`- name: ${name}`);
+  assert.ok(start >= 0, name);
+  return start;
+};
+// The text of the CI step called `name`, up to the next step.
+const step = (name) => {
+  const start = stepStart(name);
+  const next = workflow.indexOf('\n      - ', start + 1);
+  return workflow.slice(start, next < 0 ? undefined : next);
+};
+
+test('CI runs the packed read-only Listing test on Node 20.19.0 between the Node 20.19.0 and 22.13.0 setups', () => {
+  const name = 'Package smoke (read-only Listing verifies on Node 20.19.0)';
+  const smoke = step(name);
+  assert.match(smoke, /\n\s+if: matrix\.node-version == '22'\n/);
+  assert.match(smoke, /\n\s+run: DACS_READ_ONLY_NODE20=1 node --test packages\/dacs-client\/test\/read-only-listing-packed\.test\.mjs\n?$/);
+  assert.ok(stepStart('Use Node 20.19.0 for the buyer refusal check') < stepStart(name), 'the step runs after Node 20.19.0 is set up');
+  assert.ok(stepStart(name) < stepStart('Use Node 22.13.0 for the buyer refusal check'), 'the step runs before Node 22.13.0 is set up');
+});
+
 test('CI asserts the packed refusal on Node 20.19.0 and 22.13.0 and constructs each packed factory at the engine floor', () => {
-  const workflow = readFileSync(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const step = (name) => {
-    const start = workflow.indexOf(`- name: ${name}`);
-    assert.ok(start >= 0, name);
-    const next = workflow.indexOf('\n      - ', start + 1);
-    return workflow.slice(start, next < 0 ? undefined : next);
-  };
   const smoke = step('Package smoke (buyer root)');
   assert.doesNotMatch(smoke, /\n\s+if:/, 'the packed-root smoke runs on both build-test legs');
   assert.match(smoke, /canonicalize/);
@@ -102,4 +136,8 @@ test('CI asserts the packed refusal on Node 20.19.0 and 22.13.0 and constructs e
   assert.match(step("Use this leg's Node again after the refusal checks"), /node-version: \$\{\{ matrix\.node-version \}\}/);
   const floor = step('Check both packed JavaScript entry points at the engine floor');
   for (const name of Object.keys(FACTORIES)) assert.match(floor, new RegExp(`c\\.${name}\\(`), name);
+  for (const name of ['createProtocolPurchases', 'createPurchaseService']) {
+    assert.match(floor, new RegExp(`c\\.${name}\\([^\\n]*\\bchain\\b[^\\n]*\\bfeeCeilingOs\\b`), `${name} is given the fee reader and the fee ceiling it requires`);
+  }
+  assert.match(floor, /chain = \{ getTransactionFees: [^\n]*feeCeilingOs = c\.PAID_WRITE_FEE_CEILING_OS/, 'the ceiling is the exported testnet value and the chain reads fees');
 });

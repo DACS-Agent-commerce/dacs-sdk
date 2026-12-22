@@ -28,6 +28,10 @@ const STICKY_BIT = 0o1000;
 const PUBLICATION_LINK_COUNT = 2;
 const PUBLICATION_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 160] as const;
 
+// atomicWritePrivateFile renames over the path, which leaves the version a
+// reader has already found with no name.
+const REPLACED_LINK_COUNT = 0;
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // Network/distributed filesystems do not provide the host-local rename, link,
@@ -109,7 +113,7 @@ async function loadMountEntries(): Promise<readonly MountEntry[]> {
 }
 
 async function filesystemType(path: string, label: string): Promise<string> {
-  const now = Date.now();
+  const now = performance.now();
   if (mountEntriesCache === undefined || mountEntriesCache.expiresAt <= now) {
     mountEntriesCache = {
       expiresAt: now + 1_000,
@@ -209,6 +213,20 @@ function assertSingleLink(metadata: Stats, label: string, path: string): void {
       `regular file has ${metadata.nlink} hard links; exactly one is required: ${path}`,
     );
   }
+}
+
+/**
+ * Apply the retained-file policy to a file that is being read. A writer
+ * publishes a new version by renaming a finished temporary over the path and
+ * never writes a published file in place, so a file that has just lost its
+ * only name is still one complete version and is admitted.
+ */
+function assertReadableFile(metadata: Stats, label: string, path: string): void {
+  if (!metadata.isFile()) {
+    throw filesystemError(label, `path is not a regular file: ${path}`);
+  }
+  if (metadata.nlink !== REPLACED_LINK_COUNT) assertSingleLink(metadata, label, path);
+  assertOwnerAndMode(metadata, label, path, assertPosixPolicyAvailable(label), true);
 }
 
 /**
@@ -400,6 +418,9 @@ export async function preparePrivateStoreDirectory(
  * Read a private regular file without following a symlink at the endpoint.
  * A file with exactly two links (an exclusive publication still removing its
  * temporary name) is looked at again for up to 315 ms before it is refused.
+ * Type, owner, mode and links are checked on the open file. When a writer
+ * replaces the path during the call, the result is the complete version that
+ * was opened, which may already be the previous one.
  */
 export async function readPrivateFile(
   requestedPath: string,
@@ -416,11 +437,7 @@ export async function readPrivateFile(
   if (before.isSymbolicLink()) {
     throw filesystemError(label, `path is unsafe because it is a symbolic link: ${path}`);
   }
-  if (!before.isFile()) {
-    throw filesystemError(label, `path is not a regular file: ${path}`);
-  }
-  assertSingleLink(before, label, path);
-  assertOwnerAndMode(before, label, path, assertPosixPolicyAvailable(label), true);
+  assertReadableFile(before, label, path);
   let handle;
   try {
     handle = await open(
@@ -434,21 +451,9 @@ export async function readPrivateFile(
     throw error;
   }
   try {
-    const opened = await handle.stat();
-    const after = await lstat(path);
-    if (!opened.isFile() || !sameIdentity(opened, before) || !sameIdentity(opened, after)) {
-      throw filesystemError(label, `file changed while it was being opened: ${path}`);
-    }
-    assertSingleLink(opened, label, path);
-    assertSingleLink(after, label, path);
+    assertReadableFile(await handle.stat(), label, path);
     const contents = await handle.readFile({ encoding });
-    const finalOpened = await handle.stat();
-    const finalPath = await lstat(path);
-    if (!sameIdentity(finalOpened, opened) || !sameIdentity(finalPath, opened)) {
-      throw filesystemError(label, `file changed while it was being read: ${path}`);
-    }
-    assertSingleLink(finalOpened, label, path);
-    assertSingleLink(finalPath, label, path);
+    assertReadableFile(await handle.stat(), label, path);
     return contents;
   } finally {
     await handle.close();

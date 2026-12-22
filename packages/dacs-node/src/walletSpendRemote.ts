@@ -41,6 +41,7 @@ const DENIAL_REASONS = new Set([
   "network-fee-limit", "rolling-limit", "cumulative-limit",
   "counterparty-limit", "concurrency-limit", "retention-limit",
   "operator-approval-required", "operator-approval-invalid",
+  "authorization-window-unsupported",
 ]);
 
 type RemoteOperation = "reserve" | "current" | "begin" | "settle" |
@@ -265,11 +266,19 @@ function serializeClaim(claim: WalletSpendReservationClaimV1): unknown {
       owner: claim.permit.owner,
       generation: claim.permit.generation,
       reservation: claim.permit.reservation,
+      ...(claim.permit.authorizationValidBefore === undefined ? {} : {
+        authorizationValidBefore: claim.permit.authorizationValidBefore,
+      }),
+      ...(claim.permit.plannedTransferNonce === undefined ? {} : {
+        plannedTransferNonce: claim.permit.plannedTransferNonce,
+      }),
     },
   };
 }
 
 interface RemotePermitDataV1 {
+  authorizationValidBefore?: number;
+  plannedTransferNonce?: number;
   reservationId: string;
   bindingHash: string;
   settlementBindingHash: string;
@@ -279,10 +288,17 @@ interface RemotePermitDataV1 {
 }
 
 function permitData(value: unknown): RemotePermitDataV1 {
+  const optional = plainObject(value)
+    ? ["authorizationValidBefore", "plannedTransferNonce"].filter((key) => Object.hasOwn(value, key))
+    : [];
   if (!plainObject(value) || !exact(value, [
-    "reservationId", "bindingHash", "settlementBindingHash", "owner", "generation",
-    "reservation",
-  ]) || typeof value.reservationId !== "string" ||
+    "reservationId", "bindingHash", "settlementBindingHash", "owner", "generation", "reservation", ...optional,
+  ]) || (Object.hasOwn(value, "authorizationValidBefore") &&
+      (!Number.isSafeInteger(value.authorizationValidBefore) ||
+        (value.authorizationValidBefore as number) <= 0)) ||
+      (Object.hasOwn(value, "plannedTransferNonce") &&
+        (!Number.isSafeInteger(value.plannedTransferNonce) || (value.plannedTransferNonce as number) < 0)) ||
+      typeof value.reservationId !== "string" ||
       typeof value.bindingHash !== "string" || !HASH_RE.test(value.bindingHash) ||
       typeof value.settlementBindingHash !== "string" ||
       !HASH_RE.test(value.settlementBindingHash) || typeof value.owner !== "string" ||

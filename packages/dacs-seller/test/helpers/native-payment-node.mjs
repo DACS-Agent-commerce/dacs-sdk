@@ -4,6 +4,7 @@
 import * as core from '@kynesyslabs/dacs';
 import { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
+import { INACTIVE_FORK_NETWORK_INFO } from './network-info.mjs';
 
 const BLOCK_SPACING_S = 2;
 const STORAGE_FEE_BYTES = 10_240;
@@ -49,6 +50,7 @@ export function scriptedDemosNode(now, { onApply = () => {} } = {}) {
     switch (message) {
       case 'getBlockByNumber': return clone(blocks[data.blockNumber] ?? null);
       case 'getAddressNonce': return accountNonces.get(data.address) ?? 0;
+      case 'getNetworkInfo': return clone(INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': { const found = transactionRecord(message, String(data.hash).toLowerCase()); return found ? { state: found.status === 'failed' ? 'failed' : 'included', blockNumber: found.blockNumber } : { state: 'not-found' }; }
       case 'getTxByHash': return transactionRecord(message, String(data.hash).toLowerCase());
       case 'searchStoragePrograms': return [...programs.values()].filter((program) => program.programName === data.query).map(({ storageAddress, programName }) => ({ storageAddress, programName }));
@@ -101,13 +103,17 @@ export function scriptedDemosNode(now, { onApply = () => {} } = {}) {
     accountNonces.set(from, nonce);
     return transfer.hash;
   };
-  // What demosdk signs for a storage CREATE: the node's fee and the execution edits written before the hash exists.
-  const create = (writer, { logicalAddress, artifact, artifactKind }) => {
+  // What demosdk signs for a storage CREATE: the node's fee and the execution edits written before the hash exists. With `source`
+  // (`{ network, chainIdentity, transportBinding }`) the CREATE names that network and chain and binds that source, as the shipped
+  // artifact anchor binds its CREATEs.
+  const create = (writer, { logicalAddress, artifact, artifactKind }, source = null) => {
     const owner = writer.address, programName = core.logicalToStorageProgramName(logicalAddress), nonce = Math.max(nonces.get(owner) ?? 0, accountNonces.get(owner) ?? 0) + 1;
     nonces.set(owner, nonce);
     const storageAddress = deriveStorageAddress(owner, programName, nonce, '');
     const { content } = buildStorageProgramCreatePayload({ from: owner, storageAddress, programName, logicalAddress, signedListing: clone(artifact), nonce, timestamp: now() });
-    const metadata = { logicalAddress, contentHash: core.contentHash(artifact), envelopeHash: core.sha256Hex(core.canonicalize(artifact)), artifactKind };
+    const metadata = { logicalAddress, contentHash: core.contentHash(artifact), envelopeHash: core.sha256Hex(core.canonicalize(artifact)), artifactKind,
+      ...(source === null ? {} : { networkBinding: clone(source.transportBinding) }) };
+    if (source !== null) Object.assign(content, { network: source.network, chainIdentity: source.chainIdentity });
     content.data[1].metadata = metadata;
     content.from_ed25519_address = owner;
     content.transaction_fee = { network_fee: 2, rpc_fee: 3, additional_fee: 0, rpc_address: null };

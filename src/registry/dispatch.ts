@@ -9,13 +9,11 @@ import { createEvmErc20Rail, evmErc20Settle } from "../rails/evmErc20.js";
 import {
   createPayDemRail,
   payDemSettle,
+  requireUnjournaledOptOut,
   type PayDemPreparedTransfer,
   type PayDemSettlementReconcile,
 } from "../rails/payDem.js";
-import {
-  inheritSettlementBridge,
-  type SettlementIdempotencyStore,
-} from "../rails/idempotency.js";
+import type { SettlementIdempotencyStore } from "../rails/idempotency.js";
 import {
   isAuthenticatedRailDefinition,
   type AuthenticatedRailDefinition,
@@ -58,8 +56,9 @@ export interface RailDispatchOptions {
   demosSecret?: string;
   /**
    * Native pay-DEM operator-safety and PC-7 recovery dependencies. Production
-   * restart recovery uses `settlementStore`, `reconcile`, and
-   * `journalPreparedTransfer`. The settlement store is required.
+   * restart recovery uses `settlementStore`, `reconcile`,
+   * `journalPreparedTransfer` and `readPreparedTransfers`. The settlement store is required, and so is
+   * `journalPreparedTransfer` unless `allowUnjournaled` is `true`.
    */
   payDem?: {
     /** Maximum transfer amount plus confirmed Demos fees, in OS base units. */
@@ -68,10 +67,22 @@ export interface RailDispatchOptions {
     journalPreparedTransfer?: (
       transfer: Readonly<PayDemPreparedTransfer>,
     ) => Promise<void>;
+    /**
+     * Accept a route without `journalPreparedTransfer`. Without a journal, a
+     * crash after the broadcast, before the settlement outcome is recorded,
+     * leaves no recorded transaction hash to recover from.
+     */
+    allowUnjournaled?: boolean;
     /** Durable atomic settlement intent/outcome store. */
     settlementStore?: SettlementIdempotencyStore;
     /** Authoritative reconciliation for an unresolved retained intent. */
     reconcile?: PayDemSettlementReconcile;
+    /**
+     * The journal entries `journalPreparedTransfer` stored for a settlement
+     * key. Without it, no recovered payment reports success: neither a recovery
+     * that carries history nor an expired unfinished intent.
+     */
+    readPreparedTransfers?: (settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>;
     inclusionTimeoutMs?: number;
     inclusionPollIntervalMs?: number;
     statusRequestTimeoutMs?: number;
@@ -130,7 +141,7 @@ function bindDescriptorRequest(
       phase: requestPhase,
     });
   };
-  return inheritSettlementBridge(executor, bound);
+  return bound;
 }
 
 async function enforceAvailability(
@@ -204,8 +215,10 @@ interface CapturedPayDemOptions {
   journalPreparedTransfer?: (
     transfer: Readonly<PayDemPreparedTransfer>,
   ) => Promise<void>;
+  allowUnjournaled?: boolean;
   settlementStore?: SettlementIdempotencyStore;
   reconcile?: PayDemSettlementReconcile;
+  readPreparedTransfers?: (settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>;
   inclusionTimeoutMs?: number;
   inclusionPollIntervalMs?: number;
   statusRequestTimeoutMs?: number;
@@ -501,6 +514,11 @@ function captureDispatchOptions(
           "journalPreparedTransfer",
           "pay-dem prepared-transfer journal",
         ),
+        allowUnjournaled: optionalDispatchValue<boolean>(
+          payDem,
+          "allowUnjournaled",
+          "pay-dem allowUnjournaled",
+        ),
         settlementStore: captureSettlementStore(
           optionalDispatchValue<SettlementIdempotencyStore>(
             payDem,
@@ -511,6 +529,9 @@ function captureDispatchOptions(
         reconcile: optionalDispatchMethod<
           NonNullable<CapturedPayDemOptions["reconcile"]>
         >(payDem, "reconcile", "pay-dem reconciliation"),
+        readPreparedTransfers: optionalDispatchMethod<
+          NonNullable<CapturedPayDemOptions["readPreparedTransfers"]>
+        >(payDem, "readPreparedTransfers", "pay-dem prepared-transfer reader"),
         inclusionTimeoutMs: optionalDispatchValue<number>(
           payDem,
           "inclusionTimeoutMs",
@@ -805,6 +826,13 @@ export async function settleFromRail(
         throw new DacsError("pay-dem rail requires a caller-supplied durable settlement store");
       }
       const reconcile = payDem?.reconcile;
+      const readPreparedTransfers = payDem?.readPreparedTransfers;
+      const allowUnjournaled = payDem?.allowUnjournaled;
+      // Refuse before the RPC connect and wallet load; `payDemSettle` repeats
+      // the check for direct callers.
+      if (journalPreparedTransfer === undefined) {
+        requireUnjournaledOptOut(allowUnjournaled);
+      }
       const inclusionTimeoutMs = payDem?.inclusionTimeoutMs;
       const inclusionPollIntervalMs = payDem?.inclusionPollIntervalMs;
       const statusRequestTimeoutMs = payDem?.statusRequestTimeoutMs;
@@ -857,6 +885,12 @@ export async function settleFromRail(
         ...(reconcile === undefined
           ? {}
           : { reconcile }),
+        ...(readPreparedTransfers === undefined
+          ? {}
+          : { readPreparedTransfers }),
+        ...(allowUnjournaled === undefined
+          ? {}
+          : { allowUnjournaled }),
       }));
     }
     default:

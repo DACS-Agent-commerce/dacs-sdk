@@ -4,7 +4,10 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // reported explicitly so the model (and user) can see exactly what held.
 import { canonicalize, contentHash, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
 import { addressForClaim } from '../signatures.mjs';
-import { normalizeCatalogObservedAt } from './directory.mjs';
+import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
+import { checkCatalogObservation } from './listing-read-only.mjs';
+
+export { checkCatalogObservation } from './listing-read-only.mjs';
 
 export class NotConfiguredError extends Error {
   constructor(dependency) {
@@ -12,14 +15,6 @@ export class NotConfiguredError extends Error {
     this.code = 'not_configured';
     this.dependency = dependency;
   }
-}
-
-const CATALOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-export function checkCatalogObservation(value, checkedAt) {
-  const observedAt = normalizeCatalogObservedAt(value);
-  const fresh = observedAt !== undefined && observedAt <= checkedAt && checkedAt - observedAt <= CATALOG_MAX_AGE_MS;
-  return { observedAt, fresh };
 }
 
 // cacheImmutable: within one purchase, a transactable Listing's chain bytes
@@ -30,7 +25,7 @@ export function checkCatalogObservation(value, checkedAt) {
 // read that no longer verifies evicts the entry. Directory, revocation,
 // validity and source admission are checked on every call.
 export function createListingVerifier({ directory, chain, now = () => Date.now(), cacheImmutable = false, observeBinding = null }) {
-  const immutable=createImmutableReadbacks({ now });
+  const immutable=createImmutableReadbacks();
   async function verify({ listingId, version, seller, purchaseId, fresh = false }) {
     if (!directory) throw new NotConfiguredError('DACS directory (DACS_DIRECTORY_ORIGIN)');
     if (!chain) throw new NotConfiguredError('Demos chain RPC (DACS_CHAIN_RPC_URL)');
@@ -38,9 +33,16 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const checks = [];
     const add = (name, ok, detail) => checks.push({ name, ok, ...(detail ? { detail } : {}) });
 
-    const summary = await directory.findSummary({ listingId, version, seller });
+    const refusedAtDirectory = (disposition, check) => ({ listingId, version, seller, transactable: false, eligibility: 'not-transactable', disposition, standardReaderInput: null, checks: [check] });
+    let summary;
+    try {
+      summary = await directory.findSummary({ listingId, version, seller });
+    } catch (error) {
+      if (!DIRECTORY_CONTRACT_CODES.includes(error?.code)) throw error;
+      return refusedAtDirectory('directory-row-invalid', { name: 'directory-row-contract', ok: false, detail: `${error.code}: ${error.message}` });
+    }
     if (!summary) {
-      return { listingId, version, seller, transactable: false, eligibility: 'not-transactable', disposition: 'not-found', standardReaderInput: null, checks: [{ name: 'directory-summary', ok: false, detail: 'listing not in directory catalog' }] };
+      return refusedAtDirectory('not-found', { name: 'directory-summary', ok: false, detail: 'listing not in directory catalog' });
     }
     const detail = await directory.getListingDetail({ listingId, version, seller });
     const detailHash = contentHash(detail);
@@ -71,7 +73,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const listing = onChain ? readback.data : detail;
     const { observedAt, fresh: catalogFresh } = checkCatalogObservation(summary.catalogObservedAt, checkedAt);
     add('catalog-observation-fresh', catalogFresh, catalogFresh ? undefined : 'catalog observation older than 24h, in the future or missing; revocation absence cannot be established');
-    const surfaces = [{ kind: 'catalog', status: summary.status, readStatus: 'ok', ...(observedAt !== undefined ? { catalogObservedAt: observedAt } : {}), ...(summary.revocationBinding ? { binding: summary.revocationBinding } : {}) }];
+    const surfaces = [{ kind: 'catalog', status: summary.status, readStatus: 'ok', ...(observedAt !== undefined ? { catalogObservedAt: observedAt } : {}), ...(summary.revocation ? { binding: summary.revocation } : {}) }];
     const standard = await validateListing(listing, {
       now: () => checkedAt,
       revocationSurfaces: surfaces,

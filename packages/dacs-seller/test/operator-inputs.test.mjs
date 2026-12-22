@@ -10,6 +10,7 @@ import { sellerRecordsPurchaseResolver, sellerHeldEvidenceJobs, sellerHoldNotice
 import { buyer, seller, protocolFixture, NOW, JOB } from './helpers/protocol-fixture.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { agreementInput, contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
+import { sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 
 const URL = 'https://seller.example/read';
 for (const maxBytes of [undefined, NaN, Infinity, 0, -1, 1.5, 10000001]) test(`HTTP refuses byte budget ${maxBytes} before fetching`, async () => {
@@ -38,7 +39,7 @@ test('HTTP streams stop at their byte budget and preserve successful exact JSON 
 
 for (const limit of [Infinity, NaN, 0, -1, 1.5, 10001]) test(`immutable cache refuses entry limit ${limit}`, () => { assert.throws(() => createImmutableReadbacks({ limit })); });
 test('immutable cache isolates scope, copies, TTL and capacity', () => {
-  let time = 0; const cache = createImmutableReadbacks({ limit: 2, ttlMs: 10, now: () => time });
+  let time = 0; const cache = createImmutableReadbacks({ limit: 2, ttlMs: 10, monotonicNow: () => time });
   const input = { purchaseId: JOB, locator: 'TEST', contentHash: 'a'.repeat(64), scope: { writer: buyer.claim } }, value = { n: 1 };
   cache.put(input, value); value.n = 2; assert.equal(cache.get(input).n, 1);
   const copy = cache.get(input); copy.n = 3; assert.equal(cache.get(input).n, 1);
@@ -83,7 +84,9 @@ async function purchaseWorld({ buyerClaim = buyer.claim } = {}) {
       createFixedPriceAgreementSignatureContribution(plan, role, { party: wallet.claim, algorithm: 'ed25519', sign: wallet.signBytes })));
     f.agreement = await finalizeFixedPriceAgreementContributions(plan, contributions, contributionVerifier);
   }
-  const session = { jobId: JOB, agreement: f.agreement, agreementHash: contentHash(f.agreement), proposal: { plan: { draft: f.draft } },
+  // The buyer's signed Agreement CREATE as the seller retains it after its readback: only its network, chain identity and binding are read.
+  const agreementSignedProjection = { content: { network: sourceBinding.network, chainIdentity: sourceBinding.chainIdentity, data: ['storageProgram', { metadata: { networkBinding: sourceBinding } }] } };
+  const session = { jobId: JOB, agreement: f.agreement, agreementHash: contentHash(f.agreement), proposal: { plan: { draft: f.draft } }, agreementSignedProjection,
     proposalAdmission: { observedAt: NOW }, buyerBundle: f.buyerBundle, nativeEvidenceWork: { intake: { disposition: 'verified', fulfilment: 'claim', jobId: JOB } } };
   let allowed = true, at = NOW + 1;
   const options = { sessionOf: id => id === JOB ? session : null, buyerAccess: () => ({ allowsWallet: () => allowed }), now: () => at };

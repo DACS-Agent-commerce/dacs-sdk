@@ -2,17 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DACS_STANDARD_PIN,contentHash} from '@kynesyslabs/dacs';
-import {evaluateCompletionReadiness,COMPLETION_READINESS_STANDARD_PIN} from '../src/dacs/completion-readiness.mjs';
-import {SDK_PROVENANCE,purchaseSupport} from '../src/dacs/listing.mjs';
-import {createListingVerifier} from '../src/dacs/verification.mjs';
-import {deliverableAddress,deliveryEvidenceAddress,planAgreement,planAgreementFromInput,exchangeAgreement,DEM_RAIL_DEFINITION} from '../src/dacs/purchase-protocol.mjs';
-import {createBuyerChainReadback} from '../src/dacs/buyer-chain-readback.mjs';
-import {createDevnetAgreementTransport} from '../src/wallet/devnet-native-transport.mjs';
-import {createProtocolPurchases} from '../src/dacs/protocol-purchases.mjs';
-import {createSellerAgent} from '../src/dacs/seller-agent.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { evaluateCompletionReadiness, COMPLETION_READINESS_STANDARD_PIN } = await import('../src/dacs/completion-readiness.mjs');
+const { SDK_PROVENANCE, purchaseSupport } = await import('../src/dacs/listing.mjs');
+const { createListingVerifier } = await import('../src/dacs/verification.mjs');
+const { deliverableAddress, deliveryEvidenceAddress, planAgreement, planAgreementFromInput, exchangeAgreement, DEM_RAIL_DEFINITION } = await import('../src/dacs/purchase-protocol.mjs');
+const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
+const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');
 // The held buyer API uses the concrete store with an invalid database handle
 // and no operator capability; no authority, wallet or native check is mocked.
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 const noWrites=createSqlitePurchaseStore();
 const jobId='01ARZ3NDEKTSV4RRFFQ69G5FAV',seller='did:demos:agent:'+'a'.repeat(64);
 const operation={terms:{buyer:{wallet:'0x'+'e'.repeat(64)},seller:{claim:seller},protocol:{jobId,profile:'dacs-chatgpt-plugin/fixed-price-pay-dem/v1'}},state:{protocol:{revision:7,stage:'delivery-ready',agreement:null,commitment:null,paymentEvidence:null,delivery:{report:{jobId}},bundle:null}}};
@@ -36,7 +42,7 @@ for(const v of grammar.vectors.filter(v=>(v.operation==='validate'||v.operation=
 });
 test('malformed JIDs stop all reader entries before resolution',async()=>{
  let reads=0;
- const source=createDevnetAgreementTransport({expected:{network:'testnet',chainIdentity:'f'.repeat(64),pinVersion:'TEST-1',endpoint:'https://rpc.invalid/',transportAuthority:'TEST-owner'},transportOwner:{getContext(){reads++;throw Error('unexpected');},acquireConnectionFence(){reads++;throw Error('unexpected');}},journal:{get:async()=>null,put:async()=>{throw Error('write');},entries:async()=>[],withWalletLock:(_k,w)=>w()}});
+ const source=createDevnetAgreementTransport({ boundary: readOnlyBoundary,expected:{network:'testnet',chainIdentity:'f'.repeat(64),pinVersion:'TEST-1',endpoint:'https://rpc.invalid/',transportAuthority:'TEST-owner'},transportOwner:{getContext(){reads++;throw Error('unexpected');},acquireConnectionFence(){reads++;throw Error('unexpected');}},journal:{get:async()=>null,put:async()=>{throw Error('write');},entries:async()=>[],withWalletLock:(_k,w)=>w()}});
  const reader=createBuyerChainReadback({sourceCapability:source,reader:{read:async()=>{reads++;throw Error('unexpected');},verifyReceipt:async()=>{reads++;throw Error('unexpected');}}});
  for(const v of grammar.vectors.filter(v=>(v.operation==='validate'||v.operation==='lookup-bundle'&&v.expected==='error')&&v.expected!=='pass')) {
   const args={jobId:v.jobId,agreement:{jobId:v.jobId},listing:{seller:{identity:{presentedBy:seller}}},seller};

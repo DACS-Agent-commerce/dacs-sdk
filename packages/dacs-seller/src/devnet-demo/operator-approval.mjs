@@ -1,10 +1,10 @@
-import { appendApprovalLedgerLine, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
+import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
 import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { truncateSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline/promises';
 import { stopRequested, stopSignal } from './stop-request.mjs';
+import { askTerminalApproval, terminalApprovalAvailable } from './terminal-approval-prompt.mjs';
 import { admitRawJson, canonicalDemosAgentPublicKey, canonicalize, compositeVerificationAddress, contentHash, finalityCommitmentAddress, isCanonicalJobId, isCompositeVerificationRecord, isFinalityCommitmentRecord, isSettlementEvidence, paymentEvidenceAddress, sameCanonicalClaimIdentity, validateSettlementEvidenceStructure } from '@kynesyslabs/dacs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
 import { isPaymentTxRef } from './seller-purchase-source.mjs';
@@ -12,6 +12,7 @@ import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { buildStorageProgramCreatePayload } from '../dacs/wallet-transactions.mjs';
 import { DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY } from '../dacs/devnet-source.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { currentCreateOperation } from './create-operation.mjs';
 
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const OS=/^(0|[1-9][0-9]*)$/,POSITIVE_OS=/^[1-9][0-9]*$/,HASH=/^[0-9a-f]{64}$/;
@@ -22,14 +23,15 @@ const CONTEXT_FORMAT='dacs-node2-seller-context-admission/v1';
 export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
 // Policy-mode limits, all configurable. maxWriteTotalOs caps one write's
-// complete debit; its unchanged 4 DEM default is L4's declared Node2 debit
-// on 2026-10-07 (storage 1, SDK gas 1, network 1, RPC 1). Until measured live,
-// count the larger of that request declaration and confirmed sender removals.
+// complete debit at 50 DEM, the wallet journals' per-write ceiling. It is a
+// ceiling, not the expected debit. Count the larger of the request's declared
+// debit and the confirmed sender removals.
 // The hourly limits are a budget across all jobs in a rolling hour: 24
-// policy-approved writes and 96 DEM, about four complete six-write purchases
-// at the 4 DEM cap. Outstanding attempts hold their full debit; completed
-// attempts count for an hour after completion.
-export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'4000000000',maxWritesPerHour:24,maxTotalOsPerHour:'96000000000'});
+// policy-approved writes and 1,200 DEM, which is 24 writes at the 50 DEM cap.
+// Each context start holds two writes, 100 DEM, so twelve starts fill the
+// hour. Outstanding attempts hold their full debit; completed attempts count
+// for an hour after completion.
+export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
 // The seller kit has one purchase source. Reject stale app configuration.
 export function sellerPurchaseSource(value){
@@ -48,11 +50,12 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
-// Validates the optional operator config field. Manual stays exactly
-// {mode:'manual'}; policy may set its limits, each defaulting as above.
-// purchaseSource is validated on its own and is not part of the settings.
+// Validates the optional operator config field. Absent, it is seller policy
+// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
+// its limits, each defaulting as above. purchaseSource is validated on its own
+// and is not part of the settings.
 export function sellerApprovalSettings(value){
-  if(value===undefined)return Object.freeze({mode:'manual'});
+  if(value===undefined)return Object.freeze({mode:'policy',...SELLER_POLICY_DEFAULTS});
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
   if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
   if(value.mode==='manual')return Object.freeze({mode:'manual'});
@@ -70,10 +73,11 @@ export function sellerApprovalSettings(value){
 // Every attempt ends in one terminal row: released, with one of these
 // reasons, for anything refused or released before issuance, or the outcome
 // of its reservation. Lines without an attemptId keep the older counting.
-// 'unconfirmed-at-restart' and 'unsent-at-restart' were written by earlier
-// builds, whose restart released attempts; they still read.
+// 'unconfirmed-at-restart' was written by earlier builds, whose restart
+// released attempts; it still reads. 'unsent-at-restart' is also written by
+// releaseUnsent, for a write its caller proved was never sent.
 const ATTEMPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released']);
+const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released','manual-undecided']);
 
 // Seller records: the ledger names the three issuance journals it is bound to
 // in one header line, written by operator.mjs before any approval and never
@@ -86,7 +90,7 @@ export const SELLER_ISSUANCE_JOURNALS=Object.freeze(['node2-transport.sqlite','s
 export const sellerIssuanceJournalIds=(value)=>exact(value,SELLER_ISSUANCE_JOURNALS)&&SELLER_ISSUANCE_JOURNALS.every(name=>/^[a-f0-9]{32}$/.test(value[name]??''));
 // The reservations restart reconciliation looks up in the issuance journals:
 // approved policy lines with a reservationId and no completion. It never
-// releases them; it labels what stays held. Everything else it holds without
+// releases them; authenticated retained CREATE inclusion can spend them. Everything else it holds without
 // them (open held attempts) or holds unlabelled (older approvals).
 // operator.mjs binds an unbound ledger only when none exist.
 export const decidedFromJournals=(row)=>row.policy&&row.decision==='approved'&&row.outcome===null&&typeof row.reservationId==='string';
@@ -333,7 +337,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * Listing writes and manual mode always ask manual. In policy
  * mode the policy decides (policy.decide): an approved write is already sign-authorized; a held write is asked of
  * manual only when its (phase, reason) is in the closed manual table, and the answer goes to the policy's sign gate
- * (policy.authorizeHeld); every other refusal is final. Manual is shown the held request's own bytes
+ * (policy.authorizeHeld); a refusal because another write's sign line is open on the same wallet nonce rejects
+ * approval_refused with reason sign-authorization-open (contention the caller may ask again, after the policy's
+ * refusal line); every other refusal is final (false). Manual is shown the held request's own bytes
  * (decision.requestBytes); a request that no longer matches them is not asked about and its attempt is released
  * (policy.releaseHeld), as is a hold outside the table. Policy errors reject; a manual answer or sign gate that
  * throws first releases the held attempt (policy.releaseHeld). confirm checks the one policy-approved write in flight
@@ -341,9 +347,16 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * confirmation whose line is already appended runs the same checks and syncs the ledger again, and is true only for
  * the transaction the line records, so a line whose sync failed can be retried. Through confirm, a repeat after a
  * confirmation that answered true is false, since the write is no longer prepared.
- * approve.retained = {prepare, open, reopen, confirm, settle} is the lifecycle of a payment-evidence SettlementEvidence
- * write whose exact bytes the caller retains for replay. Its authorization is held until settle(binding, outcome) ends
- * it: a replacement, a mismatched or refused confirmation, or another write never releases it, and it never enters the
+ * approve.approvedCreateRequests lists the recorded approvals of the deciding approvals, when they have them: the manual approval's in
+ * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so in policy mode a Listing needs a manual
+ * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
+ * deciding approval's own (policy in policy mode, else manual), when it has it; a manual answer opens no sign line.
+ * approve.reconcile(included) forwards policy reconciliation to the deciding policy, with the anchor's inclusion reader.
+ * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
+ * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
+ * members: devnet-settlement-evidence-storage-create, or the client payment-evidence adapter's
+ * payment-evidence-storage-create (a debit in OS and its CREATE, no stored text). Its authorization is held until
+ * settle(binding, outcome) ends it: a replacement, a mismatched or refused confirmation, or another write never releases it, and it never enters the
  * shared prepared slot. A binding is {ledgerId, requestText}, addressed only by its id and exact bytes. In policy
  * mode every authorization has a ledgerId, also one the operator waived: a refusal of a limit or the fee cap that the
  * operator answers yes is run through the policy's sign gate again after the answer, waiving only that reason, and
@@ -351,11 +364,13 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * null, and the binding also carries token: one generation of those bytes, kept in this process until settled. A
  * prepare of bytes whose generation is pending or open shares it without asking again; once settled, the same bytes
  * may be prepared again under a new token, and the old token never reaches it.
- * prepare resolves a binding, or rejects with invalid_params (another kind), approval_refused (a final policy refusal,
+ * prepare resolves a binding, or rejects with invalid_params (another kind, or a member missing or added), approval_refused (a final policy refusal,
  * another open authorization of the same wallet nonce, a refusal that arose while the operator answered, or a
  * declined manual answer, with its reason) or operator_closing; confirm resolves false for a confirmation the current
  * checks refuse, whatever an earlier one was; reopen, confirm and settle reject with approval_reservation_unavailable
- * for an unknown or settled id, or a binding whose bytes are not its authorization's. */
+ * for an unknown or settled id, or a binding whose bytes are not its authorization's. revocationGeneration() counts the
+ * releases this ledger has started (it moves when settle(binding, 'released') starts, also when that release then fails),
+ * so a holder can see synchronously that nothing was withdrawn since it last read; it never throws. */
 export function composeSellerApproval({mode,policy,manual}){
   let prepared=null;
   const approve=async(request)=>{
@@ -363,10 +378,14 @@ export function composeSellerApproval({mode,policy,manual}){
     if(previous)await policy.settle(previous,'released','replaced');
     const kind=request?.content?.artifactKind,requestBytes=JSON.stringify(request);
     if(mode!=='policy'||kind==='Listing'){
+      // A Listing the manual approval answers must be resumable later, which needs its answer recorded: one it keeps no record of is refused unasked.
+      if(mode==='policy'&&typeof manual?.approvedCreateRequests!=='function')throw approvalRefusal('listing-answer-not-recorded');
       if((await manual(JSON.parse(requestBytes)))!==true||JSON.stringify(request)!==requestBytes)return false;
       freezeRequest(request);return true;
     }
     const decision=await policy.decide(request);
+    // Another write holds an open sign line on this wallet nonce: contention, not a refusal of this write's bytes.
+    if(decision.outcome==='refused'&&decision.reason==='sign-authorization-open')throw approvalRefusal('sign-authorization-open');
     let answer=decision.outcome==='approved'?'signed':'refused',held=null;
     if(decision.outcome==='held'){
       // Manual is asked about exactly the bytes the policy held, which the sign line will carry. A request that is
@@ -378,7 +397,9 @@ export function composeSellerApproval({mode,policy,manual}){
       let accepted;
       try{accepted=(await manual(held,undefined,{attemptId:decision.attemptId}))===true;answer=await policy.authorizeHeld(request,accepted);}
       catch(error){
-        await policy.releaseHeld(request,[OPERATOR_CLOSING,'seller_approval_stopped'].includes(error?.code)?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed').catch(()=>{});
+        // An operator answer that ended undecided (expired, stopped, or its operation closed) is neither a release nor a decline.
+        const reason=error?.code===OPERATOR_CLOSING?'manual-undecided':error?.code==='seller_approval_stopped'?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed';
+        await policy.releaseHeld(request,reason).catch(()=>{});
         throw error;
       }
     }
@@ -386,7 +407,10 @@ export function composeSellerApproval({mode,policy,manual}){
     // decided again after a pause (before payment a refusal would be final for its artifact).
     if(answer==='unsigned'){
       process.stderr.write(`seller-policy-sign-authorization failed: ${JSON.stringify(sellerDiagnostic('seller_policy_sign_authorization_failed',{jobId:held.content.jobId}))}\n`);
-      await policy.pause();return approve(request);
+      await policy.pause();
+      // A write whose operation closed during the pause (cancelled, compensated, or its revision moved) is not asked again.
+      if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
+      return approve(request);
     }
     if(answer==='signed')prepared=request;
     return answer==='signed';
@@ -402,6 +426,13 @@ export function composeSellerApproval({mode,policy,manual}){
   };
   approve.settle=(request,outcome)=>{if(outcome==='released'&&prepared===request)prepared=null;return policy.settle(request,outcome);};
   approve.retained=composeRetainedApproval({mode,policy,manual});
+  // A Listing is always the manual approval's, so in policy mode its recorded request is in the manual approval's ledger.
+  const deciders=[...new Set(mode==='policy'?[policy,manual]:[manual])];
+  const reading=deciders.filter(decider=>typeof decider?.approvedCreateRequests==='function');
+  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>(await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)))).flat();
+  const signing=mode==='policy'?policy:manual;
+  if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
+  if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
   return approve;
 }
 
@@ -412,6 +443,8 @@ function composeRetainedApproval({mode,policy,manual}){
   // The pending or open generation of each exact request text, and every generation a token was handed out for (with
   // its outcome once settled, for as long as its holder keeps the token).
   const manualByText=new Map(),manualGenerations=new WeakMap();
+  // The releases settle has started, counted before its first await.
+  let revocations=0;
   const approveManually=(request,requestText)=>{
     const current=manualByText.get(requestText);
     if(current)return current.answer;
@@ -472,6 +505,7 @@ function composeRetainedApproval({mode,policy,manual}){
       return policy.confirmManualRetained(requestText,validity);
     },
     settle:async(binding,outcome,reason)=>{
+      if(outcome==='released')revocations+=1;
       const{ledgerId,requestText}=exactBinding(binding);
       if(ledgerId!==null)return policy.settleById(ledgerId,outcome,reason,requestText);
       assertSettlementOutcome(outcome);
@@ -481,6 +515,7 @@ function composeRetainedApproval({mode,policy,manual}){
       if(generation.outcome!==null)throw settlementConflict(generation.outcome);
       generation.outcome=outcome;manualByText.delete(requestText);
     },
+    revocationGeneration:()=>revocations,
   });
 }
 
@@ -494,17 +529,30 @@ const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_app
 // throws this code, records no evidence line, and the wallet signs nothing.
 export const OPERATOR_CLOSING='operator_closing';
 const closingError=()=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again'),{code:OPERATOR_CLOSING});
+/** Returns the OPERATOR_CLOSING error of an approval that ends undecided, with `detail` (why it ended) and `cause` when given. */
+export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
+// A manual approval ended by its close signal (the seller's stop signal, or this approver's stop()) ends undecided as a stop,
+// whichever of the approver and the channel sees that stop first.
+const stoppedClosingError=()=>operatorClosingError('stopped');
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
- * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
- * Policy mode: decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
+ * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
+ * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
+ * askTerminalApproval) and records the answer; an ask that `signal` (the seller's stop signal, or a function returning it)
+ * or stop() ends rejects operator_closing with detail `stopped`.
+ * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
+ * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
+ * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
+ * 'confirmation' before the confirmation line; its error keeps the hold before signing and rejects the confirmation.
+ * decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
  * line it could not retain is not yet released; prepare(request) resolves its approval as a boolean and opens no
  * attempt (a hold is logged as a refusal); authorizeHeld(request, accepted) ends a held attempt at the sign gate
  * ('signed', 'refused', or 'unsigned' when its sign line could not be retained and the ledger shows it released);
  * releaseHeld ends it unanswered, also after stop(); approve(request, validity) is the confirmation gate;
- * settle(request, outcome) completes a reservation, also after stop(); reconcile() labels unresolved ones; stop() ends
+ * settle(request, outcome) completes a reservation, also after stop(); reconcile(included) spends unresolved ones when the
+ * retained CREATE reader proves inclusion, otherwise labels them held; stop() ends
  * waits, pending manual answers and purchase resolver and issuance waits, with nothing decided, and resolves once
  * what they left unsigned is released; when a release fails it rejects with the first failure after trying the
  * rest, and a later stop() retries what is still held. What a request holds is forgotten only once the ledger shows
@@ -512,6 +560,7 @@ const closingError=()=>Object.assign(new Error('the operator is closing: this se
  * while that attempt is open and unsigned in its ledger, for the same bytes; otherwise it is false and writes
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
+ * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included.
  * Retained payment-evidence authorizations (composeSellerApproval's approve.retained) are sign lines marked
  * retained:true, held by ledger id until settleById: authorizeRetained(request) resolves {ledgerId, requestText} (the
  * open one for exactly these bytes, else a new marked sign line), or {waiver} for a refusal manual approval may waive,
@@ -525,10 +574,13 @@ const closingError=()=>Object.assign(new Error('the operator is closing: this se
  * the policy lock once and reads the ledger afresh, cutting a torn context tail first; none releases an authorization
  * except settleById, and an unreadable ledger rejects with its own error. An unmarked sign line is a session write's,
  * from whichever process and however long ago: authorizeRetained refuses its wallet nonce as sign-authorization-open,
- * and the other operations treat its id as unavailable. */
+ * and the other operations treat its id as unavailable. It throws when created if the ledger's directory and that
+ * directory's parent are both missing, so such a path is refused before the operator is asked. Other unwritable
+ * paths, such as a parent that is a regular file, fail at the first write. */
 export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,sellerApproval,policy,sellerNotice=()=>null,signal=null,now=()=>Date.now(),ledgerRetryMs=SELLER_LEDGER_RETRY_MS}){
   if(!OS.test(maxTotalOs??'')||BigInt(maxTotalOs)<=0n)throw new TypeError('maxTotalOs must be a positive canonical OS string');
   if(signal!==null&&!(signal instanceof AbortSignal)&&typeof signal!=='function')throw new TypeError('seller approval signal must be an AbortSignal or a function returning one');
+  assertApprovalLedgerDirectoryCreatable(evidencePath);
   const askSignal=()=>{const current=typeof signal==='function'?signal():signal;if(current!==null&&!(current instanceof AbortSignal))throw new TypeError('seller approval signal must be an AbortSignal');return current;};
   const settings=sellerApprovalSettings(sellerApproval),policyMode=settings.mode==='policy';
   if(policyMode&&(!policy||typeof policy.resolvePurchase!=='function'||typeof policy.listingPin!=='function'||!policy.sourceBinding||!/^0x[0-9a-f]{64}$/.test(policy.address??'')||policy.seller!==`did:demos:agent:${policy.address.slice(2)}`))throw new TypeError('seller policy requires exact operator-owned purchase and source context');
@@ -536,7 +588,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // One record per request object this process decided: its exact bytes, its held attempt (attemptId and hold
   // reason), the ids of its sign line once appended (signIds) and once retained (reservation). A record is
   // forgotten only once the ledger shows what it holds ended (endRecord, completeReservation). open: the attempt
-  // and reservation ids this process still owns (reconcile skips them).
+  // and reservation ids this process still owns (reconcile keeps them unless inclusion proves them spent).
   const records=new Map(),open=new Set();
   const STOPPED=Symbol('stopped');
   let stopped=false,idle=null;const pauses=new Set(),flights=new Set(),halt=new AbortController();
@@ -588,6 +640,20 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(openHolder(snapshot.rows,c))return 'sign-authorization-open';
     return (waiver!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived:waiver}))??reason;
   };
+  // The pinned testnet's exception to the two pre-payment holds: with policy.testnetListingAdmission set, a Vet record or
+  // finality commitment the policy holds only for 'seller-record-missing' or 'cancellation-unknown' is not held when the
+  // admission for exactly these bytes, this job and the policy's Listing pin answers 'admitted'. Any other answer keeps the
+  // reason. An admission error keeps it at the sign phases and rejects at 'confirmation', so nothing is broadcast.
+  const testnetWaiver=async(copy,bytes,reason,phase)=>{
+    const admission=policyMode?policy.testnetListingAdmission:undefined;
+    if(!HOLD_REASONS.has(reason)||typeof admission!=='function'||!BEFORE_PAYMENT.has(copy?.content?.artifactKind))return reason;
+    const jobId=copy.content.jobId,listingPin=policy.listingPin(),approvalHash=sha(bytes);
+    let answer;
+    try{answer=await admission({jobId,listingPin,requestBytes:bytes,approvalHash,phase,signal:halt.signal});}
+    catch(error){if(phase==='confirmation')throw error;return reason;}
+    live();
+    return answer?.disposition==='admitted'&&answer.jobId===jobId&&answer.approvalHash===approvalHash&&same(answer.listingPin,listingPin)?null:reason;
+  };
   // Ledger lines need a nonnegative integer time; a clock without one decides nothing.
   const clock=()=>{const at=now();if(!Number.isSafeInteger(at)||at<0)throw new RangeError('seller approval time must be a nonnegative safe integer');return at;};
   // The end of the sign gate: purchase authority reread after the last ledger await, and the request still the
@@ -638,7 +704,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
     const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null};
-    const reason=await signRefusal(copy,snapshot)??await reread(request,record);
+    const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
+      ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
     if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
     const attemptId=attempt&&manualReason(copy?.content?.artifactKind,reason)?randomUUID():null;
     appendRefusal(bytes,copy,reason,attemptId);
@@ -667,6 +734,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(!ids)return false;
     const copy=JSON.parse(record.bytes),row=await openSignLine(record);
     const checks=await confirmationChecks(copy,validity,HOLD_REASONS.has(record.reason));
+    checks.reason=await testnetWaiver(copy,record.bytes,checks.reason,'confirmation');
     // A line already appended for this request: its file sync may have failed, so a repeat syncs it again and
     // appends nothing. A repeat the checks refuse, or one whose executed transaction is not the recorded one, is
     // false and leaves the line and the reservation as they are. A node answer without a hash is recorded and
@@ -725,32 +793,31 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(request?.method!=='sendTransaction'||declared===null||declared>BigInt(maxTotalOs))return false;
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     let accepted;
     if(authorize){
+      // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
+      const operation=currentCreateOperation();
       const answer=await new Promise((done,fail)=>{
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
-        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
+        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
-      if(answer===STOPPED||closeSignal.aborted)throw closingError();
+      if(answer===STOPPED||closeSignal.aborted)throw stoppedClosingError();
       accepted=answer===true;
     }else{
-      if(!process.stdin.isTTY||!process.stderr.isTTY)throw new Error('exact seller approval requires an interactive TTY');
+      const terminal={input:process.stdin,output:process.stderr};
+      if(!terminalApprovalAvailable(terminal))throw new Error('exact seller approval requires an interactive TTY');
       const listing=copy.content?.artifactKind==='Listing';
       if(listing&&stopRequested())return false;
-      if(notice)process.stderr.write(`${notice}\n`);
-      process.stderr.write(`${JSON.stringify({approvalHash,request:copy})}\n`);
-      const ui=createInterface({input:process.stdin,output:process.stderr});
-      try{accepted=(await ui.question(`Type APPROVE ${approvalHash} to authorize this exact seller transaction: `,{signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal}))===`APPROVE ${approvalHash}`;}
-      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
-      finally{ui.close();}
+      try{accepted=await askTerminalApproval({approvalHash,request:copy,notice,signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal,...terminal});}
+      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw stoppedClosingError();}
     }
     live();
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     accepted&&=JSON.stringify(request)===requestBytes;
     const record=()=>{
       const recordedAt=clock();
-      if(closeSignal.aborted)throw closingError();
+      if(closeSignal.aborted)throw stoppedClosingError();
       if(accepted)freezeRequest(request);
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs:declared.toString(),decision:accepted?'approved':'rejected',...(attemptId?{attemptId}:{}),...(waiverId?{waiverId}:{}),recordedAt});
       return accepted;
@@ -806,6 +873,14 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       else if(record&&outcome==='released')await endRecord(request,record,reason);
     }));
   };
+  // Releases the open sign lines of exactly this request, for a write its caller proved was never sent and decides again.
+  approve.releaseUnsent=(request)=>fly(serializedPolicy(evidencePath,async()=>{
+    for(const row of(await readPolicyLedger(evidencePath)).rows.filter(entry=>entry.signAuthorized&&entry.outcome===null&&entry.retained!==true&&JSON.stringify(entry.request)===JSON.stringify(request))){
+      appendCompletion(row,'released','unsent-at-restart',{reservationId:row.reservationId,approvalHash:row.approvalHash,...(row.attemptId?{attemptId:row.attemptId}:{})});
+      open.delete(row.reservationId);
+      for(const[held,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(held);
+    }
+  }));
   // Retained authorizations are the ledger's own: sign lines marked retained:true, addressed by ledger id or found by
   // their exact bytes, never put in records or the shared slot. Nothing but settleById ends one. Whether a row is
   // retained is read from the ledger, never from this process's memory, so another approval object or a restart sees
@@ -930,9 +1005,14 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       appendCompletion(row,outcome,reason,{reservationId:row.reservationId,approvalHash:row.approvalHash});
     }));
   };
-  Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById});
-  // Restart only labels unresolved attempts; it never resends or releases them.
-  approve.reconcile=()=>locked(async()=>{
+  // A refusal, a waiver answer and an open attempt are no approval; the parser has checked each line's hash.
+  const approvedCreateRequests=async({seller,address,sourceBinding})=>(await readPolicyLedger(evidencePath)).rows
+    .filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
+    .map(row=>({request:row.request,approvalHash:row.approvalHash}));
+  Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
+  // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
+  // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends or releases.
+  approve.reconcile=(included)=>locked(async()=>{
     if(!policyMode)return{released:[],held:[]};
     const{rows,attempts}=await readPolicyLedger(evidencePath),held=[];
     const describe=(row,extra)=>({jobId:row?.jobId??null,artifactKind:row?.request?.content?.artifactKind??null,...extra});
@@ -941,9 +1021,18 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       held.push(describe(rows.find(row=>row.attemptId===attemptId),{attemptId,reservationId:null,approvalHash:attempt.approvalHash,state:attempt.manual?'approved-sign-unknown':'approval-unknown'}));
     }
     for(const row of rows){
-      if(row.openAttempt||!row.policy||row.decision!=='approved'||row.outcome!==null||open.has(row.reservationId))continue;
+      if(row.openAttempt||!row.policy||row.decision!=='approved'||row.outcome!==null||(!included&&open.has(row.reservationId)))continue;
       const ids={attemptId:row.attemptId,reservationId:row.reservationId??null,approvalHash:row.approvalHash};
       if(!decidedFromJournals(row)){held.push(describe(row,{...ids,state:'no-completion-record'}));continue;}
+      let spent=false;
+      try{if(included)spent=await untilStopped(()=>included(structuredClone(row.request)))===true;}catch{ /* unreadable inclusion stays held */ }
+      if(spent){
+        appendCompletion(row,'spent',undefined,{reservationId:row.reservationId,approvalHash:row.approvalHash,...(row.attemptId?{attemptId:row.attemptId}:{})});
+        open.delete(row.reservationId);open.delete(row.attemptId);
+        for(const[request,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(request);
+        continue;
+      }
+      if(open.has(row.reservationId))continue;
       let issuance='unknown';
       try{if(typeof policy.issuance==='function')issuance=await untilStopped(()=>policy.issuance(structuredClone(row.request),Object.freeze({reservationId:row.reservationId,approvalHash:row.approvalHash})));}catch{issuance='unknown';}
       held.push(describe(row,{...ids,state:issuance==='issued'?'issued-outcome-unknown':'issuance-unknown'}));
@@ -1100,9 +1189,17 @@ async function releaseContextRows({evidencePath,rows,openHolds,now}){
 // the Agreement's own claim spellings (p.buyer, p.seller), as the addresses
 // and records derived from them do; the seller signs with policy.seller.
 const SETTLEMENT_EVIDENCE_KIND='devnet-settlement-evidence-storage-create';
-// The only request a retained authorization may hold: payment-phase SettlementEvidence (a delivery-phase one is
-// the artifact-create kind).
-const isPaymentEvidence=(request)=>request?.content?.artifactKind==='SettlementEvidence'&&request.content.kind===SETTLEMENT_EVIDENCE_KIND;
+// The request the client's payment-evidence adapter sends for the same write. It names the CREATE and a debit in OS and
+// carries none of the display members or the stored text the other kinds add.
+const PAYMENT_EVIDENCE_CREATE_KIND='payment-evidence-storage-create';
+// The only request a retained authorization may hold: payment-phase SettlementEvidence in one of the two payment-evidence
+// shapes, with exactly that shape's members (a delivery-phase one is the artifact-create kind). Values are checked by
+// requestShapeValid.
+const isPaymentEvidence=(request)=>{
+  const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
+  return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
+    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS)&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
+};
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
     artifact:(a,c,policy)=>isCompositeVerificationRecord(a)&&a.signature.signer===policy.seller,
@@ -1164,14 +1261,17 @@ function admittedJson(text){
 // The request as the packaged wallet shows it, before any member is used:
 // exact members, this seller's wallet and network, and well-typed coordinates.
 // purpose, evidence, sending and debit.note are display text.
-function requestShapeValid(request,policy){
-  const c=request?.content;
-  return exact(request,['method','address','purpose','content'])&&request.method==='sendTransaction'&&request.address===policy.address&&typeof request.purpose==='string'
-    &&exact(c,[...REQUEST_CONTENT_KEYS,...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])])&&c.action===CREATE_ACTION&&c.contentHashProfile===CONTENT_HASH_PROFILE
-    &&KINDS.has(c.artifactKind)&&isCanonicalJobId(c.jobId)&&c.owner===policy.seller&&c.wallet===policy.address
+// With {listing:true} the request is a Listing's, which belongs to no job and names `listing:<listingId>` instead.
+function requestShapeValid(request,policy,{listing=false}={}){
+  const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
+  return exact(request,REQUEST_KEYS)&&request.method==='sendTransaction'&&request.address===policy.address&&typeof request.purpose==='string'
+    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:[...REQUEST_CONTENT_KEYS,...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])])&&c.action===CREATE_ACTION
+    &&(listing?c.artifactKind==='Listing'&&typeof c.jobId==='string'&&c.jobId.startsWith('listing:'):KINDS.has(c.artifactKind)&&isCanonicalJobId(c.jobId))&&c.owner===policy.seller&&c.wallet===policy.address
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
-    &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0&&typeof c.evidence==='string'&&typeof c.sending==='string'
-    &&c.network===policy.sourceBinding.network&&c.chainIdentity===policy.sourceBinding.chainIdentity&&same(c.networkBinding,policy.sourceBinding);
+    &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
+    &&c.network===policy.sourceBinding.network&&c.chainIdentity===policy.sourceBinding.chainIdentity
+    &&(adapter?c.artifactKind==='SettlementEvidence'&&Number.isSafeInteger(c.referenceBlock)&&c.referenceBlock>=0
+      :c.contentHashProfile===CONTENT_HASH_PROFILE&&typeof c.evidence==='string'&&typeof c.sending==='string'&&same(c.networkBinding,policy.sourceBinding));
 }
 
 // The SDK (or, for the Deliverable, seller) structure validator of each kind the
@@ -1195,9 +1295,22 @@ async function artifactStructureValid(artifactKind,artifact){
 function debitOs(d){
   if(!exact(d,['storageFeeDem','sellerAmountDem','sdkGasDem','networkFeeDem','rpcFeeDem','additionalFeeDem','totalDem','totalOs','note'])
     ||d.sellerAmountDem!=='0'||d.additionalFeeDem!=='0'||typeof d.note!=='string'||typeof d.totalOs!=='string'||!OS.test(d.totalOs))return null;
-  const fees=['storageFeeDem','sdkGasDem','networkFeeDem','rpcFeeDem'].map(key=>demOs(d[key]));
-  return fees.includes(null)||fees[0]<=0n||fees[1]!==OS_PER_DEM||fees.reduce((a,b)=>a+b,0n)!==BigInt(d.totalOs)||demOs(d.totalDem)!==BigInt(d.totalOs)?null:fees;
+  const fees=exactFees(['storageFeeDem','sdkGasDem','networkFeeDem','rpcFeeDem'].map(key=>demOs(d[key])),d.totalOs);
+  return fees!==null&&demOs(d.totalDem)===BigInt(d.totalOs)?fees:null;
 }
+
+// The four fees (null for one that is not an amount) when the storage fee is positive, the gas is the SDK's fixed 1 DEM
+// and the total is their sum; otherwise null.
+const exactFees=(fees,totalOs)=>fees.includes(null)||fees[0]<=0n||fees[1]!==OS_PER_DEM||fees.reduce((a,b)=>a+b,0n)!==BigInt(totalOs)?null:fees;
+
+// The payment-evidence adapter's debit in OS, in debitOs's order, or null unless exact: canonical OS strings, no additional fee.
+function paymentEvidenceDebitOs(d){
+  if(!exact(d,PAYMENT_EVIDENCE_DEBIT_KEYS)||d.additionalFeeOs!=='0'||typeof d.totalOs!=='string'||!OS.test(d.totalOs))return null;
+  return exactFees([d.storageFeeOs,d.gasOs,d.networkFeeOs,d.rpcFeeOs].map(value=>typeof value==='string'&&OS.test(value)?BigInt(value):null),d.totalOs);
+}
+
+// The declared debit of a request's content in OS, whichever debit shape its kind carries, or null.
+const declaredFees=(c)=>c?.kind===PAYMENT_EVIDENCE_CREATE_KIND?paymentEvidenceDebitOs(c.debit):debitOs(c?.debit);
 
 // The one CREATE this seller should sign for the request's coordinates and
 // artifact: the seller CREATE builder's operation with the row's exact
@@ -1205,22 +1318,38 @@ function debitOs(d){
 function expectedCreate(row,c,artifact,policy){
   let op;
   try{op=buildStorageProgramCreatePayload({from:c.wallet,storageAddress:c.storageAddress,programName:c.programName,logicalAddress:c.logicalAddress,signedListing:artifact,nonce:c.nonce,timestamp:c.timestamp}).content.data[1];}catch{return null;}
-  Object.assign(op.metadata,{contentHash:c.contentHash,envelopeHash:c.envelopeHash,artifactKind:c.artifactKind,networkBinding:policy.sourceBinding,
+  // Every CREATE carries the seller's source binding. Beside it, the adapter's carries only the logical address, the artifact kind and two hashes.
+  const bindings={networkBinding:policy.sourceBinding,...(c.kind===PAYMENT_EVIDENCE_CREATE_KIND?{}:{
     ...(row.kind===DEVNET_DEMO_ARTIFACT_KIND?{artifactBinding:{version:'1',policy:DEVNET_DEMO_ARTIFACT_POLICY,authority:policy.artifactAuthority,artifactKind:c.artifactKind,jobId:c.jobId,logicalAddress:c.logicalAddress,writer:policy.seller}}:{}),
-    ...(c.artifactKind==='Deliverable'?{deliveryBinding:c.deliveryBinding}:{})});
+    ...(c.artifactKind==='Deliverable'?{deliveryBinding:c.deliveryBinding}:{})})};
+  Object.assign(op.metadata,{contentHash:c.contentHash,envelopeHash:c.envelopeHash,artifactKind:c.artifactKind,...bindings});
   return op;
 }
 
-// Whether the request carries exactly the expected CREATE (in the wallet's
-// canonical bytes) and its artifact's stored bytes, hashes and byte count.
-function createMatches(row,c,artifact,policy){
+// Whether the request carries exactly the expected CREATE and its artifact's hashes. The wallet's other requests carry
+// the CREATE in canonical bytes with the artifact's stored bytes and byte count. The adapter's carries the CREATE as
+// JSON in its own key order (equal by value) and hashes the canonical artifact.
+function createMatches(row,c,{artifact},policy){
   if(row.kind===DEVNET_DEMO_ARTIFACT_KIND&&typeof policy.artifactAuthority!=='string')return false;
   const op=expectedCreate(row,c,artifact,policy);
   try{
-    return op!==null&&c.exactCreate===canonicalize(op)&&c.exactStorageBytes===JSON.stringify(op.data)&&c.contentHash===contentHash(artifact)
-      &&c.envelopeHash===sha(c.exactStorageBytes)&&c.storageBytes===Buffer.byteLength(c.exactStorageBytes);
+    if(op===null||c.contentHash!==contentHash(artifact))return false;
+    if(c.kind===PAYMENT_EVIDENCE_CREATE_KIND)return same(JSON.parse(c.exactCreate),op)&&c.envelopeHash===sha(canonicalize(artifact));
+    return c.exactCreate===canonicalize(op)&&c.exactStorageBytes===JSON.stringify(op.data)&&c.envelopeHash===sha(c.exactStorageBytes)&&c.storageBytes===Buffer.byteLength(c.exactStorageBytes);
   }catch{return false;}
 }
+
+// The artifact a request stores and the byte count the node charges the storage fee for: the request's exactStorageBytes,
+// or the data member of the adapter's CREATE. Throws for CREATE or stored text that is not admitted JSON, and for an
+// artifact that is not an object.
+function storedArtifact(c){
+  const create=admittedJson(c.exactCreate),adapter=c.kind===PAYMENT_EVIDENCE_CREATE_KIND,artifact=adapter?create.data:admittedJson(c.exactStorageBytes);
+  if(!artifact||typeof artifact!=='object'||Array.isArray(artifact))throw new TypeError('the stored artifact is not an object');
+  return{artifact,storageBytes:adapter?Buffer.byteLength(JSON.stringify(artifact)):c.storageBytes};
+}
+
+// Whether a write row admits a request kind: its own, and for payment-phase SettlementEvidence the adapter's too.
+const rowAdmits=(row,kind)=>row?.kind===kind||(row?.kind===SETTLEMENT_EVIDENCE_KIND&&kind===PAYMENT_EVIDENCE_CREATE_KIND);
 
 // The resolver's projection as one closed state: none (no seller record of
 // the job), closed (a buyer outside closed access, or an ended purchase),
@@ -1228,15 +1357,20 @@ function createMatches(row,c,artifact,policy){
 // indeterminate (any other projection, or unknown payment authority). The
 // parties are the Agreement's primary claims, checked as the SDK compares
 // them: a canonical Demos agent buyer, this seller by CF-3 identity, and two
-// distinct identities. The Agreement's transport binding is the policy's, whole.
-// Payment names the transaction the observer verified, and only then.
-function purchaseState(p,policy,jobId){
+// distinct identities. The Agreement's transport binding is the buyer's own and shares only the policy's network, chain
+// identity, pin version and binding version (sharesBindingTuple); as a whole, with its endpoint, transport authority and
+// publication declarations, it is exactly the binding the buyer's verified Agreement CREATE signed. The admitted write `c` shares the same tuple: its own
+// networkBinding, or for the payment-evidence adapter (which carries none) the policy's binding its request was checked
+// against. Payment names the transaction the observer verified, and only then.
+function purchaseState(p,policy,jobId,c){
+  if(!sharesBindingTuple(c.kind===PAYMENT_EVIDENCE_CREATE_KIND?policy.sourceBinding:c.networkBinding,policy.sourceBinding))return 'indeterminate';
   if(p===null)return 'none';
   if(p===false)return 'closed';
   if(!exact(p,PURCHASE_KEYS)||p.jobId!==jobId||canonicalDemosAgentPublicKey(p.buyer)===null||!sameCanonicalClaimIdentity(p.seller,policy.seller)||sameCanonicalClaimIdentity(p.buyer,p.seller)
     ||!same(p.listingPin,policy.listingPin())||typeof p.amountOs!=='string'||!POSITIVE_OS.test(p.amountOs)||![true,false,null].includes(p.prePaymentOpen))return 'indeterminate';
-  if(p.agreementHash===null)return p.sourceBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
-  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!same(p.sourceBinding,policy.sourceBinding)||typeof p.paymentObserved!=='boolean'
+  if(p.agreementHash===null)return p.sourceBinding===null&&p.verifiedAgreementBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
+  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!sharesBindingTuple(p.sourceBinding,policy.sourceBinding)
+    ||!same(p.sourceBinding,p.verifiedAgreementBinding)||typeof p.paymentObserved!=='boolean'
     ||(p.paymentObserved?!isPaymentTxRef(p.paymentTxRef):p.paymentTxRef!==null))return 'indeterminate';
   return p.paymentObserved?'paid':p.prePaymentOpen===false?'closed':'agreed-unpaid';
 }
@@ -1258,15 +1392,18 @@ function stateRefusal(state,p,c,held){
 // record, the bindings its artifact names (row.bound). A hold is returned only
 // when every other check passes.
 async function purchaseRefusal(row,c,artifact,policy,held){
-  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId),reason=stateRefusal(state,p,c,held);
+  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId,c),reason=stateRefusal(state,p,c,held);
   if(reason&&!HOLD_REASONS.has(reason))return reason;
   return (state==='none'?null:row.bound(artifact,p,c,policy))??reason;
 }
 
 /** Validate one exact seller write request; return null when policy may approve it, else a reason.
  * Checks, in order: the request's shape ('request-shape'), its exact debit ('debit') under limits.maxWriteTotalOs
- * ('write-fee-cap'), its write kind (WRITE_KINDS, 'request-shape'), its exact CREATE and stored bytes against the
- * one expected CREATE ('create-bytes'), the artifact's members ('artifact') and logical address ('logical-address'),
+ * ('write-fee-cap'), that its CREATE and stored text can be read (storedArtifact, 'create-bytes'; a
+ * payment-evidence-storage-create request has no stored text, so its artifact is its CREATE's data and its debit is
+ * in OS), its write kind (WRITE_KINDS, 'request-shape'), its exact CREATE and stored bytes against the one expected
+ * CREATE and its storage fee against the stored byte count ('create-bytes'), the artifact's job id ('artifact'),
+ * structure ('artifact-structure'), members ('artifact') and logical address ('logical-address'),
  * then fresh purchase authority (purchaseRefusal). 'seller-record-missing' and 'cancellation-unknown' are holds for
  * exact manual approval, returned only once everything else passes; held (these exact bytes were manually approved)
  * waives them and nothing else. Payment evidence must name the purchase's verified paymentTxRef ('payment-tx');
@@ -1274,15 +1411,14 @@ async function purchaseRefusal(row,c,artifact,policy,held){
  * malformed request; purchase resolver and policy input errors propagate. */
 export async function policyRefusal(request,policy,limits,{held=false}={}){
   if(!requestShapeValid(request,policy))return 'request-shape';
-  const c=request.content,fees=debitOs(c.debit);
+  const c=request.content,fees=declaredFees(c);
   if(fees===null)return 'debit';
   if(BigInt(c.debit.totalOs)>BigInt(limits.maxWriteTotalOs))return 'write-fee-cap';
-  let artifact;
-  try{admittedJson(c.exactCreate);artifact=admittedJson(c.exactStorageBytes);}catch{return 'create-bytes';}
-  if(!artifact||typeof artifact!=='object'||Array.isArray(artifact))return 'create-bytes';
-  const row=writeKind(c,artifact);
-  if(row?.kind!==c.kind)return 'request-shape';
-  if(!createMatches(row,c,artifact,policy)||fees[0]!==BigInt(Math.max(1,Math.ceil(c.storageBytes/STORAGE_CHUNK_BYTES)))*OS_PER_DEM)return 'create-bytes';
+  let stored;
+  try{stored=storedArtifact(c);}catch{return 'create-bytes';}
+  const{artifact}=stored,row=writeKind(c,artifact);
+  if(!rowAdmits(row,c.kind))return 'request-shape';
+  if(!createMatches(row,c,stored,policy)||fees[0]!==BigInt(Math.max(1,Math.ceil(stored.storageBytes/STORAGE_CHUNK_BYTES)))*OS_PER_DEM)return 'create-bytes';
   if(artifact.jobId!==c.jobId)return 'artifact';
   if(!await artifactStructureValid(c.artifactKind,artifact))return 'artifact-structure';
   if(!row.artifact(artifact,c,policy))return 'artifact';
@@ -1298,19 +1434,39 @@ export async function policyRefusal(request,policy,limits,{held=false}={}){
  * nonce step as decimal strings, and a gas_operation with exactly the declared fees, as the client reader accepts
  * (sdk-provider.mjs anchorContentMatches). Never rounds or coerces a fee. */
 export function confirmedWriteOs(validity,request){
-  const data=validity?.response?.data,tx=data?.transaction,c=tx?.content,r=request?.content,fees=debitOs(r?.debit);
-  const postFork=c?.amount==='0',hashBound=typeof tx?.hash==='string'&&HASH.test(tx.hash);
+  const data=validity?.response?.data,tx=data?.transaction,c=tx?.content,r=request?.content,fees=declaredFees(r);
+  const hashBound=typeof tx?.hash==='string'&&HASH.test(tx.hash),{wireOs,integer,feesMatch}=feeReaders(c,fees,hashBound);
+  if(fees===null||validity?.result!==200||data?.valid!==true||data.custom_charges!=null
+    ||!(data.gas_operation==null||(exact(data.gas_operation,['fees'])&&feesMatch(data.gas_operation.fees,['network_fee','rpc_fee','additional_fee'])))
+    ||signedContentDebitOs(c,request,{hashBound})===null)return null;
+  return confirmedEditsMatch(c.gcr_edits,r,c.data[1].metadata,fees,wireOs,integer,hashBound?tx.hash:null)?fees[0]+fees[1]:null;
+}
+
+// A CREATE content's wire amounts (whole DEM before the denomination fork, OS strings after it), integers and fees.
+function feeReaders(c,fees,hashBound){
+  const postFork=c?.amount==='0';
   const wireOs=(value)=>postFork?(typeof value==='string'&&OS.test(value)?BigInt(value):null)
     :Number.isSafeInteger(value)&&value>=0&&!Object.is(value,-0)?BigInt(value)*OS_PER_DEM:null;
   const integer=(value,expected)=>value===expected||(hashBound&&value===String(expected));
   const feesMatch=(value,keys)=>exact(value,keys)&&['network_fee','rpc_fee','additional_fee'].every((key,i)=>wireOs(value[key])===[fees[2],fees[3],0n][i]);
-  if(fees===null||validity?.result!==200||data?.valid!==true||data.custom_charges!=null
-    ||!(data.gas_operation==null||(exact(data.gas_operation,['fees'])&&feesMatch(data.gas_operation.fees,['network_fee','rpc_fee','additional_fee'])))
-    ||!exact(c,CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
+  return{postFork,wireOs,integer,feesMatch};
+}
+
+/** The sender debit in OS (declared storage fee plus SDK gas) of a CREATE transaction `content` that is exactly the one the
+ * wallet-displayed `request` declares (members, sender, storage address, nonce and timestamp, or with `hashBound` their decimal
+ * strings, network, chain, exactCreate data and fees), else null. Never throws. */
+export function signedContentDebitOs(c,request,{hashBound=false}={}){
+  const r=request?.content,fees=declaredFees(r);
+  if(fees===null)return null;
+  const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
+  const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
+  if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
+  if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
+  if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity
     ||!Array.isArray(c.data)||c.data.length!==2||c.data[0]!=='storageProgram'||JSON.stringify(c.data[1])!==r.exactCreate
     ||!feesMatch(c.transaction_fee,['network_fee','rpc_fee','additional_fee','rpc_address'])||c.transaction_fee.rpc_address!==null)return null;
-  return confirmedEditsMatch(c.gcr_edits,r,c.data[1].metadata,fees,wireOs,integer,hashBound?tx.hash:null)?fees[0]+fees[1]:null;
+  return fees[0]+fees[1];
 }
 
 // The executed edits of one storage CREATE, in order: the storage fee removal,
@@ -1370,20 +1526,32 @@ const OS_PER_DEM=1_000_000_000n;
 // The node charges 1 DEM of storage fee per started 10 KiB of stored bytes.
 const STORAGE_CHUNK_BYTES=10_240;
 
+const REQUEST_KEYS=['method','address','purpose','content'];
+
 // The request content members besides a Deliverable's deliveryBinding.
 const REQUEST_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wallet','logicalAddress','storageAddress','programName','contentHash','contentHashProfile','envelopeHash',
   'storageBytes','exactStorageBytes','exactCreate','nonce','timestamp','debit','network','chainIdentity','networkBinding','evidence','sending'];
+
+// The members of the payment-evidence adapter's request content and of its debit (OS strings).
+const PAYMENT_EVIDENCE_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wallet','logicalAddress','storageAddress','programName','contentHash','envelopeHash',
+  'exactCreate','nonce','timestamp','referenceBlock','network','chainIdentity','debit'];
+const PAYMENT_EVIDENCE_DEBIT_KEYS=['storageFeeOs','gasOs','networkFeeOs','rpcFeeOs','additionalFeeOs','totalOs'];
 
 // Exact pay-dem and delivery SettlementEvidence members, as the packaged wallet admits them.
 const PAYMENT_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','paymentTxRefs','paymentAmount','settlementFinality','observedAt','signature'];
 const DELIVERY_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'];
 
 // The purchase resolver's projection members (seller-purchase-source.mjs).
-const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
+const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','verifiedAgreementBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
 
-// The executed CREATE content keys (Node 61b8e75, as the client checks them).
+// The executed CREATE content keys (Node 61b8e75, as the client checks them), the payment-evidence adapter's included.
 const CONFIRMED_CONTENT_KEYS=['type','from','from_ed25519_address','to','amount','data','nonce','timestamp','transaction_fee','network','chainIdentity','gcr_edits'];
 
+// The members a buyer's Agreement binding shares with the seller's source binding: the SR-2 readback's tuple for another writer's
+// binding and the binding version. Each must be a non-empty string equal to the seller's; the buyer's endpoint, authority and
+// publications are its own.
+const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
+const sharesBindingTuple=(buyer,seller)=>SHARED_BINDING_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key].length>0&&buyer[key]===seller?.[key]);
 // Canonical equality; anything that is not JSON is unequal.
 const same=(a,b)=>{try{return canonicalize(a)===canonicalize(b);}catch{return false;}};
 
@@ -1393,7 +1561,7 @@ const demString=(os)=>{const fraction=(os%OS_PER_DEM).toString().padStart(9,'0')
 
 // The write kind and artifact of a request policyRefusal admitted; throws for one it refuses as malformed.
 function admittedWrite(request){
-  const c=request.content,artifact=admittedJson(c.exactStorageBytes),row=writeKind(c,artifact);
+  const c=request.content,{artifact}=storedArtifact(c),row=writeKind(c,artifact);
   if(!row)throw new TypeError('the request names no seller write kind');
   return{c,artifact,row};
 }

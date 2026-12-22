@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createDevnetDemoAgreementContextProvider, SELLER_REQUIREMENT } from '../src/devnet-demo/agreement-context.mjs';
 import { productionFixture } from './helpers/vet-production-fixture.mjs';
+import { testRunCreate } from './helpers/agent-signing.mjs';
 import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { compositeVerificationAddress } from '@kynesyslabs/dacs';
 import { createDemDeliveryContext, resolveDemDeliverySellerContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
@@ -22,7 +23,7 @@ async function isolatedSellerSession(f){
 
 test('Vet factory validates ownership before any signer, anchor or row operation',()=>{
  let effects=0;const effect=()=>{effects++;throw new Error('TEST effect');};
- assert.throws(()=>createDevnetDemoAgreementContextProvider({anchor:{hasIntent:effect,publish:effect},wallet:{claim:seller.claim,signBytes:effect},store:{read:effect,update:effect,entries:effect}}),/Vet context is not assembled|Vet producer and native anchor/);assert.equal(effects,0);
+ assert.throws(()=>createDevnetDemoAgreementContextProvider({anchor:{hasIntent:effect,publish:effect},runCreate:testRunCreate().runCreate,wallet:{claim:seller.claim,signBytes:effect},store:{read:effect,update:effect,entries:effect}}),/Vet context is not assembled|Vet producer and native anchor/);assert.equal(effects,0);
 });
 // SN-2 bounds an issued challenge only by a floor: at least 32 lowercase-hex
 // characters and no upper bound. Odd lengths are conforming too.
@@ -50,8 +51,8 @@ test('buyer result is recovered after a lost seller checkpoint without consuming
 test('unknown buyer nonce ledger never authorizes evaluation',async()=>{
  const f=productionFixture();f.counterparty.readRecord=async()=>({status:'absent'});await assert.rejects(f.run(),e=>e.code==='seller_vet_reconciliation_required');assert.equal(f.seen.length,0);f.base.close();
 });
-test('inherited core verifier refusal of qualified CVR signer stays closed',async()=>{
- const f=productionFixture();f.controls.qualifiedSigner=true;await assert.rejects(f.run(),e=>e.code==='seller_vet_invalid');f.base.close();
+test('a CVR signed by the verifier claim with added parameters is accepted',async()=>{
+ const f=productionFixture();f.controls.qualifiedSigner=true;const result=await f.run();assert.equal(result.sellerVet.record.overallDecision,'pass');f.base.close();
 });
 for(const state of ['accepted','included'])test(`merely ${state} receipts never close staged Vet`,async()=>{
  const f=productionFixture();f.controls.receiptState=state;f.controls.receiptVerdict='valid';await assert.rejects(f.run());f.base.close();

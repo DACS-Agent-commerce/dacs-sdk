@@ -2,16 +2,47 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase, request, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
+import { world, delegatedPurchase as purchase, BEGIN_EXPIRES_AT, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
+
+// Seller source loads after the kit guard fixture.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const bytes = p => Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(p));
+// The seller is unreachable: the delegation is accepted and saved before the bootstrap request is sent, which fails with the
+// fixture connector's own error.
+const UNREACHABLE = /TEST no seller is reachable/;
 const identity = async (p) => p.service.identityRequest(p.get(), p.op.terms.buyer.wallet);
-const plan = (p, w, result, signature) => p.service.planRequest(result.operation, w.buyer.sign(Buffer.from(result.message)).toString('base64url'), signature);
+const delegate = (p, signature) => p.service.agreementDelegation(p.get(), signature);
+/** A DEM delivery context purchase of delegated world `w` run through its context step; returns `{ p, signature }` for the plan step. */
+async function contextAccepted(w) {
+  const p = w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const identityStep = await p.call('agreementIdentity', { address: w.address });
+  const delegation = await p.call('agreementDelegation', { delegationSignature: w.walletSign(identityStep.delegation.message) });
+  const signature = w.walletSign(delegation.message);
+  await p.call('agreementIdentityAccept', { presentationSignature: signature });
+  await p.call('agreementContextAccept');
+  return { p, signature };
+}
+test("the seeded begin exchange carries the wallet proof and the body it signed, both bound to its scope", async (t) => {
+  const w = await world(t), p = await purchase(t, w);
+  const begin = p.get().state.protocol.sessionBegin;
+  assert.equal(begin.body.requestId, begin.requestId);
+  assert.deepEqual(begin.body.scope, begin.scope);
+  assert.deepEqual(begin.body.challengeScope, begin.challengeScope);
+  assert.equal(begin.body.buyerProof.payload.scopeHash, sha256Hex(canonicalize(begin.scope)));
+  assert.equal(begin.body.buyerProof.signature, begin.buyerProofSignature);
+  assert.equal(begin.buyerProofSignature, w.buyer.sign(Buffer.from(begin.buyerProofMessage, 'utf8')).toString('base64url'));
+});
 test("the delegation payload carries the binding's profile and notBefore 30 s before the client clock, and the wallet message is the wire's signing bytes (K2-DEL-1)", async (t) => {
   const w = await world(t), p = await purchase(t, w), r = await identity(p);
   assert.deepEqual(r.delegation.payload.profile, w.binding.profile);
   assert.equal(r.delegation.payload.notBefore, T0 - 30000);
   assert.deepEqual(Buffer.from(r.delegation.message), bytes(r.delegation.payload));
   assert.deepEqual(p.get().state.protocol.sessionDelegation.payload, r.delegation.payload);
+  assert.equal(r.delegation.payload.expiresAt, BEGIN_EXPIRES_AT, "the expiry is the saved begin scope's");
   const vector = await wire.sellerSessionDelegationSigningBytes({ ...w.payload, expiresAt: T0 + 3600000 }, w.binding, w.local);
   assert.equal(vector.length, 821);
   assert.equal(sha256Hex(vector), '5d43ce506fd18689880b65a345eadd9b1f0767d0103460e54e358e464bccf922');
@@ -20,14 +51,14 @@ test("wallet signatures in hex, 0x-prefixed hex and base64url are accepted and s
   for (const encoding of ['hex', 'prefixed', 'base64url']) {
     const w = await world(t), p = await purchase(t, w), r = await identity(p), sig = w.buyer.sign(bytes(r.delegation.payload));
     const supplied = encoding === 'prefixed' ? '0x' + sig.toString('hex') : sig.toString(encoding);
-    await plan(p, w, r, supplied);
+    await assert.rejects(delegate(p, supplied), UNREACHABLE);
     assert.equal(p.get().state.protocol.sessionDelegation.signature, sig.toString('base64url'));
   }
 });
 test("a delegation signed under dacs-chatgpt-plugin:seller-session-delegation:v1: is refused peer_delegation_signature_invalid (K2-DEL-11)", async (t) => {
   const w = await world(t), p = await purchase(t, w), r = await identity(p);
   const signature = w.buyer.sign(Buffer.from(OLD_DELEGATION + canonicalize(r.delegation.payload))).toString('base64url');
-  await assert.rejects(plan(p, w, r, signature), code('peer_delegation_signature_invalid'));
+  await assert.rejects(delegate(p, signature), code('peer_delegation_signature_invalid'));
   assert.equal(w.state.signs.length, 0);
 });
 test("every member of the delegation payload and its signature is mutated once, and each mutation is refused before any request is signed, with zero signer calls: job (another job); buyer (another buyer); seller (another seller); Listing pin (another pin); profile (absent, or revision TP-1.1); notBefore (not yet valid); expiresAt (expired, or over 24 h); sessionPublicKey (the buyer's key, the seller's own key, and the delegation's signing key); the signature (signed by the session key, or altered) (K2-DEL-3, 5, 6, 7, 9, 12, 13, 14, 15, 17). The mutation list is generated from the payload's own members, so a new member with no mutation fails the test. The seller's-own-key row refuses `peer_delegation_invalid` (K2-DEL-17; the wire's check is P03b's)", async (t) => {
@@ -36,60 +67,46 @@ test("every member of the delegation payload and its signature is mutated once, 
     version: [p => p.version = '2'], kind: [p => p.kind = 'other'], jobId: [p => p.jobId = '01M5YKPJG048H248H248H248H2'], buyer: [p => p.buyer = w.other.claim], seller: [p => p.seller = w.other.claim], listingPin: [p => p.listingPin.contentHash = 'a'.repeat(64)], profile: [p => delete p.profile, p => p.profile.revision = 'TP-1.1'], notBefore: [p => p.notBefore = T0 + 1], expiresAt: [p => p.expiresAt = T0, p => p.expiresAt = p.notBefore + 86400001], sessionPublicKey: [p => p.sessionPublicKey = w.buyer.raw, p => p.sessionPublicKey = w.seller.raw]
   };
   assert.deepEqual(Object.keys(mutations).sort(), Object.keys(w.payload).sort());
+  const accept = (delegation) => wire.verifySellerSessionDelegation(Buffer.from(JSON.stringify(delegation)), { binding: w.binding, local: w.local, buyer: w.buyer.claim, seller: w.seller.claim,
+    listingPin: w.pin, jobId: JOB, time: T0 });
   for (const member of Object.keys(w.payload))
     for (const mutate of mutations[member]) {
       const payload = structuredClone(w.payload);
       mutate(payload);
       const delegation = { payload, signature: w.buyer.sign(bytes(payload)).toString('base64url') };
-      w.auth = w.createSellerWireAuthentication({ ...w.options, delegation });
-      await assert.rejects(request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge), error => {
+      await assert.rejects(accept(delegation), error => {
         if (member === 'sessionPublicKey')
           assert.equal(error.code, 'peer_delegation_invalid');
         return Boolean(error.code);
       }, member);
     }
-  for (const signature of [w.session.sign(bytes(w.payload)).toString('base64url'), Buffer.alloc(64, 9).toString('base64url')]) {
-    w.auth = w.createSellerWireAuthentication({ ...w.options, delegation: { ...w.delegation, signature } });
-    await assert.rejects(request(w), code('peer_delegation_signature_invalid'));
-  }
+  for (const signature of [w.session.sign(bytes(w.payload)).toString('base64url'), Buffer.alloc(64, 9).toString('base64url')])
+    await assert.rejects(accept({ ...w.delegation, signature }), code('peer_delegation_signature_invalid'));
   assert.equal(w.state.signs.length, 0);
 });
 test("a derived Agreement deadline earlier than the delegation's expiry is refused seller_delegation_invalid (K2-DEL-8)", async (t) => {
-  const w = await world(t), p = await purchase(t, w, { policy: () => ({ expiresAt: T0 + 7200000 }) }), r = await identity(p);
-  await assert.rejects(plan(p, w, r, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url')), code('seller_delegation_invalid'));
-  assert.equal(p.get().state.protocol.planned, undefined);
+  // The seller derives the Agreement deadline about 6 h after the bound time; a 12 h session outlives it, within the 24 h bound.
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only', sessionLifetimeMs: 12 * 60 * 60 * 1000 }), { p, signature } = await contextAccepted(w);
+  await assert.rejects(p.call('agreementPlan', { signature }), code('seller_delegation_invalid'));
+  assert.equal(w.stored(p.id).state.protocol.planned, undefined);
 });
-test("an expired delegation still signs readback requests and no new effect starts under it", async (t) => {
-  const w = await world(t);
-  w.delegation.payload.expiresAt = T0 - 1;
-  w.delegation.signature = w.buyer.sign(bytes(w.payload)).toString('base64url');
-  await request(w);
-  await assert.rejects(request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge), code('peer_delegation_expired'));
-  await assert.rejects(wire.verifySellerSessionDelegation(Buffer.from(JSON.stringify(w.delegation)), { binding: w.binding, local: w.local, seller: w.seller.claim, listingPin: w.pin, jobId: JOB, time: w.state.time }), code('peer_delegation_expired'));
-  assert.equal(w.state.signs.length, 1);
-});
-test("sessionPolicyFor absent, throwing, non-integer, non-finite, not after notBefore or more than 24 h after notBefore refuses before any wallet message is returned, and exactly 24 h is accepted (K2-DEL-9, -10)", async (t) => {
+test('an expiry policy that is absent, throwing, non-integer, non-finite, not after notBefore or more than 24 h after it refuses the begin request before a wallet message is returned, and exactly 24 h is accepted', async (t) => {
   const w = await world(t);
   const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
-  assert.throws(() => createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: () => w.session, endpointProofFor: () => w.endpointProof }), TypeError);
+  assert.throws(() => createSourceDemoSellerTransport({ authority: 'TEST-wire', endpointProofFor: () => w.endpointProof }), TypeError);
+  const begin = (p) => p.service.sessionBeginRequest(p.get(), w.buyer.address);
   for (const value of [null, {}, { expiresAt: 1.2 }, { expiresAt: Infinity }, { expiresAt: T0 - 30000 }, { expiresAt: T0 - 30000 + 86400001 }, 'throw']) {
-    const p = await purchase(t, w, { policy: () => {
+    const p = await purchase(t, w, { begun: false, policy: () => {
         if (value === 'throw')
           throw Error('TEST-policy');
         return value;
       } });
-    await assert.rejects(identity(p));
-    assert.equal(p.get().state.protocol.sessionDelegation, undefined);
+    await assert.rejects(begin(p), value === 'throw' ? /TEST-policy/ : code('seller_delegation_invalid'));
+    assert.equal(p.get().state.protocol.sessionBegin, undefined);
   }
-  const p = await purchase(t, w, { policy: () => ({ expiresAt: T0 - 30000 + 86400000 }) });
-  assert.equal((await identity(p)).delegation.payload.expiresAt, T0 - 30000 + 86400000);
-});
-test('a session signer without a claim refuses before a delegation payload is saved', async (t) => {
-  const w = await world(t);
-  w.options = { ...w.options, sessionSigner: { sign() {} } };
-  const p = await purchase(t, w);
-  await assert.rejects(identity(p), code('seller_delegation_invalid'));
-  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
+  const p = await purchase(t, w, { begun: false, policy: () => ({ expiresAt: T0 - 30000 + 86400000 }) });
+  assert.equal(typeof (await begin(p)).message, 'string');
+  assert.equal(p.get().state.protocol.sessionBegin.scope.expiresAt, T0 - 30000 + 86400000);
 });
 test("with an authority reader that answers late, identityRequest resolves to a wallet message holding bytes, never a nested Promise, and only after the binding check", async (t) => {
   const w = await world(t), p = await purchase(t, w);
@@ -126,14 +143,14 @@ test("a repeated identity request and one after a restart return the same payloa
     assert.deepEqual(r.delegation.payload, saved);
     assert.deepEqual(Buffer.from(r.delegation.message), bytes(saved));
   }
-  assert.equal(p.policies(), 1);
+  assert.equal(p.policies(), 0);
 });
 test('two concurrent identity requests save one payload and return one message', async (t) => {
   const w = await world(t), p = await purchase(t, w);
   const old = p.get();
   const [a, b] = await Promise.all([p.service.identityRequest(old, w.buyer.address), p.service.identityRequest(old, w.buyer.address)]);
   assert.deepEqual(a.delegation, b.delegation);
-  assert.equal(p.policies(), 1);
+  assert.equal(p.policies(), 0);
   assert.equal(p.ops.history(p.op.id).filter(e => e.type === 'protocol_seller_session_requested').length, 1);
 });
 test('a retained payload past expiry or inside the margin after restart returns no wallet message and mints no new payload', async (t) => {
@@ -144,7 +161,7 @@ test('a retained payload past expiry or inside the margin after restart returns 
     await assert.rejects(identity(p), code('seller_delegation_expiring'));
     assert.deepEqual(p.get().state.protocol.sessionDelegation.payload, a.delegation.payload);
   }
-  assert.equal(p.policies(), 1);
+  assert.equal(p.policies(), 0);
 });
 test('a failed payload save returns no wallet message and restart retains the first saved payload', async (t) => {
   const w = await world(t), p = await purchase(t, w);
@@ -157,7 +174,6 @@ test('a failed payload save returns no wallet message and restart retains the fi
   p.db.exec('DROP TRIGGER refuse_payload');
   const first = await identity(p);
   assert.deepEqual((await identity(p)).delegation, first.delegation);
-  assert.equal(p.policies(), 2);
 });
 test('a failed signature save reuses the retained delegation and wallet signature after restart', async (t) => {
   const w = await world(t), p = await purchase(t, w), r = await identity(p);
@@ -165,15 +181,14 @@ test('a failed signature save reuses the retained delegation and wallet signatur
   p.db.exec(`CREATE TRIGGER refuse_signature BEFORE UPDATE ON operations
   WHEN json_extract(NEW.state,'$.protocol.sessionDelegation.signature') IS NOT NULL
   BEGIN SELECT RAISE(ABORT,'TEST-signature-save-failure'); END`);
-  await assert.rejects(plan(p, w, r, signature), /TEST-signature-save-failure/);
+  await assert.rejects(delegate(p, signature), /TEST-signature-save-failure/);
   assert.equal(p.get().state.protocol.sessionDelegation.signature, undefined);
   p.reopen();
   p.db.exec('DROP TRIGGER refuse_signature');
   const retained = await identity(p);
   assert.deepEqual(retained.delegation, r.delegation);
-  await plan(p, w, retained, signature);
+  await assert.rejects(delegate(p, signature), UNREACHABLE);
   assert.equal(p.get().state.protocol.sessionDelegation.signature, signature);
-  assert.equal(p.policies(), 1);
 });
 // Each deadline the code starts is a fresh signal; the returned function ends the ones started so far.
 const deadline = (t) => {
@@ -185,42 +200,69 @@ const deadline = (t) => {
   return () => controllers.forEach(controller => controller.abort(new DOMException('TEST-deadline', 'TimeoutError')));
 };
 const turn = () => new Promise(resolve => setImmediate(resolve));
-// The method's own admission check reads the authority first and answers; every later read never does.
-const silentAfterEntry = (w) => {
-  let reads = 0;
-  w.state.gate = () => ++reads > 1 ? new Promise(() => {}) : undefined;
-};
+// Every authority read of the session named `sessionId` never answers; the others answer. Resolves once a read is left unanswered.
+const silentFor = (w, sessionId) => new Promise((resolve, reject) => {
+  setTimeout(() => reject(new Error('no authority read was left unanswered')), 5000).unref();
+  w.state.gate = (scope) => {
+    if (scope.sessionId !== sessionId) return undefined;
+    resolve();
+    return new Promise(() => {});
+  };
+});
+// The read for the job's wallet message and the seller's delegation checks never answers.
+const silentForJob = (w) => silentFor(w, JOB);
 const outcome = (call) => Promise.race([call.then(() => 'resolved', (error) => error), turn().then(() => 'pending')]);
+test('an authority read that never answers while the discovery proof is verified ends at the seller deadline with nothing saved or signed', async (t) => {
+  const w = await world(t), p = await purchase(t, w), expire = deadline(t);
+  const hung = silentFor(w, wire.DACS_SELLER_DISCOVERY_FORMAT);
+  const call = identity(p);
+  await hung;
+  expire();
+  assert.equal((await outcome(call)).code, 'seller_authority_timeout');
+  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
+  assert.equal(w.state.signs.length, 0);
+  w.state.gate = null;
+  assert.equal((await identity(p)).delegation.payload.jobId, JOB);
+});
+test('an authority read that never answers while an expired discovery proof is read again at the delegation acceptance ends at the seller deadline and saves no signature', async (t) => {
+  const w = await world(t), p = await purchase(t, w), expire = deadline(t), r = await identity(p);
+  w.state.time += 700000;
+  const hung = silentFor(w, wire.DACS_SELLER_DISCOVERY_FORMAT);
+  const call = delegate(p, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
+  await hung;
+  expire();
+  assert.equal((await outcome(call)).code, 'seller_authority_timeout');
+  assert.equal(p.get().state.protocol.sessionDelegation.signature, undefined);
+  assert.equal(w.state.signs.length, 0);
+});
 test('an authority read that never answers ends the wallet message at the seller deadline, and the saved payload is reused after it', async (t) => {
   const w = await world(t), p = await purchase(t, w), expire = deadline(t);
-  silentAfterEntry(w);
+  const hung = silentForJob(w);
   const call = identity(p);
-  await turn();
+  await hung;
   expire();
   assert.equal((await outcome(call)).code, 'seller_authority_timeout');
   const saved = p.get().state.protocol.sessionDelegation.payload;
   w.state.gate = null;
   assert.deepEqual((await identity(p)).delegation.payload, saved);
-  assert.equal(p.policies(), 1);
 });
 test('an authority read that never answers while the wallet delegation is accepted ends at the seller deadline and saves no signature', async (t) => {
   const w = await world(t), p = await purchase(t, w), expire = deadline(t), r = await identity(p);
-  silentAfterEntry(w);
-  const call = plan(p, w, r, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
-  await turn();
+  const hung = silentForJob(w);
+  const call = delegate(p, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
+  await hung;
   expire();
   assert.equal((await outcome(call)).code, 'seller_authority_timeout');
   assert.equal(p.get().state.protocol.sessionDelegation.signature, undefined);
 });
 test('an authority read that never answers while the Agreement plan is saved ends at the seller deadline with its own cause', async (t) => {
-  const w = await world(t), p = await purchase(t, w), expire = deadline(t), r = await identity(p);
-  w.state.gate = async () => {
-    if (p.get().state.protocol.sessionDelegation.signature)
-      await new Promise(() => {});
-  };
-  const call = plan(p, w, r, w.buyer.sign(bytes(r.delegation.payload)).toString('base64url'));
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), { p, signature } = await contextAccepted(w);
+  const expire = deadline(t);
+  // The plan step's own admission check reads the authority and answers; its delegation check's read never does.
+  w.holdAuthority(1);
+  const call = w.protocol.planRequest(w.stored(p.id), signature);
   await turn();
   expire();
   assert.equal((await outcome(call)).code, 'seller_authority_timeout');
-  assert.equal(p.get().state.protocol.planned, undefined);
+  assert.equal(w.stored(p.id).state.protocol.planned, undefined);
 });

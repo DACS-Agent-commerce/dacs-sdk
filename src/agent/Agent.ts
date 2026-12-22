@@ -96,7 +96,7 @@ import {
 import {
   type Signer,
   type Verifier,
-} from "./signedArtifact.js";
+} from "../crypto/byteSignerTypes.js";
 import {
   verifySettlementEvidence,
   type EvidenceContext,
@@ -823,10 +823,11 @@ export interface Agent {
    * Anyone: resolve a subject's full cross-context identity (DACS-1) — its
    * primary claim plus all eight production Demos CCI contexts bound to it in
    * the GCR, not just the wallet key. Accepts a DID / `0x…` / bare-hex
-   * primary key; other canonical claim refs are passed through (reverse
-   * resolution is a substrate follow-up). Lookup conveniences are never
-   * retained: the returned `primaryClaim` is a canonical parameter-free CF-3
-   * identity.
+   * primary key; other canonical claim refs are passed through. To go from a
+   * linked Web2 handle or cross-chain address to its subject, use
+   * `findByClaim` (domain claims have no reverse lookup). Lookup
+   * conveniences are never retained: the returned `primaryClaim` is a
+   * canonical parameter-free CF-3 identity.
    */
   resolveIdentity(subject: string): Promise<CciRecord>;
   /**
@@ -861,9 +862,9 @@ export interface Agent {
   /** Seller: sign, immutably anchor, and publish a normative Listing binding. */
   publishListing(listing: ListingDraft): Promise<PublishResult>;
   /**
-   * Buyer/Directory: resolve and authenticate one historical Listing by its
-   * canonical logical address. This authenticates binding, content, context,
-   * and authorship; ordered active/revocation admission remains separate.
+   * Buyer/Directory: resolve one Listing by its canonical logical address. It
+   * is returned as `verified` only after the binding, content, context and
+   * SDK-owned ordered DACS-1 admission checks pass.
    */
   readListing(logicalAddress: string): Promise<ListingReadResult>;
   /**
@@ -1056,14 +1057,10 @@ async function connectAgentAdapter(config: AgentConfig): Promise<ConnectedAgentI
     wallet !== undefined,
     retainedDemosCci,
   );
-  // Lazy-load the adapter so importing the package barrel doesn't eagerly pull
-  // @kynesyslabs/demosdk, whose ESM packaging breaks plain-Node-ESM imports of
-  // the pure/verify surface. demosdk loads only when an agent is actually built.
-  const { DemosAdapter } = await import("../substrate/index.js").catch(() => {
-    throw new Error(
-      "createAgent requires the optional peer @kynesyslabs/demosdk; install it to use the Demos adapter",
-    );
-  });
+  // Lazy-load the substrate module; importing it is peer-independent, and
+  // @kynesyslabs/demosdk loads during adapter.connect(), where missing-peer
+  // failures are translated below.
+  const { DemosAdapter, isMissingDemosdkError } = await import("../substrate/index.js");
   const adapter = new DemosAdapter({
     rpc,
     ...(wallet === undefined ? {} : { secret: wallet }),
@@ -1071,7 +1068,17 @@ async function connectAgentAdapter(config: AgentConfig): Promise<ConnectedAgentI
       writeJournal: writeJournal as DemosWriteJournal,
     }),
   });
-  await adapter.connect();
+  try {
+    await adapter.connect();
+  } catch (error) {
+    if (isMissingDemosdkError(error)) {
+      throw new Error(
+        "createAgent requires the optional peer @kynesyslabs/demosdk; install it to use the Demos adapter",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
   return { adapter, runtimeConfig };
 }
 
@@ -1966,14 +1973,10 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
           // through the configured index with the exact immutable tuple.
           for (const anchor of scan.anchors) {
             const stored = readListingArtifact(anchor.value);
-            if (stored === null) continue;
-            const storedPublisher = stored.compatibility === "normative"
-              ? stored.listing.seller.identity.presentedBy
-              : stored.listing.agentId;
-            const storedId = stored.compatibility === "normative"
-              ? stored.listing.listingId
-              : stored.listing.serviceId;
-            const priorVersion = stored.listing.listingVersion ?? 1;
+            if (stored?.compatibility !== "normative") continue;
+            const storedPublisher = stored.listing.seller.identity.presentedBy;
+            const storedId = stored.listing.listingId;
+            const priorVersion = stored.listing.listingVersion;
             if (
               !Number.isSafeInteger(priorVersion) ||
               (priorVersion as number) >= targetVersion ||
@@ -2100,7 +2103,6 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
           }
           return publicReads.readAnchor(nativeAddress);
         },
-        verify: ed25519RawVerify,
         ...(configuredListingValidationDeps
           ? { listingValidationDeps: configuredListingValidationDeps }
           : {}),
@@ -2128,7 +2130,6 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
             }
             return publicReads.readAnchor(nativeAddress);
           },
-          verify: ed25519RawVerify,
           ...(configuredListingValidationDeps
             ? { listingValidationDeps: configuredListingValidationDeps }
             : {}),
@@ -2154,8 +2155,7 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
     async discover(
       listingRefs: string[],
     ): Promise<DiscoveredListing[]> {
-      // DACS-1 §6.3.4: verify the structured signer through seller.identity;
-      // historical string signatures remain in the explicit legacy read arm.
+      // DACS-1 §6.3.4: verify the structured signer through seller.identity.
       return discoverListings(listingRefs, (r) => publicReads.readAnchor(r), {
         verify: ed25519RawVerify,
         resolvePublicKey: resolveCanonicalSigningKeyForRead,

@@ -17,7 +17,8 @@ async function fixture(options: { listingId?: string; readAuthority?: wire.Tp1Au
   const request: wire.WireRequestPayload = { version: "1", kind: "request", method: "POST", path: LANE, bodyHash: "b".repeat(64), jobId: JOB,
     buyer: BUYER, seller: SELLER, listingPin, agreementHash: "c".repeat(64), nonce: Buffer.alloc(16, 7).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile };
   const payload: wire.ExplicitCreateResumePayload = { version: "1", kind: "explicit-create-resume", buyer: BUYER, seller: SELLER, listingPin, jobId: JOB, path: LANE,
-    agreementHash: request.agreementHash, requestHash: wire.wireRequestHash(request), nonce: Buffer.alloc(16, 9).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile };
+    agreementHash: request.agreementHash, requestHash: wire.wireRequestHash(request), nonce: Buffer.alloc(16, 9).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile,
+    operationId: "TEST-retained-operation", lane: "TEST-seller-wallet-lane", hash: "e".repeat(64) };
   const scope = (): wire.ExplicitResumeScope => ({ binding, local, request, delegation: null, time: NOW, ledger: wire.createExplicitResumeLedger() });
   const buyerSigner = { claim: BUYER, sign: (bytes: Uint8Array) => ed25519Sign(bytes, privateKeyFromSeed(BUYER_SEED)) };
   const sessionSigner = { claim: BUYER, sign: (bytes: Uint8Array) => ed25519Sign(bytes, privateKeyFromSeed(SESSION_SEED)) };
@@ -94,7 +95,39 @@ it("O-7 / DS-14 bounded explicit-resume helpers replay one fixture per DS-14 ele
 const signWith = (f: Awaited<ReturnType<typeof fixture>>, payload: wire.ExplicitCreateResumePayload, signer: wire.WireSigner = f.buyerSigner) =>
   wire.signExplicitCreateResume(payload, { signer, binding: f.binding, local: f.local, now: NOW });
 
-it("the longest legal proof still fits the header limit and verifies", async () => {
+it("the closed explicit resume proof signs and verifies operationId, lane and hash and rejects absent, malformed, extra or tampered members and an over-bound header", async () => {
+  const f = await fixture();
+  const signed = await signWith(f, f.payload);
+  const opened = await wire.verifyExplicitCreateResume(signed, f.scope());
+  expect([opened.operationId, opened.lane, opened.hash]).toEqual([f.payload.operationId, f.payload.lane, f.payload.hash]);
+  expect(JSON.parse(Buffer.from(signed, "base64url").toString()).payload).toMatchObject({ operationId: f.payload.operationId, lane: f.payload.lane, hash: f.payload.hash });
+
+  // Absent, malformed and extra scope members are refused by the signer and by the verifier.
+  const without = (member: string) => Object.fromEntries(Object.entries(f.payload).filter(([name]) => name !== member));
+  const malformed = [{ operationId: "" }, { operationId: 7 }, { lane: "" }, { lane: null }, { hash: "E".repeat(64) }, { hash: "e".repeat(63) }, { hash: `0x${"e".repeat(62)}` }]
+    .map((change) => ({ ...f.payload, ...change }));
+  for (const bad of [without("operationId"), without("lane"), without("hash"), ...malformed, { ...f.payload, scope: { lane: f.payload.lane } }]) {
+    await refused(() => signWith(f, bad as wire.ExplicitCreateResumePayload), "explicit_resume_invalid");
+    await refused(() => wire.verifyExplicitCreateResume(header(bad), f.scope()), "explicit_resume_invalid");
+  }
+
+  // A changed member under the old signature fails; a newly signed changed member passes the wire, which does not compare scope.
+  const { payload, signature } = JSON.parse(Buffer.from(signed, "base64url").toString());
+  for (const change of [{ operationId: "TEST-other-operation" }, { lane: "TEST-other-lane" }, { hash: "f".repeat(64) }]) {
+    const tampered = Buffer.from(canonicalize({ payload: { ...payload, ...change }, signature })).toString("base64url");
+    await refused(() => wire.verifyExplicitCreateResume(tampered, f.scope()), "explicit_resume_signature_invalid");
+    const resigned = { ...f.payload, ...change };
+    expect(await wire.verifyExplicitCreateResume(await signWith(f, resigned), f.scope())).toEqual(resigned);
+  }
+
+  // The signer returns no header longer than the receiver's bound, which the receiver keeps enforcing before it decodes.
+  const limit = wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength;
+  const oversized = { ...f.payload, operationId: "o".repeat(limit) };
+  await expect(signWith(f, oversized)).rejects.toMatchObject({ code: "explicit_resume_invalid", status: 500, detail: "HEADER-TOO-LONG" });
+  await expect(wire.verifyExplicitCreateResume(header(oversized), f.scope())).rejects.toMatchObject({ code: "explicit_resume_invalid", detail: "HEADER-TOO-LONG" });
+});
+
+it("a proof with the longest Listing id still fits the header limit and verifies", async () => {
   const f = await fixture({ listingId: "L".repeat(128) });
   const header = await signWith(f, f.payload);
   expect(header.length).toBeLessThanOrEqual(wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength);
@@ -111,6 +144,18 @@ it("a delegation without a session key never falls back to the buyer's key", asy
 it("refuses to sign for a signer that is not the payload's buyer", async () => {
   const f = await fixture();
   await refused(() => signWith(f, f.payload, { claim: SELLER, sign: f.buyerSigner.sign }), "explicit_resume_invalid");
+});
+
+it("signs with the buyer's signer however the caller wrapped it", async () => {
+  const f = await fixture();
+  const wrapped = new Proxy(f.buyerSigner, {});
+  expect(await wire.verifyExplicitCreateResume(await signWith(f, f.payload, wrapped), f.scope())).toEqual(f.payload);
+});
+
+it("refuses a malformed signature from the local signer as its own fault with status 500", async () => {
+  const f = await fixture();
+  const malformed = { claim: BUYER, sign: () => "not a signature" };
+  await expect(signWith(f, f.payload, malformed)).rejects.toMatchObject({ code: "explicit_resume_signature_invalid", status: 500 });
 });
 
 it("refuses to sign or verify on a changed connection or without a binding", async () => {
@@ -161,6 +206,15 @@ it("a ledger that cannot record refuses the proof with its cause and leaves it u
   expect(await wire.verifyExplicitCreateResume(signed, f.scope())).toEqual(f.payload);
 });
 
+it("a full in-memory ledger refuses one more verified proof as explicit_resume_ledger_full and leaves it unused", async () => {
+  const f = await fixture();
+  const signed = await signWith(f, f.payload);
+  const ledger = wire.createExplicitResumeLedger();
+  for (let i = 0; i < wire.MAX_EXPLICIT_RESUME_CLAIMS; i++) expect(ledger.claim(`live-${i}`, NOW + 30_000, NOW)).toBe(true);
+  await expect(wire.verifyExplicitCreateResume(signed, { ...f.scope(), ledger })).rejects.toMatchObject({ code: "explicit_resume_ledger_full", status: 503 });
+  expect(await wire.verifyExplicitCreateResume(signed, f.scope())).toEqual(f.payload);
+});
+
 it("a durable ledger rebuilt after a restart still refuses a proof the earlier process used", async () => {
   const f = await fixture();
   const signed = await signWith(f, f.payload);
@@ -181,19 +235,30 @@ it("the in-memory ledger refuses a new claim at capacity, keeps live claims and 
   expect(ledger.claim("one-more", NOW + 20, NOW + 10)).toBe(true);
 });
 
-it("the in-memory ledger never forgets a claim for a caller whose clock is behind another caller's", () => {
+it("the in-memory ledger never accepts a used proof again for a caller whose clock is behind another caller's", () => {
   const ledger = wire.createExplicitResumeLedger();
   expect(ledger.claim("used", NOW + 10, NOW)).toBe(true);
   expect(ledger.claim("later", NOW + 100, NOW + 11)).toBe(true);
-  expect(ledger.claim("used", NOW + 10, NOW + 5)).toBe(false);
+  expect(() => ledger.claim("used", NOW + 10, NOW + 5)).toThrowError(expect.objectContaining({ code: "explicit_resume_expired" }));
 });
 
-it("the in-memory ledger refuses a proof that has expired by the latest clock it has seen, and does not hold it", () => {
+it("the in-memory ledger refuses a proof that has expired by the latest clock it has seen as expired, and does not hold it", () => {
   const ledger = wire.createExplicitResumeLedger();
   expect(ledger.claim("later", NOW + 100, NOW + 50)).toBe(true);
-  expect(ledger.claim("stale", NOW + 40, NOW)).toBe(false);
-  expect(ledger.claim("boundary", NOW + 50, NOW)).toBe(false);
+  const expired = expect.objectContaining({ code: "explicit_resume_expired", status: 408 });
+  expect(() => ledger.claim("stale", NOW + 40, NOW)).toThrowError(expired);
+  expect(() => ledger.claim("boundary", NOW + 50, NOW)).toThrowError(expired);
   expect(ledger.claim("live", NOW + 51, NOW)).toBe(true);
+});
+
+it("a never-used proof is reported expired, not used, when another caller's clock is ahead of the verifier's", async () => {
+  const f = await fixture();
+  const ledger = wire.createExplicitResumeLedger();
+  const signed = await signWith(f, f.payload);
+  const ahead = { ...f.payload, nonce: Buffer.alloc(16, 10).toString("base64url"), expiresAt: NOW + 70_000 };
+  expect(await wire.verifyExplicitCreateResume(header(ahead), { ...f.scope(), ledger, time: NOW + 40_000 })).toEqual(ahead);
+  await expect(wire.verifyExplicitCreateResume(signed, { ...f.scope(), ledger })).rejects.toMatchObject({ code: "explicit_resume_expired", status: 408 });
+  expect(await wire.verifyExplicitCreateResume(signed, f.scope())).toEqual(f.payload);
 });
 
 const NOT_UNSIGNED_INTEGERS = [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, -0, Number.MAX_SAFE_INTEGER + 1, "5", null, undefined];
@@ -217,7 +282,7 @@ it("the in-memory ledger refuses a claim whose expiry is not an unsigned integer
   expect(ledger.claim("proof", NOW + 10, NOW)).toBe(true);
 });
 
-it("a used proof is refused again when another verification with a later clock came between", async () => {
+it("a used proof is refused again, as expired, when another verification with a later clock came between", async () => {
   const f = await fixture();
   const ledger = wire.createExplicitResumeLedger();
   const used = { ...f.payload, expiresAt: NOW + 10_000 };
@@ -225,7 +290,7 @@ it("a used proof is refused again when another verification with a later clock c
   const usedHeader = await signWith(f, used);
   expect(await wire.verifyExplicitCreateResume(usedHeader, { ...f.scope(), ledger })).toEqual(used);
   expect(await wire.verifyExplicitCreateResume(await signWith(f, other), { ...f.scope(), ledger, time: used.expiresAt + 1 })).toEqual(other);
-  await refused(() => wire.verifyExplicitCreateResume(usedHeader, { ...f.scope(), ledger, time: used.expiresAt - 5 }), "explicit_resume_used");
+  await refused(() => wire.verifyExplicitCreateResume(usedHeader, { ...f.scope(), ledger, time: used.expiresAt - 5 }), "explicit_resume_expired");
 });
 
 it("a scope missing a member is refused and leaves the proof unused", async () => {

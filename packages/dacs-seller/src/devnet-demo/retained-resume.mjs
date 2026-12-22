@@ -1,0 +1,298 @@
+// The explicit resume of a seller CREATE whose first broadcast was withheld at its last check, before it could reach the node.
+// It is the one path from the artifact anchor to the wallet's withheld-broadcast reopen, and it sends only the retained bytes.
+import { canonicalize } from '@kynesyslabs/dacs';
+import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { runAheadOperation } from './create-operation.mjs';
+import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
+import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
+
+/**
+ * The value only the Listing publication resume passes as `explicit` to the anchor's `resumeRetained`. It grants nothing
+ * without the composed anchor, whose resume still checks the retained row, its history and the caller's authorization.
+ */
+export const LISTING_RESUME_ACTION = Object.freeze({});
+
+const refusal = (code, message, fields = {}, cause = undefined) => Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...fields });
+const refuse = (...args) => { throw refusal(...args); };
+// The refusals for a source that could not be read, as against one that read differently. The recheck after the answer keeps these as
+// they are, with their cause, where it turns a difference into approval_request_changed.
+const unreadSources = new WeakSet();
+// The errors thrown by the checks of who may act on the job (the caller's current authorization and the anchor's buyer admission):
+// they withdraw authorization by throwing, and the recheck after the answer turns that into approval_request_changed like any
+// other withdrawal.
+const authorizationErrors = new WeakSet();
+function authorizing(check) {
+  try { return check(); } catch (error) { if (error !== null && typeof error === 'object') authorizationErrors.add(error); throw error; }
+}
+const refuseUnread = (...args) => { const error = refusal(...args); unreadSources.add(error); throw error; };
+// The kinds whose Agreement scope is not a field of the artifact: the caller's lane passes the hash it holds as `expectedAgreementHash`.
+const LANE_SCOPED_KINDS = new Set(['Deliverable', 'SettlementEvidence', 'CompositeVerificationRecord']);
+// The errors a resume raised before it asked the wallet to register its reopen: nothing was registered or sent for them.
+const beforeRegister = new WeakSet();
+// The resumes running in this process, each by its wallet's approval queue and its operation: a second resume of one operation
+// refuses while the first runs, so one resume at a time can ask, recheck and send. The seller's state lock keeps a second
+// host off the same data directory.
+const resumesInFlight = new Set();
+
+/** True when `error` left `resumeRetained` before the wallet's reopen was registered, so nothing was sent; else false. */
+export const refusedBeforeRegister = (error) => beforeRegister.has(error);
+
+/**
+ * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash,
+ * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`,
+ * `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `retainedValidInVetMode`,
+ * `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
+ * `runCreate`, `observe`, `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded`, `releaseRecordedUnsent`, `resumeGateKey`
+ * and `approvalQueue`.
+ * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted.
+ * While one resume of an operation runs in this process, another of the same operation refuses `resume_in_progress` before it
+ * reads, asks or releases anything. A resume runs in three steps:
+ * 1. Under the approval queue and the publication locks it requires the retained row (in scope, signed, not denied, closing or
+ *    verified), its unique authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies
+ *    'never-transmitted' and `currentAuthorization()` answering true. A row that kept no signed bytes (an intent only, as when a process
+ *    was killed while the node held the first confirmation request) is refused `not_resumable`: only the anchor's own retained signed
+ *    CREATE is sent. It then releases the earlier attempt's unsent sign lines of the recorded request (`releaseRecordedUnsent`).
+ * 2. With no lock held, it asks for a new approval of that request as an ahead ask of the operation, so the operator may take
+ *    minutes while other writes go on. An ask that ends undecided refuses `approval_ask_expired` (it expired) or `operation_closed`
+ *    (the seller stopped, or the operation closed, as when `currentAuthorization()` stops answering true while it waits).
+ * 3. Under the locks again it repeats every step-1 check and requires the hold to be current and for exactly the recorded request.
+ *    A refusal, an authorization check that throws or a difference from what step 1 read refuses `approval_request_changed`; an approval ledger, a node qualification or a
+ *    dispatch history that cannot be read keeps its own refusal and cause. Then, in one runCreate pass ('job-resume'), the wallet's reopen sends
+ *    the identical retained transaction once.
+ * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
+ * match one recorded approval (assertApprovedCreate), which only names the request: the first attempt's hold ended with its pass, so the
+ * resume asks for a new approval of it (a new APPROVE or policy decision in the ledger), and its pass carries that hold and the CREATE's
+ * debit. The pass's `resume` names the operation and carries the action's `requestHash` (the Listing command: the retained
+ * CREATE's hash as `retainedHash`), and the boundary clears that operation's suspension only when the reopen resolved with the
+ * node's accepted storage submission of that CREATE. A hold a refusal before the pass or the pass leaves with nothing sent is
+ * released; one whose pass the transport proved included is spent; one whose send is uncertain stays held.
+ * A commitment's Agreement is its record's own field; a Deliverable's, delivery SettlementEvidence's or Vet's is the caller's required
+ * `expectedAgreementHash`, and a Deliverable's retained delivery binding must also equal the caller's `expectedDeliveryBinding`.
+ * With `awaitInclusion` and `authorize`, the readback waits for the sent CREATE as publish's late-write wait does, from now.
+ * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
+ * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, resume_in_progress, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given),
+ * approval_ask_expired, operation_closed, approval_request_changed, deployment_unqualified, resume_not_eligible with `eligibility`) and sends nothing (approval decisions and recovered completions may be recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
+ * the reopen's errors pass through unchanged.
+ */
+export async function resumeRetainedCreate(anchor, request = {}) {
+  let registering = false;
+  try { return await resumeOnce(anchor, request, () => { registering = true; }); } catch (error) {
+    if (!registering && error !== null && typeof error === 'object') beforeRegister.add(error);
+    throw error;
+  }
+}
+
+async function resumeOnce(anchor, request, registers) {
+  const { logicalAddress, artifactKind, explicit, currentAuthorization } = request;
+  assertKitOperationAdmitted('resumeRetained');
+  if (!anchor.kinds.has(artifactKind) || typeof currentAuthorization !== 'function' || !anchor.signRpc) refuse('invalid', 'a resume needs a published kind, the caller\'s current-authorization check and an RPC signer; nothing was read or sent');
+  const action = isResumeAction(explicit);
+  if (!action && (explicit !== LISTING_RESUME_ACTION || artifactKind !== 'Listing')) refuse('not-authorized', 'only an explicit resume may send a retained CREATE again; nothing was read or sent');
+  if (action && (!resumeRouteKinds(explicit.path).includes(artifactKind) || String(logicalAddress).split(':')[2] !== explicit.jobId)) refuse('explicit_resume_mismatch', 'the explicit resume names another route or job; nothing was read or sent');
+  const gate = JSON.stringify([anchor.resumeGateKey, anchor.keyFor(logicalAddress)]);
+  if (resumesInFlight.has(gate)) refuse('resume_in_progress', 'another resume of this retained CREATE is running; nothing was asked or sent');
+  resumesInFlight.add(gate);
+  try {
+    const locked = (work) => anchor.approvalQueue(() => anchor.underPublicationLocks(logicalAddress, work));
+    const admitted = await locked(async () => {
+      const state = await admittedState(anchor, request, action);
+      if (typeof anchor.approveRecorded !== 'function') refuse('approval_required', 'this seller cannot ask for a new approval; nothing was sent');
+      // The earlier attempt's unsent policy line is released here, under the locks, so the ask below decides afresh.
+      await anchor.releaseRecordedUnsent?.(state.recorded);
+      return state;
+    });
+    const hold = await approveRecordedAhead(anchor, admitted, currentAuthorization);
+    let passStarted = false;
+    try {
+      return await locked(async () => {
+        await assertUnchanged(anchor, request, action, admitted, hold);
+        passStarted = true;
+        return await sendRetained(anchor, request, action, admitted, hold, registers);
+      });
+    } finally { if (!passStarted) await hold.release(); }
+  } finally { resumesInFlight.delete(gate); }
+}
+
+// Every check the resume makes on the state it reads, under the publication locks: the retained row, its authenticated signed
+// CREATE, the explicit action's scope, the recorded approval, the node's qualification, the dispatch history, other withheld
+// CREATEs of the job and the caller's current authorization. Resolves what those checks read.
+async function admittedState(anchor, { logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash, expectedDeliveryBinding }, action) {
+  const retained = await resumableRow(anchor, logicalAddress, artifactKind);
+  const operation = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
+  const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+  if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) refuse('indeterminate', 'the retained CREATE has no unique authenticated signed projection; nothing was sent');
+  if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
+    || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
+  const scope = { ...operation, hash };
+  if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
+  const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
+  await anchor.reconcileApprovals?.();
+  let generation;
+  try { generation = await anchor.qualify({ phase: 'recovery' }); } catch (cause) { (QUALIFICATION_READ_FAILURES.has(cause?.details) ? refuseUnread : refuse)('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
+  const { status, cause } = await anchor.withheldReopen.eligibility(scope);
+  if (status !== 'never-transmitted') (status === 'unavailable' && cause !== undefined ? refuseUnread : refuse)('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
+  const another = (other) => other.operationId !== scope.operationId && resumeRouteKinds(explicit.path).includes(other.artifactKind);
+  if (action && (await withheldCreatesOf(anchor, { jobId: explicit.jobId })).some(another)) refuse('indeterminate', 'another withheld CREATE of this job and route is retained; nothing was sent');
+  if (authorizing(currentAuthorization) !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
+  return { retained, scope, projection, recorded, approvalHash, generation };
+}
+
+// The new approval of the recorded request, asked with no lock held, as an ahead ask of the resumed operation. Resolves its
+// hold; an ask that ended undecided refuses approval_ask_expired or operation_closed, and any other answer approval_required.
+async function approveRecordedAhead(anchor, { scope, recorded }, currentAuthorization) {
+  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization },
+    () => anchor.approveRecorded(recorded, { preReleased: true }));
+  if (approval) return approval;
+  const ended = answer?.error?.code === OPERATOR_CLOSING ? ASK_ENDINGS[answer.error.detail] : undefined;
+  if (ended) refuse(ended, 'the operator\'s answer was not given before the ask ended; nothing was sent', {}, answer.error);
+  refuse('approval_required', 'the retained CREATE was given no new approval; nothing was sent', {}, answer?.error);
+}
+
+// After the answer, under the locks again: the hold must still be current and for exactly the recorded request, and every check
+// must pass on state equal to what phase 1 admitted. A refusal or a difference is approval_request_changed; a source that could
+// not be read keeps its own refusal.
+async function assertUnchanged(anchor, request, action, admitted, hold) {
+  if (hold.revision() === null || hold.requestText !== JSON.stringify(admitted.recorded)) changed();
+  let current;
+  try { current = await admittedState(anchor, request, action); } catch (error) {
+    if (error === null || typeof error !== 'object' || unreadSources.has(error)) throw error;
+    if (authorizationErrors.has(error) || GUARD_REFUSALS.has(error.code)) changed(error);
+    throw error;
+  }
+  const compared = (state) => canonicalize({ row: ['stage', 'input', 'transaction', 'inputHash'].map((name) => state.retained[name] ?? null),
+    scope: state.scope, projection: state.projection, recorded: state.recorded, approvalHash: state.approvalHash, generation: state.generation ?? null });
+  if (compared(current) !== compared(admitted)) changed();
+}
+
+const changed = (cause) => refuse('approval_request_changed', 'the retained CREATE, its approval or its checks changed while the operator answered; nothing was sent', {}, cause);
+// The refusals admittedState throws for the state it reads.
+const GUARD_REFUSALS = new Set(['not_resumable', 'rejected', 'invalid', 'indeterminate', 'explicit_resume_mismatch', 'approval_bytes_mismatch', 'deployment_unqualified', 'resume_not_eligible', 'not-authorized']);
+// Qualification refusals for an evidence read that did not answer: the node's state is unknown, not changed.
+const QUALIFICATION_READ_FAILURES = new Set(['node_build_unavailable', 'node_build_timeout']);
+// The refusal for each detail of an ask that ended undecided.
+const ASK_ENDINGS = Object.freeze({ approval_ask_expired: 'approval_ask_expired', stopped: 'operation_closed', operation_closed: 'operation_closed' });
+
+// The one bounded pass that reopens the retained CREATE on the hold, and the readback after it.
+async function sendRetained(anchor, { explicit, currentAuthorization, awaitInclusion = false, authorize }, action, { retained, scope, projection, recorded }, hold, registers) {
+  let reopened, attempted = false;
+  try {
+    // The pass names the operation it resumes and what asked for it; the boundary clears that operation's suspension only when
+    // the node accepted the reopened broadcast.
+    const resume = { operationId: scope.operationId, ...(action ? { requestHash: explicit.requestHash } : { retainedHash: scope.hash }), acknowledged: reopenAccepted(scope.hash) };
+    const paid = action ? { debitOs: signedContentDebitOs(projection.content, recorded) } : {};
+    reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: hold, resume, ...paid }, ({ guardedSigner }) => {
+      attempted = true;
+      registers();
+      const capability = anchor.withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
+      return anchor.withheldReopen.reopen({ capability, signRpc: guardedSigner(anchor.signRpc) });
+    });
+    await hold.finish({ data: { writeProof: includedProof(reopened, scope.hash) } });
+  } finally { await (attempted ? releaseIfUnsent(anchor, hold, scope) : hold.release()); }
+  const watch = awaitInclusion && typeof authorize === 'function' ? { watch: anchor.lateWriteWatch(anchor.now(), authorize) } : {};
+  return anchor.observe(structuredClone(retained.input), { ...retained, hash: scope.hash }, reopened?.writeProof, { fresh: true, ...watch });
+}
+
+// The reopen's proof when its transport proved inclusion of exactly this CREATE, else undefined: the pass that sent then spends its
+// hold, and any other outcome leaves it held.
+function includedProof(reopened, hash) {
+  const proof = reopened?.writeProof;
+  return proof?.disposition === 'included' && proof.receipt?.hash === hash ? proof : undefined;
+}
+
+// A pass that sent nothing releases its hold; one that may have sent keeps it.
+async function releaseIfUnsent(anchor, hold, scope) {
+  try { if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') await hold.release(); } catch { /* the hold stays held */ }
+}
+
+// The node's own members of a reopened broadcast's transport result. The transport adds `referenceBlock` and sometimes
+// `writeProof`; neither is evidence that the node took the write.
+const NODE_ANSWER_MEMBERS = ['result', 'response', 'require_reply', 'extra'];
+
+// Whether `reopened`, what the wallet's reopen resolved with, shows the node accepted the storage CREATE `hash`: its four node
+// members, copied alone, are a 200 answer the transport's storage classifier takes as an accepted submission of that hash. A
+// refused broadcast, a 200 answer with a failed body or another hash, or a missing member is not accepted.
+const reopenAccepted = (hash) => (reopened) => {
+  if (reopened === null || typeof reopened !== 'object' || Array.isArray(reopened) || !NODE_ANSWER_MEMBERS.every((name) => Object.hasOwn(reopened, name))) return false;
+  const nodeAnswer = Object.fromEntries(NODE_ANSWER_MEMBERS.map((name) => [name, reopened[name]]));
+  return nodeAnswer.result === 200 && classifyStorageWriteSubmission(nodeAnswer, hash) === 'accepted';
+};
+
+// The action's signed job, Agreement, operation id, seller lane and hash must be those of the one selected retained CREATE. The
+// Agreement of a lane-scoped kind is the one its lane holds, and a Deliverable's retained binding must be its lane's current one.
+function assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding }) {
+  const { artifact, artifactKind } = retained.input, laneScoped = LANE_SCOPED_KINDS.has(artifactKind);
+  const agreementHash = laneScoped ? expectedAgreementHash : artifact.agreementHash;
+  const bindingDiffers = artifactKind === 'Deliverable' && (expectedDeliveryBinding == null || canonicalize(retained.input.deliveryBinding ?? null) !== canonicalize(expectedDeliveryBinding));
+  if (typeof agreementHash !== 'string' || agreementHash === '' || bindingDiffers || explicit.agreementHash !== agreementHash
+    || explicit.jobId !== anchor.createBinding(projection).jobId || (!laneScoped && explicit.jobId !== artifact.jobId)
+    || explicit.operationId !== scope.operationId || explicit.lane !== scope.lane || explicit.hash !== scope.hash) {
+    refuse('explicit_resume_mismatch', 'the explicit resume names another retained CREATE than the one this seller holds; nothing was sent');
+  }
+}
+
+// The retained signed CREATE must be one recorded approval's (a hash-checked wallet request of exactly its CREATE, coordinates and
+// fees); identical lines count once, and none, different ones or an unreadable ledger refuse approval_bytes_mismatch. Resolves
+// { request, approvalHash } of that approval.
+async function assertApprovedCreate(anchor, retained, projection) {
+  const mismatch = (message, cause) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
+  const unread = (message, cause) => refuseUnread('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
+  if (typeof anchor.approvedCreateRequests !== 'function') mismatch('this seller has no record of approved CREATE requests');
+  let approved;
+  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { unread('the recorded approvals cannot be read', cause); }
+  const matches = approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
+  if (matches.length === 0) mismatch('no recorded approval is of exactly this signed CREATE and its fees');
+  if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) mismatch('the recorded approvals of this signed CREATE differ');
+  return { request: matches[0].request, approvalHash: matches[0].approvalHash };
+}
+
+function approvedRequestMatches(anchor, request, retained, projection) {
+  const { content } = projection, create = content.data[1], metadata = create.metadata ?? {}, c = request.content;
+  // A Listing belongs to no job: its request names `listing:<listingId>` as the publication does.
+  const jobId = anchor.createBinding(projection).jobId ?? `listing:${retained.input.artifact.listingId}`;
+  return request.method === 'sendTransaction' && c.artifactKind === retained.input.artifactKind && c.jobId === jobId
+      && c.logicalAddress === retained.input.logicalAddress && c.owner === anchor.claim && c.wallet === anchor.owner && c.programName === create.programName
+      && c.contentHash === metadata.contentHash && c.envelopeHash === metadata.envelopeHash && c.exactStorageBytes === JSON.stringify(create.data)
+      && canonicalize(c.deliveryBinding ?? null) === canonicalize(metadata.deliveryBinding ?? null) && signedContentDebitOs(content, request) !== null;
+}
+
+/** Proves an approval's retained CREATE included, without sending or trusting a saved success. Unreadable evidence rejects. */
+export async function retainedApprovalIncluded(anchor, request) {
+  const { logicalAddress, artifactKind } = request.content;
+  if (!anchor.kinds.has(artifactKind)) return false;
+  const retained = await anchor.journal.get(anchor.keyFor(logicalAddress));
+  if (retained?.input?.logicalAddress !== logicalAddress || retained.input.writer !== anchor.claim || retained.input.artifactKind !== artifactKind) return false;
+  const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+  if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })
+    || !approvedRequestMatches(anchor, request, retained, projection)) return false;
+  return includedProof({ writeProof: await anchor.observeSource(hash, projection) }, hash) !== undefined;
+}
+
+/** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's unverified retained CREATEs (by their
+ * signed binding) with one authenticated projection and a 'never-transmitted' history, each frozen `{ logicalAddress, artifactKind,
+ * operationId, lane, hash }`. No lock, no write; rejects with the journal's or the eligibility read's own error. */
+export async function withheldCreatesOf(anchor, { jobId }) {
+  const found = [];
+  for (const [key, row] of await anchor.journal.entries()) {
+    if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
+    const hash = await anchor.retainedHash(row.input, row), projection = hash ? await anchor.publicProjection(hash) : null;
+    if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) continue;
+    const scope = { operationId: key, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
+    if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
+  }
+  return found;
+}
+
+// The retained row a resume may send, read as the anchor's retained read reads it; a row that is absent, out of scope, kept
+// under the other Vet mode, proven unsigned, denied, closing or already verified is refused, and nothing is written.
+async function resumableRow(anchor, logicalAddress, artifactKind) {
+  const retained = await anchor.journal.get(anchor.keyFor(logicalAddress));
+  if (!retained) refuse('not_resumable', 'no seller-owned demo CREATE intent');
+  if (retained.input?.artifactKind !== artifactKind || retained.input?.writer !== anchor.claim || retained.input?.logicalAddress !== logicalAddress) refuse('rejected', 'retained demo CREATE scope differs');
+  authorizing(() => anchor.authorizeRetained(retained));
+  if (!anchor.retainedValidInVetMode(retained)) refuse('rejected', 'retained demo CREATE is not valid in this anchor\'s Vet mode');
+  if (await anchor.signedNothing(logicalAddress, retained) || ['closing', 'denied', 'unsigned'].includes(retained.stage)) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
+  if (retained.stage === 'verified') refuse('not_resumable', 'the retained CREATE is already verified; nothing was sent', { reason: 'already-verified' });
+  return retained;
+}

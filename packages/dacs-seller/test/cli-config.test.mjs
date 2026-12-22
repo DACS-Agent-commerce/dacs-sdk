@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { buildListingDraft } from '../src/dacs/listing.mjs';
 import { SELLER_POLICY_DEFAULTS } from '../src/devnet-demo/operator-approval.mjs';
@@ -11,7 +13,7 @@ const load = () => import('../src/cli/config.mjs');
 const bytes = value => Buffer.from(JSON.stringify(value));
 const config = () => ({
   format: 'dacs-seller-config/v1', dataDirectory: '/TEST-seller', keyPath: '/TEST-seller/seller-key.json',
-  rpcUrl: 'https://rpc.example.invalid/rpc', publicOrigin: 'https://seller.example.invalid',
+  rpcUrl: 'https://rpc.example.invalid/', publicOrigin: 'https://seller.example.invalid',
   listener: { mode: 'proxy', host: '127.0.0.1', port: 8080 }, directoryOrigin: null,
   listing: { listingId: 'TEST-listing', displayName: 'TEST seller', title: 'TEST text', description: 'TEST description',
     category: 'test.text', tags: ['test'], priceDem: '1.00', deadlineSecAfterCommit: 3600 },
@@ -59,6 +61,19 @@ test('seller.json refuses relative paths and a keyPath other than <dataDirectory
     assert.throws(() => parseSellerConfig(bytes(value)), fieldError('listener.' + field));
   }
   assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: './TEST.mjs' }))), fieldError('service.modulePath'));
+});
+
+test('seller.json takes an optional delegatedSessions member naming the session key file in its data directory and refuses any other form', async () => {
+  const { parseSellerConfig } = await load();
+  const path = '/TEST-seller/seller-session-key.json';
+  assert.equal(parseSellerConfig(bytes(config())).delegatedSessions, undefined);
+  assert.deepEqual(parseSellerConfig(bytes(set(config(), 'delegatedSessions', { encryptionKeyPath: path }))).delegatedSessions, { encryptionKeyPath: path });
+  for (const [field, value] of [['delegatedSessions', null], ['delegatedSessions', true], ['delegatedSessions', []], ['delegatedSessions.encryptionKeyPath', {}],
+    ['delegatedSessions.extra', { encryptionKeyPath: path, extra: true }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: 'seller-session-key.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: `${path}/` }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-seller/other.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-other/seller-session-key.json' }]]) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'delegatedSessions', value))), fieldError(field), JSON.stringify(value));
+  }
 });
 
 test('publicOrigin must be the canonical https origin the wire accepts', async () => {
@@ -169,9 +184,17 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
   const { parseSellerConfig } = await load();
   const parsed = parseSellerConfig(bytes(config()));
   assert.equal(parsed.maxRecords, 10000); assert.equal(parsed.maxJobs, 10000);
-  for (const url of ['http://rpc.invalid', 'https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid']) {
+  // seller.json pins no chain identity, so a plain-http RPC URL is refused even on a root; and the URL is a node root, with no path.
+  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'ftp://rpc.invalid/', 7, ['https://rpc.invalid']]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl'));
   }
+  for (const url of ['https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid', 'https://rpc.invalid/rpc', 'https://rpc.invalid//']) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl', 'rpc_url_not_canonical_root'));
+  }
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550/'))).rpcUrl, 'https://203.0.113.7:53550/');
+  // A root without its closing slash is the same root.
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550'))).rpcUrl, 'https://203.0.113.7:53550/');
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://rpc.invalid'))).rpcUrl, 'https://rpc.invalid/');
   for (const [field, replacement] of [['listener.host', '0.0.0.0'], ['listener.port', 0], ['listener.port', 65536],
     ['listener.port', 1.5], ['listener.mode', 'http'], ['maxRecords', 0], ['maxJobs', 1.5], ['maxRecords', Number.MAX_SAFE_INTEGER + 1]]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
@@ -180,6 +203,58 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
   tls.service = { kind: 'text-module', modulePath: '/TEST-service.mjs' };
   assert.doesNotThrow(() => parseSellerConfig(bytes(tls)));
   assert.doesNotThrow(() => parseSellerConfig(bytes(set(config(), 'listener.host', '::1'))));
+});
+
+test('seller.json refuses a path that ends in a slash at the field that holds it', async () => {
+  const { parseSellerConfig } = await load();
+  const withSlash = config(); withSlash.dataDirectory = '/TEST-seller/';
+  assert.throws(() => parseSellerConfig(bytes(withSlash)), fieldError('dataDirectory'));
+  const tls = config(); tls.listener = { mode: 'tls', host: '::', port: 443, certificatePath: '/TEST-cert/', privateKeyPath: '/TEST-key' };
+  assert.throws(() => parseSellerConfig(bytes(tls)), fieldError('listener.certificatePath'));
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs/' }))), fieldError('service.modulePath'));
+});
+
+test('sellerApproval.mode other than manual or policy is refused at sellerApproval.mode', async () => {
+  const { parseSellerConfig } = await load();
+  for (const mode of ['auto', 'Policy', '', 1, null]) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'sellerApproval', { mode }))), fieldError('sellerApproval.mode'));
+  }
+});
+
+test('a refused price names listing.priceDem in one error with no refusal nested as its cause', async () => {
+  const { parseSellerConfig, listingTermsFromConfig } = await load();
+  const tooLarge = '9007199.254740992';
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'listing.priceDem', tooLarge))), error => {
+    assert.equal(error.field, 'listing.priceDem');
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+  const parsed = parseSellerConfig(bytes(config()));
+  parsed.listing.priceDem = tooLarge;
+  assert.throws(() => listingTermsFromConfig(parsed, 'TEST-seller'), error => {
+    assert.equal(error.field, 'listing.priceDem');
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+});
+
+test('a Listing that differs from the rebuilt draft is refused with listing_terms_unrecognized and no nested cause', async () => {
+  const { listingTermsFromListing } = await load();
+  const value = config(), seller = 'did:demos:agent:' + '12'.repeat(32);
+  const identityBundle = { bundleVersion: '1', presentedBy: seller, presentedAt: 1000, claims: [{ ref: seller }], presentation: { kind: 'per-claim', signatures: [{ ref: seller, signature: 'TEST-signature' }] } };
+  const draft = buildListingDraft({ ...value.listing, identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, notAfter: 2000 });
+  assert.throws(() => listingTermsFromListing(set(structuredClone(draft), 'offering.extra', true)), error => {
+    assert.equal(error.code, 'listing_terms_unrecognized');
+    assert.equal(error.field, '$');
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+});
+
+test('config.mjs loads without loading the durable-state module', () => {
+  const register = fileURLToPath(new URL('./helpers/refuse-durable-state-register.mjs', import.meta.url));
+  const configUrl = new URL('../src/cli/config.mjs', import.meta.url).href;
+  assert.doesNotThrow(() => execFileSync(process.execPath, ['--import', pathToFileURL(register).href, '--input-type=module', '--eval', `await import(${JSON.stringify(configUrl)})`], { stdio: 'pipe' }));
 });
 
 test('seller.json accepts unset operator fields for init', async () => {
@@ -200,10 +275,44 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   const dataDirectory = join(root, 'seller');
   await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
   const initial = parseSellerConfig(readFileSync(join(dataDirectory, 'seller.json')));
-  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service', 'sellerApproval'];
+  // init's null sellerApproval is the seller policy default, a complete choice like a null directoryOrigin.
+  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service'];
+  assert.equal(initial.sellerApproval, null);
   assert.throws(() => assertSellerConfigComplete(initial), fieldError(unset.join(','), 'seller_config_incomplete'));
   const complete = parseSellerConfig(bytes(config()));
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
+  assert.doesNotThrow(() => assertSellerConfigComplete(parseSellerConfig(bytes({ ...config(), sellerApproval: null }))));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
+});
+
+/** A fresh private directory, removed after the test; its `seller` member does not exist yet. */
+function freshRoot(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-config-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('readBoundSellerConfig returns seller.json with its operator fields unset once it names its directory', async t => {
+  const { parseSellerConfig, readBoundSellerConfig } = await load();
+  const { runInit } = await import('../src/cli/init.mjs');
+  const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+  const dataDirectory = join(freshRoot(t), 'seller'), configPath = join(dataDirectory, 'seller.json');
+  await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
+  const initial = await readBoundSellerConfig(dataDirectory);
+  assert.deepEqual(initial, parseSellerConfig(readFileSync(configPath)));
+  assert.equal(initial.rpcUrl, null, 'operator fields stay unset: no completeness check');
+  writeFileSync(configPath, bytes({ ...config(), dataDirectory, keyPath: join(dataDirectory, 'seller-key.json') }));
+  assert.deepEqual(await readBoundSellerConfig(dataDirectory), parseSellerConfig(readFileSync(configPath)));
+});
+
+test('readBoundSellerConfig refuses a seller.json naming another directory by its field, and a missing one with its ENOENT cause, and creates nothing', async t => {
+  const { readBoundSellerConfig } = await load();
+  const named = join(freshRoot(t), 'seller');
+  mkdirSync(named, { mode: 0o700 });
+  writeFileSync(join(named, 'seller.json'), bytes(config()));
+  await assert.rejects(readBoundSellerConfig(named), fieldError('dataDirectory', 'seller_config_directory_mismatch'));
+  const missing = join(freshRoot(t), 'seller');
+  await assert.rejects(readBoundSellerConfig(missing), error => error.code === 'seller_data_directory_unavailable' && error.cause?.code === 'ENOENT');
+  assert.equal(existsSync(missing), false, 'the missing data directory was not created');
 });

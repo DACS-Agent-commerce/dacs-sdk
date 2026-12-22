@@ -3,15 +3,15 @@
 // actual host/live checks.
 //
 // Contract (docs/EMBEDDED-WALLET-SDK.md):
-//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.16 `Demos` class (the
+//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.34 `Demos` class (the
 //    browser build is ./demos-runtime.mjs). Its local wallet primitives are
 //    used for every session: newMnemonic, connectWallet(…, {algorithm:"ed25519"}),
 //    getAddress, signMessage, disconnect. Creating, importing and signing
 //    messages never contact a node.
 //  - validateMnemonic must be the SDK's own check (demos-runtime.mjs exports
-//    it). connectWallet treats a string that fails it as a BIP-39 passphrase
-//    and silently derives a different identity, so import refuses such input
-//    and fails closed when no validator was injected.
+//    it). Import checks the normalized phrase before calling connectWallet
+//    and fails closed when no validator was injected. The pinned SDK also
+//    rejects recovery phrases with an invalid BIP-39 checksum.
 //  - request() answers the existing provider envelope {success, data, error}.
 //    It never returns the mnemonic or key material. exportMnemonicForUser is a
 //    separate local UI-only function and is not reachable through request().
@@ -46,10 +46,12 @@
 //  - Separately declared dacs-storage-anchor-create requests are offline-only:
 //    literal loopback relay, synthetic fixture identity, exact SDK signed-scope
 //    and CF-1 envelope hashes, independent owner, immutable CREATE, full debit,
-//    and an injected atomic journal. Signed network fields label fixture scope;
-//    they are not authenticated real-chain identity or finality. Production
-//    durable journaling, arbitrary normative receipt hashes and purchase/adapter
-//    integration remain held. Existing Listing validation is unchanged.
+//    and an injected atomic journal. The issued journal record keeps the approved
+//    debit part by part as OS strings (`approved.debit`). Signed network fields
+//    label fixture scope; they are not authenticated real-chain identity or
+//    finality. Production durable journaling, arbitrary normative receipt
+//    hashes and purchase/adapter integration remain held. Existing Listing
+//    validation is unchanged.
 
 const ADDRESS = /^0x[0-9a-f]{64}$/;
 const SIGNATURE_HEX = /^(0x)?[0-9a-f]{128}$/;
@@ -147,6 +149,19 @@ export function normalizeMnemonic(value) {
   return value.normalize('NFKD').trim().toLowerCase().split(/\s+/).join(' ');
 }
 
+// The authority labels a publication may declare: a fixture label or a canonical `TP1-` label string. The `TP1-` form is
+// the one `isTp1AuthorityLabel` accepts; this file imports nothing, so it can be served alone. A label grants no authority.
+const TEST_LABEL = /^TEST-/;
+const TEST_RUN_LABEL = /^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
+const TP1_LABEL = /^TP1-[0-9a-f]{32}$/;
+const isPublicationLabel = (value, fixtureLabel) => typeof value === 'string' && (fixtureLabel.test(value) || TP1_LABEL.test(value));
+// An https root written as `https://<host>/`: no credentials, path, query or fragment. The host is checked after parsing,
+// so letter case in it does not matter.
+const isHttpsRootEndpoint = value => {
+  if (typeof value !== 'string' || !/^https:\/\/[^/?#@\\\s]+\/$/i.test(value)) return false;
+  try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash; } catch { return false; }
+};
+
 // The transport is honoured only in its exact documented shape; its members
 // are read once here and never invoked unless the shape matches. A held
 // testnet transport carries only its network label: it has no rpcUrl and
@@ -169,10 +184,10 @@ function readTransport(candidate, relayOrigin = globalThis.location?.origin) {
         || !['http:','https:'].includes(rpc.protocol) || rpc.username || rpc.password || rpc.search || rpc.hash || binding.username || binding.password || binding.search || binding.hash
         || rpc.pathname !== '/portal/api/devnet-native-wallet-rpc' || binding.pathname !== '/portal/api/devnet-native-wallet-binding') return null;
       const bindingKeys=['source','bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority',...(settlement?['settlementPublication']:[]),...(delivery?['deliveryPublication']:[]),...(demo?['demoArtifactPublication']:[])];
-      if(agreement && (!hasKeys(candidate.transportBinding,bindingKeys) || candidate.transportBinding.source !== 'devnet-agreement-transport/v1' || candidate.transportBinding.bindingVersion !== 'dacs-demos-network-binding/v1' || candidate.transportBinding.network !== network || !HASH.test(candidate.transportBinding.bindingId) || !HASH.test(candidate.transportBinding.chainIdentity) || new URL(candidate.transportBinding.endpoint).protocol !== 'https:')) return null;
-      if(settlement && (!hasKeys(candidate.settlementPublication,['policy','artifactKind','phase','railId','phaseIndex','authority']) || candidate.settlementPublication.policy!==DEVNET_SETTLEMENT_POLICY || candidate.settlementPublication.artifactKind!=='SettlementEvidence' || candidate.settlementPublication.phase!=='pay-dem' || candidate.settlementPublication.railId!=='demos-native:DEM' || candidate.settlementPublication.phaseIndex!==2 || typeof candidate.settlementPublication.authority!=='string' || !candidate.settlementPublication.authority.startsWith('TEST-') || anchorJson(candidate.transportBinding.settlementPublication)!==anchorJson(candidate.settlementPublication))) return null;
-      if(delivery && (!hasKeys(candidate.deliveryPublication,['policy','artifactKind','phase','phaseIndex','authority']) || candidate.deliveryPublication.policy!==DEVNET_DELIVERY_POLICY || candidate.deliveryPublication.artifactKind!=='Deliverable' || candidate.deliveryPublication.phase!=='deliver-storage-program' || !Number.isSafeInteger(candidate.deliveryPublication.phaseIndex) || candidate.deliveryPublication.phaseIndex<0 || typeof candidate.deliveryPublication.authority!=='string' || !candidate.deliveryPublication.authority.startsWith('TEST-') || anchorJson(candidate.transportBinding.deliveryPublication)!==anchorJson(candidate.deliveryPublication))) return null;
-      if(demo && (!hasKeys(candidate.demoArtifactPublication,['policy','artifactKinds','authority']) || candidate.demoArtifactPublication.policy!==DEVNET_DEMO_ARTIFACT_POLICY || ![DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some(kinds=>anchorJson(candidate.demoArtifactPublication.artifactKinds)===anchorJson(kinds)) || typeof candidate.demoArtifactPublication.authority!=='string' || !/^TEST-RUN-[A-Za-z0-9._-]{8,80}$/.test(candidate.demoArtifactPublication.authority) || anchorJson(candidate.transportBinding.demoArtifactPublication)!==anchorJson(candidate.demoArtifactPublication))) return null;
+      if(agreement && (!hasKeys(candidate.transportBinding,bindingKeys) || candidate.transportBinding.source !== 'devnet-agreement-transport/v1' || candidate.transportBinding.bindingVersion !== 'dacs-demos-network-binding/v1' || candidate.transportBinding.network !== network || !HASH.test(candidate.transportBinding.bindingId) || !HASH.test(candidate.transportBinding.chainIdentity) || !isHttpsRootEndpoint(candidate.transportBinding.endpoint))) return null;
+      if(settlement && (!hasKeys(candidate.settlementPublication,['policy','artifactKind','phase','railId','phaseIndex','authority']) || candidate.settlementPublication.policy!==DEVNET_SETTLEMENT_POLICY || candidate.settlementPublication.artifactKind!=='SettlementEvidence' || candidate.settlementPublication.phase!=='pay-dem' || candidate.settlementPublication.railId!=='demos-native:DEM' || candidate.settlementPublication.phaseIndex!==2 || !isPublicationLabel(candidate.settlementPublication.authority,TEST_LABEL) || anchorJson(candidate.transportBinding.settlementPublication)!==anchorJson(candidate.settlementPublication))) return null;
+      if(delivery && (!hasKeys(candidate.deliveryPublication,['policy','artifactKind','phase','phaseIndex','authority']) || candidate.deliveryPublication.policy!==DEVNET_DELIVERY_POLICY || candidate.deliveryPublication.artifactKind!=='Deliverable' || candidate.deliveryPublication.phase!=='deliver-storage-program' || !Number.isSafeInteger(candidate.deliveryPublication.phaseIndex) || candidate.deliveryPublication.phaseIndex<0 || !isPublicationLabel(candidate.deliveryPublication.authority,TEST_LABEL) || anchorJson(candidate.transportBinding.deliveryPublication)!==anchorJson(candidate.deliveryPublication))) return null;
+      if(demo && (!hasKeys(candidate.demoArtifactPublication,['policy','artifactKinds','authority']) || candidate.demoArtifactPublication.policy!==DEVNET_DEMO_ARTIFACT_POLICY || ![DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some(kinds=>anchorJson(candidate.demoArtifactPublication.artifactKinds)===anchorJson(kinds)) || !isPublicationLabel(candidate.demoArtifactPublication.authority,TEST_RUN_LABEL) || anchorJson(candidate.transportBinding.demoArtifactPublication)!==anchorJson(candidate.demoArtifactPublication))) return null;
       return Object.freeze({ held:false,devnetNative:true,devnetAgreement:agreement,devnetSettlement:settlement,devnetDelivery:delivery,devnetDemo:demo,rpcUrl:rpc.href,bindingUrl:binding.href,network,...(agreement?{transportBinding:JSON.parse(JSON.stringify(candidate.transportBinding)),...(settlement?{settlementPublication:JSON.parse(JSON.stringify(candidate.settlementPublication))}:{}),...(delivery?{deliveryPublication:JSON.parse(JSON.stringify(candidate.deliveryPublication))}:{}),...(demo?{demoArtifactPublication:JSON.parse(JSON.stringify(candidate.demoArtifactPublication))}:{})}:{}) });
     } catch { return null; }
   }
@@ -328,7 +343,13 @@ function closedEnvelope(error) {
 }
 
 // An EmbeddedWalletError raised inside sign (a content refusal) passes unchanged; anything else is an SDK failure.
-const signFailure = (error, message) => (error instanceof EmbeddedWalletError ? error : new EmbeddedWalletError('sdk_error', message, { cause: error }));
+function signFailure(error, message) {
+  if (error instanceof EmbeddedWalletError) return error;
+  if (error?.name === 'NetworkInfoUnavailableError') {
+    return new EmbeddedWalletError('payload_mismatch', 'the SDK could not verify the approved network and denomination; nothing was signed', { cause: error });
+  }
+  return new EmbeddedWalletError('sdk_error', message, { cause: error });
+}
 
 const canonicalDebit = (totalOs, feeOs) => ({ totalDebitOs: totalOs.toString(), feeDebitOs: feeOs.toString() });
 
@@ -366,13 +387,69 @@ async function sourceAuthHeaders(demos, address, stamp) {
   return { identity, timestamp, signature: signature.replace(/^0x/, '') };
 }
 
-// The source refuses auth headers stamped more than 2 minutes from its clock;
-// say so plainly rather than as an unavailable binding.
+// Fixed local messages only: never display text supplied by a relay or seller.
+const SOURCE_REFUSALS = Object.freeze({
+  wallet_auth_stale: 'the operator refused this wallet\'s request time: this device\'s clock is more than 2 minutes off. Correct the clock and try again; nothing was signed or sent.',
+  payment_cancelled: 'the operator refused this transfer: it has the terms of a cancelled payment. This attempt was refused and not sent. An earlier attempt may have been sent; the purchase\'s readback shows it.',
+  pin_version_retired: "the source refused this binding request: this pin version is retired; nothing is retried",
+  identity_mismatch: "the source refused this binding request: the observed chain differs from the reviewed pin; nothing is retried",
+  conflicting_identity: "the source refused this binding request: the observed chain identities conflict; nothing is retried",
+  wrong_block: "the source refused this binding request: the identity block height or confirmation is invalid; nothing is retried",
+  genesis_representation_mismatch: "the source refused this binding request: the node does not serve the reviewed genesis representation; nothing is retried",
+  ambiguous_observation: "the source refused this binding request: the identity observation has conflicting data; nothing is retried",
+  malformed_observation: "the source refused this binding request: the identity observation is malformed; nothing is retried",
+  cached_observation: "the source refused this binding request: the identity observation came from a cache; nothing is retried",
+  redirected_observation: "the source refused this binding request: the identity observation used a redirect; nothing is retried",
+  stale_observation: "the source refused this binding request: the identity observation is stale or from the future; nothing is retried",
+  connection_changed: "the source refused this binding request: the connection changed during the binding check; nothing is retried",
+  transport_mismatch: "the source refused this binding request: the transport differs from the reviewed binding; nothing is retried",
+  binding_mismatch: "the source refused this binding request: the saved binding differs from the reviewed binding; nothing is retried",
+  binding_busy: "the source refused this binding request: another binding check is in progress; nothing is retried",
+  invalid_clock: "the source refused this binding request: the source clock is invalid; nothing is retried",
+  invalid_params: "the source refused this binding request: the binding request is invalid; nothing is retried",
+  invalid_transport_owner: "the source refused this binding request: the transport did not supply a valid connection fence; nothing is retried",
+  network_binding_required: "the source refused this binding request: a current signature or broadcast connection fence is required; nothing is retried",
+  wallet_fenced: "the source refused this binding request: another signature lease holds this wallet; nothing is retried",
+  native_confirmation_required: "the source refused this binding request: the exact signed confirmation is required; nothing is retried",
+  signer_lane_busy: "the source refused this binding request: a retained payment-evidence write holds this signer; nothing is retried",
+  wallet_auth_required: "the source refused this binding request: the request lacks this wallet's valid authentication; nothing is retried",
+  wallet_auth_replayed: "the source refused this binding request: the request authentication was already used; nothing is retried",
+  wallet_auth_busy: "the source refused this binding request: the source cannot retain more wallet authentication requests; nothing is retried",
+  profile_not_admitted: "the source refused this binding request: this payment profile is held for review; nothing is retried",
+  runtime_unsupported: "the source refused this binding request: this runtime is unsupported; nothing is retried",
+  transfer_mismatch: "the source refused this binding request: the transfer differs from its signature lease; nothing is retried",
+  journal_error: "the source refused this binding request: the transaction journal did not retain the required record; nothing is retried",
+  readback_unverified: "the source refused this binding request: the retained transaction readback is unverified; nothing is retried",
+  not_issued: "the source refused this binding request: the transaction was not issued by this wallet; nothing is retried",
+  native_only: "the source refused this binding request: this capability permits native transfers only; nothing is retried",
+  outcome_unknown: "the source refused this binding request: an earlier transaction requires readback; nothing is retried",
+  writes_stopped: "the source refused this binding request: the host has stopped writes; nothing is retried",
+  stop_check_failed: "the source refused this binding request: the host's stop check failed; nothing is retried",
+  stop_check_invalid: "the source refused this binding request: the host's stop check gave no valid answer; nothing is retried",
+  stop_check_timeout: "the source refused this binding request: the host's stop check did not answer in time; nothing is retried",
+  fee_ceiling_required: "the source refused this binding request: the host has no valid fee ceiling; nothing is retried",
+  'write-fee-cap': "the source refused this binding request: this write is above the host's fee ceiling; nothing is retried",
+  tp1_binding_required: "the source refused this binding request: the source has no valid profile binding; nothing is retried",
+  tp1_local_binding_invalid: "the source refused this binding request: the source's connection description is invalid; nothing is retried",
+  tp1_local_binding_changed: "the source refused this binding request: the source's connection differs from its profile binding; nothing is retried",
+  tp1_connection_unverified: "the source refused this binding request: the profile authority did not verify the source's connection; nothing is retried",
+  tp1_participant_profile_mismatch: "the source refused this binding request: the session participants do not match the source's profile binding; nothing is retried",
+  tp1_authority_timeout: "the source refused this binding request: the profile authority did not answer in time; nothing is retried",
+  tp1_fence_invalid: "the source refused this binding request: the source's connection fence is invalid; nothing is retried",
+  tp1_fence_timeout: "the source refused this binding request: the source's connection fence was not acquired in time; nothing is retried",
+  tp1_fence_release_failed: "the source refused this binding request: an earlier connection fence could not be released; nothing is retried",
+  'journal-closed': "the source refused this binding request: the transaction journal is closed; nothing is retried",
+  'journal-busy': "the source refused this binding request: the transaction journal or the wallet's journal lane is busy; nothing is retried",
+  'journal-capacity': "the source refused this binding request: the transaction journal cannot hold the required record; nothing is retried",
+  'journal-fenced': "the source refused this binding request: this request does not hold the wallet's journal lane; nothing is retried",
+  'journal-integrity': "the source refused this binding request: the transaction journal is not intact; nothing is retried",
+  'journal-error': "the source refused this binding request: a transaction journal operation failed; nothing is retried",
+  'journal-invalid': "the source refused this binding request: the transaction journal rejected an invalid record or setting; nothing is retried",
+  'journal-reentrant': "the source refused this binding request: this request already holds the wallet's journal lane; nothing is retried",
+});
+
 function sourceRefusal(code, fallback, cause) {
-  return new EmbeddedWalletError(code, code === 'wallet_auth_stale'
-    ? 'the operator refused this wallet\'s request time: this device\'s clock is more than 2 minutes off. Correct the clock and try again; nothing was signed or sent.'
-    : code === 'payment_cancelled' ? 'the operator refused this transfer: it has the terms of a cancelled payment. This attempt was refused and not sent. An earlier attempt may have been sent; the purchase\'s readback shows it.'
-    : fallback, { cause });
+  return new EmbeddedWalletError(code, Object.hasOwn(SOURCE_REFUSALS, code) ? SOURCE_REFUSALS[code] : fallback, { cause });
 }
 
 function base64UrlOfText(value) {
@@ -769,7 +846,8 @@ function anchorEditsMatch(edits, plan, address, postFork, txHash = '') {
 }
 
 function anchorContentMatches(c, plan, debit, address, postFork, txHash = '') {
-  if (!hasKeys(c, [...ANCHOR_CONTENT_FIELDS, 'from_ed25519_address', 'gcr_edits'])) return false;
+  if (!hasKeys(c, [...ANCHOR_CONTENT_FIELDS, 'from_ed25519_address', 'gcr_edits', 'reference_block'])
+    || !Number.isSafeInteger(c.reference_block) || c.reference_block < 0) return false;
   const initial = plan.transaction.content;
   return c.type === 'storageProgram' && c.from === address && c.from_ed25519_address === address && c.to === plan.storageAddress
     && anchorInteger(c.nonce, plan.nonce, Boolean(txHash)) && anchorInteger(c.timestamp, initial.timestamp, Boolean(txHash)) && anchorOs(c.amount, postFork, Boolean(txHash)) === 0n && JSON.stringify(c.data) === plan.data
@@ -787,6 +865,92 @@ async function anchorSignatureMatches(signed, address) {
   } catch { return false; }
 }
 
+// The storage CREATE kinds a source transport sends: the Agreement and each publication its declaration enables.
+const isSourceCreate = (tx, transport) => transport.devnetAgreement && (tx?.kind===DEVNET_AGREEMENT_STORAGE_KIND || (transport.devnetSettlement && tx?.kind===DEVNET_SETTLEMENT_STORAGE_KIND)
+  || (transport.devnetDelivery && tx?.kind===DEVNET_DELIVERY_STORAGE_KIND) || (transport.devnetDemo && tx?.kind===DEVNET_DEMO_STORAGE_KIND));
+
+// Whether a fresh source network binding is the authenticated pin of this transport: its version, network and chain identity, and on an
+// Agreement transport the declared chain identity and binding id.
+function sourceBindingMatches(binding, transport) {
+  const declared = transport.transportBinding;
+  return binding?.bindingVersion === 'dacs-demos-network-binding/v1' && binding.network === transport.network && HASH.test(binding.chainIdentity ?? '')
+    && (!declared || (binding.chainIdentity === declared.chainIdentity && binding.bindingId === declared.bindingId));
+}
+
+// demosdk 4.0.34 serializerGate: an amount on the signed wire, a decimal OS string after the denomination fork and a whole-DEM number before
+// it (a number passes unchanged).
+const signedWireAmount = (value, postFork) => (postFork ? wireToOs(value).toString() : typeof value === 'number' ? value : Number(wireToOs(value) / OS_PER_DEM));
+const withHexPrefix = (value) => (value.startsWith('0x') ? value : `0x${value}`);
+
+// demosdk 4.0.34 Demos.sign's finalized content of `tx` signed by `address`: the sender fields, the GCR edits (the operation's own, then the
+// 1 DEM gas debit and the nonce increment, each carrying the transaction's own hash field), the node's fees with no additional fee, and the
+// denomination's wire amounts. `operationEdits(sender, edit)` returns the operation's own edits.
+function signedContentOf(tx, address, fee, postFork, operationEdits) {
+  const c = tx.content, sender = withHexPrefix(c.from_ed25519_address || address), wire = (value) => signedWireAmount(value, postFork);
+  const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account: withHexPrefix(account), txhash: tx.hash, amount: type === 'balance' ? wire(amount) : amount });
+  return { ...c, ...(c.amount == null ? {} : { amount: wire(c.amount) }), from: address, from_ed25519_address: sender,
+    gcr_edits: [...operationEdits(sender, edit), edit('balance', 'remove', sender, 1), edit('nonce', 'add', sender, 1)],
+    transaction_fee: { network_fee: wire(fee.networkFee), rpc_fee: wire(fee.rpcFee), additional_fee: wire(0), rpc_address: null } };
+}
+
+function nativeProjection({ transaction, address, binding, fee, chainNonce, transport }) {
+  const plan = nativeSendPlan(transaction, address);
+  if (chainNonce !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the actual native wallet nonce differs; nothing was signed');
+  const debit = nativeDebit(plan, fee);
+  if (!debit) throw new EmbeddedWalletError('unsupported', 'the node reported fees this wallet cannot show exactly before signing; nothing was signed');
+  if (transport.devnetNative && !sourceBindingMatches(binding, transport)) throw new EmbeddedWalletError('network_binding_unavailable', 'the actual network-binding capability did not return an authenticated source pin');
+  const [to, amount] = transaction.content.data[1].args;
+  return { tx: transaction, nonceSource: 'prepared-native-plus-chain', operationEdits: (sender, edit) => [edit('balance', 'remove', sender, amount), edit('balance', 'add', to, amount)],
+    purpose: `Send ${formatDem(plan.amountOs)} DEM from this embedded wallet to ${plan.to}. Total debit ${formatDem(debit.totalOs)} DEM: the amount, the SDK's ${formatDem(SDK_GAS_OS)} DEM gas and the node fees (${transport.devnetNative ? 'explicit independently supplied transport pin; single node, not finality' : 'SIMULATED loopback fixture'}).`,
+    content: { action: 'native DEM transfer', from: address, to: plan.to, amountOs: plan.amountOs.toString(), amountDem: formatDem(plan.amountOs), nonce: plan.nonce, debit: debitView(debit), network: transport.network,
+      evidence: transport.devnetNative ? 'Explicit source-supplied network pin; native signature is NOT chain/purchase-bound; single-node readback is not finality.' : EVIDENCE_LABEL,
+      ...(transport.devnetNative ? { networkBinding: Object.fromEntries(['network', 'chainIdentity', 'pinVersion', 'endpoint', 'transportAuthority', 'connectionId'].map((k) => [k, binding[k]])) } : {}),
+      sending: SENDING_NOTE } };
+}
+
+async function createProjection({ transaction, address, binding, fee, chainNonce, transport, relayOrigin }) {
+  const plan = await (transport.devnetAgreement ? devnetAgreementAnchorPlan : storageAnchorPlan)(transaction, address, transport, relayOrigin);
+  if (chainNonce !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce differs from the approved CREATE coordinate');
+  const debit = nativeDebit({ amountOs: plan.storageFeeOs }, fee);
+  if (!debit) throw new EmbeddedWalletError('unsupported', 'the anchor fees cannot be shown exactly before signing');
+  if (transport.devnetAgreement && !sourceBindingMatches(binding, transport)) throw new EmbeddedWalletError('network_binding_required', 'fresh binding differs from signed source terms');
+  const op = plan.transaction.content.data[1];
+  return { tx: plan.transaction, nonceSource: 'anchor-plan-plus-chain', operationEdits: (sender, edit) => [edit('balance', 'remove', sender, Number(plan.storageFeeOs / OS_PER_DEM)),
+    { type: 'storageProgram', target: op.storageAddress, isRollback: false, txhash: plan.transaction.hash, context: { operation: 'CREATE_STORAGE_PROGRAM', sender, data: { variables: op, metadata: op.metadata || null } } }],
+    purpose: `Create immutable ${plan.artifactKind} for job ${plan.jobId}. Total debit ${formatDem(debit.totalOs)} DEM (${transport.devnetAgreement ? 'explicit independently supplied source pin; single node, finality not established' : 'SIMULATED fixture; no real consensus'}).`,
+    content: { kind: plan.kind, action: 'immutable DACS storage anchor CREATE', artifactKind: plan.artifactKind, jobId: plan.jobId,
+      owner: plan.owner, wallet: address, logicalAddress: plan.logicalAddress, storageAddress: plan.storageAddress, programName: plan.programName,
+      contentHash: plan.contentHash, contentHashProfile: 'SDK CF-1 signed scope (top-level signature/signatures omitted)', envelopeHash: plan.envelopeHash,
+      ...(plan.artifactKind==='Deliverable'?{deliveryBinding:op.metadata.deliveryBinding}:{}),
+      storageBytes: plan.storageBytes, exactStorageBytes: plan.exactStorageBytes, exactCreate: plan.exactCreate,
+      nonce: plan.nonce, timestamp: plan.transaction.content.timestamp, debit: { storageFeeDem: formatDem(plan.storageFeeOs), ...debitView(debit), sellerAmountDem: '0',
+        note: 'Complete debit: storage fee, SDK gas, network fee, RPC fee and zero additional fee. Exact CREATE bytes, signed fields and every edit are checked before one broadcast.' },
+      network: transport.network, chainIdentity: transport.devnetAgreement ? transport.transportBinding.chainIdentity : DACS_STORAGE_ANCHOR_CHAIN_IDENTITY, ...(transport.devnetAgreement ? {networkBinding:transport.transportBinding}:{}), evidence: transport.devnetAgreement ? 'Explicit TEST/source pin; not independent review or consensus finality' : EVIDENCE_LABEL, sending: SENDING_NOTE } };
+}
+
+/**
+ * projectPaidWrite(input) resolves the approval request and the Demos-finalized content of one native send or storage anchor CREATE, made from checked
+ * observations with no network read, signature or write: `{callback: {method, address, purpose, content}, signedContent, nonceSource, observedNonce}`.
+ * `input` is `{request, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, scopedPaidWrite}`: the
+ * `sendTransaction` request and its one transaction, the wallet address, the source's fresh network binding, the node's `getNetworkParameters` answer,
+ * whether its denomination fork is active, the wallet's next nonce on the chain, and the wallet's transport descriptor and relay origin. A CREATE is
+ * planned by the transport's anchor planner, which checks its envelope, signed-scope and derived-address hashes and its relay origin.
+ * `scopedPaidWrite` is the keystore buyer's paid write: it requires a positive safe-integer timestamp, adds `nonceSource` and `observedNonce` to the
+ * callback content, and projects `signedContent` (demosdk 4.0.34's finalized `transaction.content`); otherwise `signedContent` is null, since Demos
+ * stamps a missing time when it signs. Rejects with EmbeddedWalletError(not_configured | invalid_params | wrong_wallet | unsupported | stale_plan |
+ * network_binding_unavailable | network_binding_required).
+ */
+export async function projectPaidWrite({ request, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite = false }) {
+  const transport = readTransport(transactionTransport, relayOrigin);
+  if (!transport || transport.held) throw new EmbeddedWalletError('not_configured', 'paid writes need a configured write transport');
+  if (request?.method !== 'sendTransaction' || !Array.isArray(request.params) || request.params.length !== 1 || request.params[0] !== transaction) throw new EmbeddedWalletError('invalid_params', 'sendTransaction expects params: [transaction]');
+  const create = transaction?.kind === DACS_STORAGE_ANCHOR_KIND || isSourceCreate(transaction, transport);
+  const { tx, nonceSource, operationEdits, purpose, content } = await (create ? createProjection : nativeProjection)({ transaction, address, binding, fee, chainNonce, transport, relayOrigin });
+  if (scopedPaidWrite && !(Number.isSafeInteger(tx.content.timestamp) && tx.content.timestamp > 0)) throw new EmbeddedWalletError('invalid_params', 'a paid write needs its own positive timestamp, so its signed bytes are fixed before approval');
+  return { callback: { method: 'sendTransaction', address, purpose, content: { ...content, ...(scopedPaidWrite ? { nonceSource, observedNonce: chainNonce } : {}) } },
+    signedContent: scopedPaidWrite ? { ...signedContentOf(tx, address, fee, postFork, operationEdits), reference_block: referenceBlock } : null, nonceSource, observedNonce: chainNonce };
+}
+
 // Proof URL checks as SDK 4.0.16 applies them (formats.web2 prefixes; the
 // github handle is proof.split("/")[3]), plus the handle shape the server uses.
 function proofHandle(context, proofUrl) {
@@ -798,8 +962,15 @@ function proofHandle(context, proofUrl) {
   return handle;
 }
 
-export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, transactionTransport, validateMnemonic, anchorJournal, relayOrigin, bindingRelay, stamp = () => Date.now(), recordCause } = {}) {
+// `paidApprovalCheck(request)`, when given, is asked first at each write approval: true means the host approved this exact write before it was
+// entered, undefined sends the request to `approve` as usual, and a throw refuses it. With it, a native send or CREATE approval request also
+// carries its `nonceSource` and `observedNonce`, as the paid-write preview shows them.
+// `stopped()`, when given, is the host's synchronous stop check. It is read right before each confirm, before a storage CREATE's
+// `broadcast-started` marker and before each broadcast: true refuses `writes_stopped`, a throw `stop_check_failed` and any
+// non-boolean `stop_check_invalid`, so nothing more is sent. A non-function is a TypeError (`stop_seam_invalid`).
+export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isDacsProof, paidApprovalCheck, transactionTransport, validateMnemonic, anchorJournal, relayOrigin, bindingRelay, stamp = () => Date.now(), recordCause, stopped } = {}) {
   if (typeof DemosCtor !== 'function') throw new TypeError('createSdkWalletSession requires the Demos SDK class as DemosCtor');
+  if (stopped !== undefined && typeof stopped !== 'function') throw new TypeError('stop_seam_invalid');
   const transport = readTransport(transactionTransport, relayOrigin);
   // Explicit caller-owned atomic journal. RAM implementations are offline
   // evidence only; production persistence/recovery is a separate integration.
@@ -870,6 +1041,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
     if (!Array.isArray(params) || params.length !== 1 || typeof message !== 'string') {
       throw new EmbeddedWalletError('invalid_params', 'sign expects params: [message string]');
     }
+    if (message.startsWith('dacs-') && !isDacsProof?.(message)) {
+      throw new EmbeddedWalletError('unsupported', 'this wallet cannot sign the requested DACS message');
+    }
     const { address } = live;
     await approved({ method: 'sign', address, message });
     const signed = await live.demos.signMessage(message, { algorithm: 'ed25519' });
@@ -879,19 +1053,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
     }
     // Bare 128-hex of the 64-byte Ed25519 signature over the exact UTF-8 bytes.
     return { signature: signature.replace(/^0x/, ''), type: 'ed25519', address };
-  }
-
-  async function web2ProofPayload(params) {
-    if (typeof IdentitiesCtor !== 'function') throw new EmbeddedWalletError('not_configured', 'Demos Identities is not available in this runtime');
-    if (Array.isArray(params) && params.length) throw new EmbeddedWalletError('invalid_params', 'getWeb2IdentityProofPayload takes no parameters');
-    const { address } = live;
-    await approved({ method: 'getWeb2IdentityProofPayload', address, purpose: 'Create the Demos web2 identity proof text (a local signature over "dw2p") for you to publish yourself. Nothing is sent.' });
-    // SDK 4.0.16 Identities.createWeb2ProofPayload signs locally; no RPC.
-    const proof = await new IdentitiesCtor().createWeb2ProofPayload(live.demos);
-    if (typeof proof !== 'string' || !proof.startsWith('demos:dw2p:ed25519:')) {
-      throw new EmbeddedWalletError('sdk_error', 'Demos SDK produced an unexpected proof format');
-    }
-    return proof;
   }
 
   // ---------------- writes (only with a valid transport) ----------------
@@ -939,10 +1100,21 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
   }
 
   async function approvedWrite(started, request) {
+    if (paidApprovalCheck?.(request) === true) return stillCurrent(started);
     if (typeof approve !== 'function') throw new EmbeddedWalletError('not_configured', 'no approval handler is configured for this wallet');
     const answer = await approve(request);
     stillCurrent(started);
     if (answer !== true) throw new EmbeddedWalletError('user_rejected', 'the request was not approved; nothing was signed');
+  }
+
+  // The host's stop check, read synchronously outside any SDK error folding, so a stop stays its own refusal.
+  function assertProviderStopOpen() {
+    if (stopped === undefined) return;
+    let answer;
+    try { answer = stopped(); } catch (error) { throw new EmbeddedWalletError('stop_check_failed', 'the host\'s stop check failed; nothing more was sent', { cause: error }); }
+    if (typeof answer?.then === 'function') Promise.resolve(answer).then(undefined, () => {});
+    if (typeof answer !== 'boolean') throw new EmbeddedWalletError('stop_check_invalid', 'the host\'s stop check gave no valid answer; nothing more was sent');
+    if (answer) throw new EmbeddedWalletError('writes_stopped', 'the host has stopped writes; nothing more was sent');
   }
 
   // SDK confirm (node validation; nothing is executed). A thrown "[Confirm]"
@@ -950,6 +1122,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
   // else (a failure, or an answer this session cannot use) is indeterminate.
   async function confirmed(run, started) {
     let validity;
+    assertProviderStopOpen();
     try {
       validity = await run();
     } catch (error) {
@@ -972,6 +1145,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
     const hash = validity.response.data.transaction.hash.toLowerCase().replace(/^0x/, '');
     let res;
     let cause;
+    assertProviderStopOpen();
     try {
       res = await demos.broadcast(validity);
       cause = failureOf(res);
@@ -992,7 +1166,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
   async function sendTransaction(params) {
     if (!Array.isArray(params) || params.length !== 1) throw new EmbeddedWalletError('invalid_params', 'sendTransaction expects params: [transaction]');
     const tx = params[0];
-    const sourceCreate=transport.devnetAgreement && (tx?.kind===DEVNET_AGREEMENT_STORAGE_KIND || (transport.devnetSettlement && tx?.kind===DEVNET_SETTLEMENT_STORAGE_KIND) || (transport.devnetDelivery && tx?.kind===DEVNET_DELIVERY_STORAGE_KIND) || (transport.devnetDemo && tx?.kind===DEVNET_DEMO_STORAGE_KIND));
+    const sourceCreate=isSourceCreate(tx, transport);
     if (transport.devnetNative && !sourceCreate && (tx?.kind === DACS_STORAGE_ANCHOR_KIND || tx?.content?.type !== 'native')) throw new EmbeddedWalletError('held_for_review','the native-only source capability does not enable this CREATE, listing or identity write');
     if (tx?.kind === DACS_STORAGE_ANCHOR_KIND || sourceCreate) return storageProgramAnchor(tx);
     if (tx?.content?.type === 'storageProgram') return storageProgramCreate(tx);
@@ -1011,7 +1185,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       const bound=await bindingCall({ phase:'bind' });
       if(bound.pending) throw Object.assign(new EmbeddedWalletError('outcome_unknown','an issued native transfer is retained; read it back, never resend'),{ data:{ hash:bound.pending.hash,nonce:bound.pending.nonce } });
       networkFence=bound.binding;
-      if(networkFence?.bindingVersion !== 'dacs-demos-network-binding/v1' || networkFence.network !== transport.network || !HASH.test(networkFence.chainIdentity ?? '')) throw new EmbeddedWalletError('network_binding_unavailable','the actual network-binding capability did not return an authenticated source pin');
+      if(!sourceBindingMatches(networkFence, transport)) throw new EmbeddedWalletError('network_binding_unavailable','the actual network-binding capability did not return an authenticated source pin');
     }
     try {
     await connectRpc(demos, started);
@@ -1021,24 +1195,10 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
     if (!debit) throw new EmbeddedWalletError('unsupported', 'the node reported fees this wallet cannot show exactly before signing; nothing was signed');
     // On an Agreement transport the denomination the node reports at approval is the one the signed content must carry.
     const approvedPostFork = transport.devnetAgreement ? (await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => typeof v?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated : undefined;
-    await approvedWrite(started, {
-      method: 'sendTransaction',
-      address,
-      purpose: `Send ${formatDem(plan.amountOs)} DEM from this embedded wallet to ${plan.to}. Total debit ${formatDem(debit.totalOs)} DEM: the amount, the SDK's ${formatDem(SDK_GAS_OS)} DEM gas and the node fees (${transport.devnetNative ? 'explicit independently supplied transport pin; single node, not finality' : 'SIMULATED loopback fixture'}).`,
-      content: {
-        action: 'native DEM transfer',
-        from: address,
-        to: plan.to,
-        amountOs: plan.amountOs.toString(),
-        amountDem: formatDem(plan.amountOs),
-        nonce: plan.nonce,
-        debit: debitView(debit),
-        network: transport.network,
-        evidence: transport.devnetNative ? 'Explicit source-supplied network pin; native signature is NOT chain/purchase-bound; single-node readback is not finality.' : EVIDENCE_LABEL,
-        ...(transport.devnetNative ? { networkBinding:{ network:networkFence.network,chainIdentity:networkFence.chainIdentity,pinVersion:networkFence.pinVersion,endpoint:networkFence.endpoint,transportAuthority:networkFence.transportAuthority,connectionId:networkFence.connectionId } } : {}),
-        sending: SENDING_NOTE,
-      },
-    });
+    // The live nonce was compared with the planned one above (the loopback fixture reads none).
+    const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params }, transaction: tx, address, binding: networkFence, fee, postFork: approvedPostFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
+    stillCurrent(started);
+    await approvedWrite(started, callback);
     if(transport.devnetNative) {
       // The lease names its transfer and the digest of its exact payload, so
       // the operator's source refuses it, before anything is signed, if a
@@ -1090,9 +1250,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
     const plan = await (transport.devnetAgreement ? devnetAgreementAnchorPlan : storageAnchorPlan)(request,address,transport,relayOrigin);
     let binding,lease;
     const sourcePhase=async(body)=>{const auth=['bind','signature'].includes(body.phase)?await sourceAuthHeaders(demos,address,stamp):null;if(auth)stillCurrent(started);
-      const r=(bindingRelay ? await bindingRelay({ address,...body },auth) : await fetch(transport.bindingUrl,{method:'POST',headers:{'content-type':'application/json',...auth},body:JSON.stringify({...body,address}),credentials:'same-origin',redirect:'error'}));const v=await r.json();if(!r.ok || v.error)throw sourceRefusal(v.error ?? 'network_binding_required','fresh source network binding is unavailable',r.cause);return v;};
+      const r=(bindingRelay ? await bindingRelay({ address,...body },auth) : await fetch(transport.bindingUrl,{method:'POST',headers:{'content-type':'application/json',...auth},body:JSON.stringify({...body,address}),credentials:'same-origin',redirect:'error'}));const v=await r.json();if(!r.ok || v.error){if(v.error==null)throw new EmbeddedWalletError('network_binding_required','fresh source network binding is unavailable',{cause:r.cause});throw sourceRefusal(v.error,'fresh source network binding is unavailable',r.cause);}return v;};
     if(transport.devnetAgreement){const bound=await sourcePhase({phase:'bind'});if(bound.pending)throw new EmbeddedWalletError('outcome_unknown','an issued source transaction requires readback, never resend');binding=bound.binding;
-      if(binding.chainIdentity!==transport.transportBinding.chainIdentity || binding.bindingId!==transport.transportBinding.bindingId)throw new EmbeddedWalletError('network_binding_required','fresh binding differs from signed source terms');}
+      if(!sourceBindingMatches(binding, transport))throw new EmbeddedWalletError('network_binding_required','fresh binding differs from signed source terms');}
     const lane = JSON.stringify([transport.network, transport.devnetAgreement ? transport.transportBinding.chainIdentity : DACS_STORAGE_ANCHOR_CHAIN_IDENTITY, address]);
     try { return await journal.withWalletLock(lane, async () => {
       const previous = await journal.get(lane);
@@ -1105,16 +1265,12 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       const fee = await nodeRead(demos, started, 'getNetworkParameters', {}, (v) => typeof v?.networkFee === 'number' && typeof v?.rpcFee === 'number');
       const debit = nativeDebit({ amountOs: plan.storageFeeOs }, fee);
       if (!debit) throw new EmbeddedWalletError('unsupported', 'the anchor fees cannot be shown exactly before signing');
-      await approvedWrite(started, { method: 'sendTransaction', address,
-        purpose: `Create immutable ${plan.artifactKind} for job ${plan.jobId}. Total debit ${formatDem(debit.totalOs)} DEM (${transport.devnetAgreement ? 'explicit independently supplied source pin; single node, finality not established' : 'SIMULATED fixture; no real consensus'}).`,
-        content: { kind: plan.kind, action: 'immutable DACS storage anchor CREATE', artifactKind: plan.artifactKind, jobId: plan.jobId,
-          owner: plan.owner, wallet: address, logicalAddress: plan.logicalAddress, storageAddress: plan.storageAddress, programName: plan.programName,
-          contentHash: plan.contentHash, contentHashProfile: 'SDK CF-1 signed scope (top-level signature/signatures omitted)', envelopeHash: plan.envelopeHash,
-          ...(plan.artifactKind==='Deliverable'?{deliveryBinding:plan.transaction.content.data[1].metadata.deliveryBinding}:{}),
-          storageBytes: plan.storageBytes, exactStorageBytes: plan.exactStorageBytes, exactCreate: plan.exactCreate,
-          nonce: plan.nonce, timestamp: plan.transaction.content.timestamp, debit: { storageFeeDem: formatDem(plan.storageFeeOs), ...debitView(debit), sellerAmountDem: '0',
-            note: 'Complete debit: storage fee, SDK gas, network fee, RPC fee and zero additional fee. Exact CREATE bytes, signed fields and every edit are checked before one broadcast.' },
-          network: transport.network, chainIdentity: transport.devnetAgreement ? transport.transportBinding.chainIdentity : DACS_STORAGE_ANCHOR_CHAIN_IDENTITY, ...(transport.devnetAgreement ? {networkBinding:transport.transportBinding}:{}), evidence: transport.devnetAgreement ? 'Explicit TEST/source pin; not independent review or consensus finality' : EVIDENCE_LABEL, sending: SENDING_NOTE } });
+      // The debit the buyer approves, as OS decimal strings, kept in the issued record; never read back from what was signed.
+      const approvedDebitRecord = Object.freeze({ storageFeeOs: debit.amountOs.toString(), gasOs: debit.gasOs.toString(), networkFeeOs: debit.networkFeeOs.toString(), rpcFeeOs: debit.rpcFeeOs.toString(), additionalFeeOs: debit.additionalFeeOs.toString(), totalOs: debit.totalOs.toString() });
+      // The live nonce was compared with the planned one above.
+      const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params: [request] }, transaction: request, address, binding, fee, postFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
+      stillCurrent(started);
+      await approvedWrite(started, callback);
       if (demos.rpc_url !== transport.rpcUrl) throw new EmbeddedWalletError('payload_mismatch', 'the approved anchor RPC route changed; nothing was signed');
       const recheckedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
       if ((!transport.devnetAgreement && (recheckedNetwork.simulated !== true || recheckedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY)) || recheckedNetwork.forks?.osDenomination?.activated !== postFork) {
@@ -1147,9 +1303,11 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       }
       if(transport.devnetAgreement){if(JSON.stringify(data.transaction)!==JSON.stringify(signed))throw unmatchedConfirmation('the confirmed CREATE bytes differ from the original signed bytes');await sourcePhase({phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash});}
       stillCurrent(started);
+      // A stop seen during confirmation refuses here, before the issued marker, so the nonce lane stays usable.
+      assertProviderStopOpen();
       // A failed/ambiguous persistence operation prevents sending. Preserve
       // the issued lane even when the broadcast answer is lost or refused.
-      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString() } };
+      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString(), debit: approvedDebitRecord } };
       await journal.put(lane, issued);
       const retained = await journal.get(lane);
       if (JSON.stringify(retained) !== JSON.stringify(issued)) throw new EmbeddedWalletError('journal_error', 'the issued anchor was not retained exactly; nothing was sent');
@@ -1389,7 +1547,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
         if (writable) return ok(await exclusive(() => write(method, params)));
         if (method === 'connect') return ok(live.address);
         if (method === 'sign') return ok(await sign(params));
-        if (method === 'getWeb2IdentityProofPayload') return ok(await web2ProofPayload(params));
         throw new EmbeddedWalletError('unsupported', `${method} is not supported by the embedded wallet`);
       } catch (error) {
         const envelope = closedEnvelope(error);

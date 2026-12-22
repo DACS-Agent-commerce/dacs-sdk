@@ -12,61 +12,21 @@ import {
   isCompositeSeparator,
   isRegisteredSeparator,
   signedBytes,
-} from "../crypto/index.js";
+} from "../crypto/signedBytes.js";
 import { DacsError } from "../errors.js";
+import { isRecord } from "../internal/isRecord.js";
 
+import {
+  type ComponentSignatureMalformedReason, isCanonicalBase64Url, isComponentSignatureAlgorithm, isNonEmptyString, signatureShapeReason,
+} from "./signaturePredicates.js";
 import type {
   ComponentSignature,
   ComponentSignatureAlgorithm,
 } from "./types.js";
 
-/** Closed algorithm set used by ComponentSignature in the DACS v0.x line. */
-export const COMPONENT_SIGNATURE_ALGORITHMS = [
-  "ed25519",
-  "ecdsa-secp256k1",
-  "sr1-aggregate",
-] as const satisfies readonly ComponentSignatureAlgorithm[];
-
-const ALGORITHM_SET: ReadonlySet<string> = new Set(
-  COMPONENT_SIGNATURE_ALGORITHMS,
-);
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0 && value.trim() === value;
-
-/** CORE §B.7 SIG-6 canonical unpadded Base64URL encoding. */
-export function isCanonicalBase64Url(value: unknown): value is string {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    !/^[A-Za-z0-9_-]+$/.test(value)
-  ) {
-    return false;
-  }
-  try {
-    return Buffer.from(value, "base64url").toString("base64url") === value;
-  } catch {
-    return false;
-  }
-}
-
-export function isComponentSignature(
-  value: unknown,
-): value is ComponentSignature {
-  if (!isRecord(value)) return false;
-  try {
-    return (
-      signatureShapeReason(
-        snapshotCanonicalJsonRead(value, "component signature"),
-      ) === null
-    );
-  } catch {
-    return false;
-  }
-}
+export {
+  COMPONENT_SIGNATURE_ALGORITHMS, type ComponentSignatureMalformedReason, isCanonicalBase64Url, isComponentSignature,
+} from "./signaturePredicates.js";
 
 /** A standalone artifact carrying one normative ComponentSignature envelope. */
 export type ComponentSignedArtifact<T extends object> = Omit<T, "signature"> & {
@@ -101,17 +61,6 @@ export type ComponentSignatureStatus =
   | "unresolved"
   | "invalid"
   | "valid";
-
-export type ComponentSignatureMalformedReason =
-  | "signature-not-an-object"
-  | "unsupported-algorithm"
-  | "invalid-signer"
-  | "invalid-value"
-  | "unexpected-signature-fields"
-  | "ambiguous-signature-fields"
-  | "unregistered-domain-separator"
-  | "composite-domain-separator"
-  | "signed-scope-not-canonicalizable";
 
 export type ComponentSignatureUnresolvedReason =
   | "authorization-unresolved"
@@ -174,32 +123,6 @@ export interface VerifyComponentSignatureDeps<TKey> {
   ) => Promise<boolean> | boolean;
 }
 
-function signatureShapeReason(
-  value: unknown,
-): ComponentSignatureMalformedReason | null {
-  if (!isRecord(value)) return "signature-not-an-object";
-  const keys = Object.keys(value);
-  if (
-    keys.length !== 3 ||
-    !keys.includes("algorithm") ||
-    !keys.includes("signer") ||
-    !keys.includes("value")
-  ) {
-    return "unexpected-signature-fields";
-  }
-  if (
-    typeof value.algorithm !== "string" ||
-    !ALGORITHM_SET.has(value.algorithm)
-  ) {
-    return "unsupported-algorithm";
-  }
-  if (!isNonEmptyString(value.signer) || !isSafeJsonString(value.signer)) {
-    return "invalid-signer";
-  }
-  if (!isCanonicalBase64Url(value.value)) return "invalid-value";
-  return null;
-}
-
 function asRecord(value: object): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
@@ -223,7 +146,9 @@ function snapshotReadArtifact<T extends object>(artifact: T): T {
     typeof snapshot !== "object" ||
     Array.isArray(snapshot)
   ) {
-    throw new DacsError("component signature artifact must be a JSON object");
+    throw new DacsError("component signature artifact must be a JSON object", {
+      code: "canonical.container_not_plain",
+    });
   }
   return snapshot as T;
 }
@@ -236,6 +161,7 @@ function assertUnsignedComponentArtifact(artifact: object): void {
   ) {
     throw new DacsError(
       "component-signature signing requires an unsigned artifact with no signature field",
+      { code: "signature.artifact_already_signed" },
     );
   }
 }
@@ -245,6 +171,7 @@ function encodedSignatureValue(value: unknown): string {
     if (!isCanonicalBase64Url(value)) {
       throw new DacsError(
         "component signer must return a canonical unpadded base64url signature value",
+        { code: "signature.signer_output_invalid" },
       );
     }
     return value;
@@ -257,6 +184,7 @@ function encodedSignatureValue(value: unknown): string {
   ) {
     throw new DacsError(
       "component signer must return signature bytes or a canonical unpadded base64url string",
+      { code: "signature.signer_output_invalid" },
     );
   }
   let encoded: string;
@@ -268,11 +196,13 @@ function encodedSignatureValue(value: unknown): string {
   } catch (cause) {
     throw new DacsError("component signer returned unreadable signature bytes", {
       cause,
+      code: "signature.signer_output_invalid",
     });
   }
   if (!isCanonicalBase64Url(encoded)) {
     throw new DacsError(
       "component signer must return a canonical unpadded base64url signature value",
+      { code: "signature.signer_output_invalid" },
     );
   }
   return encoded;
@@ -295,16 +225,21 @@ function captureComponentSignatureOptions(
   const algorithm = options.algorithm;
   const signer = options.signer;
   const signCandidate = options.sign;
-  if (!ALGORITHM_SET.has(algorithm)) {
-    throw new DacsError(`unsupported signature algorithm: ${algorithm}`);
+  if (!isComponentSignatureAlgorithm(algorithm)) {
+    throw new DacsError(`unsupported signature algorithm: ${algorithm}`, {
+      code: "signature.algorithm_unsupported",
+    });
   }
   if (!isNonEmptyString(signer) || !isSafeJsonString(signer)) {
     throw new DacsError(
       "component signature signer must be a non-empty valid JSON string",
+      { code: "signature.signer_claim_invalid" },
     );
   }
   if (typeof signCandidate !== "function") {
-    throw new DacsError("component signature signer callback must be a function");
+    throw new DacsError("component signature signer callback must be a function", {
+      code: "signature.signer_callback_invalid",
+    });
   }
 
   return {
@@ -324,7 +259,9 @@ async function buildComponentSignatureFromSnapshot(
 ): Promise<ComponentSignature> {
   assertUnsignedComponentArtifact(artifact);
   if (!isRegisteredSeparator(separator)) {
-    throw new DacsError(`unregistered domain separator: ${separator}`);
+    throw new DacsError(`unregistered domain separator: ${separator}`, {
+      code: "signature.separator_unregistered",
+    });
   }
   if (isCompositeSeparator(separator)) {
     // A ComponentSignature is a single-hash envelope; a composite-payload
@@ -332,6 +269,7 @@ async function buildComponentSignatureFromSnapshot(
     throw new DacsError(
       `composite-payload separator ${separator} is not a single-hash ` +
         `ComponentSignature recipe (§B.7)`,
+      { code: "signature.separator_composite" },
     );
   }
 
@@ -358,7 +296,9 @@ async function buildComponentSignatureFromSnapshot(
     callbackContext.signer !== signer ||
     Object.keys(callbackContext).length !== 2
   ) {
-    throw new DacsError("component signer must not mutate its signing inputs");
+    throw new DacsError("component signer must not mutate its signing inputs", {
+      code: "signature.signer_inputs_mutated",
+    });
   }
 
   return { ...context, value: encodedSignatureValue(rawValue) };
@@ -370,6 +310,17 @@ async function buildComponentSignatureFromSnapshot(
  * an existing signature while producing a new envelope. This foundation
  * accepts only the closed v0.x separator registry; SIG-4 `dacs-x-*` extension
  * signing remains on the lower-level signing surface until it has a typed API.
+ *
+ * Failures raised by this function throw a `DacsError` and carry one of these
+ * catalog codes: `signature.algorithm_unsupported`, `signature.signer_claim_invalid`,
+ * `signature.signer_callback_invalid`, `signature.artifact_already_signed`,
+ * `signature.separator_unregistered`, `signature.separator_composite`,
+ * `signature.signer_inputs_mutated` and `signature.signer_output_invalid`.
+ * The two errors raised while the artifact is copied, "… is not stable
+ * canonical JSON" and "… must be a JSON object in canonical form", carry no code.
+ * An error thrown by the `sign` callback itself is rethrown unchanged: it is
+ * whatever the callback threw, so it is a `DacsError` only if the callback threw
+ * one.
  */
 export async function buildComponentSignature(
   artifact: object,
@@ -385,7 +336,10 @@ export async function buildComponentSignature(
   );
 }
 
-/** Build and attach a ComponentSignature without mutating the input artifact. */
+/**
+ * Build and attach a ComponentSignature without mutating the input artifact.
+ * Failures throw as {@link buildComponentSignature} does, with the same codes.
+ */
 export async function signComponentArtifact<T extends object>(
   artifact: T,
   separator: DomainSeparator,

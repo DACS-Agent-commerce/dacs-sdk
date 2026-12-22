@@ -8,46 +8,36 @@
 // other URL passes through untouched. Nothing here assigns `console`, `process.stdout` or
 // `process.stderr`.
 //
-// Reviewed statements, by line, at demosdk 4.0.16:
-// GCRGeneration.js lines 173, 246, 249, 250; demosclass.js lines 719, 1547.
-// At demosdk 4.0.17: GCRGeneration.js lines 178, 302, 305, 306; demosclass.js lines 738, 1767, 1773.
-// At demosdk 4.0.18: GCRGeneration.js lines 178, 302, 305, 306; demosclass.js lines 738, 1775, 1781.
-// GCRGeneration.js is the same file in 4.0.17 and 4.0.18, so one table entry covers both.
+// Reviewed diagnostics in the npm build of demosdk 4.0.34.
+// GCRGeneration.js lines 254, 378, 381, 382 and demosclass.js lines 907, 2393, 2399, 2460-2462.
+// The last warning spans three lines. The Node wallet documents this chain trust requirement in its README.
 import { createHash } from 'node:crypto';
 
 const UNREVIEWED = 'node_wallet_sdk_unreviewed';
 
-const GAS_EDIT_ERROR = 'console.log("[generate] Error creating gas edit: " + e);';
-const NATIVE_OPERATION_TYPE = 'console.log("handleNativeOperations: ", tx.content.type);';
-const NATIVE_PAYLOAD = 'console.log("nativePayload: ", nativePayload);';
-const NATIVE_OPERATION = 'console.log("nativeOperation: ", nativePayload.nativeOperation);';
-const FEE_FALLBACK = 'console.warn("[demos] fee derivation skipped:", e);';
-const FORK_READ_REFRESH_FAILED = 'console.warn("getNetworkInfo refresh failed — using the last fork status this node reported until a refresh succeeds.");';
-const FORK_READ_UNAVAILABLE = 'console.warn("getNetworkInfo unavailable on target node — assuming pre-fork wire format. Upgrade the node to a post-fork-aware version (>= the version that ships with forkHandlers). This fallback path is deprecated and will be removed in v4.");';
-
-/** File name -> reviewed source versions: the source digest, the digest of its transformed output, and the diagnostic statements to empty. */
+// Keep each diagnostic tied to both its original source and the exact transformed output.
 const REVIEWED_SOURCES = Object.freeze({
   'GCRGeneration.js': [{
-    sourceSha256: '324ccba194f2c3274456b7cd02c08636621c4acf95be8a54826c6dd44596250b',
-    outputSha256: '0879773315b927a1e908d88f1493cd6e84f67674fd77141038a614d9b15af2e2',
-    statements: [{ line: 173, text: GAS_EDIT_ERROR }, { line: 246, text: NATIVE_OPERATION_TYPE }, { line: 249, text: NATIVE_PAYLOAD }, { line: 250, text: NATIVE_OPERATION }],
-  }, {
-    sourceSha256: '338fd4b44e0823e6c321e35f7dd794447982f631e2c31113a437513f8fcecb44',
-    outputSha256: 'a3c3e7845241b6e4109e00de4353248da6814cbbcf91dc0bba329df709f3be06',
-    statements: [{ line: 178, text: GAS_EDIT_ERROR }, { line: 302, text: NATIVE_OPERATION_TYPE }, { line: 305, text: NATIVE_PAYLOAD }, { line: 306, text: NATIVE_OPERATION }],
+    sourceSha256: 'f125dd426d60de501ee62de22ea73298e5dbf52309ead6c6762e90a8f0deb191',
+    outputSha256: '214a76ae00144d839ab1b480dbf2eed573138a92b2d8de907d911605cc0b071e',
+    statements: [
+      { line: 254, text: 'console.log("[generate] Error creating gas edit: " + e);' },
+      { line: 378, text: 'console.log("handleNativeOperations: ", tx.content.type);' },
+      { line: 381, text: 'console.log("nativePayload: ", nativePayload);' },
+      { line: 382, text: 'console.log("nativeOperation: ", nativePayload.nativeOperation);' },
+    ],
   }],
   'demosclass.js': [{
-    sourceSha256: '6b80162f0e15f1e5e85bc4e2831401d47951afbac4d444d4095b0a889369e6c3',
-    outputSha256: '085ee6907645912e39bf2dd593c21a055ff6af3220ee273dba4c5e0c17d57ee8',
-    statements: [{ line: 719, text: FEE_FALLBACK }, { line: 1547, text: FORK_READ_UNAVAILABLE }],
-  }, {
-    sourceSha256: '047346c552444ab4b969bd86d8d8da838e20a7630649d775d68fe7c31228010d',
-    outputSha256: '17636f276448be902c99cf1306ec97ca488a608c2225119cce940cc6218e07f0',
-    statements: [{ line: 738, text: FEE_FALLBACK }, { line: 1767, text: FORK_READ_REFRESH_FAILED }, { line: 1773, text: FORK_READ_UNAVAILABLE }],
-  }, {
-    sourceSha256: 'ebc5dd85fe8f73f2c7ecede5e24343ed322eb319ae6f3744d971674a5b94adaa',
-    outputSha256: '354b639026f63a7680ac07235d29d422ae90eaa1d763e842ae099604156208d7',
-    statements: [{ line: 738, text: FEE_FALLBACK }, { line: 1775, text: FORK_READ_REFRESH_FAILED }, { line: 1781, text: FORK_READ_UNAVAILABLE }],
+    sourceSha256: '62fbf9eb472858361868c401a829b3e9c18c3b43e2e217277a877e752f782aba',
+    outputSha256: '2153bb23441c2425fcd1e38e7122eec57f3c8101bc2303965089cda6373f0e4a',
+    statements: [
+      { line: 907, text: 'console.warn("[demos] fee derivation skipped:", e);' },
+      { line: 2393, text: 'console.warn("getNetworkInfo refresh failed — using the last fork status this node reported until a refresh succeeds.");' },
+      { line: 2399, text: 'console.warn("getNetworkInfo unavailable on target node (down, rate-limited, or not a Demos node); signing will fail with NetworkInfoUnavailableError until it answers.");' },
+      { line: 2460, text: 'console.warn(`[demos] signing for the chain the node reports (${describeNonceReply(reportedChainId)}): ` +' },
+      { line: 2461, text: '"no expectedChainId was pinned at connect, so the node decides which chain this signature is valid on. " +' },
+      { line: 2462, text: '"Pass connect(rpc, { expectedChainId }) for any wallet that holds funds.");' },
+    ],
   }],
 });
 

@@ -1,13 +1,19 @@
-import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 // Exact seller write requests and node confirmations, written out by hand from
 // the packaged wallet's request (sdk-provider.mjs devnetAgreementAnchorPlan and
 // its sendTransaction approval) and Node 61b8e75's executed CREATE.
 import {createHash} from 'node:crypto';
 import {canonicalize,compositeVerificationAddress,contentHash,finalityCommitmentAddress,paymentEvidenceAddress} from '@kynesyslabs/dacs';
+// This module loads nothing that loads the client's purchase admission, so a test may import it before installing its admission
+// double: the binding hash comes from the client's network-binding module, whose bindingId the client's node-wallet entry exports
+// as demosNetworkBindingId, and the purchase resolver module (which imports that entry) loads when a fixture resolver first runs.
+import {bindingId as demosNetworkBindingId} from '../../../dacs-client/src/dacs/network-binding.mjs';
+const purchaseResolverOver=(options)=>async(jobId)=>(await import('../../src/devnet-demo/seller-purchase-source.mjs')).sellerRecordsPurchaseResolver(options)(jobId);
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const address=`0x${'a'.repeat(64)}`,seller=`did:demos:agent:${'a'.repeat(64)}`,buyer=`did:demos:agent:${'1'.repeat(64)}`;
 const pin={listingId:'policy-listing',version:1,contentHash:'b'.repeat(64)},agreementHash='e'.repeat(64);
-const sourceBinding={source:'devnet-agreement-transport/v1',bindingVersion:'dacs-demos-network-binding/v1',bindingId:'c'.repeat(64),network:'demos-devnet',chainIdentity:'d'.repeat(64),endpoint:'https://node2.test.invalid/',pinVersion:'TEST-pin',transportAuthority:'TEST-owner'};
+// A transport binding as the client's transport declares one, its bindingId the hash of its pin.
+const transportBinding=(pinned)=>({source:'devnet-agreement-transport/v1',bindingVersion:'dacs-demos-network-binding/v1',bindingId:demosNetworkBindingId(pinned),...pinned});
+const sourceBinding=transportBinding({network:'demos-devnet',chainIdentity:'d'.repeat(64),endpoint:'https://node2.test.invalid/',pinVersion:'TEST-pin',transportAuthority:'TEST-owner'});
 // The demo publication authority the host's source capability names.
 const artifactAuthority='TEST-RUN-policy-fixture';
 const T0=1_800_000_000_000,TX_HASH='9'.repeat(64);
@@ -37,7 +43,7 @@ const PAYMENT_TX_REF=Object.freeze({kind:'demos',txHash:'5'.repeat(64),blockNumb
 // overrides top-level artifact members (undefined deletes one); editArtifact,
 // editDeliveryBinding and editCreate change the artifact, the binding (in the
 // request and the CREATE) or the CREATE before the request is derived from them.
-function requestFor({artifactKind='Deliverable',job=JOBS[0],party=buyer,phase='deliver-storage-program',artifact:override={},editArtifact=()=>{},editDeliveryBinding=()=>{},editCreate=()=>{},logicalAddress:addressOverride,rpcFeeDem='1',nonce=1,walletAddress=address,writer=seller}={}){
+function requestFor({artifactKind='Deliverable',job=JOBS[0],party=buyer,phase='deliver-storage-program',artifact:override={},editArtifact=()=>{},editDeliveryBinding=()=>{},editCreate=()=>{},logicalAddress:addressOverride,rpcFeeDem='1',nonce=1,walletAddress=address,writer=seller,sourceBinding:bound=sourceBinding}={}){
   const address=walletAddress,seller=writer;
   const settlementKind=artifactKind==='SettlementEvidence'&&phase==='pay-dem';
   const artifact={...artifactFor(artifactKind,job,party,phase),...override};
@@ -51,7 +57,7 @@ function requestFor({artifactKind='Deliverable',job=JOBS[0],party=buyer,phase='d
     deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:job,phase:'deliver-storage-program',phaseIndex:3,listing:{...pin},agreementHash,fulfilmentId:'TEST-fulfilment',purchaseAmount:{amount:'1',currency:'DEM'},payloadHash:contentHash(artifact)};
     editDeliveryBinding(deliveryBinding);
   }
-  const metadata={logicalAddress,contentHash:contentHash(artifact),envelopeHash:sha(stored),artifactKind,networkBinding:sourceBinding,
+  const metadata={logicalAddress,contentHash:contentHash(artifact),envelopeHash:sha(stored),artifactKind,networkBinding:bound,
     ...(settlementKind?{}:{artifactBinding:{version:'1',policy:'dacs-devnet-demo-artifacts/v1',authority:artifactAuthority,artifactKind,jobId:job,logicalAddress,writer:seller}}),
     ...(deliveryBinding?{deliveryBinding}:{})};
   const create={operation:'CREATE_STORAGE_PROGRAM',storageAddress,programName,encoding:'json',data:artifact,metadata,acl:{mode:'public'},salt:'',storageLocation:'onchain'};
@@ -62,7 +68,7 @@ function requestFor({artifactKind='Deliverable',job=JOBS[0],party=buyer,phase='d
       owner:seller,wallet:address,logicalAddress,storageAddress,programName,contentHash:contentHash(artifact),contentHashProfile:'SDK CF-1 signed scope (top-level signature/signatures omitted)',
       envelopeHash:sha(stored),...(deliveryBinding?{deliveryBinding:structuredClone(deliveryBinding)}:{}),storageBytes:Buffer.byteLength(stored),exactStorageBytes:stored,exactCreate:canonicalize(create),
       nonce,timestamp:7,debit:{storageFeeDem:'1',sellerAmountDem:'0',sdkGasDem:'1',networkFeeDem:'1',rpcFeeDem,additionalFeeDem:'0',totalDem:demString(totalOs),totalOs:totalOs.toString(),note:'Complete debit'},
-      network:sourceBinding.network,chainIdentity:sourceBinding.chainIdentity,networkBinding:sourceBinding,evidence:'TEST source',sending:'Send once'}};
+      network:bound.network,chainIdentity:bound.chainIdentity,networkBinding:bound,evidence:'TEST source',sending:'Send once'}};
 }
 
 // The node's executed CREATE for the request (Node 61b8e75): the signed
@@ -84,17 +90,17 @@ function confirmationFor(r,{legacy=false,executed=false}={}){
           removal(c.debit.sdkGasDem),{type:'nonce',operation:'add',isRollback:false,account:r.address,txhash:'',amount:integer(1)}]}}}}};
 }
 
-export {address,seller,buyer,pin,agreementHash,sourceBinding,artifactAuthority,T0,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor,confirmationFor};
+export {address,seller,buyer,pin,agreementHash,sourceBinding,transportBinding,artifactAuthority,T0,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor,confirmationFor};
 
 export function realPurchaseResolver({buyerClaim=buyer}={}){
  const agreement={parties:[{role:'buyer',primaryClaim:buyerClaim},{role:'seller',primaryClaim:seller}],listingRef:pin,terms:{price:{amount:'1',currency:'DEM'}}};
  // Keep the fixture's Agreement hash consistent with the actual seller projection.
- return sellerRecordsPurchaseResolver({sessionOf:()=>({jobId:JOBS[0],agreement,agreementHash:contentHash(agreement),buyerBundle:{presentedBy:buyerClaim},agreementSignedProjection:{content:{network:sourceBinding.network,chainIdentity:sourceBinding.chainIdentity,data:['storageProgram',{metadata:{networkBinding:sourceBinding}}]}}}),buyerAccess:()=>({allowsWallet:()=>true}),now:()=>T0,
+ return purchaseResolverOver({sessionOf:()=>({jobId:JOBS[0],agreement,agreementHash:contentHash(agreement),buyerBundle:{presentedBy:buyerClaim},agreementSignedProjection:{content:{network:sourceBinding.network,chainIdentity:sourceBinding.chainIdentity,data:['storageProgram',{metadata:{networkBinding:sourceBinding}}]}}}),buyerAccess:()=>({allowsWallet:()=>true}),now:()=>T0,
   observePayment:q=>({disposition:'absent',jobId:q.jobId,agreementHash:q.agreementHash,observedAt:q.observedAt})});
 }
 
 // The real seller projection of a job whose Agreement is still a proposal draft.
 export function draftPurchaseResolver(){
  const draft={parties:[{role:'buyer',primaryClaim:buyer},{role:'seller',primaryClaim:seller}],listingRef:pin,terms:{price:{amount:'1',currency:'DEM'}}};
- return sellerRecordsPurchaseResolver({sessionOf:()=>({jobId:JOBS[0],proposal:{plan:{draft}},buyerBundle:{presentedBy:buyer}}),buyerAccess:()=>({allowsWallet:()=>true}),now:()=>T0,observePayment:()=>null});
+ return purchaseResolverOver({sessionOf:()=>({jobId:JOBS[0],proposal:{plan:{draft}},buyerBundle:{presentedBy:buyer}}),buyerAccess:()=>({allowsWallet:()=>true}),now:()=>T0,observePayment:()=>null});
 }

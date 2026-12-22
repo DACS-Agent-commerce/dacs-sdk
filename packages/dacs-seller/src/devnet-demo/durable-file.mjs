@@ -1,23 +1,54 @@
 import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import { link, open, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 const PRIVATE_FILE_MODE=0o600;
 const TEMPORARY_SUFFIX_BYTES=6;
+// A final symbolic link fails the open (ELOOP), and a FIFO opens without waiting for a writer.
+const BOUNDED_READ_FLAGS=constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK;
 
-async function syncPath(path){const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
+/**
+ * Reads at most `maxBytes + 1` bytes of the regular file at `path`, so a caller's parser that admits `maxBytes` refuses a
+ * larger file. A symbolic link at `path` fails the open with ELOOP. Throws a TypeError with `code: 'listing_stage_not_regular'`
+ * for anything that is not a regular file, and rethrows every filesystem error unchanged.
+ */
+export async function readFileUpTo(path,maxBytes){
+  const handle=await open(path,BOUNDED_READ_FLAGS);
+  try{
+    if(!(await handle.stat()).isFile())throw Object.assign(new TypeError(`${path} is not a regular file`),{code:'listing_stage_not_regular'});
+    const buffer=Buffer.alloc(maxBytes+1);
+    let length=0;
+    for(let bytesRead=1;bytesRead>0&&length<buffer.length;length+=bytesRead)({bytesRead}=await handle.read(buffer,length,buffer.length-length,length));
+    return buffer.subarray(0,length);
+  }finally{await handle.close();}
+}
 
-/** Flushes the entries of a directory to disk. Throws if it cannot be opened or synced. */
+// A failed open or sync is rethrown with the path in its message, the original error as `cause` and its `code`.
+function syncError(path,cause){return Object.assign(new Error(`cannot sync ${path}: ${cause?.message??cause}`,{cause}),{code:cause?.code});}
+
+async function syncPath(path){
+  try{const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
+  catch(cause){throw syncError(path,cause);}
+}
+
+/** Flushes a file written through `handle` to disk. Throws an error naming `path`, with the original as `cause`, if the sync fails. */
+async function syncHandle(handle,path){
+  try{await handle.sync();}
+  catch(cause){throw syncError(path,cause);}
+}
+
+/** Flushes the entries of a directory to disk. Throws an error naming the directory, with the original as `cause`, if it cannot be opened or synced. */
 export const syncDirectory=syncPath;
 
-/** Flushes the contents of an existing file to disk without changing it. Throws if it cannot be opened or synced. */
+/** Flushes the contents of an existing file to disk without changing it. Throws an error naming the file, with the original as `cause`, if it cannot be opened or synced. */
 export const syncFile=syncPath;
 
 /**
  * The sync steps durable publishing takes: `file(handle, path)` for a file written through `handle`,
  * `directory(path)` for the entries of a directory. A caller may pass its own to observe or fail them.
  */
-export const DURABLE_SYNC=Object.freeze({file:(handle)=>handle.sync(),directory:syncDirectory});
+export const DURABLE_SYNC=Object.freeze({file:syncHandle,directory:syncDirectory});
 
 /**
  * Writes `text` to a new file at `path`, exactly mode 0600 whatever the umask, so that the file is there whole or not at all.

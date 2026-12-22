@@ -6,7 +6,6 @@ import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
-import {assertQualifiedDeployment} from '../src/devnet-demo/deployment-qualification.mjs';
 import {classifyStorageWriteSubmission,storageWriteAbsent,storageWriteConfirmationMatches,storageWriteAccountNonce,rpcEnvelope} from '../src/devnet-demo/storage-write-recovery.mjs';
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 test('an observed source nonce fences stale RPC preparation, including a restarted anchor',async()=>{
@@ -16,26 +15,23 @@ test('an observed source nonce fences stale RPC preparation, including a restart
 });
 test('different artifacts serialize nonce reservations and retain the floor across restart',async()=>{
  const w=await anchorFixture(),anchor=w.open();w.source.binding=async()=>({disposition:'pending'});
- let firstSigned;w.controls.request=async request=>{const signedTransaction=await signSdkCreate(request.transaction);firstSigned??=signedTransaction;await w.journal.put('demo/wallet/signed',{stage:'broadcast-started',hash:signedTransaction.hash,signedTransaction});return {success:false,error:{code:'internal_error'}};};
+ let firstSigned,signatures=0;w.controls.request=async request=>{signatures++;const signedTransaction=await signSdkCreate(request.transaction);firstSigned??=signedTransaction;await w.journal.put('demo/wallet/signed',{stage:'broadcast-started',hash:signedTransaction.hash,signedTransaction});return {success:false,error:{code:'internal_error'}};};
+ // No lock is held while an approval is asked, so both writes are asked at the one nonce; only one is signed and the other is
+ // refused when its own issue finds that nonce taken.
  const results=await Promise.allSettled(JOBS.map(id=>w.publish(anchor,id)));
- assert.equal(results.filter(r=>r.status==='rejected').length,1);assert.equal(w.captured.length,1);assert.equal(w.captured[0].transaction.content.nonce,1);
- await assert.rejects(w.publish(w.open(),JOBS[1]),/requires readback|nonce RPC has not caught up/);assert.equal(w.captured.length,1);
+ assert.equal(results.filter(r=>r.status==='rejected').length,1);assert.equal(signatures,1);assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,1]);
+ // A restarted anchor refuses before asking: the retained signed bytes keep the floor.
+ const asked=w.captured.length;
+ await assert.rejects(w.publish(w.open(),JOBS[1]),/requires readback|nonce RPC has not caught up/);assert.equal(w.captured.length,asked);assert.equal(signatures,1);
  w.controls.nonce=1;await w.journal.put('demo/wallet/signed',{stage:'broadcast-accepted',hash:firstSigned.hash,signedTransaction:firstSigned});
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured[1].transaction.content.nonce,2);
+ assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured[asked].transaction.content.nonce,2);
  assert.deepEqual([...w.journal.rows.values()].find(r=>r.input?.artifact.jobId===JOBS[0]).signedTransaction,firstSigned);
 });
-test('dirty, unidentified, unverified or partially qualified deployments authorize no wallet request',async()=>{
- const w=await anchorFixture();
- for(const pin of [null,{...w.source.pins.deployment,dirty:true},{...w.source.pins.deployment,artifactSha256:null},{...w.source.pins.deployment,qualifiedOperations:['nonce']}]){
-  const source={...w.source,pins:{...w.source.pins,deployment:pin}};await assert.rejects(assertQualifiedDeployment(source),{code:'deployment_unqualified'});
- }
- w.source.verifyDeployment=async()=>false;await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'deployment_unqualified'});assert.equal(w.captured.length,0);
-});
-test('a clean verified deployment at another source commit authorizes no native intent or wallet request',async()=>{
- const w=await anchorFixture();let verified=0;
- w.source.pins.deployment.commit='c'.repeat(40);w.source.verifyDeployment=async()=>{verified++;return true};
+test('a publish whose node qualification preflight refuses authorizes no native intent or wallet request',async()=>{
+ const w=await anchorFixture();const phases=[];
+ w.controls.qualify=async({phase})=>{phases.push(phase);throw Object.assign(new Error('TEST unqualified node build'),{code:'deployment_unqualified'});};
  await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'deployment_unqualified'});
- assert.equal(verified,0);assert.equal(w.captured.length,0);assert.equal(w.journal.rows.size,0);
+ assert.deepEqual(phases,['publish']);assert.equal(w.captured.length,0);assert.equal(w.journal.rows.size,0);
 });
 test('relay acknowledgement is not transaction inclusion and unknown status does not prove absence',()=>{
  const hash='a'.repeat(64),relay={result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:null};
@@ -139,19 +135,25 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  assert.equal((await w.journal.get(key)).stage,'rejected');
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured.length,2);
 });
-test('a source writer arriving between reservation scan and intent cannot enter the shared wallet lane',async()=>{
- const w=await anchorFixture(),put=w.journal.put;let other,entered=false;
+// The lane is held from the reservation scan until the intent is stored, and released while the operator decides; a writer that
+// took the CREATE's nonce meanwhile refuses it before its pass.
+test('a source writer waiting from the reservation scan enters the shared wallet lane only once the intent is stored, and a CREATE whose nonce it took is refused before it is signed',async()=>{
+ const w=await anchorFixture(),put=w.journal.put;let other,entered=false,enteredBeforeIntent=null;
  w.journal.put=async(key,value)=>{
   if(!other&&key.startsWith('demo/artifact/'))other=w.source.withWalletNonceLock({owner:w.owner,network:'local-only',chainIdentity:'local-only'},async()=>{
    entered=true;
    await w.sourceJournal.put('other',{stage:'observed',signedTransaction:{content:{from:w.owner,nonce:w.controls.nonce+1}}});
   });
-  return put(key,value);
+  const stored=await put(key,value);
+  enteredBeforeIntent??=entered;
+  return stored;
  };
- w.controls.request=async()=>{assert.equal(entered,false);w.controls.nonce=1;return {success:false,error:{code:'internal_error'}};};
- await w.publish(w.open(),JOBS[0]);await other;
- assert.equal(entered,true);assert.equal(w.captured[0].transaction.content.nonce,1);
- assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,2);
+ w.controls.request=async()=>assert.fail('the CREATE whose nonce was taken reached its pass');
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',message:/nonce lane changed/});await other;
+ assert.deepEqual([enteredBeforeIntent,entered],[false,true],'the writer entered only after the intent was stored');
+ assert.equal(w.captured[0].transaction.content.nonce,1);
+ assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,1);
+ assert.deepEqual([...w.journal.rows.values()].map(({stage,error})=>[stage,error]),[['unsigned','nonce-lane-changed']]);
 });
 test('a host without a shared source-wallet lane cannot request a new CREATE',async()=>{
  const w=await anchorFixture();delete w.source.withWalletNonceLock;
@@ -166,11 +168,12 @@ test('retained readback never resends through an unqualified deployment; qualifi
  const signedTransaction=await signSdkCreate(row.transaction);
  await w.journal.put(key,{...row,stage:'issued',hash:signedTransaction.hash});
  await w.sourceJournal.put('original',{stage:'signed',hash:signedTransaction.hash,signedTransaction});
- w.source.pins.deployment.dirty=true;
+ const qualified=w.controls.qualify;
+ w.controls.qualify=async()=>{throw Object.assign(new Error('TEST unqualified node build'),{code:'deployment_unqualified'});};
  const retainedInput={logicalAddress:row.input.logicalAddress,artifactKind:row.input.artifactKind};
  await assert.rejects(w.open().readRetained(retainedInput,RESEND),{code:'deployment_unqualified'});
  assert.equal(resends.length,0);assert.equal(w.captured.length,1);
- w.source.pins.deployment.dirty=false;
+ w.controls.qualify=qualified;
  assert.equal((await w.open().readRetained(retainedInput,RESEND)).status,'indeterminate');
  for(let i=0;i<3;i++)await w.open().readRetained(retainedInput,RESEND);
  assert.deepEqual(resends,[signedTransaction],'at most one resend, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
@@ -187,6 +190,52 @@ test('RPC submission and absence envelopes require exact fields and matching tra
  assert.equal(rpcEnvelope({...ok,extra:undefined},200,null),false);
  for(const n of [-1,'01','1.0',Number.MAX_SAFE_INTEGER+1,{},null])assert.equal(storageWriteAccountNonce(n),null);
  assert.equal(storageWriteAccountNonce('12'),12);
+});
+
+// Node e6af8f40 replies: endpointExecution.ts withDisposition and the staked-node
+// check, and transactionHandlers.ts getTxByHash.
+const mempoolReply=(hash,extra={})=>({result:200,response:null,require_reply:false,extra:{confirmationBlock:12,lastBlockNumber:10,published:true,hash,disposition:'mempool',...extra}});
+const notValidatorReply=()=>({result:400,response:{message:'This node is not a staked validator and does not accept transactions; submit to a validator RPC'},require_reply:false,extra:{error:'NOT_A_VALIDATOR'}});
+test('a mempool broadcast reply is accepted only when it names the hash that was sent',()=>{
+ const hash='a'.repeat(64),reply=mempoolReply(hash);
+ assert.equal(classifyStorageWriteSubmission(reply,hash),'accepted');
+ assert.equal(classifyStorageWriteSubmission(mempoolReply(hash,{published:false}),hash),'accepted');
+ const missing=key=>{const extra={...reply.extra};delete extra[key];return {...reply,extra};};
+ for(const answer of [mempoolReply('b'.repeat(64)),mempoolReply(hash.toUpperCase()),mempoolReply(hash,{disposition:'relay'}),mempoolReply(hash,{disposition:undefined}),
+  ...Object.keys(reply.extra).map(missing),mempoolReply(hash,{error:'TEST'}),mempoolReply(hash,{extraKey:1}),
+  mempoolReply(hash,{confirmationBlock:-1}),mempoolReply(hash,{confirmationBlock:null}),mempoolReply(hash,{lastBlockNumber:1.5}),mempoolReply(hash,{published:'true'}),
+  {...reply,result:400},{...reply,require_reply:true},{...reply,response:{hash}},{...reply,response:{message:'Failed to add transaction to mempool'}},{...reply,unexpected:true}])
+  assert.equal(classifyStorageWriteSubmission(answer,hash),'unknown',JSON.stringify(answer));
+ assert.equal(classifyStorageWriteSubmission(reply,undefined),'unknown');
+ // Both node 61b8e75 shapes keep their reading.
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'accepted');
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'accepted');
+});
+test('a node that is not a staked validator answers a definite refusal, never an acceptance',()=>{
+ const hash='a'.repeat(64),reply=notValidatorReply();
+ assert.equal(classifyStorageWriteSubmission(reply,hash),'refused-not-validator');
+ for(const answer of [{...reply,result:200},{...reply,extra:{error:'OTHER'}},{...reply,extra:{error:'NOT_A_VALIDATOR',hash}},{...reply,extra:'NOT_A_VALIDATOR'},
+  {...reply,response:{message:1}},{...reply,response:{message:'x',hash}},{...reply,response:null},{...reply,require_reply:true},{...reply,unexpected:true}])
+  assert.notEqual(classifyStorageWriteSubmission(answer,hash),'refused-not-validator',JSON.stringify(answer));
+ assert.equal(classifyStorageWriteSubmission({...reply,result:200},hash),'unknown');
+});
+test('a not-found lookup proves absence only once the node searched through the last block that could execute the write',()=>{
+ const status={result:200,response:{state:'unknown'},require_reply:false,extra:''},R=100;
+ const notFound=(extra)=>({result:404,response:null,require_reply:false,extra});
+ assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+2}),R),true);
+ assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+50}),R),true);
+ for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1])
+  assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:through}),R),false,String(through));
+ for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER])
+  assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:Number.MAX_SAFE_INTEGER}),reference),false,String(reference));
+ for(const answer of [notFound({reason:'not_found'}),notFound({checkedThroughBlock:R+2}),notFound({reason:'not_found',checkedThroughBlock:R+2,extra:1}),notFound({reason:'missing',checkedThroughBlock:R+2}),
+  notFound(null),{...notFound({reason:'not_found',checkedThroughBlock:R+2}),response:'error'},{...notFound({reason:'not_found',checkedThroughBlock:R+2}),result:400},
+  {...notFound({reason:'not_found',checkedThroughBlock:R+2}),require_reply:true},{result:500,response:null,require_reply:false,extra:{reason:'lookup_failed',error:'TEST'}},
+  {result:500,response:null,require_reply:false,extra:{reason:'not_found',checkedThroughBlock:R+2}}])
+  assert.equal(storageWriteAbsent(status,answer,R),false,JSON.stringify(answer));
+ assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},notFound({reason:'not_found',checkedThroughBlock:R+2}),R),false);
+ // The node 61b8e75 answer keeps its reading, with or without a kept reference block.
+ for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,{result:400,response:'error',require_reply:false,extra:null},reference),true);
 });
 test('confirmation envelopes reject incomplete or malformed node signatures and confirmation projections',()=>{
  const response={data:{valid:true,reference_block:1,message:'ok',gas_operation:null,transaction:{}},signature:{type:'ed25519',data:'0x'+'a'.repeat(128)},rpc_public_key:{type:'ed25519',data:'0x'+'b'.repeat(64)}};
@@ -384,9 +433,10 @@ test('NEW-D1b-preauth-projection',async()=>{
 test('NEW-D1b-final-effect-authorization',async()=>{
  const w=await pendingAcceptedWorld(),recoveryRows=()=>[...w.journal.rows].filter(([key])=>key.startsWith('demo/recovery/'));
  await w.journal.put(w.key,{...await w.journal.get(w.key),stage:'issued',hash:w.signed.hash});
- // The caller's authority is open until the awaited deployment check runs, and closed when that check is done.
+ // The caller's authority is open until the awaited qualification preflight runs, and closed when that check is done.
  let authorityOpen=true,asked=0;
- w.source.verifyDeployment=async()=>{authorityOpen=false;return true;};
+ const qualified=w.controls.qualify;
+ w.controls.qualify=async(input)=>{authorityOpen=false;return qualified(input);};
  const closing={resend:true,authorizeResend:async()=>{asked++;return authorityOpen;}};
  assert.equal((await w.open().readRetained(w.retainedInput,closing)).status,'indeterminate');
  assert.equal(asked,1,'the authority is asked once, after the awaited preparation');
@@ -394,7 +444,7 @@ test('NEW-D1b-final-effect-authorization',async()=>{
  assert.deepEqual(recoveryRows(),[],'no recovery intent was recorded');
  assert.deepEqual(await w.sourceJournal.get(`source/${JOBS[0]}`),w.signed,'the retained signed bytes are unchanged');
  // The same read with authority held through the end sends the exact retained bytes once.
- w.source.verifyDeployment=async()=>true;
+ w.controls.qualify=qualified;
  const open={resend:true,authorizeResend:async()=>true};
  for(let reads=0;reads<2;reads++)await w.open().readRetained(w.retainedInput,open);
  assert.deepEqual(w.resends,[w.signed.signedTransaction],'one resend of the exact original bytes');

@@ -4,7 +4,7 @@ ESLint with bug-finding rules only. There are no style rules. It lives here, apa
 
 ## Run it
 
-Needs Node `^22.22.2 || ^24.15.0`, like the rest of the repo. The type-aware checks read this repo's dependencies, so install those too. The run can take a few minutes and needs up to about 6 GB of memory.
+Needs Node `^22.22.2 || ^24.15.0`, the repo's development floor. The type-aware checks read this repo's dependencies, so install those too. The run can take a few minutes and needs up to about 6 GB of memory.
 
 ```bash
 npm ci --ignore-scripts
@@ -12,9 +12,19 @@ npm ci --prefix tools/lint --ignore-scripts
 npm run lint --prefix tools/lint
 ```
 
+`eslint-config.test.mjs` checks which rules the config turns on for which files:
+
+```bash
+node --test tools/lint/eslint-config.test.mjs
+```
+
+## Unused variables
+
+`tsconfig.json` does not turn on `noUnusedLocals` or `noUnusedParameters`, so `@typescript-eslint/no-unused-vars` reports unused variables, parameters and caught errors in TypeScript, with the same defaults as the JavaScript rule. An underscore prefix does not silence it; delete the name or use it.
+
 ## Existing issues
 
-`eslint-suppressions.json` lists the issues that were already in the code when the linter was added, as a count per file and rule. They don't fail the run. A new issue fails it, unless a listed issue of the same rule in the same file was removed in the same change, because the list holds counts rather than exact lines.
+`eslint-suppressions.json` lists the issues that were already in the code when the linter, or a rule in it, was added, as a count per file and rule. They don't fail the run. A new issue fails it, unless a listed issue of the same rule in the same file was removed in the same change, because the list holds counts rather than exact lines.
 
 After fixing listed issues, shrink the list, or the run fails:
 
@@ -52,7 +62,7 @@ The file size and shared helper checks also have a `--write-baseline` flag that 
 
 ## Error code check
 
-`error-codes.mjs` checks how errors are built in the files and folders that `error-codes.json` lists under `migrated`. The list is empty until a folder moves to error codes; a folder is listed with a trailing slash. The catalog is the `codeCategory` table in `src/errors.ts`. Each code is lower case, shaped `domain.reason`, and has one category. `sdk.unclassified` is reserved for this check and never goes in the table.
+`error-codes.mjs` checks how errors are built in the files and folders that `error-codes.json` lists under `migrated`. A file is listed by its path and a folder with a trailing slash. The catalog is the `codeCategory` table in `src/errors.ts`. Each code is lower case, shaped `domain.reason`, and has one category. `sdk.unclassified` is reserved for this check and never goes in the table.
 
 In a migrated file the check refuses:
 
@@ -65,7 +75,11 @@ In a migrated file the check refuses:
 
 A class imported under another name (`import { DacsError as SDKError }`) is checked as the class it stands for, and the messages name that class.
 
-A retained throw is listed with its path, the throw written as it is in the file, and the reason it stays, for example a programmer assertion that no caller can reach. The check also fails when a listed throw has no reason or no longer exists, or when a migrated path does not exist.
+List each retained throw once with its path, the thrown expression as written, the reason it stays and the expected `count`.
+The count must be a positive safe integer. An omitted count means one.
+The check groups matches by file and expression, collapsing each run of whitespace to one space.
+It rejects duplicate entries and counts that are too high or too low, including a throw that no longer exists.
+It also fails when a listed throw has no reason or a migrated path does not exist.
 
 Classes are found by name: every top-level class under `src/` that extends `DacsError`, directly or through other classes. The check reads the syntax only. It cannot tell whether a plain throw reaches a caller, so a listed throw is a judgement for the reviewer.
 
@@ -79,4 +93,4 @@ What it does not see:
 ## What's left out
 
 - `test/package-consumer/`: its own project, which needs the packed packages.
-- Type-aware checks cover TypeScript under `src`, `test` and `packages/*/{src,test}`. JavaScript files have no types to read, so a missed `await` isn't caught there.
+- Type-aware checks cover TypeScript under `src`, `test` and `packages/*/{src,test,test-postgres}`. JavaScript files have no types to read, so a missed `await` isn't caught there.

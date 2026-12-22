@@ -64,7 +64,6 @@ import {
 } from "../../src/agent/terminalBundleFinalization.js";
 import { createInMemoryFencedSessionStore, type FencedSessionStoreV2 } from "../../src/agent/fencedSessionStore.js";
 import { createFsFencedSessionStore } from "../../src/agent/fencedSessionStoreFs.js";
-import { createInMemorySessionStore } from "../../src/agent/sessionStore.js";
 import type {
   SellerFulfilmentHandoff,
   SellerFulfilmentReceiptStore,
@@ -6117,12 +6116,12 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     expect(writerGetterCalls).toBe(0);
   });
 
-  test("rejects a v1 SessionStore at the explicit v2 durability boundary", async () => {
+  test("rejects a store that reports apiVersion 1 at the explicit v2 durability boundary", async () => {
     const h = durableHarness();
-    const v1Store = createInMemorySessionStore();
+    const versionOneStore = { ...h.durability.store, apiVersion: 1 };
     const result = await runDurableFulfilmentCore(h.fixture.request, h.deps, {
       ...h.durability,
-      store: v1Store as unknown as FencedSessionStoreV2,
+      store: versionOneStore as unknown as FencedSessionStoreV2,
     });
     expect(result).toMatchObject({
       decision: "indeterminate",
@@ -6131,7 +6130,6 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     });
     expect(h.fixture.store.consumed).toBe(false);
     expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
-    expect(await v1Store.list()).toEqual([]);
   });
 });
 
@@ -6269,8 +6267,45 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
       expect(await snapshot(h)).toEqual(before);
     });
 
+  test("an unsupported durable Vet mode that is a string is quoted in the reason", async () => {
+    const h = durableHarness();
+    const deps: DurableSellerFulfilmentDeps = { ...h.deps, vetMode: "tp1-g3" as never };
+
+    const result = await runDurableFulfilmentCore(h.fixture.request, deps, h.durability);
+
+    expect(result).toMatchObject({
+      code: "durable-dependencies-invalid",
+      reasons: [expect.stringContaining('Vet mode is unsupported: "tp1-g3"')],
+    });
+  });
+
+  test("an unsupported durable Vet mode that is not a string is named by its type in the reason", async () => {    const h = durableHarness();
+    const deps: DurableSellerFulfilmentDeps = { ...h.deps, vetMode: 1 as never };
+
+    const result = await runDurableFulfilmentCore(h.fixture.request, deps, h.durability);
+
+    expect(result).toMatchObject({
+      code: "durable-dependencies-invalid",
+      reasons: [expect.stringContaining("Vet mode is unsupported: type number")],
+    });
+  });
+
+  test("an unsupported durable Vet mode string is cut to a bounded length and its control characters are escaped in the reason", async () => {
+    const h = durableHarness();
+    const typo = `tp1\n${"g".repeat(500)}`;
+    const deps: DurableSellerFulfilmentDeps = { ...h.deps, vetMode: typo as never };
+
+    const result = await runDurableFulfilmentCore(h.fixture.request, deps, h.durability);
+
+    if (result.decision !== "indeterminate") throw new Error("expected an indeterminate result");
+    const reason = result.reasons.join(" ");
+    expect(reason).toContain('Vet mode is unsupported: "tp1\\n');
+    expect(reason).not.toContain("\n");
+    expect(reason.length).toBeLessThan(200);
+  });
+
   test.each(stageDirections)(
-    "durable recovery under fresh deps and a reopened store refuses retained Vet provenance of the other mode with a reason containing vet_mode_mismatch:, before any replay, projection or effect: the store records are byte-equal before and after, and receipt, delivery, evidence, signer and transport calls are 0 (retained %s, recovering %s, stage: %s)", async (retained, recovering, stage) => {
+    "durable recovery under fresh deps and a reopened store refuses retained Vet provenance of the other mode with the code durable-vet-mode-mismatch and a reason containing vet_mode_mismatch:, before any replay, projection or effect: the store records are byte-equal before and after, and receipt, delivery, evidence, signer and transport calls are 0 (retained %s, recovering %s, stage: %s)", async (retained, recovering, stage) => {
       const h = harnessIn(retained);
       const recover = await reachStage(h, stage);
       const before = await snapshot(h);
@@ -6282,7 +6317,7 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
 
       expect(refused).toMatchObject({
         decision: "indeterminate",
-        code: "durable-permit-inspection-failed",
+        code: "durable-vet-mode-mismatch",
         reasons: [expect.stringContaining("vet_mode_mismatch:")],
         safeToRetryDelivery: false,
       });
@@ -6308,7 +6343,76 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
 
     const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
 
-    expect(refused).toMatchObject({ decision: "indeterminate", safeToRetryDelivery: false });
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
+    expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
+    expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
+  });
+
+  test("a handoff of the other Vet mode found when recovering an ambiguous consumePermit failure is refused as durable-vet-mode-mismatch", async () => {
+    const other = harnessIn(modes.counterparty);
+    await reachStage(other, "delivery-ready handle");
+    const retainedHandoff = other.fixture.store.handoffValue!;
+    const h = harnessIn(modes.tp1G3Orchestrator);
+    const { store } = h.fixture;
+    let calls = 0;
+    vi.spyOn(store, "inspectPermit").mockImplementation(async () => {
+      calls += 1;
+      if (calls <= 2) {
+        return { status: "available", claim: structuredClone(store.claimValue) };
+      }
+      store.consumed = true;
+      store.handoffValue = structuredClone(retainedHandoff);
+      return {
+        status: "already-consumed",
+        claim: structuredClone(store.claimValue),
+        handoff: structuredClone(retainedHandoff),
+      };
+    });
+    vi.spyOn(store, "consumePermit").mockRejectedValueOnce(new Error("lost consume response"));
+
+    const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
+
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
+    expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
+    expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
+  });
+
+  test("a handoff of the other Vet mode learned during core inspectPermit is refused as durable-vet-mode-mismatch", async () => {
+    const other = harnessIn(modes.counterparty);
+    await reachStage(other, "delivery-ready handle");
+    const retainedHandoff = other.fixture.store.handoffValue!;
+    const h = harnessIn(modes.tp1G3Orchestrator);
+    const { store } = h.fixture;
+    let calls = 0;
+    vi.spyOn(store, "inspectPermit").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { status: "available", claim: structuredClone(store.claimValue) };
+      }
+      store.consumed = true;
+      store.handoffValue = structuredClone(retainedHandoff);
+      return {
+        status: "already-consumed",
+        claim: structuredClone(store.claimValue),
+        handoff: structuredClone(retainedHandoff),
+      };
+    });
+
+    const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
+
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
     expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
     expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
   });

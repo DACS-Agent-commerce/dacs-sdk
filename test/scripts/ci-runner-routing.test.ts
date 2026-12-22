@@ -271,8 +271,9 @@ describe("build-test runs-on routing (.github/workflows/ci.yml)", () => {
   });
 });
 
-// The seller and client suites run in build-test, one job per shard as `scripts/ci-shards.mjs plan` lists them for the
-// event; every other build-test step runs in build-test-main, once per Node leg. build-test-result carries the
+// The seller, client and unit suites and the kit-client harness run in build-test, one job per shard as
+// `scripts/ci-shards.mjs plan` lists them for the event; every other build-test step runs in build-test-main, once per
+// Node leg. build-test-result carries the
 // required check names and passes a leg only when that leg's main job and each of its planned shards succeeded.
 const shardsPath = "../../scripts/ci-shards.mjs";
 const shards = await import(shardsPath);
@@ -350,6 +351,27 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     }
   });
 
+  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Its shard prepares that
+  // consumer after the host build and before the harness, and both steps receive the same directory.
+  it("prepares the locked seller consumer for the kit-client harness after `npm run host:build` and before the harness, with `DACS_SELLER_SMOKE_DIR` set on both steps", () => {
+    const steps = SHARD.steps ?? [];
+    const prepare = steps.find((s) => s.name === "Prepare locked seller consumer for the kit-client harness");
+    const harness = steps.find((s) => s.name === "Test the kit-client contract harness");
+    expect(prepare).toBeDefined();
+    expect(harness).toBeDefined();
+    expect(prepare?.if).toBe("matrix.suite == 'kit-client'");
+    expect(harness?.if).toBe("matrix.suite == 'kit-client'");
+    expect(prepare?.run).toBe('npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"');
+    expect(prepare?.env?.DACS_SELLER_SMOKE_DIR).toBe("${{ runner.temp }}/dacs-seller-consumer");
+    expect(harness?.env?.DACS_SELLER_SMOKE_DIR).toBe(prepare?.env?.DACS_SELLER_SMOKE_DIR);
+    const names = steps.map((s) => s.name);
+    const hostBuild = steps.findIndex((s) => s.run === "npm run host:build");
+    expect(hostBuild).toBeGreaterThanOrEqual(0);
+    expect(hostBuild).toBeLessThan(names.indexOf("Prepare locked seller consumer for the kit-client harness"));
+    expect(names.indexOf("Prepare locked seller consumer for the kit-client harness"))
+      .toBeLessThan(names.indexOf("Test the kit-client contract harness"));
+  });
+
   it("routes build-test-main exactly like build-test", () => {
     expect(MAIN["runs-on"]).toBe(RUNS_ON);
   });
@@ -366,24 +388,41 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   it("gives each suite step its shard from the matrix and runs it only in that suite's shards", () => {
     const seller = (SHARD.steps ?? []).find((s) => s.run === "npm run seller:test");
     const client = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-client-tests.mjs");
+    const unit = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-unit-tests.mjs");
+    const kitClient = (SHARD.steps ?? []).find((s) => s.run === "npm run kit-client:test");
     expect(seller?.env?.DACS_SELLER_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(client?.env?.DACS_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
+    expect(unit?.env?.DACS_UNIT_TEST_SHARD).toBe("${{ matrix.shard }}");
+    expect(kitClient).toBeDefined();
     for (const event of EVENTS) {
       for (const entry of shards.plan(event) as Entry[]) {
         expect(holds(seller?.if, { matrix: entry })).toBe(entry.suite === "seller");
         expect(holds(client?.if, { matrix: entry })).toBe(entry.suite === "client");
+        expect(holds(unit?.if, { matrix: entry })).toBe(entry.suite === "unit");
+        expect(holds(kitClient?.if, { matrix: entry })).toBe(entry.suite === "kit-client");
       }
     }
-    // Neither suite runs in build-test-main.
-    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$/.test(s.run ?? ""))).toEqual([]);
+    // None of them runs in build-test-main, and nothing there runs the whole root Vitest suite.
+    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$|run-unit-tests|kit-client:test|^npm test$|^npx vitest run$/
+      .test(s.run ?? ""))).toEqual([]);
+  });
+
+  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to its own job.
+  it("runs the kit-client harness on node 22 only, for every event", () => {
+    for (const event of EVENTS) expect(legsRunning("Test the kit-client contract harness", event), event).toEqual(["22"]);
   });
 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
+    // The shard counts come from SHARDS, so changing one never leaves this plan out of date; the suites' order and the legs
+    // each runs on stay pinned here.
+    const parts = (suite: string) => Array.from({ length: shards.SHARDS[suite] }, (_, i) => `${suite}-${i + 1}`);
+    const expected = [
+      ...["seller", "client", "unit", "kit-client"].flatMap((suite) => parts(suite).map((part) => `22 ${part}`)),
+      ...["seller", "unit"].flatMap((suite) => parts(suite).map((part) => `24 ${part}`)),
+    ];
     expect(shards.checkPlan()).toEqual([]);
-    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
-      "22 seller-1", "22 seller-2", "22 client-1", "22 client-2", "22 client-3", "22 client-4", "24 seller-1", "24 seller-2",
-    ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(8);
+    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual(expected);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(expected.length);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
@@ -479,27 +518,50 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     });
 
     it("refuses a shard count that differs from the suite's", () => {
-      expect(shards.parseShard("2/2", "seller")).toEqual({ index: 2, count: 2 });
-      for (const text of ["1/3", "3/2", "0/2", "2", "", undefined, " 1/2x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
+      const count: number = shards.SHARDS.seller;
+      expect(shards.parseShard(`${count}/${count}`, "seller")).toEqual({ index: count, count });
+      for (const text of [`1/${count - 1}`, `1/${count + 1}`, `${count + 1}/${count}`, `0/${count}`, `${count}`, "", undefined, ` 1/${count}x`]) {
+        expect(() => shards.parseShard(text, "seller"), String(text)).toThrow();
+      }
     });
   });
 });
 
 describe("run concurrency (.github/workflows/ci.yml)", () => {
-  const group = (event: string, ref: string, runId = 7) => {
-    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(workflow.concurrency?.group ?? "").trim());
-    if (!match) throw new Error("concurrency group is not a single expression");
-    return evaluate(match[1] ?? "", { github: { event_name: event, ref, run_id: runId } });
+  const expression = (value: unknown) => {
+    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(value ?? "").trim());
+    if (!match) throw new Error(`${String(value)} is not a single expression`);
+    return match[1] ?? "";
   };
+  const context = (event: string, ref: string, runId = 7, pr?: number) =>
+    ({ github: { event_name: event, ref, run_id: runId, event: pr === undefined ? {} : { pull_request: { number: pr } } } });
+  const group = (event: string, ref: string, runId = 7, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.group), context(event, ref, runId, pr));
+  const cancels = (event: string, ref: string, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.["cancel-in-progress"]), context(event, ref, 7, pr));
 
-  it("never cancels a running run, so a phase0-completion push run always finishes", () => {
-    expect(workflow.concurrency?.["cancel-in-progress"]).toBe(false);
+  // A phase0-completion push run must finish, so the base always has a finished run to compare a red PR check with.
+  it("never cancels a running push, merge queue or manual run, so a phase0-completion push run always finishes", () => {
+    expect(cancels("push", "refs/heads/phase0-completion")).toBe(false);
+    expect(cancels("push", "refs/heads/main")).toBe(false);
+    expect(cancels("merge_group", "refs/heads/gh-readonly-queue/phase0-completion/x")).toBe(false);
+    expect(cancels("workflow_dispatch", "refs/heads/some-branch")).toBe(false);
   });
 
-  it("puts phase0-completion push runs in one shared group and every other run in its own", () => {
+  // Only a pull request's newest head can merge; an older run of it only holds runners.
+  it("lets a newer run of a pull request cancel its older one", () => {
+    expect(cancels("pull_request", "refs/pull/9/merge", 9)).toBe(true);
+  });
+
+  it("puts phase0-completion push runs in one shared group, each pull request's runs in one group, and every other run in its own", () => {
     expect(group("push", "refs/heads/phase0-completion", 1)).toBe(group("push", "refs/heads/phase0-completion", 2));
     expect(group("push", "refs/heads/main", 3)).toBe("ci-3");
-    expect(group("pull_request", "refs/pull/9/merge", 4)).toBe("ci-4");
+    expect(group("pull_request", "refs/pull/9/merge", 4, 9)).toBe("ci-pr-9");
+    expect(group("pull_request", "refs/pull/9/merge", 5, 9)).toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
+    expect(group("pull_request", "refs/pull/10/merge", 4, 10)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
     expect(group("merge_group", "refs/heads/gh-readonly-queue/main/x", 5)).toBe("ci-5");
+    expect(group("workflow_dispatch", "refs/heads/some-branch", 6)).toBe("ci-6");
+    // Run ids and pull request numbers never share a group name.
+    expect(group("push", "refs/heads/main", 9)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
   });
 });

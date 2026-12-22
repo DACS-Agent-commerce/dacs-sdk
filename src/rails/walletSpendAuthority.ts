@@ -102,6 +102,8 @@ export interface WalletSpendStoredReservationV1 {
   generation: number;
   owner?: string;
   leaseExpiresAt?: number;
+  authorizationValidBefore?: number;
+  plannedTransferNonce?: number;
   approvalHash?: string;
   evidenceHash?: string;
   actualDebits?: readonly WalletSpendActualDebitV1[];
@@ -184,12 +186,29 @@ export interface WalletSpendAuthorityDependenciesV1 {
   /**
    * Rail-specific authentication of final debit or authoritative absence.
    * A store entry is never released merely because a caller says an effect is
-   * absent.
+   * absent. For an absence claim, `hold` is the stored hold the claim is
+   * checked against; the release applies only while that hold's generation and
+   * expiry are unchanged.
    */
   authenticateRecovery(
     reservation: Readonly<WalletSpendReservationV1>,
     observation: Readonly<WalletSpendRecoveryObservationV1>,
+    hold?: Readonly<{ generation: number; authorizationValidBefore?: number }>,
   ): Promise<boolean>;
+  /** Bind a new hold to an authorization expiry in Unix seconds from chain time. */
+  bindAuthorizationValidBefore?(input: Readonly<{
+    reservation: Readonly<WalletSpendReservationV1>;
+    authorizationWindowSeconds?: number;
+  }>): Promise<number>;
+  /**
+   * Bind a new hold to the account nonce its transfer must use, read from the
+   * chain. The answer must be a non-negative safe integer; otherwise `reserve`
+   * throws and records no hold.
+   */
+  bindPlannedTransferNonce?(input: Readonly<{
+    reservation: Readonly<WalletSpendReservationV1>;
+    policyHash: string;
+  }>): Promise<number>;
   now?: () => number;
   leaseDurationMs?: number;
   owner?: string;
@@ -203,6 +222,9 @@ export interface WalletSpendEffectFenceV1 extends WalletSpendLeaseTokenV1 {
 }
 
 export interface WalletSpendPermitV1 extends WalletSpendEffectFenceV1 {
+  readonly authorizationValidBefore?: number;
+  /** The only account nonce the hold's transfer may be signed with, when the authority binds one. */
+  readonly plannedTransferNonce?: number;
   reservation: Readonly<WalletSpendReservationV1>;
   /** Persist ambiguity immediately before the first irreversible operation. */
   beginEffect(): Promise<void>;
@@ -229,7 +251,8 @@ export type WalletSpendReservationClaimV1 =
         | "concurrency-limit"
         | "retention-limit"
         | "operator-approval-required"
-        | "operator-approval-invalid";
+        | "operator-approval-invalid"
+        | "authorization-window-unsupported";
     };
 
 export interface WalletSpendAssetStatusV1 {
@@ -270,7 +293,7 @@ export interface WalletSpendAuthorityV1 {
   readonly policyHash: string;
   reserve(
     reservation: Readonly<WalletSpendReservationV1>,
-    options?: Readonly<{ operatorApproval?: string }>,
+    options?: Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }>,
   ): Promise<WalletSpendReservationClaimV1>;
   /** Authenticate and account a retained ambiguous or finalized effect. */
   reconcile(
@@ -283,6 +306,8 @@ export interface WalletSpendAuthorityV1 {
 export interface WalletSpendAuthorityReplayV1 {
   operation: "current" | "begin" | "settle";
   permit: Readonly<{
+    authorizationValidBefore?: number;
+    plannedTransferNonce?: number;
     reservationId: string;
     bindingHash: string;
     settlementBindingHash: string;
@@ -631,15 +656,18 @@ function captureReservation(
 }
 
 function captureReservationOptions(
-  value: Readonly<{ operatorApproval?: string }>,
-): Readonly<{ operatorApproval?: string }> {
+  value: Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }>,
+): Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }> {
   const options = frozenSnapshot(value, "wallet spend reservation options");
   if (options === null || typeof options !== "object" || Array.isArray(options) ||
-      Object.keys(options).some((key) => key !== "operatorApproval")) {
+      Object.keys(options).some((key) => key !== "operatorApproval" && key !== "authorizationWindowSeconds")) {
     throw new DacsError("wallet spend reservation option is unsupported");
   }
   if (options.operatorApproval !== undefined) {
     nonEmpty(options.operatorApproval, "wallet spend operator approval");
+  }
+  if (options.authorizationWindowSeconds !== undefined) {
+    safeInteger(options.authorizationWindowSeconds, "wallet spend authorization window", true);
   }
   return options;
 }
@@ -704,6 +732,8 @@ function captureReplayOperation(
   reservation: Readonly<WalletSpendReservationV1>;
   binding: string;
   token: Readonly<WalletSpendLeaseTokenV1>;
+  authorizationValidBefore?: number;
+  plannedTransferNonce?: number;
   observation?: Readonly<WalletSpendSettlementObservationV1>;
 }> {
   const captured = frozenSnapshot(input, "wallet spend claimed operation replay");
@@ -716,7 +746,7 @@ function captureReplayOperation(
       Array.isArray(captured.permit) || Object.keys(captured.permit).some((key) =>
         !new Set([
           "reservationId", "bindingHash", "settlementBindingHash", "owner",
-          "generation", "reservation",
+          "generation", "reservation", "authorizationValidBefore", "plannedTransferNonce",
         ]).has(key))) {
     throw new DacsError("wallet spend claimed operation replay is invalid");
   }
@@ -735,8 +765,18 @@ function captureReplayOperation(
       true,
     ),
   });
+  const authorizationValidBefore = captured.permit.authorizationValidBefore;
+  if (authorizationValidBefore !== undefined) {
+    safeInteger(authorizationValidBefore, "wallet spend replay authorization validBefore", true);
+  }
+  const plannedTransferNonce = captured.permit.plannedTransferNonce;
+  if (plannedTransferNonce !== undefined) {
+    safeInteger(plannedTransferNonce, "wallet spend replay planned transfer nonce");
+  }
   if (captured.operation !== "settle") {
-    return Object.freeze({ operation: captured.operation, reservation, binding, token });
+    return Object.freeze({ operation: captured.operation, reservation, binding, token,
+      ...(authorizationValidBefore === undefined ? {} : { authorizationValidBefore }),
+      ...(plannedTransferNonce === undefined ? {} : { plannedTransferNonce }) });
   }
   if (captured.observation === undefined) {
     throw new DacsError("wallet spend settlement replay lacks an observation");
@@ -779,7 +819,7 @@ export function validateWalletSpendAuthorityOperationV1(
     }
     captureReservation(value.reservation as Readonly<WalletSpendReservationV1>, policy);
     captureReservationOptions(
-      value.options as Readonly<{ operatorApproval?: string }>,
+      value.options as Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }>,
     );
     return;
   }
@@ -855,8 +895,11 @@ function captureState(
     if (Object.keys(row).some((key) => !new Set([
       "reservationId", "bindingHash", "reservation", "stage", "generation",
       "owner", "leaseExpiresAt", "approvalHash", "evidenceHash", "actualDebits",
-      "createdAt", "updatedAt",
-    ]).has(key))) {
+      "createdAt", "updatedAt", "authorizationValidBefore", "plannedTransferNonce",
+    ]).has(key)) || (row.authorizationValidBefore !== undefined &&
+        (!Number.isSafeInteger(row.authorizationValidBefore) || row.authorizationValidBefore <= 0)) ||
+        (row.plannedTransferNonce !== undefined &&
+          (!Number.isSafeInteger(row.plannedTransferNonce) || row.plannedTransferNonce < 0))) {
       throw new DacsError("wallet spend state has an invalid reservation shape");
     }
     const capturedReservation = captureReservation(row.reservation, policy);
@@ -1152,6 +1195,20 @@ export function createWalletSpendAuthorityV1(
     : stableMethod<NonNullable<
         WalletSpendAuthorityDependenciesV1["verifyOperatorApproval"]
       >>(dependencies, "verifyOperatorApproval", "wallet operator approval verifier");
+  const bindingProperty = stableProperty(
+    dependencies, "bindAuthorizationValidBefore", "wallet authorization expiry binder",
+  );
+  const bindAuthorizationValidBefore = bindingProperty.value === undefined ? undefined
+    : stableMethod<NonNullable<WalletSpendAuthorityDependenciesV1["bindAuthorizationValidBefore"]>>(
+        dependencies, "bindAuthorizationValidBefore", "wallet authorization expiry binder",
+      );
+  const nonceBindingProperty = stableProperty(
+    dependencies, "bindPlannedTransferNonce", "wallet planned transfer nonce binder",
+  );
+  const bindPlannedTransferNonce = nonceBindingProperty.value === undefined ? undefined
+    : stableMethod<NonNullable<WalletSpendAuthorityDependenciesV1["bindPlannedTransferNonce"]>>(
+        dependencies, "bindPlannedTransferNonce", "wallet planned transfer nonce binder",
+      );
   const store = stableProperty(
     dependencies,
     "store",
@@ -1292,6 +1349,7 @@ export function createWalletSpendAuthorityV1(
     reservation: Readonly<WalletSpendReservationV1>,
     binding: string,
     token: Readonly<WalletSpendLeaseTokenV1>,
+    bound: Readonly<{ authorizationValidBefore?: number; plannedTransferNonce?: number }>,
   ): WalletSpendPermitV1 => {
     const assertCurrent = async (): Promise<void> => assertCurrentPermit(
       reservation,
@@ -1301,6 +1359,7 @@ export function createWalletSpendAuthorityV1(
     );
 
     const permit: WalletSpendPermitV1 = {
+      ...bound,
       reservationId: reservation.reservationId,
       bindingHash: binding,
       settlementBindingHash: reservation.settlementBindingHash,
@@ -1432,7 +1491,9 @@ export function createWalletSpendAuthorityV1(
       const row = state.reservations.find(({ reservationId }) =>
         reservationId === reservation.reservationId);
       if (!row || row.bindingHash !== binding || row.owner !== token.owner ||
-          row.generation !== token.generation) {
+          row.generation !== token.generation ||
+          row.authorizationValidBefore !== captured.authorizationValidBefore ||
+          row.plannedTransferNonce !== captured.plannedTransferNonce) {
         throw new DacsError("wallet spend claimed operation replay is stale");
       }
       if (row.stage === "effect-pending") {
@@ -1490,6 +1551,11 @@ export function createWalletSpendAuthorityV1(
         } };
       });
       if (prior !== null) return prior;
+      if (capturedOptions.authorizationWindowSeconds !== undefined &&
+          bindAuthorizationValidBefore === undefined) {
+        // Without a binder no expiry can be fixed, so no hold is taken.
+        return { status: "denied", reason: "authorization-window-unsupported" };
+      }
 
       const maximumByAsset = aggregateDebits(reservation.debits);
       const balances = new Map<string, bigint>();
@@ -1528,6 +1594,31 @@ export function createWalletSpendAuthorityV1(
         approvalHash = sha256Hex(approval);
       }
 
+      let authorizationValidBefore: number | undefined;
+      if (bindAuthorizationValidBefore !== undefined) {
+        try {
+          authorizationValidBefore = await bindAuthorizationValidBefore({
+            reservation,
+            ...(capturedOptions.authorizationWindowSeconds === undefined ? {} : {
+              authorizationWindowSeconds: capturedOptions.authorizationWindowSeconds,
+            }),
+          });
+          safeInteger(authorizationValidBefore, "wallet spend authorization validBefore", true);
+        } catch (cause) {
+          throw new DacsError("wallet spend authorization validBefore is unavailable", { cause });
+        }
+      }
+      let plannedTransferNonce: number | undefined;
+      if (bindPlannedTransferNonce !== undefined) {
+        try {
+          plannedTransferNonce = safeInteger(
+            await bindPlannedTransferNonce({ reservation, policyHash }),
+            "wallet spend planned transfer nonce",
+          );
+        } catch (cause) {
+          throw new DacsError("wallet spend planned transfer nonce is unavailable", { cause });
+        }
+      }
       type InternalClaim = Exclude<
         WalletSpendReservationClaimV1,
         { status: "reserved" }
@@ -1626,6 +1717,8 @@ export function createWalletSpendAuthorityV1(
           owner,
           leaseExpiresAt,
           ...(approvalHash === undefined ? {} : { approvalHash }),
+          ...(authorizationValidBefore === undefined ? {} : { authorizationValidBefore }),
+          ...(plannedTransferNonce === undefined ? {} : { plannedTransferNonce }),
           createdAt: timestamp,
           updatedAt: timestamp,
         };
@@ -1644,18 +1737,36 @@ export function createWalletSpendAuthorityV1(
       if (claim.status !== "reserved") return claim;
       return {
         status: "reserved",
-        permit: permitFor(reservation, binding, { owner, generation: claim.generation }),
+        permit: permitFor(reservation, binding, { owner, generation: claim.generation }, {
+          ...(authorizationValidBefore === undefined ? {} : { authorizationValidBefore }),
+          ...(plannedTransferNonce === undefined ? {} : { plannedTransferNonce }),
+        }),
       };
     },
     async reconcile(inputReservation, inputObservation) {
       const reservation = captureReservation(inputReservation, policy);
       const binding = bindingHash(reservation);
       const observation = captureObservation(inputObservation, reservation);
-      if (!await authenticateRecovery(reservation, observation)) {
-        throw new DacsError("wallet spend recovery authentication failed");
-      }
       if (observation.disposition === "settled") {
+        if (!await authenticateRecovery(reservation, observation)) {
+          throw new DacsError("wallet spend recovery authentication failed");
+        }
         return settleStored(reservation, binding, observation);
+      }
+      const checked = await update((state) => {
+        const row = state.reservations.find(({ reservationId }) =>
+          reservationId === reservation.reservationId);
+        if (!row || row.bindingHash !== binding) {
+          throw new DacsError("wallet spend absence does not match a reservation");
+        }
+        return { state, value: {
+          generation: row.generation,
+          ...(row.authorizationValidBefore === undefined
+            ? {} : { authorizationValidBefore: row.authorizationValidBefore }),
+        } };
+      });
+      if (!await authenticateRecovery(reservation, observation, checked)) {
+        throw new DacsError("wallet spend recovery authentication failed");
       }
       return update((state, timestamp) => {
         const existing = state.reservations.find(({ reservationId }) =>
@@ -1671,6 +1782,10 @@ export function createWalletSpendAuthorityV1(
             throw new DacsError("wallet spend absence conflicts with durable accounting");
           }
           return { state, value: "existing" as const };
+        }
+        if (existing.generation !== checked.generation ||
+            existing.authorizationValidBefore !== checked.authorizationValidBefore) {
+          throw new DacsError("wallet spend absence was checked against another hold");
         }
         if ((existing.leaseExpiresAt ?? Number.MAX_SAFE_INTEGER) >= timestamp) {
           throw new DacsError("wallet spend recovery cannot supersede a live worker");

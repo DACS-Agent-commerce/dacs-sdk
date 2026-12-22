@@ -24,6 +24,7 @@ import { createSellerTransportClientAuth } from './legacy-seller-client-auth.mjs
 import { createSellerTransportStore, createSellerTransportServerAuth } from '../../../dacs-seller/src/dacs/seller-transport-auth.mjs';
 import { buildUnsignedIdentityBundle, attachIdentityPresentation } from '../../src/dacs/listing.mjs';
 import { planAgreement, exchangeAgreement, listingPin } from '../../src/dacs/purchase-protocol.mjs';
+import { acceptingProposalResultGate } from './accepting-proposal-result-gate.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
 import { fixtureListing } from '../fixtures/listings.mjs';
 
@@ -110,7 +111,7 @@ export async function phaseWorld(t, { create = createSellerAgent, nativeEvidence
   let agent = await build();
   t.after(() => agent?.close());
   const jobId = generateCanonicalJobId();
-  const unsigned = buildUnsignedIdentityBundle({ address: buyer.address, presentedAt: clock, sessionSeed: 'review-commit-phase-buyer' });
+  const unsigned = buildUnsignedIdentityBundle({ address: buyer.address, presentedAt: clock, sessionNonce: sha256Hex('TEST review-commit-phase seller nonce') });
   const buyerBundle = attachIdentityPresentation(unsigned, buyer.signHex(unsigned.message));
   const planned = planAgreement({ jobId, listing, buyerBundle, generatedAt: clock });
   let client = null, store = null;
@@ -137,9 +138,10 @@ export async function phaseWorld(t, { create = createSellerAgent, nativeEvidence
   const sellerSide = client
     ? { propose: (input) => client.propose(input), agreementState: (identity) => client.agreementState(identity) }
     : { propose: (input) => agent.receiveProposal(input), agreementState: (identity) => agent.agreementState(identity) };
+  const agreementSignature = buyer.signHex(planned.agreementMessage);
   await exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signHex(planned.agreementMessage), anchorSignature: buyer.signHex(planned.anchorMessage),
-    seller: sellerSide, anchors: refusedAnchors,
+    agreementSignature, anchorSignature: buyer.signHex(planned.anchorMessage), proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }),
+    seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
     anchorAdapter: {
       anchorAgreement: async (input) => { agreement = clone(input.artifact); return { disposition: 'submitted' }; },
       reconcileAgreementAnchor: async () => (agreement ? { disposition: 'indeterminate', reason: 'TEST capture only' } : { disposition: 'absent', reason: 'TEST not yet captured' }),

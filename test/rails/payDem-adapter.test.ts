@@ -7,7 +7,6 @@ import { DacsError } from "../../src/errors.js";
 import {
   createIdempotencyStore,
   createInMemorySettlementLog,
-  settlementBridgeTraits,
 } from "../../src/rails/idempotency.js";
 import {
   PayDemIncludedNonceVisibilityError,
@@ -19,6 +18,7 @@ import {
   executePayDemFundedRun,
   readPayDemFundedPreparedTransfer,
 } from "../integration/pay-dem-funded-run.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const WALLET = `0x${"ab".repeat(32)}`;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
@@ -273,6 +273,11 @@ describe("createPayDemRail nonce coordination", () => {
           "amount",
         ]);
       return { response: { hash: TX_HASH } };
+    });
+    // The executed record's edits show the payer's debit, unlike the wire-shape edit above.
+    sdk.getTxByHash.mockResolvedValue({
+      ...signed, status: "confirmed", blockNumber: 42,
+      content: { ...signed.content, nonce: "7", gcr_edits: nativeSendEdits({ payer: WALLET, payee: RECIPIENT, amount: "1" }) },
     });
     const rail = await createPayDemRail({
       rpc: "https://node.test",
@@ -1414,20 +1419,56 @@ describe("pay-dem waits for the node's nonce read before signing the next paymen
   });
 });
 
-describe("payDemSettle bridge registration", () => {
-  const declared = async (config: { journalPreparedTransfer?: () => Promise<void> }) => {
-    const rail = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", ...config });
-    return settlementBridgeTraits(payDemSettle(rail, {}, { store: createIdempotencyStore(createInMemorySettlementLog()) }));
-  };
+describe("payDemSettle requires a prepared-transfer journal unless the caller allows a rail without one", () => {
+  const request = {
+    rail: "pay-dem", phase: "pay-dem", amount: "1", asset: "DEM",
+    payee: `did:demos:agent:${"cd".repeat(32)}`, expectedPayee: RECIPIENT,
+    jobId: "unjournaled-rail", phaseIndex: 0,
+  } as const;
+  const unjournaledRail = () => createPayDemRail({ rpc: "https://node.test", secret: "test-secret" });
 
-  it("payDemSettle declares whether the rail it wraps has a prepared-transfer journal", async () => {
-    expect(await declared({ journalPreparedTransfer: async () => undefined })).toEqual({ journaled: true });
-    expect(await declared({})).toEqual({ journaled: false });
+  it("payDemSettle refuses a rail built without a prepared-transfer journal before any transfer", async () => {
+    const rail = await unjournaledRail();
+    const store = createIdempotencyStore(createInMemorySettlementLog());
+    const claim = vi.spyOn(store, "once");
+
+    let refusal: unknown;
+    try {
+      payDemSettle(rail, {}, { store });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toBeInstanceOf(DacsError);
+    expect(refusal).toMatchObject({
+      code: "settlement.unjournaled_rail",
+      message: expect.stringMatching(/journalPreparedTransfer.*allowUnjournaled.*a crash after the broadcast, before the settlement outcome is recorded, leaves no recorded transaction hash to recover from/),
+    });
+    expect(claim).not.toHaveBeenCalled();
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
-  it("payDemSettle over a hand-built rail declares nothing", () => {
-    const handBuilt = { address: WALLET, settle: vi.fn() };
-    expect(settlementBridgeTraits(payDemSettle(handBuilt, {}, { store: createIdempotencyStore(createInMemorySettlementLog()) }))).toEqual({});
+  it("payDemSettle settles over a rail without a journal when the caller allows it", async () => {
+    const settle = payDemSettle(await unjournaledRail(), {}, {
+      store: createIdempotencyStore(createInMemorySettlementLog()),
+      allowUnjournaled: true,
+    });
+
+    await expect(settle(request)).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: 42 });
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("payDemSettle refuses an allowUnjournaled that is not exactly true", async () => {
+    const rail = await unjournaledRail();
+    for (const allowUnjournaled of [false, "true", 1]) {
+      expect(() => payDemSettle(rail, {}, {
+        store: createIdempotencyStore(createInMemorySettlementLog()),
+        // @ts-expect-error the opt-out is a boolean
+        allowUnjournaled,
+      })).toThrow(expect.objectContaining({ code: "settlement.unjournaled_rail" }));
+    }
+    expect(sdk.transfer).not.toHaveBeenCalled();
   });
 });
 
@@ -1511,11 +1552,14 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
-  it("keeps the uncapped path without fee accounting when the edits are absent", async () => {
+  it("an uncapped payment whose confirmed record has no balance edits is not settled", async () => {
     confirmWith(undefined);
     const result = await (await railWith()).settle({ recipient: RECIPIENT, amount: AMOUNT.toString() });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      ok: false, message: "pay-dem execution was not established: the confirmed record's balance edits do not show the payer's debit",
+    });
+    expect(result).not.toHaveProperty("execution");
     expect(result).not.toHaveProperty("networkFeeOs");
-    expect(result).not.toHaveProperty("recordFeeOs");
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 });

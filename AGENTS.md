@@ -15,19 +15,20 @@ DACS here means Demos Agent Commerce Standards. It is not related to other softw
 | `src/` | The core TypeScript SDK, package name `@kynesyslabs/dacs`. Subpath exports declared in `package.json` "exports": `canonical`, `crypto`, `artifacts`, `identity`, `discovery`, `negotiate`, `rails`, `seller`, `commerce`, `registry`, `cli`, `substrate`, `wire`. Everything else, including `createAgent` (`src/agent/Agent.ts`), comes from the package root. `src/bin/dacs.ts` is the `dacs` command. |
 | `packages/dacs-node/` | `@kynesyslabs/dacs-node`: Node.js host contracts and adapters (filesystem, SQLite, HTTP envelope). |
 | `packages/create-dacs-agent/` | `create-dacs-agent`: project generator for the quickstart. |
-| `packages/dacs-seller/` | `@kynesyslabs/dacs-seller`: self-hosted seller kit (plain ESM JavaScript, `private: true`, loopback). |
-| `packages/dacs-client/` | `@kynesyslabs/dacs-client`: buyer purchase services and read-only diagnostics (plain ESM JavaScript, `private: true`). |
+| `packages/dacs-seller/` | `@kynesyslabs/dacs-seller`: self-hosted seller kit (plain ESM JavaScript, loopback). |
+| `packages/dacs-client/` | `@kynesyslabs/dacs-client`: buyer purchase services and read-only diagnostics (plain ESM JavaScript). |
+| `packages/dev-workspace-links/` | Private workspace member that only links the core package into the workspace for development; never released. |
 | `test/` | Root vitest suite and the `node --test` script and seller/client tests. |
 | `conformance/`, `vectors/` | Declared conformance register (`conformance/`) and the seller HTTP vector (`vectors/`). `npm run conformance:sync` clones the Standard's vectors into `vendor/DACS-Standard`. |
 | `docs/` | Design and operation notes. Start with `docs/about-the-testnet-release.md` and `docs/testnet-profile-tp1.md`. |
 | `tools/lint/` | Separate lint tool (own `package.json`, never shipped). |
-| `scripts/` | Build, release-check and test-runner scripts used by the npm scripts. |
+| `scripts/` | Build, release-check and test-runner scripts used by the npm scripts, and `fixed-price-x402-walkthrough.mjs`, a testnet walkthrough script run by hand. |
 
 The packages are not yet published to npm, so install from source.
 
 ## Install and run the checks from source
 
-Node `^22.22.2 || ^24.15.0` (avoid Node 25 or newer; see `CONTRIBUTING.md`). Use npm and the committed lockfile.
+Node `^22.22.2 || ^24.15.0`, the development floor rather than the package range (avoid Node 25 or newer; see `CONTRIBUTING.md`). Use npm and the committed lockfile.
 
 ```bash
 npm ci
@@ -61,7 +62,7 @@ npm run conformance:sync
 npm run seller:test
 ```
 
-`packages/dacs-client` has no root script. Its own `test` script (package.json) runs `check-hold.mjs` and then every test file in the package:
+`packages/dacs-client` has no root script. Its own `test` script (package.json) runs every test file in the package:
 
 ```bash
 npm test --workspace @kynesyslabs/dacs-client
@@ -85,6 +86,7 @@ Buyer:
 - `packages/dacs-client/src/index.mjs`: buyer purchase services and guidance helpers (`purchaseNext`, `protocolView`).
 - `docs/fixed-price-x402-coordinator.md` and `docs/fixed-price-offline-coordinator.md`: how the buyer and seller coordinators run.
 - `examples/hello-world.ts`: a small example.
+- `docs/fixed-price-x402-walkthrough.md`: walks through a generated live project on testnet. The page marks each step script, manual or not run, and lists what does not work yet, including the buy's doctor and its blocked checks.
 
 ## Rules
 

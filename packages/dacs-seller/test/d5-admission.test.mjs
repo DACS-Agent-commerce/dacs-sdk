@@ -11,7 +11,7 @@ const { sellerRecordsPurchaseResolver,sellerHeldEvidenceJobs }=await import('../
 const { sellerJournalIssuance }=await import('../src/devnet-demo/seller-issuance.mjs');
 const { acquireSellerStateLock,SELLER_STATE_LOCK_REFUSALS }=await import('../src/devnet-demo/seller-state-lock.mjs');
 async function directory(t){const root=await mkdtemp(join(tmpdir(),'d5-unit-'));t.after(()=>rm(root,{recursive:true,force:true}));return root;}
-const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const unpaid=(prePaymentOpen)=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen});
 const policyInputs=(resolvePurchase,paymentPhaseIndex)=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor});
 async function policy(t,{resolvePurchase=()=>null,limits={},paymentPhaseIndex=()=>2}={}){
@@ -57,8 +57,12 @@ test('A5 malformed bytes, a closed job, wrong chain, or excessive fee cannot be 
   assert.equal(await a(r),false,kind);assert.equal(prompts,0,kind);
  }
 });
-test('A6 Listing and manual-mode writes always need exact seller approval',async t=>{
- for(const [mode,artifactKind] of [['policy','Listing'],...['Listing','CompositeVerificationRecord','Deliverable'].map(kind=>['manual',kind])]){let called=0;const a=composeSellerApproval({mode,policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{called++;return false;}});assert.equal(await a({content:{artifactKind}}),false);assert.equal(called,1);}
+test('A6 manual-mode writes always need exact seller approval, and a policy-mode Listing needs one that records its answers',async t=>{
+ for(const kind of ['Listing','CompositeVerificationRecord','Deliverable']){let called=0;const a=composeSellerApproval({mode:'manual',policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{called++;return false;}});assert.equal(await a({content:{artifactKind:kind}}),false,kind);assert.equal(called,1,kind);}
+ let plain=0;const refusing=composeSellerApproval({mode:'policy',policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{plain++;return true;}});
+ await assert.rejects(refusing({content:{artifactKind:'Listing'}}),{code:'approval_refused',reason:'listing-answer-not-recorded'});assert.equal(plain,0,'a callback that records nothing is never asked');
+ let recording=0;const recorded=composeSellerApproval({mode:'policy',policy:{prepare:()=>assert.fail('policy ran')},manual:Object.assign(()=>{recording++;return false;},{approvedCreateRequests:async()=>[]})});
+ assert.equal(await recorded({content:{artifactKind:'Listing'}}),false);assert.equal(recording,1);
 });
 test('A7 paid-job policy refusal remains held for exact seller approval, which confirms and settles',async t=>{
  const {p,evidencePath}=await policy(t,{resolvePurchase:purchase,limits:{maxWriteTotalOs:'1000000000'}});let prompts=0;const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
@@ -69,7 +73,7 @@ test('A7 paid-job policy refusal remains held for exact seller approval, which c
  assert.deepEqual([confirmed.decision,confirmed.approvalMode,confirmed.policyHold],['approved','policy','write-fee-cap']);
 });
 test('L1 policy count and amount limits refuse context capacity before any ledger line',async t=>{
- for(const limits of [{maxWritesPerHour:1},{maxTotalOsPerHour:'4000000000'}]){
+ for(const limits of [{maxWritesPerHour:1},{maxWriteTotalOs:'4000000000',maxTotalOsPerHour:'4000000000'}]){
   const path=join(await directory(t),'ledger');const a=createSellerContextAdmission({evidencePath:path,sellerApproval:{mode:'policy',...limits},now:()=>T0});
   assert.match(await a.reserve({jobId:JOBS[0],effect:'a'.repeat(64),writes:2,hold:'x'}),/hourly/);await assert.rejects(readFile(path),{code:'ENOENT'});
  }
@@ -111,8 +115,8 @@ test('S3 a second seller-state owner refuses before any file is changed',async t
  await assert.rejects(acquireSellerStateLock(dir),{message:SELLER_STATE_LOCK_REFUSALS.held});assert.deepEqual(await readFile(join(dir,'seller-state.lock')),before);
 });
 test('L5 both pre-payment manual Vets convert their capacity at the exact two-write budget; a third cannot get sign authority',async t=>{
- const {p,evidencePath}=await policy(t,{limits:{maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}});
- const admission=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
+ const {p,evidencePath}=await policy(t,{limits:{maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}});
+ const admission=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
  assert.equal(await admission.reserve({jobId:JOBS[0],effect:'a'.repeat(64),writes:2,hold:'two'}),null);
  let prompts=0;const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
  for(const party of [buyer,seller]){const r=requestFor({artifactKind:'CompositeVerificationRecord',party});assert.equal(await a(r),true);assert.equal(await a.confirm(confirmationFor(r)),true);await a.settle(r,'spent');}
@@ -167,8 +171,8 @@ for(const change of [{jobId:JOBS[1]},{phase:'pay-dem'},{phaseIndex:-1},{listing:
  assert.equal(JSON.parse((await readFile(evidencePath,'utf8')).trim().split('\n').at(-1)).policyReason,'delivery-binding');assert.equal(rows.some(row=>row.signAuthorized),false);
 });
 test('L7 a sign-authorized preparation already holds budget against another context admission',async t=>{
- const {p,evidencePath}=await policy(t,{resolvePurchase:purchase,limits:{maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}}),r=requestFor({artifactKind:'SettlementEvidence',phase:'pay-dem'});assert.equal(await p.prepare(r),true);
- const before=await readFile(evidencePath,'utf8'),a=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
+ const {p,evidencePath}=await policy(t,{resolvePurchase:purchase,limits:{maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}}),r=requestFor({artifactKind:'SettlementEvidence',phase:'pay-dem'});assert.equal(await p.prepare(r),true);
+ const before=await readFile(evidencePath,'utf8'),a=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
  assert.equal(await a.reserve({jobId:JOBS[1],effect:'b'.repeat(64),writes:2,hold:'blocked'}),'hourly-write-limit');assert.equal(await readFile(evidencePath,'utf8'),before);
 });
 test('L8 context refusal ledger lines must retain their exact key and integer-time shape',()=>{

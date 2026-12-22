@@ -1,11 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { inspect } from 'node:util';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { agreementRequest, api, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { assertFenceFree, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
+import { agreementRequest, api, finalization, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { OperationError } = await import('../src/client-errors.mjs');
+const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
 const PHASES = ['sign', 'confirmTx', 'broadcastTx'];
 const SENTINEL_CODE = 'TEST_SENTINEL';
@@ -37,10 +44,10 @@ const refusedBeforeEffect = (w, result, code) => {
   assert.equal(w.node.confirms.length + w.node.broadcasts.length, 0, 'nothing transmitted');
 };
 // A seller whose qualify runs `onQualify(phase)` and then reports the connection it observed.
-async function qualifiedWorld(t, onQualify = () => {}) {
+async function qualifiedWorld(t, onQualify = () => {}, sessionOptions = {}) {
   let w;
   const qualify = async ({ phase }) => { await onQualify(phase); return w.currentOwner().local.connectionId; };
-  w = await gateWorld(t, { qualify });
+  w = await gateWorld(t, { qualify, sessionOptions });
   return w;
 }
 // Records the finalized debit the session's finalContent reports for each signature.
@@ -219,7 +226,7 @@ test("inside a pass, RPC-authentication header signatures reuse its fence lease 
 
 test("a missing or non-function refreshAuthority refuses effect_pass_invalid; a failing authority callback invokes no signer or fetch, keeps its cause and releases the owning fence", async t => {
   const w = await qualifiedWorld(t), lease = await w.currentOwner().acquireConnectionFence();
-  const base = { fence: lease, deadline: T0 + 1000, refreshAuthority: async () => {}, finalStop: async () => {}, synchronousChecks: [], feeCeilingOs: FEE_CEILING_OS };
+  const base = { fence: lease, deadline: T0 + 1000, refreshAuthority: async () => {}, finalStop: async () => {}, synchronousChecks: [], feeCeilingOs: FEE_CEILING_OS, context: defaultContext(w.session) };
   const invalid = error => error.code === 'effect_pass_invalid';
   assert.equal(typeof w.session.effectPass(base), 'object');
   for (const refreshAuthority of [undefined, null, 'authority', {}, 7]) assert.throws(() => w.session.effectPass({ ...base, refreshAuthority }), invalid);
@@ -229,7 +236,7 @@ test("a missing or non-function refreshAuthority refuses effect_pass_invalid; a 
   }
   assert.throws(() => w.session.runInEffectPass(w.session.effectPass(base), 'work'), { code: 'invalid_params' });
   lease.release();
-  const construction = { admission: w.admission, owner: w.owner, journal: w.journal(), approve: async () => true, clock: w.clock };
+  const construction = { admission: w.admission, owner: w.owner, journal: w.journal(), approve: async () => true, clock: w.clock, ...finalization };
   for (const value of ['nope', null, {}, 7]) {
     const key = mnemonicBytes();
     await assert.rejects(api.createNodeSellerComposition({ ...construction, key, approveConfirmedWrite: null, publications: sellerPublications(), qualify: value }), { code: 'invalid_params' });
@@ -294,7 +301,8 @@ test("through the real native session finalContent, an approved price of 50 DEM 
 
 test("with a nonzero separately approved native price, approved fees exactly 50 DEM sign and approved fees 50 DEM plus one OS refuse before the inner signature", async t => {
   for (const [ceilingOs, signs] of [[FEE_CEILING_OS, 1], [String(BigInt(FEE_CEILING_OS) - 1n), 0]]) {
-    const w = await qualifiedWorld(t), debits = captureDebits(t, w);
+    // The host ceiling covers the whole 52.5 DEM debit, so the pass's fee ceiling alone decides.
+    const w = await qualifiedWorld(t, undefined, { feeCeilingOs: '52500000000' }), debits = captureDebits(t, w);
     answerNetworkFee(w, 49);
     const result = await (await openPass(w, { pass: { feeCeilingOs: ceilingOs } })).run(() => sendNative(w));
     if (signs) {
@@ -336,11 +344,11 @@ test("a sentinel error thrown inside qualify, refreshAuthority, finalStop or a s
   assert.equal(atTransmission.node.confirms.length, 0);
 });
 
-test("both compositions expose effectPass and runInEffectPass as functions; the seller adds only transport, observer and paymentEvidenceAdapter", async t => {
+test("both compositions expose effectPass and runInEffectPass as functions; the seller adds only observer and paymentEvidenceAdapter", async t => {
   const seller = await qualifiedWorld(t), buyer = await gateWorld(t, { seller: false });
-  const buyerMembers = ['close', 'effectPass', 'internalCauseOf', 'runInEffectPass', 'wallet', 'walletFactory'];
+  const buyerMembers = ['close', 'effectBoundary', 'effectPass', 'internalCauseOf', 'runInEffectPass', 'transport', 'wallet', 'walletFactory', 'withheldReopen'];
   assert.deepEqual(Object.keys(buyer.session).sort(), buyerMembers);
-  assert.deepEqual(Object.keys(seller.session).sort(), [...buyerMembers, 'observer', 'paymentEvidenceAdapter', 'transport'].sort());
+  assert.deepEqual(Object.keys(seller.session).sort(), [...buyerMembers, 'observer', 'paymentEvidenceAdapter'].sort());
   for (const session of [seller.session, buyer.session]) for (const name of ['effectPass', 'runInEffectPass']) assert.equal(typeof session[name], 'function', name);
 });
 
@@ -373,7 +381,7 @@ test("a transmission whose request signal aborts while qualify runs is refused t
 test("effectPass refuses null options, a lease from another transport owner, a BigInt or Symbol deadline and a check list with holes as effect_pass_invalid", async t => {
   const w = await qualifiedWorld(t), other = await qualifiedWorld(t);
   const lease = await w.currentOwner().acquireConnectionFence(), foreignLease = await other.currentOwner().acquireConnectionFence();
-  const base = { fence: lease, deadline: T0 + 1000, refreshAuthority: async () => {}, finalStop: async () => {}, synchronousChecks: [], feeCeilingOs: FEE_CEILING_OS };
+  const base = { fence: lease, deadline: T0 + 1000, refreshAuthority: async () => {}, finalStop: async () => {}, synchronousChecks: [], feeCeilingOs: FEE_CEILING_OS, context: defaultContext(w.session) };
   assert.equal(typeof w.session.effectPass(base), 'object');
   assert.throws(() => w.session.effectPass(null), { code: 'effect_pass_invalid' }, 'null options');
   const patches = { 'a lease from another owner': { fence: foreignLease }, 'a BigInt deadline': { deadline: BigInt(T0 + 1000) },
@@ -463,4 +471,140 @@ test("a nested fence acquisition reuses only the pass's own fence: a caller outs
   });
   (await outside).release();
   assert.equal(granted, true);
+});
+
+test('a seller host that imports only the package export makes a job pass and sends through the seller composition', async t => {
+  const exported = await import('@kynesyslabs/dacs-client/node-wallet');
+  assert.equal(typeof exported.passContext, 'function');
+  const w = await gateWorld(t);
+  const context = exported.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
+  const result = await (await openPass(w, { pass: { context } })).run(() => w.send());
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(w.node.broadcasts.length, 1);
+});
+
+// Builds the sessions made until `restore()` (or the end of the test) on `subclass(Demos)`, a local subclass of the loaded SDK class;
+// `instances` lists every instance it constructs.
+async function onDemosSubclass(t, subclass) {
+  const loaded = await loadNodeDemos(), original = loaded.Demos, instances = [];
+  const Sub = subclass(original);
+  loaded.Demos = class extends Sub { constructor() { super(); instances.push(this); } };
+  const restore = () => { loaded.Demos = original; };
+  t.after(restore);
+  return { instances, restore };
+}
+// The SDK's own crypto for this instance, read through whatever `crypto` currently resolves to (a gate wrapper keeps the SDK prototype).
+const sdkCryptoOf = demos => Object.getPrototypeOf(demos.crypto).constructor.getInstance(demos._cryptoInstanceId);
+
+test("a Demos whose constructor hides crypto as an own non-enumerable data property and then assigns it (as demosdk 4.0.23 does) keeps the gate: 50 DEM plus one OS refuses with inner signatures 0, and the instance prints and serialises no key material", async t => {
+  // hideSecretFields(this, ['crypto']) followed by this.crypto = UnifiedCrypto.getInstance(id), on whichever SDK version is installed.
+  const { instances } = await onDemosSubclass(t, Demos => class TestHidingDemos extends Demos {
+    constructor() {
+      super();
+      const raw = sdkCryptoOf(this);
+      Object.defineProperty(this, 'crypto', { value: this.crypto, writable: true, enumerable: false, configurable: true });
+      this.crypto = raw;
+    }
+  });
+  const phrase = new TextDecoder().decode(mnemonicBytes());
+  for (const [ceilingOs, signs] of [[FEE_CEILING_OS, 1], [String(BigInt(FEE_CEILING_OS) - 1n), 0]]) {
+    const w = await qualifiedWorld(t);
+    answerNetworkFee(w, 48);
+    const result = await (await openPass(w, { pass: { feeCeilingOs: ceilingOs } })).run(() => sendAnchor(w));
+    if (signs) {
+      assert.equal(result.success, true, JSON.stringify(result));
+      assert.equal(w.signsInsideSign, 1);
+    } else refusedBeforeEffect(w, result, 'write-fee-cap');
+  }
+  assert.ok(instances.length >= 2);
+  for (const demos of instances) {
+    assert.equal(Object.hasOwn(demos, 'crypto'), false, 'crypto is read through the class accessor');
+    assert.ok(!Object.keys(demos).includes('crypto'));
+    const privateKey = demos.keypair?.privateKey;
+    const secrets = [phrase, ...(privateKey ? [Buffer.from(privateKey).toString('hex')] : [])];
+    for (const text of [JSON.stringify(demos), inspect(demos, { depth: 4 })]) {
+      for (const secret of secrets) assert.ok(!text.includes(secret), 'no key material');
+    }
+  }
+});
+
+test("a Demos whose crypto cannot be put behind the class accessor (a non-configurable own property, or an own accessor) is refused node_wallet_sdk_unguarded at session build, seller and buyer, with inner signatures 0", async t => {
+  const shapes = {
+    nonConfigurable: demos => ({ value: sdkCryptoOf(demos), writable: true, enumerable: false, configurable: false }),
+    ownAccessor: demos => { const raw = sdkCryptoOf(demos); return { get: () => raw, set() {}, enumerable: false, configurable: true }; },
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
+    const signs = [];
+    const { instances, restore } = await onDemosSubclass(t, Demos => class TestUnroutableDemos extends Demos {
+      constructor() {
+        super();
+        const descriptor = shape(this), raw = descriptor.value ?? descriptor.get();
+        t.mock.method(raw, 'sign', async () => { signs.push(name); throw new Error('TEST-inner-signature'); });
+        Object.defineProperty(this, 'crypto', descriptor);
+      }
+    });
+    for (const seller of [true, false]) {
+      let journal;
+      try {
+        await assert.rejects(gateWorld(t, { seller, journalWrap: opened => (journal = opened) }), error => {
+          assert.equal(error.code, 'node_wallet_sdk_unguarded', `${name}: ${error.stack}`);
+          assert.ok(error instanceof OperationError, name);
+          return true;
+        });
+      } finally {
+        // The refused build registers no cleanup of its own.
+        setPurchaseAdmission('held');
+        journal?.close();
+        if (journal) rmSync(dirname(journal.path), { recursive: true, force: true });
+      }
+    }
+    restore();
+    assert.equal(instances.length, 2, `${name}: one refused instance per composition`);
+    assert.deepEqual(signs, [], `${name}: no inner signature`);
+  }
+});
+
+test("the host's local admission refuses a request before it is marked dispatched: not_dispatched for a request whose attempt sent nothing, dispatched_no_ack only after the node was already sent a request of its attempt, and nothing is sent after the refusal", async t => {
+  const hostClosed = () => Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' });
+  // Runs one signature, confirmation and broadcast; the host's admission refuses at its first call once `refuseWhen(node)` holds.
+  const run = async refuseWhen => {
+    let w, seen = null;
+    w = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (seen === null && refuseWhen(w.node)) { seen = w.node.calls.length; throw hostClosed(); } } });
+    const result = await (await openPass(w)).run(() => w.send());
+    return { w, result, seen, stage: causesOf(w, result).find(error => error.stage)?.stage };
+  };
+  const control = await run(() => false);
+  assert.equal(control.result.success, true, 'the control signs and sends');
+  const buyer = await gateWorld(t, { seller: false });
+  assert.equal((await (await openPass(buyer)).run(() => buyer.send())).success, true, 'the buyer composition, which has no host admission, sends as before');
+  const afterFirstRead = await run(node => node.calls.length === 1);
+  // The number of preparation reads changes with the SDK. Observe the broadcast attempt's own nonce read.
+  const afterNonceRead = await run(node => node.confirms.length === 1 && node.calls.at(-1)?.body?.params[0].message === 'getAddressNonce');
+  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the broadcast nonce read', afterNonceRead]]) {
+    assert.notEqual(refused.result.success, true, name);
+    assert.ok(refused.seen !== null, `${name}: the host's admission refused`);
+    assert.ok(causesOf(refused.w, refused.result).some(error => error.reason === 'host-closed'), `${name}: the refusal carries the host-closed reason`);
+    assert.equal(refused.w.node.calls.length, refused.seen, `${name}: no node request after the refusal`);
+  }
+  assert.deepEqual([afterFirstRead.w.node.confirms.length, afterFirstRead.w.node.broadcasts.length], [0, 0]);
+  assert.deepEqual([afterNonceRead.w.node.confirms.length, afterNonceRead.w.node.broadcasts.length], [1, 0]);
+  assert.equal(afterFirstRead.stage, 'not_dispatched', 'a request refused before its attempt sent anything is not dispatched');
+  assert.equal(afterNonceRead.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
+});
+
+test("only the host's local admission finishes a refused broadcast withheld: a qualify or final stop refusal at the broadcast, in a seller or a buyer composition, leaves the lane at its dispatch intent, and the host's refusal at the same point finishes it withheld", async t => {
+  const refuseAtBroadcast = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
+  const laneAfter = async (w, pass) => {
+    await (await openPass(w, { pass })).run(() => w.send());
+    assert.equal(w.node.broadcasts.length, 0, 'nothing is transmitted');
+    const { stage, failure } = await w.lane();
+    return [stage, failure];
+  };
+  const unknown = ['broadcast-started', undefined];
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); })), unknown, 'a seller qualify refusal');
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t), { finalStop: refuseAtBroadcast }), unknown, 'a seller final stop refusal');
+  assert.deepEqual(await laneAfter(await gateWorld(t, { seller: false }), { finalStop: refuseAtBroadcast }), unknown, 'a buyer final stop refusal');
+  let hostClosed = false;
+  const host = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (hostClosed) throw Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' }); } });
+  assert.deepEqual(await laneAfter(host, { finalStop: ({ phase }) => { if (phase === 'broadcastTx') hostClosed = true; } }), ['failed', { withheld: true }], 'the host refusal');
 });

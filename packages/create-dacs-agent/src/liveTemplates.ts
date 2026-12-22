@@ -11,7 +11,7 @@ export interface LiveProjectTemplateOptions {
   runtimeGid: number;
 }
 
-const SDK_VERSION = "0.1.0-alpha.0";
+const SDK_VERSION = "0.1.0-alpha.1";
 const BETTER_SQLITE_VERSION = "12.6.2";
 const STANDARD_REVISION = "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20";
 const CONFIG_SCHEMA_VERSION = 1;
@@ -43,11 +43,13 @@ function packageJson(options: LiveProjectTemplateOptions): string {
       "dacs:upgrade": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/cli.js upgrade",
       "dacs:service": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/service.js",
       "dacs:smoke:offline": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/offline-smoke.js",
+      "dacs:authority": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/cli.js authority",
+      "dacs:authority:policy": "npm run build --silent && node --import @kynesyslabs/dacs-node/demos-loader dist/src/cli.js authority-policy",
     },
     dependencies: {
       "@kynesyslabs/dacs": SDK_VERSION,
       "@kynesyslabs/dacs-node": SDK_VERSION,
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/demosdk": "4.0.34",
       "better-sqlite3": BETTER_SQLITE_VERSION,
       ...(x402 ? {
         "@x402/core": "2.15.0",
@@ -517,8 +519,9 @@ export function serviceEndpoint(role: "buyer" | "seller"): string {
 }
 `;
 
-const DOCTOR_SOURCE = `import { constants } from "node:fs";
-import { access, lstat, open, readFile, statfs } from "node:fs/promises";
+const DOCTOR_SOURCE = `import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, lstat, open, readFile, rename, statfs, unlink } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
@@ -530,7 +533,7 @@ import {
   resolveRail,
   type WalletSpendStatusV1,
 } from "@kynesyslabs/dacs";
-import { canonicalizeDecimal, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { canonicalize, canonicalizeDecimal, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { FIXED_PRICE_X402_STANDARD_REVISION } from "@kynesyslabs/dacs/commerce";
 import {
   canonicalDemosAgentPublicKey,
@@ -547,6 +550,7 @@ import {
   createDacsRemoteWalletSpendAuthorityV2,
   createViemDacsX402BalanceReadClientV1,
   dacsLiveRailProfiles,
+  dacsWalletSpendPolicyHashV1,
   deriveDacsEvmRoleIdentityV1,
   establishDacsRoleServiceReadinessV1,
   estimateDacsFixedPriceDemosCostV1,
@@ -1730,6 +1734,179 @@ export async function runGeneratedDoctor(
     closeDoctorActors(actors);
   }
 }
+
+type PolicyFileRefusalV1 =
+  | "authority-policy-file-setting-missing"
+  | "authority-x402-profile-required"
+  | "authority-policy-actor-unavailable"
+  | "authority-policy-rail-unavailable"
+  | "authority-policy-rail-incompatible"
+  | "authority-policy-limits-invalid"
+  | "authority-policy-write-failed";
+
+export type GeneratedX402WalletSpendPolicyFileResultV1 =
+  | Readonly<{ status: "written"; path: string; policyHash: string }>
+  | Readonly<{ status: "refused"; reasonCode: PolicyFileRefusalV1 }>;
+
+type PayDemPolicyFileRefusalV1 =
+  | "authority-pay-dem-policy-file-setting-missing"
+  | "authority-pay-dem-profile-required"
+  | "authority-policy-actor-unavailable"
+  | "authority-policy-limits-invalid"
+  | "authority-policy-write-failed";
+
+export type GeneratedPayDemWalletSpendPolicyFileResultV1 =
+  | Readonly<{ status: "written"; path: string; policyHash: string }>
+  | Readonly<{ status: "refused"; reasonCode: PayDemPolicyFileRefusalV1 }>;
+
+type GeneratedWalletSpendPolicy = ReturnType<typeof configuredX402WalletSpendPolicy>;
+
+function policyFileRefused<Refusal extends string>(reasonCode: Refusal): Readonly<{
+  status: "refused";
+  reasonCode: Refusal;
+}> {
+  return Object.freeze({ status: "refused" as const, reasonCode });
+}
+
+function buyerRailEnabled(rail: GeneratedRailProfile): boolean {
+  try {
+    return dacsLiveRailProfiles(loadRoleConfig("buyer")).includes(rail);
+  } catch {
+    return false;
+  }
+}
+
+// The same rail, asset check and policy builder as the doctor's x402.service-limit check.
+async function buyerX402WalletSpendPolicy(
+  actors: DoctorActors,
+): Promise<GeneratedWalletSpendPolicy | PolicyFileRefusalV1> {
+  const stewardAuthority = configuredRailStewardAuthority();
+  const stewardPublicKey = stewardAuthority === undefined
+    ? null : canonicalDemosAgentPublicKey(stewardAuthority);
+  if (stewardAuthority === undefined || stewardPublicKey === null) {
+    return "authority-policy-rail-unavailable";
+  }
+  let rail: Awaited<ReturnType<typeof resolveRail>>;
+  try {
+    rail = await resolveRail(
+      RAIL_REGISTRY_INDEX_ADDRESS,
+      configuredX402RailId(),
+      createDacsDemosRailRegistryProviderV1({
+        runtime: actors.buyer.runtime,
+        stewardAuthority,
+        stewardPublicKey,
+      }),
+    );
+  } catch {
+    return "authority-policy-rail-unavailable";
+  }
+  if (rail.asset.kind !== "erc20" ||
+      rail.asset.chainId !== actors.buyer.evmIdentity.chainId) {
+    return "authority-policy-rail-incompatible";
+  }
+  try {
+    return configuredX402WalletSpendPolicy({
+      wallet: actors.buyer.evmIdentity.address.toLowerCase(),
+      chainId: loadRoleConfig("buyer").rail.requestedNetwork,
+      asset: rail.asset.contract.toLowerCase(),
+      decimals: rail.asset.decimals,
+    });
+  } catch {
+    return "authority-policy-limits-invalid";
+  }
+}
+
+// Writes a new private file beside the path, syncs it and renames it over the
+// path, so a reader sees the old file or the new one, never a partial one.
+async function replacePrivateFile(path: string, content: string): Promise<void> {
+  const temporary = path + "." + randomUUID() + ".tmp";
+  try {
+    const file = await open(temporary, "wx", 0o600);
+    try {
+      await file.writeFile(content, "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
+// Both rails' policy files are written the same way: canonical JSON, replaced whole.
+async function writePolicyFile(configured: string, policy: GeneratedWalletSpendPolicy) {
+  const path = resolve(configured);
+  try {
+    await replacePrivateFile(path, canonicalize(policy));
+  } catch {
+    return policyFileRefused("authority-policy-write-failed");
+  }
+  return Object.freeze({
+    status: "written" as const,
+    path,
+    policyHash: dacsWalletSpendPolicyHashV1(policy),
+  });
+}
+
+/**
+ * Writes the buyer's x402 wallet-spend policy, as canonical JSON, to
+ * DACS_WALLET_AUTHORITY_POLICY_FILE for the testnet authority service. It reads
+ * process.env, which src/config.ts fills from .env, and opens the doctor's
+ * actors read-only to resolve the rail and the buyer's EVM wallet.
+ *
+ * @returns "written" with the path and policy hash, or "refused" with a reason
+ *   code; a refusal leaves the policy file as it was.
+ */
+export async function writeGeneratedX402WalletSpendPolicyFileV1():
+    Promise<GeneratedX402WalletSpendPolicyFileResultV1> {
+  const configured = process.env.DACS_WALLET_AUTHORITY_POLICY_FILE;
+  if (configured === undefined || configured.trim() === "") {
+    return policyFileRefused("authority-policy-file-setting-missing");
+  }
+  if (!buyerRailEnabled("x402")) return policyFileRefused("authority-x402-profile-required");
+  const actors = await openDoctorActors("pre-start");
+  if (actors === undefined) return policyFileRefused("authority-policy-actor-unavailable");
+  let policy: GeneratedWalletSpendPolicy | PolicyFileRefusalV1;
+  try {
+    policy = await buyerX402WalletSpendPolicy(actors);
+  } finally {
+    closeDoctorActors(actors);
+  }
+  if (typeof policy === "string") return policyFileRefused(policy);
+  return writePolicyFile(configured, policy);
+}
+
+/**
+ * Writes the buyer's pay-dem wallet-spend policy, as canonical JSON, to
+ * DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE for the testnet authority service's
+ * DEM lane. It builds the policy the buyer's DEM client sends, for the buyer's
+ * Demos wallet, which it reads from the doctor's actors opened read-only. It
+ * reads no registry.
+ *
+ * @returns "written" with the path and policy hash, or "refused" with a reason
+ *   code; a refusal leaves the policy file as it was.
+ */
+export async function writeGeneratedPayDemWalletSpendPolicyFileV1():
+    Promise<GeneratedPayDemWalletSpendPolicyFileResultV1> {
+  const configured = process.env.DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE;
+  if (configured === undefined || configured.trim() === "") {
+    return policyFileRefused("authority-pay-dem-policy-file-setting-missing");
+  }
+  if (!buyerRailEnabled("pay-dem")) return policyFileRefused("authority-pay-dem-profile-required");
+  const actors = await openDoctorActors("pre-start");
+  if (actors === undefined) return policyFileRefused("authority-policy-actor-unavailable");
+  let policy: GeneratedWalletSpendPolicy;
+  try {
+    policy = configuredPayDemWalletSpendPolicy(actors.buyer.runtime.walletAddress);
+  } catch {
+    return policyFileRefused("authority-policy-limits-invalid");
+  } finally {
+    closeDoctorActors(actors);
+  }
+  return writePolicyFile(configured, policy);
+}
 `;
 
 const SETUP_SOURCE = `import { constants } from "node:fs";
@@ -2535,9 +2712,9 @@ async function safeLog(role: Role) {
 }
 
 async function endpointAvailable(role: Role, timeoutMs = 30_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   const endpoint = new URL("/health", serviceEndpoint(role));
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     try {
       const response = await fetch(endpoint, { signal: AbortSignal.timeout(1_000) });
       if (response.ok) return true;
@@ -2556,8 +2733,8 @@ async function stopRecord(record: LocalProcessRecord): Promise<"stopped" | "stal
   }
   if (!ownedCommand(record)) throw new Error("local-runtime-process-identity-mismatch");
   process.kill(record.pid, "SIGTERM");
-  const deadline = Date.now() + 15_000;
-  while (alive(record.pid) && Date.now() < deadline) {
+  const deadline = performance.now() + 15_000;
+  while (alive(record.pid) && performance.now() < deadline) {
     await new Promise((done) => setTimeout(done, 100));
   }
   if (alive(record.pid)) throw new Error("local-runtime-process-stop-timeout");
@@ -2976,6 +3153,7 @@ export async function checkGeneratedUpgradeV1(
 const CLI_SOURCE = `import { spawn } from "node:child_process";
 import { lstat, mkdir } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 
 import { VERSION } from "@kynesyslabs/dacs";
 import { canonicalizeDecimal } from "@kynesyslabs/dacs/canonical";
@@ -2983,9 +3161,11 @@ import { FIXED_PRICE_X402_STANDARD_REVISION } from "@kynesyslabs/dacs/commerce";
 import { generateCanonicalJobId, isCanonicalJobId } from "@kynesyslabs/dacs/negotiate";
 import {
   DACS_NODE_LIVE_PROFILE,
+  DacsWalletSpendTestnetAuthorityError,
   dacsLiveRailProfiles,
   formatDacsLiveDoctorTextV1,
   readDacsRoleServiceStatusesV1,
+  startDacsWalletSpendTestnetAuthorityV1,
   type DacsLiveDoctorReportV1,
 } from "@kynesyslabs/dacs-node";
 import { openDacsNodeSqliteDatabase } from "@kynesyslabs/dacs-node/sqlite";
@@ -2998,7 +3178,11 @@ import {
   loadRoleConfig,
   serviceEndpoint,
 } from "./config.js";
-import { runGeneratedDoctor } from "./doctor.js";
+import {
+  runGeneratedDoctor,
+  writeGeneratedPayDemWalletSpendPolicyFileV1,
+  writeGeneratedX402WalletSpendPolicyFileV1,
+} from "./doctor.js";
 import {
   executeGeneratedListingSetupV1,
   prepareGeneratedListingSetupV1,
@@ -3677,6 +3861,86 @@ async function uninstall(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+const PRINT_WITNESS_KEY_FLAG = "--print-witness-public-key";
+
+// Runs the testnet wallet-spend authority, with a lane for each rail whose
+// settings are set, until SIGINT or SIGTERM. With the witness flag it runs the
+// SDK's service bin instead, which prints the witness public key for
+// DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE and starts nothing.
+async function authority(args: readonly string[]): Promise<number> {
+  const printKey = args.length === 1 && args[0] === PRINT_WITNESS_KEY_FLAG;
+  if (args.length !== 0 && !printKey) {
+    process.stderr.write("usage: npm run dacs:authority [-- " + PRINT_WITNESS_KEY_FLAG + "]\\n");
+    return 2;
+  }
+  if (printKey) {
+    const bin = fileURLToPath(new URL(
+      "walletSpendTestnetServiceMain.js",
+      import.meta.resolve("@kynesyslabs/dacs-node"),
+    ));
+    return command(process.execPath, [bin, PRINT_WITNESS_KEY_FLAG]);
+  }
+  let service: Awaited<ReturnType<typeof startDacsWalletSpendTestnetAuthorityV1>>;
+  try {
+    service = await startDacsWalletSpendTestnetAuthorityV1();
+  } catch (error) {
+    if (!(error instanceof DacsWalletSpendTestnetAuthorityError)) throw error;
+    process.stderr.write(JSON.stringify({
+      status: "refused",
+      reasonCode: error.reasonCode,
+      ...(error.setting === undefined ? {} : { setting: error.setting }),
+    }) + "\\n");
+    return 1;
+  }
+  // Listen for the stop signals before announcing, so a signal sent on the
+  // "listening" line stops the service instead of killing the process.
+  const stopRequested = new Promise<void>((resolve) => {
+    process.once("SIGINT", () => resolve());
+    process.once("SIGTERM", () => resolve());
+  });
+  process.stdout.write(JSON.stringify({
+    status: "listening",
+    url: service.url,
+    authorityId: service.authorityId,
+    epoch: service.epoch,
+    witnessVerificationKey: service.witnessVerificationKey,
+    lineageKey: service.lineageKey,
+    policyHash: service.policyHash,
+    payDemLineageKey: service.payDem?.lineageKey,
+    payDemPolicyHash: service.payDem?.policyHash,
+  }) + "\\n");
+  await stopRequested;
+  await service.stop();
+  return 0;
+}
+
+const POLICY_FILE_WRITERS = Object.freeze([
+  ["x402", writeGeneratedX402WalletSpendPolicyFileV1],
+  ["pay-dem", writeGeneratedPayDemWalletSpendPolicyFileV1],
+] as const);
+
+// Writes the policy file of each rail this buyer uses, x402 first, and stops at
+// the first refusal. A file already written stays whole: each write is atomic.
+async function authorityPolicy(args: readonly string[]): Promise<number> {
+  if (args.length !== 0) {
+    process.stderr.write("usage: npm run dacs:authority:policy\\n");
+    return 2;
+  }
+  const rails = dacsLiveRailProfiles(loadRoleConfig("buyer"));
+  for (const [rail, write] of POLICY_FILE_WRITERS) {
+    if (!rails.includes(rail)) continue;
+    const result = await write();
+    if (result.status === "refused") {
+      process.stderr.write(JSON.stringify({ status: "refused", rail, reasonCode: result.reasonCode }) + "\\n");
+      return 1;
+    }
+    process.stdout.write(JSON.stringify({
+      status: "written", rail, path: result.path, policyHash: result.policyHash,
+    }) + "\\n");
+  }
+  return 0;
+}
+
 async function main(args = process.argv.slice(2)): Promise<void> {
   const [operation = "doctor", ...rest] = args;
   if (operation === "doctor") process.exitCode = await doctor(rest);
@@ -3700,6 +3964,10 @@ async function main(args = process.argv.slice(2)): Promise<void> {
     process.exitCode = await restore(rest);
   } else if (operation === "uninstall") {
     process.exitCode = await uninstall(rest);
+  } else if (operation === "authority") {
+    process.exitCode = await authority(rest);
+  } else if (operation === "authority-policy") {
+    process.exitCode = await authorityPolicy(rest);
   } else if (operation === "setup") process.exitCode = await guardedSetup(rest);
   else if (operation === "buy") process.exitCode = await guardedPurchase(rest);
   else if (operation === "doctor-funded") process.exitCode = await guardedFundedDoctor(rest);
@@ -4423,12 +4691,14 @@ const releaseMetadata = Object.freeze({
   supportedSqliteMigrationFrom: Object.freeze([1, 2, 3, 4, 5, 6, 7, 8]),
   breakingConfigurationChanges: Object.freeze([]),
 });
+// A registry release one prerelease step above the installed one, whatever that is.
+const NEWER_REGISTRY_VERSION = "${SDK_VERSION}.1";
 
 test("upgrade check proves compatible stores without writing", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
@@ -4482,7 +4752,7 @@ test("upgrade check blocks an unfinished irreversible effect", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
@@ -4639,6 +4909,18 @@ services:
       DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY: \${DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY:?set DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY}
       DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK: \${DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK:-0}
       DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE: /run/secrets/wallet-authority-token
+      DACS_WALLET_MAX_CONCURRENT_EFFECTS: \${DACS_WALLET_MAX_CONCURRENT_EFFECTS:-1}
+      DACS_WALLET_MAX_RETAINED_RESERVATIONS: \${DACS_WALLET_MAX_RETAINED_RESERVATIONS:-10000}
+      DACS_WALLET_ROLLING_WINDOW_MS: \${DACS_WALLET_ROLLING_WINDOW_MS:-86400000}
+      DACS_WALLET_MAX_ROLLING_EFFECTS: \${DACS_WALLET_MAX_ROLLING_EFFECTS:-10}
+      DACS_X402_WALLET_MINIMUM_RESERVE: \${DACS_X402_WALLET_MINIMUM_RESERVE:-0}
+      DACS_X402_WALLET_MAX_ROLLING_DEBIT: \${DACS_X402_WALLET_MAX_ROLLING_DEBIT:-10}
+      DACS_X402_WALLET_MAX_CUMULATIVE_DEBIT: \${DACS_X402_WALLET_MAX_CUMULATIVE_DEBIT:-100}
+      DACS_X402_WALLET_MAX_COUNTERPARTY_DEBIT: \${DACS_X402_WALLET_MAX_COUNTERPARTY_DEBIT:-25}
+      DACS_PAY_DEM_WALLET_MINIMUM_RESERVE: \${DACS_PAY_DEM_WALLET_MINIMUM_RESERVE:-5}
+      DACS_PAY_DEM_WALLET_MAX_ROLLING_DEBIT: \${DACS_PAY_DEM_WALLET_MAX_ROLLING_DEBIT:-25}
+      DACS_PAY_DEM_WALLET_MAX_CUMULATIVE_DEBIT: \${DACS_PAY_DEM_WALLET_MAX_CUMULATIVE_DEBIT:-100}
+      DACS_PAY_DEM_WALLET_MAX_COUNTERPARTY_DEBIT: \${DACS_PAY_DEM_WALLET_MAX_COUNTERPARTY_DEBIT:-25}
       DACS_LISTING_DRAFT_FILE: /run/dacs/listing-draft.json
       DACS_BUYER_SERVICE_URL: http://127.0.0.1:3101
       DACS_SELLER_SERVICE_URL: http://127.0.0.1:3102
@@ -4753,6 +5035,11 @@ DACS_WALLET_AUTHORITY_EPOCH=
 DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY=
 DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK=0
 DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE=
+DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE=
+DACS_WALLET_AUTHORITY_DATA_DIRECTORY=
+DACS_WALLET_AUTHORITY_POLICY_FILE=
+DACS_PAY_DEM_WALLET_AUTHORITY_DATA_DIRECTORY=
+DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE=
 DACS_SELLER_DEMOS_SECRET_FILE=
 DACS_SELLER_EVM_SECRET_FILE=
 DACS_FUNDED_DOCTOR_AUTHORITY=
@@ -4773,6 +5060,7 @@ DACS_BACKUP_AUTH_KEY_FILE=
         "DACS_BUYER_EVM_SECRET_FILE=", "DACS_SELLER_EVM_SECRET_FILE=",
         "DACS_SELLER_EVM_PAYEE=", "DACS_X402_", "DACS_EVM_",
         "DACS_FIXED_PRICE_AMOUNT=", "DACS_MAX_EVM_",
+        "DACS_WALLET_AUTHORITY_DATA_DIRECTORY=", "DACS_WALLET_AUTHORITY_POLICY_FILE=",
       ]
     : ["DACS_PAY_DEM_", "DACS_MAX_PAY_DEM_"];
   return configured.split("\n").filter((line) =>
@@ -4797,6 +5085,102 @@ secrets/*
 !secrets/README.md
 `;
 
+function testnetAuthorityReadme(options: LiveProjectTemplateOptions): string {
+  const x402 = options.rails !== "pay-dem";
+  const payDem = options.rails !== "x402";
+  const both = options.rails === "both";
+  const lanes = [
+    ...(x402 ? ["Base Sepolia (\`eip155:84532\`) for x402"] : []),
+    ...(payDem ? ["the Demos testnet (\`demos\`) for DEM"] : []),
+  ].join(" and ");
+  const checks = [
+    ...(x402 ? ["\`x402.service-limit\`"] : []),
+    ...(payDem ? ["\`pay-dem.service-limit\`"] : []),
+  ].join(" or ");
+  return `
+## Testnet authority service
+
+1. For testnet only, the SDK includes a file-backed wallet-spend authority
+   service that runs on this machine's loopback address. It runs
+   ${lanes}, each rail this project uses in its own lane,
+   with its own policy file and data directory. It is not the production
+   authority: its witness and state share one directory, and it does not
+   detect a restored old copy.${payDem ? `
+   At start it refuses a Demos node whose network identity is not the approved
+   Demos testnet (\`wallet-spend-testnet-authority-demos-network-mismatch\`).` : ""}
+2. Create two private files outside this project, mode 0600, owned by the
+   runtime user (DACS_RUNTIME_UID): a bearer token of at least 32 characters,
+   and a witness seed of 64 hexadecimal characters. Name them in
+   \`DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE\` and
+   \`DACS_WALLET_AUTHORITY_WITNESS_SEED_FILE\`. The generator creates neither.
+   Run every \`npm run dacs:authority\` command as that same user. The secret
+   loader refuses a file owned by another user (\`secret-file-owner-mismatch\`),
+   and \`npm run dacs:authority:policy\` also reads both roles' identity files.
+3. Set \`DACS_WALLET_AUTHORITY_URL\` to an \`http://127.0.0.1:<port>/\` address,
+   \`DACS_WALLET_AUTHORITY_ID\`, a new \`DACS_WALLET_AUTHORITY_EPOCH\`, and
+   \`DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK=1\`.${x402 ? `
+   For x402, set \`DACS_WALLET_AUTHORITY_DATA_DIRECTORY\` to a new directory
+   outside the role data directories, and \`DACS_WALLET_AUTHORITY_POLICY_FILE\`.
+   The x402 lane also reads \`DACS_EVM_RPC_URL\` and
+   \`DACS_X402_AUTHORIZATION_SEARCH_FROM_BLOCK\`, which the buyer already needs.` : ""}${payDem ? `
+   For DEM, set \`DACS_PAY_DEM_WALLET_AUTHORITY_DATA_DIRECTORY\` to a new
+   directory outside the role data directories${x402 ? " and the x402 one" : ""}, and
+   \`DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE\`. The DEM lane also reads
+   \`DACS_DEMOS_RPC_URL\`, which the roles already use.` : ""}
+4. Run \`npm run dacs:authority -- --print-witness-public-key\` and put the
+   printed key in \`DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY\`.
+5. Run \`npm run dacs:authority:policy\`, which writes the policy file of each
+   rail this project uses, then \`npm run dacs:authority\`, and keep the service
+   running while buying. Start the roles with \`npm run dacs:up\`. Before the
+   first purchase, run \`npm run dacs:doctor -- --phase post-start --for buy\`${both ? `,
+   adding \`--rail x402\` or \`--rail pay-dem\`,` : ""}
+   and buy on a rail only when its ${checks} check passes.
+   If the buyer's pins differ from the service, the buyer refuses the answer
+   only after the service has recorded the hold, and that hold then waits for
+   the rule in point 7. The doctor's check records nothing.
+6. Changing any wallet limit, the wallet or the rail asset changes the policy.
+   Write the policy again and start a new lineage: a new data directory and a
+   new epoch. A new lineage starts its spend totals from zero. The service
+   refuses a changed policy on an existing data directory. With Docker, also
+   restart the buyer (\`npm run dacs:down\`, then \`npm run dacs:up\`) so that it
+   reads the changed limit.${both ? ` This holds for both lanes, and both share
+   one epoch, so a new lineage is new data directories for both lanes and a new
+   epoch.` : ""}
+7. ${x402 ? `The x402 lane counts a payment only when the chain shows this purchase's
+   authorization nonce used in a final transaction that moves exactly the
+   agreed amount to the agreed payee. When it records a hold, it sets the
+   authorization's expiry (\`validBefore\`) from the chain's time, at most 24
+   hours later. This buyer asks for 120 seconds and signs only with that
+   expiry. An interrupted purchase keeps its wallet hold until the chain shows
+   the authorization cancelled, or the chain's time is past that expiry with
+   the authorization unused, and the 5-minute hold lease has ended. Only then
+   is the hold released, when the buyer next asks; with one purchase at a time,
+   buying waits until then. If the service prints \`hold-needs-operator\` with
+   \`wallet-spend-chain-nonce-used-unmatched\`, that nonce paid for something
+   else: the hold stays, and the wallet key should be treated as in use outside
+   this buyer.
+   ` : ""}${payDem ? `The DEM lane counts a payment only when the chain shows that transfer
+   executed: from the buyer's Demos wallet, to the agreed payee, for the exact
+   amount, with the fee the confirmed record shows. A DEM transfer carries no
+   expiry, so the DEM lane never releases a hold by time or on a claim alone.
+   At reserve it records the buyer wallet's next Demos transaction number, and
+   the buyer never sends a payment for that hold with any other number. If a
+   DEM purchase was interrupted and its payment never landed, send two
+   transactions from the buyer's Demos wallet (a 1 DEM transfer to itself is
+   the smallest). The first uses that number and the second moves the wallet
+   past it. The buyer then asks the service to release the hold. The service
+   releases it only when the chain shows the wallet past that number and the
+   transaction at that number pays nothing to the seller. Otherwise the hold
+   stays, and DEM buying waits until you start a new lineage (point 6). If the
+   service prints \`hold-needs-operator\` with a \`wallet-spend-dem-\` code,
+   check that transfer before buying again.
+   ` : ""}Never reuse an epoch.
+${both ? `8. One service on one address serves both lanes, because the buyer uses one
+   authority connection for both rails. Both lanes share the token, id, epoch
+   and witness key; each has its own policy file and data directory.
+` : ""}`;
+}
+
 function secretsReadme(options: LiveProjectTemplateOptions): string {
   const x402 = options.rails !== "pay-dem";
   return `# Role secrets
@@ -4814,10 +5198,13 @@ The buyer requires \`DACS_WALLET_AUTHORITY_URL\`, the operator-controlled
 \`DACS_WALLET_AUTHORITY_WITNESS_PUBLIC_KEY\` pins, plus a role-scoped bearer
 secret at \`DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE\`. The generated buyer speaks
 only the continuity-capable V2 authority protocol and has no V1 or filesystem
-fallback. The separately operated authority
-retains PostgreSQL credentials, wallet/chain lineage, policy migration and all
-authoritative accounting; never place those capabilities in this project or
-mount them into the buyer. Use HTTPS. Plain HTTP is accepted only for an
+fallback. In production, the separately operated
+authority retains PostgreSQL credentials, wallet/chain lineage, policy migration
+and all authoritative accounting, fenced by an independently rollback-resistant
+witness; never place those capabilities in this project or mount them into the
+buyer. The testnet service described below is not that authority: it keeps its
+state and witness in one local directory, uses no PostgreSQL, and does not
+detect a restored old copy. Use HTTPS. Plain HTTP is accepted only for an
 explicit loopback test/local authority with
 \`DACS_WALLET_AUTHORITY_ALLOW_INSECURE_LOOPBACK=1\`. The generated backup and
 restore commands cover actor data only and never select authority database state.
@@ -4831,7 +5218,7 @@ Backup and restore require a separate operator-owned
 characters, keep the file outside this project, and set mode 0600. It
 authenticates backup manifests but is not a buyer or seller protocol key.
 Do not persist a write-confirmation variable in .env or Compose.
-`;
+${testnetAuthorityReadme(options)}`;
 }
 
 function readme(options: LiveProjectTemplateOptions): string {
@@ -4928,9 +5315,14 @@ that exact retained purchase, repeat the same inputs with
 Funded doctor is a separate, optional one-anchor Demos smoke using a named
 disposable wallet. It is plan-only unless \`DACS_DOCTOR_FUNDED_CONFIRM=1\` is
 supplied for that invocation, always requires \`--max-cost-dem\`, and never
-authorizes setup or purchase. Reconcile an ambiguous exact run with
-\`--resume-run <printed-run-id>\`; reconciliation is read-only and cannot
-rebroadcast the smoke.
+authorizes setup or purchase. Recover an unfinished run by repeating the same
+\`--wallet\` and \`--max-cost-dem\` with \`--resume-run <printed-run-id>\`.
+When an earlier write's outcome is unknown, a resume first reconciles; that
+reconciliation is read-only. If it finds no landed write it reports
+\`reconciliation-cleared\`, and the next resume performs the write again.
+That write first settles any earlier broadcast kept in the wallet's write
+journal, reuses it if it landed and stops if it is still unresolved. Do not
+start a new run while an earlier one is unfinished.
 
 Upgrade check is read-only. It queries the public npm \`next\` manifests for all
 three exact-version DACS packages, compares their declared Standard, config and

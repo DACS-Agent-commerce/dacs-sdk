@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import { projectTemplates } from "./templates.js";
 import { publishCompleteStagingDirectory } from "./publication.js";
 
-export const CREATE_DACS_AGENT_VERSION = "0.1.0-alpha.0";
+export const CREATE_DACS_AGENT_VERSION = "0.1.0-alpha.1";
 export const OFFLINE_PROFILE = "dacs-sdk:fixed-price-offline:v1" as const;
 export const LIVE_PROFILE = "dacs-sdk:fixed-price-x402:v1" as const;
 

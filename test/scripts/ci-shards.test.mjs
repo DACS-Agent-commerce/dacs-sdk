@@ -1,13 +1,19 @@
-// scripts/ci-shards.mjs and scripts/ci-test-names.mjs: the shard split, and the per-test split of a long file.
+// scripts/ci-shards.mjs, scripts/ci-test-names.mjs and the shard entry of scripts/run-seller-tests.mjs: the shard
+// split, and the per-test split of a long file.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
-  EVENTS, SHARDS, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan, clientDir, clientFiles, plan, splitTests,
+  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan,
+  checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
 function scratch(t, files) {
   const dir = mkdtempSync(join(tmpdir(), "ci-shards-test-"));
@@ -37,10 +43,21 @@ test("listTests refuses files it cannot list exactly", (t) => {
     "skip.test.mjs": "import { test } from 'node:test'; test('a', () => {}); test.skip('b', () => {});",
     "describe.test.mjs": "import { describe, test } from 'node:test'; describe('d', () => test('a', () => {}));",
     "name.test.mjs": "import { test } from 'node:test'; test(() => {});",
+    "mock.test.mjs": "import test, { mock } from 'node:test'; test('a', () => mock.fn());",
+    "default-skip.test.mjs": "import test from 'node:test'; test('a', () => {}); test.skip('b', () => {});",
+    "default-describe.test.mjs": "import test from 'node:test'; test.describe('d', () => test('a', () => {}));",
   });
-  for (const file of ["skip.test.mjs", "describe.test.mjs", "name.test.mjs"]) {
+  for (const file of ["skip.test.mjs", "describe.test.mjs", "name.test.mjs", "mock.test.mjs", "default-skip.test.mjs", "default-describe.test.mjs"]) {
     assert.throws(() => listTests(file, dir), /ci-test-names: loading .* failed/, file);
   }
+});
+
+test("listTests lists a file that default-imports node:test, and runSome runs part of it", (t) => {
+  const dir = scratch(t, { "a.test.mjs": SAMPLE.replace("import { test } from 'node:test';", "import test from 'node:test';") });
+  assert.deepEqual(listTests("a.test.mjs", dir), SAMPLE_NAMES);
+  const { result, wrong } = runSome("a.test.mjs", SAMPLE_NAMES, ["gamma 2"], { cwd: dir });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(wrong, null);
 });
 
 test("exactPattern matches only its own name", () => {
@@ -86,11 +103,11 @@ test("assignUnits puts every whole file and every test of a split file in exactl
   assert.deepEqual(checkPartition("client", files, split).failures.filter((f) => !/listed in SPLIT_FILES/.test(f)), []);
 });
 
-test("seller files are never split, and assign keeps its file-list shape", () => {
-  assert.deepEqual(SPLIT_FILES.seller, []);
-  const lists = assign("seller", ["x.test.mjs", "y.test.mjs", "z.test.mjs"]);
+test("assign keeps its file-list shape and never splits a file", () => {
+  const files = ["x.test.mjs", "y.test.mjs", "z.test.mjs", ...SPLIT_FILES.seller];
+  const lists = assign("seller", files);
   assert.equal(lists.length, SHARDS.seller);
-  assert.deepEqual(lists.flat().sort(), ["x.test.mjs", "y.test.mjs", "z.test.mjs"]);
+  assert.deepEqual(lists.flat().sort(), [...files].sort());
 });
 
 test("plans the same shards for every event ci.yml runs on, and refuses any other event", () => {
@@ -111,4 +128,111 @@ test("this checkout: the plan has every client shard on node 22 and the split co
   for (const [file, names] of Object.entries(split)) assert.ok(names.length > 1, file);
   assert.deepEqual(checkPartition("client", files, split).failures, []);
   for (const file of SPLIT_FILES.client) assert.ok(!Object.hasOwn(WEIGHTS.client, file), `${file} has a whole-file weight`);
+});
+
+// Listing the split seller file loads its imports, so this needs npm run build first (ci.yml runs it after the build).
+test("this checkout: the plan has every seller shard on both legs and the split covers every seller test once", () => {
+  for (const event of EVENTS) {
+    const seller = plan(event).filter((entry) => entry.suite === "seller");
+    assert.deepEqual(seller.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.seller }, (_, i) => `${node} seller-${i + 1} ${i + 1}/${SHARDS.seller}`)), event);
+  }
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  assert.deepEqual(Object.keys(split), SPLIT_FILES.seller);
+  for (const [file, names] of Object.entries(split)) assert.ok(names.length > 1, file);
+  const { shards, failures } = checkPartition("seller", files, split);
+  assert.deepEqual(failures, []);
+  for (const file of SPLIT_FILES.seller) {
+    assert.ok(!Object.hasOwn(WEIGHTS.seller, file), `${file} has a whole-file weight`);
+    assert.ok(shards.filter((list) => list.some((entry) => entry.file === file)).length > 1, `${file} is spread over shards`);
+  }
+});
+
+// A file at the default weight counts as half a minute. These run for minutes, so planning them at the default left
+// the shard that held several of them past the job time limit.
+test("the seller files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
+    "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
+    "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.seller[file] >= atLeast, `${file} is planned at ${WEIGHTS.seller[file]} s`);
+  }
+});
+
+test("checkWeights refuses a seller file that has no recorded weight", () => {
+  const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
+  assert.deepEqual(checkWeights("seller", files.slice(0, 1), assignUnits("seller", files.slice(0, 1))), []);
+});
+
+test("checkWeights refuses a shard expected above the time budget, and accepts one at it", () => {
+  const file = "seller-host-native-delivery.test.mjs";
+  const tests = (count) => Array.from({ length: count }, (_, i) => `an unlisted test ${i}`);
+  const perTest = DEFAULT_TEST_WEIGHT;
+  const atBudget = (SHARD_BUDGET_MINUTES * 60) / perTest;
+  assert.deepEqual(checkWeights("seller", [file], [[{ file, tests: tests(atBudget) }]]), []);
+  assert.deepEqual(checkWeights("seller", [file], [[], [{ file, tests: tests(atBudget + 1) }]]),
+    [`seller shard 2/2: expected ${SHARD_BUDGET_MINUTES * 60 + perTest} s, above the ${SHARD_BUDGET_MINUTES} minute budget`]);
+});
+
+test("this checkout: every seller file has a recorded weight, and no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files, split)), []);
+});
+
+test("this checkout: no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  const overBudget = checkWeights("seller", files, assignUnits("seller", files, split)).filter((line) => line.includes("minute budget"));
+  assert.deepEqual(overBudget, []);
+});
+
+test("this checkout: no client or unit shard is expected above the time budget", async () => {
+  const client = await clientFiles();
+  assert.deepEqual(checkWeights("client", client, assignUnits("client", client)), []);
+  const unit = unitFiles();
+  assert.deepEqual(checkWeights("unit", unit, assignUnits("unit", unit)), []);
+});
+
+test("the seller runner refuses a shard count other than the planned one before it runs any test", () => {
+  const child = spawnSync(process.execPath, [join(repoRoot, "scripts/run-seller-tests.mjs")], {
+    cwd: repoRoot, encoding: "utf8", env: { ...process.env, DACS_SELLER_TEST_SHARD: `1/${SHARDS.seller + 1}` },
+  });
+  assert.notEqual(child.status, 0);
+  assert.match(child.stderr, new RegExp(`is not K/${SHARDS.seller} for the seller suite`));
+  assert.doesNotMatch(child.stdout, /^TAP version/m);
+});
+
+test("this checkout: the plan has every unit shard on both legs and the kit-client job once on node 22", () => {
+  for (const event of EVENTS) {
+    const unit = plan(event).filter((entry) => entry.suite === "unit");
+    assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
+      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`), ["22 kit-client-1 1/1"], event);
+  }
+});
+
+test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
+  const files = unitFiles();
+  assert.ok(files.length > 0);
+  assert.ok(files.every((file) => /^test\/.+\.test\.ts$/.test(file)), "every file is a root test/**/*.test.ts file");
+  assert.deepEqual(SPLIT_FILES.unit, []);
+  assert.deepEqual(checkPartition("unit", files, splitTests("unit", files, unitDir)).failures, []);
+  assert.deepEqual(assign("unit", files).flat().sort(), files);
+  for (const file of Object.keys(WEIGHTS.unit)) assert.ok(files.includes(file), `${file} has a weight but is not a unit test file`);
+});
+
+test("the unit runner refuses a shard count other than the planned one before it runs any test", () => {
+  const child = spawnSync(process.execPath, [join(repoRoot, "scripts/run-unit-tests.mjs")], {
+    cwd: repoRoot, encoding: "utf8", env: { ...process.env, DACS_UNIT_TEST_SHARD: `1/${SHARDS.unit + 1}` },
+  });
+  assert.notEqual(child.status, 0);
+  assert.match(child.stderr, new RegExp(`is not K/${SHARDS.unit} for the unit suite`));
+  assert.doesNotMatch(child.stdout, /RUN|Test Files/);
 });

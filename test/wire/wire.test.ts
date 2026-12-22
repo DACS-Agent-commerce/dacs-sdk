@@ -1,18 +1,20 @@
 // Route table, limits, signing domains and the TP-1 record of @kynesyslabs/dacs/wire.
 import { existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { posix } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import { COMPOSITE_DOMAIN_SEPARATORS, SIGNATURE_DOMAIN_SEPARATORS } from "../../src/crypto/index.js";
 import {
-  DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES,
-  findDacsSellerHttpRoute, isReadRoute, TESTNET_PROFILE_TP1, TP1_CAPABILITIES, TP1_DECLARATION, TP1_APPROVED_IDENTITY_RECORD,
-  TP1_PROFILE_REVISIONS, TP1_WIRE_PROFILE_KEYS, WireError,
+  DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES,
+  DACS_SELLER_SESSION_PATHS, findDacsSellerHttpRoute, isPreAgreementRoute, isReadRoute, TESTNET_PROFILE_TP1, TP1_CAPABILITIES,
+  TP1_DECLARATION, TP1_APPROVED_IDENTITY_RECORD, TP1_PROFILE_REVISIONS, TP1_WIRE_PROFILE_KEYS, WireError,
+  type DacsSellerHttpPath, type DacsSellerHttpRoute, type DacsSellerSessionPath,
 } from "../../src/wire/index.js";
 import * as wireExports from "../../src/wire/index.js";
 import * as approvalModule from "../../src/wire/approval.js";
 import * as profileModule from "../../src/wire/profile.js";
 import { faultCategory } from "../../src/errors.js";
+import { nodeWording, profileComposition, readResults, registerComposition } from "./tp1-wording.mjs";
 
 it("a wire refusal blames the counterparty, with its stable code and status", () => {
   const refusal = new WireError("peer_expired", 408, "detail");
@@ -36,7 +38,7 @@ it.each([
 
 describe("dacs-seller-http/v1 routes and limits", () => {
   it("keeps the plugin's seven routes and adds commit-on-signature, the context route, the context challenge route and discovery", () => {
-    expect(DACS_SELLER_HTTP_ROUTES.map((r) => `${r.method} ${r.path}${r.option ? ` [${r.option}]` : ""}`)).toEqual([
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth !== "session").map((r) => `${r.method} ${r.path}${r.option ? ` [${r.option}]` : ""}`)).toEqual([
       "POST /dacs/v1/agreements/proposals",
       "POST /dacs/v1/agreements/state",
       "POST /dacs/v1/commitments",
@@ -60,6 +62,32 @@ describe("dacs-seller-http/v1 routes and limits", () => {
     }
     expect(findDacsSellerHttpRoute("GET", "/dacs/v1/payments")).toBeNull();
     expect(findDacsSellerHttpRoute("POST", DACS_SELLER_DISCOVERY_PATH)).toBeNull();
+  });
+
+  it("only the four POST session targets are admitted as session transport routes", () => {
+    const sessionPaths = ["/dacs/v1/sessions/begin", "/dacs/v1/sessions/bootstrap", "/dacs/v1/sessions/identity", "/dacs/v1/sessions/commands"];
+    expect(DACS_SELLER_SESSION_PATHS).toEqual({ begin: sessionPaths[0], bootstrap: sessionPaths[1], identity: sessionPaths[2], commands: sessionPaths[3] });
+    expect(Object.isFrozen(DACS_SELLER_SESSION_PATHS)).toBe(true);
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "session")).toEqual(sessionPaths.map((path) =>
+      ({ path, method: "POST", auth: "session", effect: "read", option: null, maxRequestBodyBytes: 65536 })));
+    for (const path of sessionPaths) {
+      const row = findDacsSellerHttpRoute("POST", path);
+      expect(row?.auth, path).toBe("session");
+      expect(Object.isFrozen(row)).toBe(true);
+      expect(findDacsSellerHttpRoute("GET", path)).toBeNull();
+      expect([isReadRoute(path), isPreAgreementRoute(path)]).toEqual([false, false]);
+    }
+    for (const target of ["/dacs/v1/sessions/other", "/dacs/v1/sessions", "/dacs/v1/sessions/begin/", "/dacs/v1/sessions/begin?x=1", "/DACS/v1/sessions/commands"]) {
+      expect(findDacsSellerHttpRoute("POST", target), target).toBeNull();
+    }
+    // The session names stay out of the signed path object, and the signed rows keep their classification and have no body cap.
+    expect(Object.values(DACS_SELLER_HTTP_PATHS).filter((path) => sessionPaths.includes(path))).toEqual([]);
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => isPreAgreementRoute(r.path)).map((r) => r.path)).toEqual(["/dacs/v1/agreements/context", "/dacs/v1/agreements/context/challenge"]);
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth !== "session" && "maxRequestBodyBytes" in r)).toEqual([]);
+    expectTypeOf<DacsSellerHttpRoute["auth"]>().toEqualTypeOf<"signed" | "discovery" | "session">();
+    expectTypeOf<DacsSellerSessionPath>().toExtend<DacsSellerHttpRoute["path"]>();
+    expectTypeOf<DacsSellerSessionPath>().not.toExtend<DacsSellerHttpPath>();
+    expectTypeOf<DacsSellerHttpRoute["maxRequestBodyBytes"]>().toEqualTypeOf<number | undefined>();
   });
 
   it("keeps today's limits: 64 KiB request, 512 KiB response, 60 s messages, 24 h delegations", () => {
@@ -151,7 +179,8 @@ describe("TESTNET_PROFILE_TP1", () => {
     expect(TESTNET_PROFILE_TP1.network.approvedIdentityRecordDigests).toEqual(["4118a9181f5d6e475c446d44eebeb9fde703eba3fe4fde37ddfee40369f48066"]);
     expect(TESTNET_PROFILE_TP1.network.refusedChainIdentities).toEqual([]);
     expect(TESTNET_PROFILE_TP1.network.status).toMatch(/record approved on 2026-10-20 pinned/);
-    expect(TESTNET_PROFILE_TP1.network.composition).toContain("broadcast refusal is not checked");
+    const { seller, client } = nodeWording(readResults());
+    expect(TESTNET_PROFILE_TP1.network.composition).toBe(profileComposition(seller, client));
     expect(JSON.stringify(TESTNET_PROFILE_TP1)).not.toContain("834375ad6381d9eedbaea18bfe841416fe680e00fa74b09ab711fde45d08e8e2");
   });
 
@@ -196,7 +225,8 @@ describe("conformance/tp1-register.json", () => {
     }
     expect(register.network.record).toEqual(TP1_APPROVED_IDENTITY_RECORD);
     expect(register.network.canonicalDigest).toBe(TESTNET_PROFILE_TP1.network.approvedIdentityRecordDigests[0]);
-    expect(register.network.composition).toContain("broadcast refusal is not checked");
+    const { seller, client } = nodeWording(readResults());
+    expect(register.network.composition).toEqual(registerComposition(seller, client));
     expect(register.base).toEqual({ repo: "DACS-Standard", commit: TESTNET_PROFILE_TP1.base.commit, status: "proposed reference revision; composition qualification pending" });
     expect(register.rows.map((row: { id: string }) => row.id)).toEqual(["L1", "L2", "L3", "L4", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12"]);
     // Evidence is public ({repo, commit, path, lines} in a public repository) or
@@ -312,7 +342,7 @@ describe("import closure", () => {
     // runs, and the pure modules it loads: its pricing, RFQ and pay-alternative (APR-3) checks. None does I/O; the
     // built-in list above is unchanged.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
-    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
+    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^internal\/(?:deepFreeze|arrayBufferView|isRecord)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
     expect(modules.filter((module) => !allowed.test(module))).toEqual([]);
     for (const module of ["wire/index.ts", "wire/journal.ts", "wire/commitment.ts", "canonical/rawJson.ts", "artifacts/validators.ts", "negotiate/jobId.ts", "negotiate/commitment.ts"]) {
       expect(modules, module).toContain(module);
@@ -323,10 +353,11 @@ describe("import closure", () => {
 });
 
 describe("package export", () => {
-  it("adds ./wire and leaves every existing export as it was", () => {
+  it("adds ./wire and ./wire/node-endpoint and leaves every existing export as it was", () => {
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     expect(pkg.exports["./wire"]).toEqual({ types: "./dist/wire/index.d.ts", import: "./dist/wire/index.js" });
-    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire"]);
+    expect(pkg.exports["./wire/node-endpoint"]).toEqual({ types: "./dist/wire/node-endpoint.d.ts", import: "./dist/wire/node-endpoint.js" });
+    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"]);
   });
 
   it("ships no approval injection: approval.ts holds only the frozen approval list, and only profile.ts reads it", () => {
@@ -339,9 +370,10 @@ describe("package export", () => {
       if (typeof value === "function") expect((wireExports as Record<string, unknown>)[name], name).toBe(value);
     }
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    // The only wire modules with a package path are the entry point and the import-free endpoint leaf.
     for (const [key, target] of Object.entries(pkg.exports)) {
       expect(key).not.toContain("*");
-      expect(JSON.stringify(target)).not.toMatch(/dist\/wire\/(?!index\.)/);
+      expect(JSON.stringify(target)).not.toMatch(/dist\/wire\/(?!index\.|node-endpoint\.)/);
     }
     // Shipped code and the packages that will consume ./wire (src/, packages/)
     // and the scripts: only profile.ts imports the approval module, and nothing

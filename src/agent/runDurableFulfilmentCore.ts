@@ -30,6 +30,7 @@ import {
   type SellerFulfilmentSessionRecord,
 } from "../seller/fulfilmentAuditSource.js";
 import {
+  VetModeMismatchError,
   runFulfilmentCore,
   sellerFulfilmentAuditSourceViolation,
   sellerFulfilmentId,
@@ -1083,6 +1084,16 @@ function captureStore(source: FencedSessionStoreV2): FencedSessionStoreV2 {
   return Object.freeze(captured);
 }
 
+/** Most characters of a rejected Vet mode string that an error message repeats. */
+const UNSUPPORTED_VET_MODE_QUOTE_LIMIT = 64;
+
+/** The rejected Vet mode as error text: a string is cut and JSON-quoted, anything else is named by type. */
+function describeUnsupportedVetMode(value: unknown): string {
+  if (typeof value !== "string") return value === null ? "null" : `type ${typeof value}`;
+  const quoted = JSON.stringify(value.slice(0, UNSUPPORTED_VET_MODE_QUOTE_LIMIT));
+  return value.length > UNSUPPORTED_VET_MODE_QUOTE_LIMIT ? `${quoted}...` : quoted;
+}
+
 function captureDeps(source: DurableSellerFulfilmentDeps): DurableSellerFulfilmentDeps {
   const receiptStoreSource = source.receiptStore;
   const auditSourceProfile = source.auditSourceProfile;
@@ -1120,7 +1131,9 @@ function captureDeps(source: DurableSellerFulfilmentDeps): DurableSellerFulfilme
     throw new TypeError("receipt store, audit profile, or fulfilment signer is unavailable");
   }
   if (vetMode === null) {
-    throw new TypeError("the durable fulfilment Vet mode is unsupported");
+    throw new TypeError(
+      `the durable fulfilment Vet mode is unsupported: ${describeUnsupportedVetMode(source.vetMode)}`,
+    );
   }
   const claimSource = receiptStoreSource.claim;
   const inspectPermitSource = receiptStoreSource.inspectPermit;
@@ -1709,7 +1722,7 @@ class DurableCoordinator {
     // retained Vet provenance of the other mode from being continued.
     const vetModeViolation = sellerFulfilmentRetainedVetModeViolation(
       authority.handoff.auditSource, this.#deps.vetMode ?? SELLER_FULFILMENT_VET_MODES.counterparty);
-    if (vetModeViolation) throw new Error(`vet_mode_mismatch: ${vetModeViolation}`);
+    if (vetModeViolation) throw new VetModeMismatchError(vetModeViolation);
     if (this.#authority) {
       if (!exact(this.#authority.binding, authority.binding) ||
           this.#authority.handoffEncoded !== authority.handoffEncoded ||
@@ -3590,6 +3603,7 @@ class DurableCoordinator {
       }
       return result;
     } catch (error) {
+      if (error instanceof VetModeMismatchError) throw error;
       // Consumption may have committed before its response was lost. Inspecting
       // and binding the store-retained handoff closes that crash window without
       // trusting the caller's proposed handoff.
@@ -3602,7 +3616,8 @@ class DurableCoordinator {
           // consumed-authorization context and continue in this same run.
           return inspection;
         }
-      } catch {
+      } catch (recoveryError) {
+        if (recoveryError instanceof VetModeMismatchError) throw recoveryError;
         // Preserve the original ambiguous consumption error for `runFulfilmentCore`.
       }
       throw error;
@@ -5914,7 +5929,9 @@ async function runDurableFulfilmentInternal(
     await coordinator.release().catch(() => {});
     return {
       result: durableIndeterminate(
-        "durable-permit-inspection-failed",
+        error instanceof VetModeMismatchError
+          ? "durable-vet-mode-mismatch"
+          : "durable-permit-inspection-failed",
         String(error),
         coordinator.consumedPaymentAuthorization(),
       ),

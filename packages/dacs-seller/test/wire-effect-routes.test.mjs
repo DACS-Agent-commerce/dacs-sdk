@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { causeOf } from './helpers/refusal-body.mjs';
 import { spawnSync } from 'node:child_process';
 import DatabaseSync from 'better-sqlite3';
 import { NO_EFFECT_ERRORS, SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
@@ -15,8 +16,9 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, inspectWireOperation } from '@kynesysl
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerHttpHandler, endWireAttempt } from '../src/dacs/seller-http.mjs';
-import { SellerTransportError, createSellerTransportServerAuth, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+import { SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { BUYER, JOB, JOB2, PIN, SELLER, T0, accountingFixture, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 // The ordinary completion port runs on the real reservation coordinator, purchase capacity, SQL store and wire journal: no route
 // calls it here, so each test issues a request through the coordinator, captures its receipt and ends it directly.
@@ -400,7 +402,7 @@ test('a completed payments operation is revalidated read only before the stored 
   await w.verified(replayed);
   w.agent.revalidateCompletedAnswer = async () => { throw new SellerTransportError('seller_source_unavailable', 503, { cause: 'changed' }); };
   const refused = await w.request(PATHS.payments);
-  assert.deepEqual({ status: refused.status, error: refused.body.error, cause: refused.body.cause, signed: refused.signed }, { status: 503, error: 'seller_source_unavailable', cause: 'changed', signed: true });
+  assert.deepEqual({ status: refused.status, error: refused.body.error, cause: causeOf(refused.body), signed: refused.signed }, { status: 503, error: 'seller_source_unavailable', cause: 'changed', signed: true });
   assert.deepEqual(w.agent.calls, calls, 'no replay ran the payment again');
   assert.equal(operationOf(w, w.jobId, PATHS.payments).state, 'completed', 'the stored outcome stays');
 });
@@ -416,6 +418,19 @@ test('a completed payment answers only the claim it was made for: another transa
   assert.deepEqual({ status: other.status, error: other.body.error }, { status: 409, error: 'payment_already_recorded' });
   assert.deepEqual(revalidated, [], 'nothing is read for a claim the payment was not made for');
   assert.equal((await w.request(PATHS.payments)).status, 200, 'its own claim still replays');
+  assert.equal(operationOf(w, w.jobId, PATHS.payments).state, 'completed');
+});
+
+test('a completed payments operation answers a later claim for another transaction with its first outcome and runs no intake', async t => {
+  const w = await continuingWorld(t);
+  const first = await w.request(PATHS.payments);
+  assert.equal(first.status, 200);
+  const attemptFiles = () => w.journalFiles().filter(name => name.startsWith('o-'));
+  const calls = { ...w.agent.calls }, attempts = attemptFiles();
+  const later = await w.post(PATHS.payments, { ...w.bodyFor(PATHS.payments), txHash: derive('another-transaction') }, { jobId: w.jobId, agreementHash: w.agreementHash });
+  assert.deepEqual([later.status, later.text], [200, first.text], 'the first outcome is sent again');
+  assert.deepEqual(w.agent.calls, calls, 'the payment ran once');
+  assert.deepEqual(attemptFiles(), attempts, 'no new attempt file');
   assert.equal(operationOf(w, w.jobId, PATHS.payments).state, 'completed');
 });
 
@@ -445,7 +460,7 @@ for (const route of ['commitments', 'commitmentSignature']) {
     await w.verified(replayed);
     w.agent.revalidateCompletedAnswer = async () => { throw new SellerTransportError('seller_source_unavailable', 503, { cause: 'timeout' }); };
     const refused = await w.request(PATHS[route]);
-    assert.deepEqual({ status: refused.status, error: refused.body.error, cause: refused.body.cause }, { status: 503, error: 'seller_source_unavailable', cause: 'timeout' }, 'a source that fails withholds the answer');
+    assert.deepEqual({ status: refused.status, error: refused.body.error, cause: causeOf(refused.body) }, { status: 503, error: 'seller_source_unavailable', cause: 'timeout' }, 'a source that fails withholds the answer');
     assert.equal(refused.signed, true);
     assert.deepEqual(w.agent.calls, commits, 'no replay ran the commitment again');
   });
@@ -740,12 +755,12 @@ test('the state and buyer-copy routes reserve nothing and touch no journal', asy
 
 test('an agent without callable retainsPaymentWork or assertSettlementCredit is refused at construction', async t => {
   const w = await routeWorld(t);
-  const { wire } = w.handle, authentication = createSellerTransportServerAuth({ sellerSigner: { claim: WORLD_SELLER.claim, sign: WORLD_SELLER.sign }, listingPin: WORLD_PIN, store: w.handle.store, now: w.clock });
+  const { wire } = w.handle;
   for (const name of ['retainsPaymentWork', 'assertSettlementCredit']) for (const value of [undefined, 'not a function', {}]) {
     const agent = { ...w.agent, [name]: value };
-    assert.throws(() => createSellerHttpHandler(agent, { authentication, wire }), TypeError, `${name} ${typeof value}`);
+    assert.throws(() => createSellerHttpHandler(agent, { wire }), TypeError, `${name} ${typeof value}`);
   }
-  assert.equal(typeof createSellerHttpHandler(w.agent, { authentication, wire }), 'function', 'the complete agent constructs');
+  assert.equal(typeof createSellerHttpHandler(w.agent, { wire }), 'function', 'the complete agent constructs');
   assert.equal(w.journalFiles().length, 0);
 });
 
@@ -840,10 +855,9 @@ test('a completed proposal and commitment return only their own slot; an open at
 
 test('with the guard off, a directly composed handler answers kit_operation_guard_off on every effect route with no journal file and no accounting row', async () => {
   const handlerUrl = new URL('../src/dacs/seller-http.mjs', import.meta.url).href;
-  const options = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => !option.includes('kit-guard-fixture'));
   const probe = `import { createSellerHttpHandler } from ${JSON.stringify(handlerUrl)};
     try { createSellerHttpHandler({}); console.log('constructed'); } catch (error) { console.log(error.code); }`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { env: { ...process.env, NODE_OPTIONS: options.join(' ') }, encoding: 'utf8' });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { env: { ...process.env, NODE_OPTIONS: heldNodeOptions() }, encoding: 'utf8' });
   assert.equal(child.stdout.trim(), 'kit_operation_guard_off', child.stderr);
 });
 
@@ -962,7 +976,7 @@ test('a completed fixture payment at zero free capacity answers the same signed 
   w.script.observe = async () => ({ status: 'pending', reason: 'demos-pending' });
   for (let n = 0; n < 2; n++) {
     const refused = await w.send(PATHS.payments, signed);
-    assert.deepEqual([refused.status, refused.body.error, refused.body.cause, refused.signed], [503, 'seller_source_unavailable', 'unavailable', true]);
+    assert.deepEqual([refused.status, refused.body.error, causeOf(refused.body), refused.signed], [503, 'seller_source_unavailable', 'unavailable', true]);
     await assert.rejects(settled(), (error) => error.code === 'seller_source_unavailable');
   }
   assert.deepEqual(snapshot(), before);

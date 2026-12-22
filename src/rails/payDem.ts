@@ -19,8 +19,6 @@ import { DEMOS_TRANSACTION_RECORD_MAX_BYTES, readDemosTransactionRecord } from "
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from "./demosAddress.js";
 export { demosAddressFromClaim, normalizeDemosNativeAddress } from "./demosAddress.js";
 import {
-  declareSettlementBridge,
-  inheritSettlementBridge,
   settlementKey,
   type SettlementBinding,
   type SettlementEffectFence,
@@ -35,8 +33,24 @@ export const DEM_DECIMALS = 9;
 
 // Only this module owns the authority used by its factory and record reads.
 const executionAuthority = createPayDemExecutionAuthority();
-/** SDK-built rails: whether each was built with a prepared-transfer journal. A rail not in here declares nothing. */
+/**
+ * SDK-built rails: whether each was built with a prepared-transfer journal.
+ * `payDemSettle` refuses one built without it unless the caller opts out.
+ */
 const railJournals = new WeakMap<object, boolean>();
+
+type RailExecutionRead =
+  | Readonly<{ state: "executed"; blockNumber: number; totalDebitOs: bigint }>
+  | Readonly<{ state: "failed" | "unproven"; reason: string }>;
+type RailExecutionReader = (
+  txHash: string,
+  transfer: Readonly<{ payer: string; payee: string; amountOs: bigint; nonce: number; postFork: boolean }>,
+) => Promise<RailExecutionRead>;
+/**
+ * SDK-built rails: each one's own read of the node's status index and
+ * transaction record. `payDemSettle` confirms a retained success with it.
+ */
+const railExecutionReaders = new WeakMap<object, RailExecutionReader>();
 
 // Executed nonce whose account read had not caught up when its payment
 // returned, per RPC URL and payer. Shared by every rail in the process so the
@@ -66,6 +80,8 @@ const DACS_DEMOS_INCLUDED_STATE = "included";
 const DEMOS_EXECUTED_RECORD_STATUS = "confirmed";
 const DEMOS_FAILED_RECORD_STATUS = "failed";
 const MAX_RETAINED_PAY_DEM_AUDITS = 1024;
+// Most entries read from recovery history or from the prepared-transfer journal.
+const MAX_RETAINED_PAY_DEM_ATTEMPTS = 256;
 
 type AnyMethod = (...args: never[]) => unknown;
 
@@ -281,7 +297,9 @@ export interface PayDemSettlementRecoveryContext {
    * reconciliation must load the original prepared-transfer journal, check its
    * signed nonce and this exact hash/tuple, and throw if that journal is missing
    * or conflicting. Absence never authorizes preparing or submitting a transfer.
-   * Fresh settlement contexts omit this field.
+   * Before returning a success for it, the bridge also checks the journal
+   * entry and reads the node record itself. Fresh settlement contexts omit
+   * this field.
    */
   txHash?: string;
 }
@@ -353,9 +371,9 @@ export interface DemosTransferResult {
   failureProof?: DemosFailedRecordProof;
   /** The block height the tx landed at — the §9.5.9 finality witness. */
   blockNumber?: number;
-  /** Confirmed transfer amount plus the fee the chain debits, in integer OS. */
+  /** Transfer amount plus the fee the chain debits, as the node's record of the execution shows it, in integer OS. */
   totalDebitOs?: string;
-  /** The fee the confirmed record declares (`transaction_fee`), in integer OS; sent with `totalDebitOs`. */
+  /** The fee the confirmed record declares (`transaction_fee`), in integer OS; sent only with `totalDebitOs`. */
   recordFeeOs?: string;
   message?: string;
 }
@@ -735,9 +753,10 @@ export async function payDemSettleCore(
         totalDebitOs > maxTotalDebitOs)) {
     throw new DacsError("pay-dem transfer result has invalid total debit accounting");
   }
-  // The record's declared fee travels with the real debit, never alone.
+  // The record's declared fee travels with the real debit, never alone. The
+  // debit can travel alone when no confirmation was read before the broadcast.
   const recordFeeOs = recordFeeProperty.value;
-  if ((recordFeeOs === undefined) !== (totalDebitOs === undefined) ||
+  if ((recordFeeOs !== undefined && totalDebitOs === undefined) ||
       (recordFeeOs !== undefined &&
         (typeof recordFeeOs !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(recordFeeOs)))) {
     throw new DacsError("pay-dem transfer result has invalid record fee accounting");
@@ -780,6 +799,7 @@ export async function payDemSettleCore(
       payee: recipient,
       // No finality / blockNumber: inclusion was not observed, so no bft-final
       // evidence is minted for a possibly-unincluded payment.
+      ...(typeof messageProperty.value === "string" ? { message: messageProperty.value } : {}),
     };
   }
 
@@ -796,9 +816,8 @@ export async function payDemSettleCore(
     txRefKind: "demos",
     // networkFeeOs is what the chain debits beyond the amount; recordFeeOs is
     // the fee the record declares, which can differ.
-    ...(totalDebitOs === undefined
-      ? {}
-      : { networkFeeOs: (totalDebitOs - amountOs).toString(), recordFeeOs: recordFeeOs as string }),
+    ...(totalDebitOs === undefined ? {} : { networkFeeOs: (totalDebitOs - amountOs).toString() }),
+    ...(typeof recordFeeOs === "string" ? { recordFeeOs } : {}),
     ...(typeof messageProperty.value === "string" ? { message: messageProperty.value } : {}),
   });
 }
@@ -823,8 +842,10 @@ export interface PayDemRailConfig {
    * denomination and maximum debit have all been validated, and before the one
    * broadcast call. A rejection prevents broadcast. Funded operators use this
    * to persist the canonical hash and nonce needed for ambiguous-response
-   * recovery. Callers may omit it, but then cross-process hash/nonce recovery
-   * requires an equivalent application-owned durable rail record.
+   * recovery. `payDemSettle` refuses a rail built without it unless the caller
+   * passes `allowUnjournaled: true`. A caller of `rail.settle` may omit it, but
+   * then cross-process hash/nonce recovery requires an equivalent
+   * application-owned durable rail record.
    */
   journalPreparedTransfer?: (
     transfer: Readonly<PayDemPreparedTransfer>,
@@ -867,8 +888,8 @@ export interface PayDemPreparedTransfer {
   amountOs: string;
   /**
    * Wire denomination authenticated before broadcast for exact restart
-   * reconciliation. Current SDK rails always provide it; optionality preserves
-   * read compatibility with prepared checkpoints written by older prereleases.
+   * reconciliation. SDK rails always write it, and `payDemSettle` refuses to
+   * confirm a retained success from an entry without it.
    */
   denomination?: "os" | "dem";
   network: string;
@@ -890,12 +911,22 @@ export type PayDemRailResult = SettleResult & (
     ok: true;
     execution: "executed";
     /**
-     * Set when the payer's account nonce read timed out or was rejected before
-     * it reached the executed nonce. The payment is still final.
+     * Set when the debit the node record shows differs from the one confirmed
+     * before the broadcast (both figures are named; the settled fee is the
+     * node's), or when the payer's account nonce read timed out or was rejected
+     * before it reached the executed nonce. The payment is still final.
      */
     message?: string;
   }
-  | { ok: false; execution?: never }
+  | {
+    ok: false;
+    execution?: never;
+    /**
+     * Why execution was not established, when known: for example a node debit
+     * above the authorised maximum, naming the executed, maximum and confirmed figures.
+     */
+    message?: string;
+  }
 );
 
 export interface PayDemRail {
@@ -905,7 +936,8 @@ export interface PayDemRail {
    * Only rails returned by createPayDemRail are accepted by payDemSettle.
    * Settle one payment. Success requires reading the transaction record and
    * verifying literal `confirmed` status, hash, nonce, inclusion block, payer,
-   * payee and amount, then returning `execution: "executed"`. Status-index
+   * payee and amount, and the payer's debit in its balance edits, then
+   * returning `execution: "executed"`. Status-index
    * inclusion alone must return a not-ok outcome retaining the signed hash.
    */
   settle(
@@ -1110,9 +1142,9 @@ async function observeDemosTerminalByHash(
     statusRequestTimeoutMs: number;
   }>,
 ): Promise<ObservedDemosTerminal> {
-  const deadline = Date.now() + options.inclusionTimeoutMs;
+  const deadline = performance.now() + options.inclusionTimeoutMs;
   while (true) {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) return { state: "timeout" };
 
     const request = Promise.resolve().then(() =>
@@ -1153,7 +1185,7 @@ async function observeDemosTerminalByHash(
       }
     }
 
-    const afterRead = deadline - Date.now();
+    const afterRead = deadline - performance.now();
     if (afterRead <= 0) return { state: "timeout" };
     await wait(Math.min(options.inclusionPollIntervalMs, afterRead));
   }
@@ -1223,6 +1255,15 @@ function confirmedTransactionBinding(
   return binding.transaction;
 }
 
+/** Every present one of `from` and `from_ed25519_address` names `payer`, and at least one is present. */
+function bodyNamesPayer(body: Record<string, unknown>, payer: string): boolean {
+  const expectedPayer = normalizedDemosAccount(payer);
+  const payerFields = [body.from, body.from_ed25519_address]
+    .filter((field) => field != null);
+  return expectedPayer !== null && payerFields.length > 0 &&
+    payerFields.every((field) => normalizedDemosAccount(field) === expectedPayer);
+}
+
 function nativeTransferBodyMatches(
   transaction: Record<string, unknown>,
   input: Readonly<{
@@ -1247,14 +1288,10 @@ function nativeTransferBodyMatches(
     return false;
   }
 
-  const expectedPayer = normalizedDemosAccount(input.payer);
   const expectedPayee = normalizedDemosAccount(input.payee);
-  if (expectedPayer === null || expectedPayee === null) return false;
-  const payerFields = [body.from, body.from_ed25519_address]
-    .filter((field) => field != null);
+  if (expectedPayee === null) return false;
   if (
-    payerFields.length === 0 ||
-    payerFields.some((field) => normalizedDemosAccount(field) !== expectedPayer) ||
+    !bodyNamesPayer(body, input.payer) ||
     normalizedDemosAccount(body.to) !== expectedPayee ||
     (
       source === "confirmed"
@@ -1293,7 +1330,7 @@ function nativeTransferBodyMatches(
  * (2 DEM) while its edits remove the amount and a 1 DEM gas burn
  * (test/fixtures/demos-node2-records.json). An edit other than a balance or
  * nonce edit, a rollback, a credit to the payer, a malformed account or
- * amount, or edits without one removal of exactly the amount from the payer
+ * amount, or edits without at least one removal of exactly the amount from the payer
  * and one credit of exactly the amount to the payee give null.
  */
 function confirmedEditDebitOs(
@@ -1333,12 +1370,117 @@ function confirmedEditDebitOs(
     : null;
 }
 
+/**
+ * Payer's real total debit (amount plus the fee the chain removed) of a confirmed native send
+ * record, in OS, as a decimal string. The unit comes from the native payload's own encoding: a
+ * string payload is post-fork OS and a number payload is pre-fork DEM. Pure: no I/O.
+ * @returns null unless the record is `confirmed`, within the observation limits, and binds exactly
+ *   this hash, nonce, block, payer, payee and amount, with one removal and one credit of the amount.
+ */
+export function payDemConfirmedTotalDebitOs(record: unknown, expected: Readonly<{
+  txHash: string; nonce: number; blockNumber: number; payer: string; payee: string; amountOs: string;
+}>): string | null {
+  if (!transactionRecordWithinLimits(record) || !/^(?:0|[1-9][0-9]*)$/.test(expected.amountOs)) return null;
+  let snapshot: unknown;
+  try {
+    snapshot = snapshotCanonicalJsonRead(record, "pay-dem confirmed record");
+  } catch {
+    return null;
+  }
+  const identity = transactionIdentityBinding(snapshot, {
+    signedHash: expected.txHash,
+    signedNonce: expected.nonce,
+  });
+  if (identity.status !== "bound") return null;
+  const transaction = identity.transaction;
+  const payload = (transaction.content as { data?: [unknown, { args?: unknown[] }?] }).data?.[1]?.args?.[1];
+  if (transaction.status !== DEMOS_EXECUTED_RECORD_STATUS ||
+      confirmedNonce(transaction.blockNumber) !== expected.blockNumber ||
+      (typeof payload !== "string" && typeof payload !== "number")) return null;
+  const binding = {
+    payer: expected.payer,
+    payee: expected.payee,
+    amountOs: BigInt(expected.amountOs),
+    nonce: expected.nonce,
+    postFork: typeof payload === "string",
+  };
+  if (!nativeTransferBodyMatches(transaction, binding, "confirmed")) return null;
+  return confirmedEditDebitOs(transaction, binding)?.toString() ?? null;
+}
+
+/**
+ * Every account through which a confirmed body can credit someone: its `to`, a native send's recipient
+ * and each execution edit's account (removals included). Null when a native recipient or an edit
+ * account cannot be read.
+ */
+function namedRecipients(body: Record<string, unknown>): string[] | null {
+  const edits = body.gcr_edits;
+  if (!Array.isArray(edits)) return null;
+  const accounts: unknown[] = edits.map((edit: unknown) =>
+    (edit !== null && typeof edit === "object" ? (edit as Record<string, unknown>).account : null));
+  if (body.type === "native") {
+    accounts.push((body.data as [unknown, { args?: unknown[] }?] | undefined)?.[1]?.args?.[0]);
+  }
+  const recipients = accounts.map(normalizedDemosAccount).filter((account) => account !== null);
+  if (recipients.length !== accounts.length) return null;
+  const to = normalizedDemosAccount(body.to);
+  return to === null ? recipients : [...recipients, to];
+}
+
+/**
+ * Classifies the confirmed transaction `txHash` that took `nonce` for `payer`. Pure: no I/O.
+ * @returns "pays-payee" when it credits `payee` in any way (its `to`, a native send's recipient or
+ *   an execution edit's account), "other" when it does not, and null unless the record is
+ *   `confirmed`, within the observation limits, binds exactly this hash, nonce, block and payer, and
+ *   every native recipient and edit account in it can be read.
+ */
+export function payDemConfirmedNonceSlot(record: unknown, expected: Readonly<{
+  txHash: string; nonce: number; blockNumber: number; payer: string; payee: string;
+}>): "pays-payee" | "other" | null {
+  const payee = normalizedDemosAccount(expected.payee);
+  if (payee === null || !transactionRecordWithinLimits(record)) return null;
+  let snapshot: unknown;
+  try {
+    snapshot = snapshotCanonicalJsonRead(record, "pay-dem nonce slot record");
+  } catch {
+    return null;
+  }
+  const identity = transactionIdentityBinding(snapshot, {
+    signedHash: expected.txHash,
+    signedNonce: expected.nonce,
+  });
+  if (identity.status !== "bound" || identity.transaction.status !== DEMOS_EXECUTED_RECORD_STATUS ||
+      confirmedNonce(identity.transaction.blockNumber) !== expected.blockNumber) return null;
+  const body = identity.transaction.content as Record<string, unknown>;
+  if (!bodyNamesPayer(body, expected.payer)) return null;
+  const recipients = namedRecipients(body);
+  if (recipients === null) return null;
+  return recipients.includes(payee) ? "pays-payee" : "other";
+}
+
 /** The confirmed transfer's real total debit and the fee its record declares, both in OS. */
 interface ConfirmedDebit {
   /** Amount plus what the chain debits as fee: the payer's balance removals. */
   totalDebitOs: bigint;
   /** `transaction_fee` network + rpc + additional fee, as the record declares it. */
   recordFeeOs: bigint;
+}
+
+/** Names the debit confirmed before the broadcast, when one was. */
+function confirmedDebitClause(confirmedTotalDebitOs: bigint | string | undefined): string {
+  return confirmedTotalDebitOs === undefined
+    ? ""
+    : `; the debit confirmed before the broadcast was ${confirmedTotalDebitOs} OS`;
+}
+
+/** Names the executed debit, the authorised maximum and the confirmed debit. */
+function debitAboveMaximum(
+  executedDebitOs: bigint,
+  maxTotalDebitOs: bigint | string,
+  confirmedTotalDebitOs: bigint | string | undefined,
+): string {
+  return `the executed debit ${executedDebitOs} OS exceeds the authorised maximum ${maxTotalDebitOs} OS` +
+    confirmedDebitClause(confirmedTotalDebitOs);
 }
 
 function confirmedDebitFromValidity(
@@ -1380,7 +1522,7 @@ function confirmedDebitFromValidity(
 }
 
 type ObservedDemosExecution =
-  | Readonly<{ state: "executed" }>
+  | Readonly<{ state: "executed"; totalDebitOs: bigint }>
   | Readonly<{ state: "failed" }>
   | Readonly<{ state: "indeterminate"; reason: string; cause?: unknown }>;
 
@@ -1431,8 +1573,11 @@ function transactionRecordWithinLimits(root: unknown): boolean {
  * can report `included` for a transaction the node recorded as `failed`, so read
  * the node's transaction record for the retained signed hash. Only a
  * `confirmed` record at the observed inclusion block whose body is exactly the
- * prepared transfer is execution. A `failed` record bound the same way is not
- * settled. A record that is missing, pending, unreadable or malformed, or that
+ * prepared transfer, and whose balance edits (`content.gcr_edits`) show the
+ * payer's debit, is execution; that debit is returned as `totalDebitOs`. The
+ * record's declared fee is not read. Such a record without the payer's debit is
+ * indeterminate at once. A `failed` record bound the same way is not settled.
+ * A record that is missing, pending, unreadable or malformed, or that
  * carries another hash, is polled again within the budget; a stalled read, or
  * a confirmed or failed record for the signed hash whose nonce, block or body
  * does not bind the prepared transfer, is indeterminate at once. Like the
@@ -1483,11 +1628,11 @@ export async function observeDemosExecutionByHash(
     statusRequestTimeoutMs: number;
   }>,
 ): Promise<ObservedDemosExecution> {
-  const deadline = Date.now() + options.transactionRecordTimeoutMs;
+  const deadline = performance.now() + options.transactionRecordTimeoutMs;
   let pending = "transaction record was not observed";
   let readFailure: { cause: unknown } | undefined;
   while (true) {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) return { state: "indeterminate", reason: pending, ...readFailure };
 
     const request = Promise.resolve().then(() => getTxByHash(txHash));
@@ -1550,18 +1695,20 @@ export async function observeDemosExecutionByHash(
             reason: "transaction record does not match the prepared transfer",
           };
         }
-        if (Date.now() >= deadline) {
+        if (performance.now() >= deadline) {
           return { state: "indeterminate", reason: "transaction record observation timed out" };
         }
-        return record.status === DEMOS_FAILED_RECORD_STATUS
-          ? { state: "failed" }
-          : { state: "executed" };
+        if (record.status === DEMOS_FAILED_RECORD_STATUS) return { state: "failed" };
+        const totalDebitOs = confirmedEditDebitOs(identity.transaction, expected.transfer);
+        return totalDebitOs === null
+          ? { state: "indeterminate", reason: "the confirmed record's balance edits do not show the payer's debit" }
+          : { state: "executed", totalDebitOs };
       } else {
         pending = "transaction record has no terminal execution status";
       }
     }
 
-    const afterRead = deadline - Date.now();
+    const afterRead = deadline - performance.now();
     if (afterRead <= 0) return { state: "indeterminate", reason: pending, ...readFailure };
     await wait(Math.min(options.inclusionPollIntervalMs, afterRead));
   }
@@ -1718,6 +1865,39 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     throw new DacsError("pay-dem wallet returned an invalid payer address");
   }
   const unreadNonceKey = JSON.stringify([rpc, normalizedDemosAccount(address)]);
+  const terminalTiming = { inclusionTimeoutMs, inclusionPollIntervalMs, statusRequestTimeoutMs };
+  const observeExecution = (
+    txHash: string,
+    blockNumber: number,
+    transfer: Parameters<RailExecutionReader>[1],
+  ) => {
+    const recordDeadline = performance.now() + transactionRecordTimeoutMs;
+    return observeDemosExecutionByHash(
+      txHash,
+      (hash) => readDemosTransactionRecord(rpc, hash,
+        Math.max(1, Math.min(statusRequestTimeoutMs, recordDeadline - performance.now())), fetchRecord),
+      { blockNumber, transfer },
+      { transactionRecordTimeoutMs, inclusionPollIntervalMs, statusRequestTimeoutMs },
+    );
+  };
+  // Reads a transaction this rail may have sent in an earlier process, the
+  // same way a transfer reads its own after the broadcast. It sends nothing.
+  const readExecution: RailExecutionReader = async (txHash, transfer) => {
+    const terminal = await observeDemosTerminalByHash(txHash, nodeCall, terminalTiming);
+    if (terminal.state === "timeout") {
+      return { state: "unproven", reason: "inclusion was not observed before the timeout" };
+    }
+    if (terminal.state === "failed") {
+      return { state: "failed", reason: "the status index reports the transaction failed" };
+    }
+    const execution = await observeExecution(txHash, terminal.blockNumber, transfer);
+    if (execution.state === "executed") {
+      return { state: "executed", blockNumber: terminal.blockNumber, totalDebitOs: execution.totalDebitOs };
+    }
+    return execution.state === "failed"
+      ? { state: "failed", reason: "the transaction record reports it failed" }
+      : { state: "unproven", reason: execution.reason };
+  };
 
   const client: DemosNativeClient = {
     address,
@@ -1871,7 +2051,9 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         payee: canonicalPayee,
         amountOs: amountOs.toString(),
         denomination: postFork ? "os" : "dem",
-        network: network ?? "demos",
+        // The recovery context carries this payment's own label, which
+        // payDemSettleCore has already bound to the call.
+        network: recovery?.network ?? network ?? "demos",
         ...(effectiveMaxTotalDebitOs === undefined
           ? {}
           : { maxTotalDebitOs: effectiveMaxTotalDebitOs.toString() }),
@@ -1884,16 +2066,17 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         ...(recovery === undefined ? {} : { recovery }),
       }) satisfies Readonly<PayDemPreparedTransfer>;
 
-      // This is the last operation before the only irreversible call. A funded
-      // runner's hook fsyncs hash + nonce and the already-validated immutable
-      // transfer facts. Any journal failure aborts before broadcast.
+      // This is the last operation before the only irreversible call. The
+      // caller's `journalPreparedTransfer` hook, when set, durably records hash
+      // + nonce and the already-validated immutable transfer facts. Any journal
+      // failure aborts before broadcast.
       const preparedJournal = invocationJournal ?? journalPreparedTransfer;
       if (preparedJournal) await preparedJournal(prepared);
       if (assertCurrentBeforeBroadcast) await assertCurrentBeforeBroadcast();
 
-      // Start exactly one submission. Do not await the HTTP response: demosdk's
-      // transport has no request timeout, so the response can remain pending
-      // after the transaction has already landed. The attached handlers absorb a
+      // Start exactly one submission. Do not await the HTTP response: the pinned
+      // demosdk's 120-second per-attempt timeout cannot establish whether a
+      // transaction landed. The attached handlers absorb a
       // late fulfilment/rejection; inclusion is established independently below
       // from the pre-journaled signed hash, and ambiguity never authorises a
       // second submission.
@@ -1904,11 +2087,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         () => undefined,
       );
 
-      const terminal = await observeDemosTerminalByHash(txHash, nodeCall, {
-        inclusionTimeoutMs,
-        inclusionPollIntervalMs,
-        statusRequestTimeoutMs,
-      });
+      const terminal = await observeDemosTerminalByHash(txHash, nodeCall, terminalTiming);
       if (terminal.state === "timeout") {
         return {
           ok: false,
@@ -1931,18 +2110,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       // `included` is not execution: the node can include the signed
       // transaction and record it failed. Require the transaction record to
       // show this exact prepared transfer executed before reporting success.
-      const recordDeadline = Date.now() + transactionRecordTimeoutMs;
-      const execution = await observeDemosExecutionByHash(
-        txHash,
-        (hash) => readDemosTransactionRecord(rpc, hash,
-          Math.max(1, Math.min(statusRequestTimeoutMs, recordDeadline - Date.now())), fetchRecord),
-        { blockNumber: terminal.blockNumber, transfer: transferBinding },
-        {
-          transactionRecordTimeoutMs,
-          inclusionPollIntervalMs,
-          statusRequestTimeoutMs,
-        },
-      );
+      const execution = await observeExecution(txHash, terminal.blockNumber, transferBinding);
       if (execution.state === "failed") {
         return executionAuthority.attest<DemosTransferResult>({
           ok: false,
@@ -1984,25 +2152,39 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         unreadExecutedNonces.delete(unreadNonceKey);
       }
 
+      // The node record is what executed. A debit above the authorised
+      // maximum is reported and left unresolved; it is never resent.
+      const executedDebitOs = execution.totalDebitOs;
+      const confirmedTotalDebitOs = confirmedDebitOs?.totalDebitOs;
+      if (effectiveMaxTotalDebitOs !== undefined && executedDebitOs > effectiveMaxTotalDebitOs) {
+        return {
+          ok: false,
+          state: "indeterminate",
+          hash: txHash,
+          message: "pay-dem execution was not established: " +
+            debitAboveMaximum(executedDebitOs, effectiveMaxTotalDebitOs, confirmedTotalDebitOs),
+        };
+      }
+      const messages = [
+        ...(confirmedTotalDebitOs === undefined || confirmedTotalDebitOs === executedDebitOs
+          ? []
+          : [`pay-dem: settled with the executed debit ${executedDebitOs} OS${confirmedDebitClause(confirmedTotalDebitOs)}`]),
+        ...(nonceRead.status === "fulfilled"
+          ? []
+          : [nonceRead.status === "timeout"
+            ? `pay-dem: account nonce read did not reach ${signedNonce} before nonceVisibilityTimeoutMs; payment is final`
+            : `pay-dem: account nonce read for ${signedNonce} was rejected; payment is final`]),
+      ];
+
       return executionAuthority.attest<DemosTransferResult>({
         ok: true,
         state: "included",
         execution: "executed",
         hash: txHash,
         blockNumber: terminal.blockNumber,
-        ...(confirmedDebitOs === null
-          ? {}
-          : {
-            totalDebitOs: confirmedDebitOs.totalDebitOs.toString(),
-            recordFeeOs: confirmedDebitOs.recordFeeOs.toString(),
-          }),
-        ...(nonceRead.status === "fulfilled"
-          ? {}
-          : {
-            message: nonceRead.status === "timeout"
-              ? `pay-dem: account nonce read did not reach ${signedNonce} before nonceVisibilityTimeoutMs; payment is final`
-              : `pay-dem: account nonce read for ${signedNonce} was rejected; payment is final`,
-          }),
+        totalDebitOs: executedDebitOs.toString(),
+        ...(confirmedDebitOs === null ? {} : { recordFeeOs: confirmedDebitOs.recordFeeOs.toString() }),
+        ...(messages.length === 0 ? {} : { message: messages.join("; ") }),
       });
     },
   };
@@ -2039,6 +2221,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     },
   };
   railJournals.set(rail, journalPreparedTransfer !== undefined);
+  railExecutionReaders.set(rail, readExecution);
   return executionAuthority.register(rail);
 }
 
@@ -2192,8 +2375,9 @@ function capturePayDemResult(
 
   return {
     ok: result.ok,
+    // The proof is a flat record. A frozen copy can be both kept and returned.
     ...(result.errorClass === "permanent" ? { errorClass: "permanent" as const,
-      failureProof: result.failureProof as DemosFailedRecordProof } : {}),
+      failureProof: Object.freeze({ ...(result.failureProof as DemosFailedRecordProof) }) } : {}),
     txHash,
     chainId: context.network,
     payer: context.payer,
@@ -2280,12 +2464,18 @@ function captureFreshPayDemResult(
   return captured;
 }
 
-/** A native transfer cannot supersede another retained transaction. */
-function retainedPayDemHash(req: SettleRequest, network: string): string | undefined {
+/**
+ * A native transfer cannot supersede another retained transaction. Returns the
+ * one retained hash, and whether any history entry records a success for it.
+ */
+function retainedPayDemHash(
+  req: SettleRequest,
+  network: string,
+): { txHash: string; claimedSuccess: boolean } | undefined {
   const prior = stableDataProperty(req, "priorAttempts", "pay-dem recovery history");
   if (!prior.found || prior.value === undefined) return undefined;
   if (!Array.isArray(prior.value) || nodeTypes.isProxy(prior.value) ||
-      prior.value.length === 0 || prior.value.length > 256) {
+      prior.value.length === 0 || prior.value.length > MAX_RETAINED_PAY_DEM_ATTEMPTS) {
     throw new DacsError("pay-dem recovery history must contain 1–256 transaction attempts");
   }
   // Refuse oversized or exotic members before cloning/canonicalizing any payload.
@@ -2308,6 +2498,7 @@ function retainedPayDemHash(req: SettleRequest, network: string): string | undef
   }
   const attempts = snapshotCanonicalJsonRead(prior.value, "pay-dem recovery history");
   let retained: string | undefined;
+  let claimedSuccess = false;
   for (const attempt of attempts as unknown[]) {
     if (attempt === null || typeof attempt !== "object" || Array.isArray(attempt)) {
       throw new DacsError("pay-dem recovery history has a malformed attempt");
@@ -2322,8 +2513,167 @@ function retainedPayDemHash(req: SettleRequest, network: string): string | undef
       throw new DacsError("pay-dem recovery history contains conflicting native transactions; refusing reuse or rebroadcast");
     }
     retained = hash;
+    claimedSuccess ||= record.ok === true;
   }
-  return retained;
+  return retained === undefined ? undefined : { txHash: retained, claimedSuccess };
+}
+
+/** Canonical decimal OS text: no sign, prefix, whitespace or leading zero. */
+function isOsText(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|[1-9][0-9]*)$/.test(value);
+}
+
+const PREPARED_TRANSFER_KEYS = new Set([
+  "txHash", "nonce", "payer", "payee", "amountOs", "denomination", "network",
+  "maxTotalDebitOs", "confirmedTotalDebitOs", "confirmedRecordFeeOs", "recovery",
+]);
+const RECOVERY_CONTEXT_KEYS = [
+  "railId", "jobId", "phaseIndex", "settlementKey", "network", "payer", "payee", "amountOs",
+] as const;
+
+/**
+ * The one prepared-transfer record for `txHash` in a journal read, checked
+ * against this job's recovery context. Throws a `DacsError` when the read is
+ * malformed, holds no or conflicting records, or the record names other terms.
+ */
+function retainedPreparedTransfer(
+  reply: unknown,
+  txHash: string,
+  context: Readonly<PayDemSettlementRecoveryContext>,
+): PayDemPreparedTransfer {
+  if (!Array.isArray(reply) || nodeTypes.isProxy(reply) || reply.length > MAX_RETAINED_PAY_DEM_ATTEMPTS) {
+    throw new DacsError(
+      `pay-dem prepared-transfer read must be an array of at most ${MAX_RETAINED_PAY_DEM_ATTEMPTS} entries`,
+    );
+  }
+  // After the snapshot every value is plain JSON.
+  const entries = snapshotCanonicalJsonRead(reply, "pay-dem prepared-transfer read") as unknown[];
+  let found: Record<string, unknown> | undefined;
+  for (const value of entries) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new DacsError("pay-dem prepared-transfer read has an entry that is not an object");
+    }
+    const entry = value as Record<string, unknown>;
+    if (canonicalDemosTxHash(entry.txHash) !== txHash) continue;
+    if (found !== undefined && JSON.stringify(found) !== JSON.stringify(entry)) {
+      throw new DacsError("pay-dem journal has conflicting prepared-transfer records for the retained transaction");
+    }
+    found = entry;
+  }
+  if (found === undefined) {
+    throw new DacsError("pay-dem journal has no prepared-transfer record for the retained transaction");
+  }
+  if (Object.keys(found).some((key) => !PREPARED_TRANSFER_KEYS.has(key))) {
+    throw new DacsError("pay-dem prepared-transfer record has unknown fields");
+  }
+  const nonce = found.nonce;
+  if (typeof nonce !== "number" || !Number.isSafeInteger(nonce) || nonce < 0) {
+    throw new DacsError("pay-dem prepared-transfer record has no valid nonce");
+  }
+  if (found.denomination !== "os" && found.denomination !== "dem") {
+    throw new DacsError("pay-dem prepared-transfer record has no valid denomination");
+  }
+  if (typeof found.amountOs !== "string" || !/^[1-9][0-9]*$/.test(found.amountOs) ||
+      found.amountOs !== context.amountOs ||
+      normalizedDemosAccount(found.payer) !== normalizedDemosAccount(context.payer) ||
+      normalizedDemosAccount(found.payee) !== normalizedDemosAccount(context.payee)) {
+    throw new DacsError("pay-dem prepared-transfer record does not bind the requested payer, payee and amount");
+  }
+  const { maxTotalDebitOs, confirmedTotalDebitOs, confirmedRecordFeeOs } = found;
+  if ((maxTotalDebitOs !== undefined && !isOsText(maxTotalDebitOs)) ||
+      (confirmedRecordFeeOs !== undefined && (!isOsText(confirmedRecordFeeOs) || confirmedTotalDebitOs === undefined)) ||
+      (confirmedTotalDebitOs !== undefined &&
+        (!isOsText(confirmedTotalDebitOs) || BigInt(confirmedTotalDebitOs) < BigInt(context.amountOs)))) {
+    throw new DacsError("pay-dem: the journalled prepared transfer carries a malformed debit or fee field");
+  }
+  const recovery = found.recovery as Readonly<PayDemSettlementRecoveryContext> | undefined;
+  if (recovery === null || typeof recovery !== "object" ||
+      Object.keys(recovery).length !== RECOVERY_CONTEXT_KEYS.length ||
+      !RECOVERY_CONTEXT_KEYS.every((key) => Object.hasOwn(recovery, key)) ||
+      !sameRecoveryContext(recovery, context)) {
+    throw new DacsError("pay-dem prepared-transfer record does not bind this job's recovery context");
+  }
+  return found as unknown as PayDemPreparedTransfer;
+}
+
+/** The node's debit for a retained success, and the declared fee journalled before its broadcast. */
+interface RetainedDebit {
+  totalDebitOs: bigint;
+  recordFeeOs?: bigint;
+}
+
+/**
+ * Withholds a retained success unless this job's prepared-transfer record and
+ * a node read made by the SDK's own rail confirm it at the reconciled block,
+ * with the payer's debit in the record's balance edits. The read uses the
+ * journal's nonce, payer, payee, amount and denomination, never the
+ * reconciler's reply. A node debit that differs from the journalled confirmed
+ * one is accepted up to the journalled `maxTotalDebitOs`; above it the
+ * payment stays unresolved. Returns the node's debit and the journalled
+ * declared fee. Throws a `DacsError` at the first check that fails (a rejected
+ * journal read propagates unchanged); writes nothing.
+ */
+async function bindRetainedSuccess(
+  captured: SettleResult,
+  context: Readonly<PayDemSettlementRecoveryContext>,
+  readPreparedTransfers: ((settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>) | undefined,
+  readExecution: RailExecutionReader | undefined,
+): Promise<RetainedDebit> {
+  if (readPreparedTransfers === undefined) {
+    throw new DacsError("pay-dem retained success cannot be confirmed without a prepared-transfer reader");
+  }
+  if (readExecution === undefined) {
+    throw new DacsError("pay-dem retained success cannot be confirmed without a node-record reader on the rail");
+  }
+  const prepared = retainedPreparedTransfer(
+    await readPreparedTransfers(context.settlementKey),
+    captured.txHash,
+    context,
+  );
+  const execution = await readExecution(captured.txHash, {
+    payer: prepared.payer,
+    payee: prepared.payee,
+    amountOs: BigInt(prepared.amountOs),
+    nonce: prepared.nonce,
+    postFork: prepared.denomination === "os",
+  });
+  if (execution.state !== "executed") {
+    throw new DacsError(execution.state === "failed"
+      ? `pay-dem: the node record for the retained transaction is failed, but reconciliation reported success (${execution.reason})`
+      : `pay-dem retained success is not confirmed by the node: ${execution.reason}`);
+  }
+  if (execution.blockNumber !== captured.blockNumber) {
+    throw new DacsError("pay-dem: the node record block differs from the reconciled block");
+  }
+  if (prepared.maxTotalDebitOs !== undefined && execution.totalDebitOs > BigInt(prepared.maxTotalDebitOs)) {
+    throw new DacsError(`pay-dem: ${debitAboveMaximum(execution.totalDebitOs, prepared.maxTotalDebitOs,
+      prepared.confirmedTotalDebitOs)}; the payment stays unresolved`);
+  }
+  return {
+    totalDebitOs: execution.totalDebitOs,
+    ...(prepared.confirmedRecordFeeOs === undefined ? {} : { recordFeeOs: BigInt(prepared.confirmedRecordFeeOs) }),
+  };
+}
+
+/**
+ * A retained success with its fees taken from what the SDK read:
+ * `networkFeeOs` is the node's debit minus the amount, and `recordFeeOs` is
+ * the declared fee journalled before the broadcast, or absent when none was.
+ * Throws a `DacsError` when the result reports a different figure.
+ */
+function rebuildRetainedFees(captured: SettleResult, bound: RetainedDebit, amountOs: string): SettleResult {
+  const networkFeeOs = (bound.totalDebitOs - BigInt(amountOs)).toString();
+  if (captured.networkFeeOs !== undefined && captured.networkFeeOs !== networkFeeOs) {
+    throw new DacsError("pay-dem: the reported fee differs from the debit the node record shows");
+  }
+  const recordFeeOs = bound.recordFeeOs?.toString();
+  if (recordFeeOs !== undefined && captured.recordFeeOs !== undefined && captured.recordFeeOs !== recordFeeOs) {
+    throw new DacsError("pay-dem: the reported declared fee differs from the one journalled with the prepared transfer");
+  }
+  const rebuilt: SettleResult = { ...captured, networkFeeOs };
+  if (recordFeeOs === undefined) delete rebuilt.recordFeeOs;
+  else rebuilt.recordFeeOs = recordFeeOs;
+  return rebuilt;
 }
 
 function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
@@ -2334,6 +2684,21 @@ function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
       ? {}
       : { finality: Object.freeze({ ...result.finality }) }),
   });
+}
+
+/**
+ * Refuse a pay-dem route that has no `journalPreparedTransfer` unless the
+ * caller passed `allowUnjournaled: true`. Throws a `DacsError` coded
+ * `settlement.unjournaled_rail`; returns when the opt-out is exactly `true`.
+ */
+export function requireUnjournaledOptOut(allowUnjournaled: boolean | undefined): void {
+  if (allowUnjournaled !== true) {
+    throw new DacsError(
+      "pay-dem settlement requires a rail built with journalPreparedTransfer; " +
+        "pass allowUnjournaled: true only to accept that a crash after the broadcast, before the settlement outcome is recorded, leaves no recorded transaction hash to recover from",
+      { code: "settlement.unjournaled_rail" },
+    );
+  }
 }
 
 /**
@@ -2351,21 +2716,41 @@ function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
  *
  * This is a guard on the current §9.5.1-legacy `AgreementDocument` path — NOT
  * PB-1..PB-3 conformance, which apply to a `PayeeBoundAgreementDocument` whose
- * destination is selected from a signed `terms.payoutBindings`. The
- * payee-bound-artifact path is separate follow-up work; here `req.payee` is the
- * listing seller carried through the fixed-price agreement.
+ * destination is selected from a signed `terms.payoutBindings`. A payee-bound
+ * agreement is not paid through this bridge: the fixed-price pay-dem buyer
+ * payment in `@kynesyslabs/dacs-node` (`createDacsFixedPricePayDemBuyerPaymentV1`)
+ * selects its destination from `terms.payoutBindings`, and that package's
+ * pay-dem payment code, not this bridge, calls the rail's `settle`. Here
+ * `req.payee` is the listing seller carried
+ * through the fixed-price agreement.
  *
  * SAFE BY DEFAULT: settlement is submitted at most once per
  * `(railId, jobId, phaseIndex)`. The caller must supply a durable store; add a
  * reconcile capability for restart/crash recovery. A request carrying
  * priorAttempts is a read-only audit: it never claims a submit generation,
- * even if the rail store lost its record.
+ * even if the rail store lost its record. It returns a success only when the
+ * job's prepared-transfer record, read through `opts.readPreparedTransfers`,
+ * and the rail's own read of the node's transaction record agree with the
+ * reconciled success. When history records a success and reconciliation
+ * reports a permanent failure, it throws and the payment stays unresolved.
+ * A repeat of a success this bridge returned before, a durable success it
+ * re-authenticates after a restart, and a success the store reconciles for an
+ * expired unfinished intent get the same two reads before they are returned;
+ * without `opts.readPreparedTransfers` they are withheld.
+ *
+ * The rail must be built with `journalPreparedTransfer`, so a crash after the
+ * broadcast leaves the signed hash to recover from. A rail without one is
+ * refused here, before any claim or transfer, with a `DacsError` coded
+ * `settlement.unjournaled_rail`, unless `opts.allowUnjournaled` is `true`.
+ * The journal makes recovery possible; it does not stop a plain retry from
+ * paying again after the settlement store is lost or not shared. Recover from
+ * the journal first (see {@link withRecoveredAttempts}).
  *
  * The seam is also the DEM converter (§9.5.9 step 2): the agreement's
  * `Price.amount` is a canonical DECIMAL DEM string (e.g. "5" or "5.1"), but the
  * chain moves integer OS base units (1 DEM = 10^9 OS). This asserts the currency
  * is DEM and converts decimal → OS before handing off to the rail — WITHOUT this,
- * "5" DEM was submitted as 5 OS (a billionth of the agreed amount), settled silently.
+ * "5" DEM would be submitted as 5 OS (a billionth of the agreed amount).
  */
 export function payDemSettle(
   rail: PayDemRail,
@@ -2380,6 +2765,23 @@ export function payDemSettle(
   opts: {
     store: SettlementIdempotencyStore;
     reconcile?: PayDemSettlementReconcile;
+    /**
+     * Accept a rail built without `journalPreparedTransfer`. Without a journal,
+     * a crash after the broadcast, before the settlement outcome is recorded,
+     * leaves no recorded transaction hash to recover from.
+     */
+    allowUnjournaled?: boolean;
+    /**
+     * Returns the entries the rail's `journalPreparedTransfer` stored for a
+     * settlement key. A request carrying `priorAttempts`, a repeat of a success
+     * this bridge remembers, a durable success the bridge re-authenticates
+     * after a restart, and the store's reconcile of an expired unfinished
+     * intent each get a success only when one entry for the hash binds this job
+     * and the rail's own node read confirms it with the payer's debit; without
+     * this reader every such success is withheld. A fresh payment does not
+     * need it.
+     */
+    readPreparedTransfers?: (settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>;
   },
 ): (req: SettleRequest) => Promise<SettleResult> {
   if (opts === undefined) {
@@ -2392,6 +2794,11 @@ export function payDemSettle(
   );
   if (!storeProperty.found || storeProperty.value === undefined) {
     throw new DacsError("pay-dem settlement requires a caller-supplied durable store");
+  }
+  // A rail the factory did not build is not in `railJournals`; the execution
+  // authority refuses it before any claim or transfer.
+  if (railJournals.get(rail) === false) {
+    requireUnjournaledOptOut(opts.allowUnjournaled);
   }
   const store = storeProperty.value as SettlementIdempotencyStore;
   const storeOnce = stableMethod<SettlementIdempotencyStore["once"]>(
@@ -2472,6 +2879,25 @@ export function payDemSettle(
         "reconcile",
         "pay-dem reconciliation",
       );
+  const preparedReaderProperty = stableDataProperty(opts, "readPreparedTransfers", "pay-dem prepared-transfer reader");
+  const readPreparedTransfers = !preparedReaderProperty.found || preparedReaderProperty.value === undefined
+    ? undefined
+    : stableMethod<(settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>>(
+        opts, "readPreparedTransfers", "pay-dem prepared-transfer reader",
+      );
+  const readExecution = railExecutionReaders.get(rail);
+  // A retained success is bound to the job's prepared-transfer record and the
+  // rail's own node read, and its fees are taken from them. A failure is not.
+  const authenticateRetained = async (
+    result: SettleResult,
+    context: Readonly<PayDemSettlementRecoveryContext>,
+  ): Promise<SettleResult> => result.ok
+    ? rebuildRetainedFees(
+      result,
+      await bindRetainedSuccess(result, context, readPreparedTransfers, readExecution),
+      context.amountOs,
+    )
+    : result;
   // An in-memory authority cache distinguishes a result produced or
   // reconciled by this exact bridge from a result returned immediately by an
   // injected durable store. After restart the cache is empty, so a cached
@@ -2487,9 +2913,12 @@ export function payDemSettle(
   >();
   // Once an identity has been retained for audit, omitting history on a later
   // call to this bridge cannot turn the same key back into a fresh payment.
+  // `claimedSuccess` records that history once claimed a success for the key;
+  // it is never lowered.
   const retainedAudits = new Map<string, Readonly<{
     context: Readonly<PayDemSettlementRecoveryContext>;
     txHash: string;
+    claimedSuccess: boolean;
   }>>();
   // Keep a slow submit/reconcile from being overtaken by another call for the
   // same effect. Different settlement keys remain independent.
@@ -2583,7 +3012,8 @@ export function payDemSettle(
       payee: payeeAddress,
       amountOs,
     }) satisfies Readonly<PayDemSettlementRecoveryContext>;
-    const suppliedTxHash = retainedPayDemHash(req, network);
+    const supplied = retainedPayDemHash(req, network);
+    const suppliedTxHash = supplied?.txHash;
     const binding = Object.freeze({
       bindingVersion: "1",
       railId,
@@ -2623,18 +3053,19 @@ export function payDemSettle(
       }
       const retainedTxHash = suppliedTxHash ?? retainedAudit?.txHash;
       if (retainedTxHash !== undefined) {
+        const claimedSuccess = supplied?.claimedSuccess === true || retainedAudit?.claimedSuccess === true;
         // Independent session/rail snapshots must agree on the effect identity.
         // Never let history B discard an authenticated or durably recorded A.
         const assertHash = (result: SettleResult) => {
           if (result.txHash.length > 0 && result.txHash !== retainedTxHash) {
-            retainedAudits.set(key, { context, txHash: result.txHash });
+            retainedAudits.set(key, { context, txHash: result.txHash, claimedSuccess: claimedSuccess || result.ok });
             throw new DacsError("pay-dem retained transaction conflicts with the rail outcome; refusing reuse or rebroadcast");
           }
         };
         if (priorAuthenticated !== undefined) assertHash(priorAuthenticated.result);
         // Remember the identity before awaiting the store: uncertainty must not
         // restore submit authority when a subsequent call omits its history.
-        retainedAudits.set(key, { context, txHash: retainedTxHash });
+        retainedAudits.set(key, { context, txHash: retainedTxHash, claimedSuccess });
         if (storeReadOutcome === undefined) {
           throw new DacsError("pay-dem retained recovery requires read-only outcome lookup; refusing reuse or rebroadcast");
         }
@@ -2673,8 +3104,17 @@ export function payDemSettle(
             throw new DacsError("pay-dem reconciliation contradicted a permanent failed-record outcome");
           }
         }
-        authenticatedResults.set(key, { context, result: captured });
-        return publicPayDemResult(captured, expectedPayee);
+        // History alone cannot prove a success, but a failure reported against
+        // it would let the caller pay again: leave the payment unresolved.
+        if (claimedSuccess && captured.errorClass === "permanent") {
+          throw new DacsError(
+            "pay-dem retained history records a success but reconciliation reports a permanent failure; " +
+              "the payment stays unresolved and must not be paid again",
+          );
+        }
+        const authenticated = await authenticateRetained(captured, context);
+        authenticatedResults.set(key, { context, result: authenticated });
+        return publicPayDemResult(authenticated, expectedPayee);
       }
       const submit = async (effectFence?: Readonly<SettlementEffectFence>) => {
         const submitted = await railSettle({
@@ -2687,6 +3127,10 @@ export function payDemSettle(
         authenticatedResults.set(key, { context, result: captured });
         return captured;
       };
+      // The store calls this for an expired intent whose outcome was never
+      // written, and persists what it returns. A success is bound to the job's
+      // prepared transfer and the node's debit first; a refused binding throws,
+      // so the store persists nothing and the payment stays unresolved.
       const reconcileForStore: SettlementReconcile | undefined = reconcile === undefined
         ? undefined
         : async (reconcileKey) => {
@@ -2697,7 +3141,7 @@ export function payDemSettle(
             }
             const found = await reconcile(context);
             if (found === null) return null;
-            const captured = capturePayDemReconciliation(found, context);
+            const captured = await authenticateRetained(capturePayDemReconciliation(found, context), context);
             authenticatedResults.set(key, { context, result: captured });
             return captured;
           };
@@ -2748,8 +3192,18 @@ export function payDemSettle(
             "pay-dem durable outcome does not match the authoritative reconciled transaction",
           );
         }
-        authenticatedResults.set(key, { context, result: reconciled });
-        captured = reconciled;
+        captured = await authenticateRetained(reconciled, context);
+        authenticatedResults.set(key, { context, result: captured });
+      } else if (
+        priorAuthenticated !== undefined &&
+        captured.ok &&
+        sameRecoveryContext(priorAuthenticated.context, context) &&
+        samePayDemResult(priorAuthenticated.result, captured)
+      ) {
+        // A success remembered before this call is repeated only after the
+        // checks a retained success gets. A payment this call made is not.
+        captured = await authenticateRetained(captured, context);
+        authenticatedResults.set(key, { context, result: captured });
       }
       // The low-level native rail reports the exact on-chain address. The public
       // settlement seam must return the request-bound identifier verbatim so the
@@ -2772,8 +3226,7 @@ export function payDemSettle(
       if (operations.get(key) === operation) operations.delete(key);
     }
   };
-  const journaled = railJournals.get(rail);
-  return declareSettlementBridge(bridge, journaled === undefined ? {} : { journaled });
+  return bridge;
 }
 
 /**
@@ -2781,9 +3234,8 @@ export function payDemSettle(
  * prepared-transfer journal. For a recovery request that carries no history it
  * calls `attempts` and forwards the request with what it returns; a request that
  * already carries history, or is not a recovery, is forwarded unchanged. The
- * wrapper keeps `bridge`'s registration and declared traits. It only adds
- * history: the bridge still decides whether the payment landed, and still
- * never pays on a recovery request.
+ * wrapper only adds history: the bridge still decides whether the payment
+ * landed, and still never pays on a recovery request.
  *
  * @returns A function with the same shape as `bridge`.
  * @throws Whatever `attempts` or `bridge` throws; nothing is caught.
@@ -2797,5 +3249,5 @@ export function withRecoveredAttempts(
     const found = await attempts(req);
     return bridge(found.length === 0 ? req : { ...req, priorAttempts: found });
   };
-  return inheritSettlementBridge(bridge, recovering);
+  return recovering;
 }

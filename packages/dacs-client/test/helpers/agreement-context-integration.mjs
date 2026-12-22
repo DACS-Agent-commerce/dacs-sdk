@@ -82,7 +82,7 @@ export async function startContextHarness({ chain, now, agreementContext, browse
     DACS_LOG_LEVEL: 'debug', DACS_EMBEDDED_WALLET_WRITES: 'simulated-loopback', ...env });
   const logs = [];
   const created = await createApp({ config, logger: createLogger({ level: 'debug', sink: (line) => logs.push(line) }),
-    dacsProtocol: { anchorUrl: anchors.url, sellerEndpoint: (claim) => endpoints.get(claim) ?? null,
+    dacsProtocol: { anchorUrl: anchors.url,
       ...(browserAgreement ? { browserAgreement } : {}), ...(agreementContext ? { agreementContext } : {}) },
     ...(now ? { now } : {}) });
   server.on('request', created.app);
@@ -101,7 +101,7 @@ export async function startDemoContextSeller(h, { listingId, clock = () => Date.
   const api = await sellerReference();
   const wallet = createEphemeralWallet(), vetWriter = createEphemeralWallet(), steward = createEphemeralWallet();
   const nowMs = clock();
-  const { listing } = seedSellerListing(h, wallet, { listingId, now: nowMs, summary: { observedAt: new Date(nowMs).toISOString() } });
+  const { listing } = seedSellerListing(h, wallet, { listingId, now: nowMs, summary: { observedAt: nowMs } });
   assert.deepEqual(listing.buyerRequirement?.required ?? [], [], 'only the empty requirement class is exercised');
   const pin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
   const stateDir = await mkdtemp(join(tmpdir(), 'dacs-plugin-context-demo-'));

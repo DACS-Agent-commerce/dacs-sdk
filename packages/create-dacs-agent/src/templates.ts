@@ -10,7 +10,7 @@ export interface ProjectTemplateOptions {
   runtimeGid?: number;
 }
 
-const SDK_VERSION = "0.1.0-alpha.0";
+const SDK_VERSION = "0.1.0-alpha.1";
 
 function packageJson(packageName: string): string {
   return JSON.stringify(

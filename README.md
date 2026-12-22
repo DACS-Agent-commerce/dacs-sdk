@@ -44,12 +44,6 @@ store. After a restart, the buyer's payment job, built on
 submits again only once that read shows the payment authorization unused. See
 [docs/fixed-price-x402-coordinator.md](./docs/fixed-price-x402-coordinator.md).
 
-The exported `SignedArtifact`, `buildSignedArtifact()` and
-`verifySignedArtifact()` symbols are legacy raw-hex compatibility surfaces used
-by historical readers. New producers
-and readers must use `ComponentSignedArtifact`,
-`buildComponentSignedArtifact()` and `verifyComponentSignature()`.
-
 | Stage | API | Notes |
 | --- | --- | --- |
 | Identify | `createAgent({ identity })` | the agent's CCI / DID |
@@ -215,6 +209,7 @@ import {
   createFsDemosWriteJournal,
   createInMemoryBindingStore,
   verifyCompositeVerificationRecord,
+  type ListingValidationDeps,
 } from "@kynesyslabs/dacs";
 import { join } from "node:path";
 
@@ -269,9 +264,25 @@ if (
   throw new Error(`listing binding was not published: ${published.status}`);
 }
 
-// A read-only Directory can omit both wallet and publisher. A buyer that takes
-// part in a purchase holds its own Demos wallet (the coordinator guide's buyer
-// process does) but still needs only the consumer index.
+// The application supplies the verifiers, revocation observations and readers
+// below; these names are application inputs, not additional SDK helpers.
+const listingValidationDeps: ListingValidationDeps = {
+  nowMs: Date.now,
+  verifyListingSignature,
+  revocation: {
+    surfaces: revocationSurfaces,
+    readMarker: readRevocationMarker,
+    verifyMarkerSignature,
+  },
+  verifyIdentityPresentation, // DACS-1 BP-1..BP-4 over the exact signed bytes
+  verifySellerControl, // prove signer control, beyond claim membership
+  loadRailResolution, // authenticated DACS-4 authority for pay phases
+  resolvePayloadVerificationCapability, // local attested-payload support
+};
+
+// A read-only Directory can omit both wallet and publisher, but still needs
+// the consumer index and validation dependencies. A buyer that takes part in a
+// purchase also holds its own Demos wallet (the coordinator guide's buyer does).
 const buyer = await createAgent({
   demosRpc,
   wallet: buyerWallet,
@@ -280,15 +291,13 @@ const buyer = await createAgent({
   }),
   identity: { agentId: buyerId },
   bindings: { index: bindings },
+  listingValidationDeps,
 });
 
 // buyer — resolve the stable logical address and authenticate its binding tuple,
 // signed content, seller, service, version, and Listing-domain signature.
 const resolved = await buyer.readListing(published.logicalAddress);
-if (
-  resolved.status !== "verified" ||
-  resolved.compatibility !== "normative"
-) {
+if (resolved.status !== "verified") {
   throw new Error(`listing could not pass ordered admission: ${resolved.status}`);
 }
 
@@ -553,15 +562,20 @@ exact resubmission; neither re-signing nor rebroadcasting is a permitted recover
 action.
 
 `createPayDemRail` exposes the same boundary as the `journalPreparedTransfer`
-hook. A caller can omit it, but a purchase that must finish after a restart needs
-the journal it fills (see [the recovery recipe](./docs/pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)).
+hook. `payDemSettle` and `settleFromRail` refuse a rail built without it, before
+any transfer, unless the caller passes `allowUnjournaled: true`. That opt-out
+accepts that a crash after the broadcast leaves no record of the transaction.
+A purchase that must finish after a restart needs the journal the hook fills
+(see [the recovery recipe](./docs/pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)).
 Without the hook the low-level rail provides only in-process hash-first
 observation. Across a
 process restart, at-most-once settlement requires `payDemSettle` with a
-caller-supplied durable `SettlementIdempotencyStore`; useful hash/nonce reconciliation
-additionally requires an application-owned durable journal or equivalent rail
-record. With neither durable mechanism, the SDK cannot prove that a lost
-response did not move value, so applications must not automatically retry.
+caller-supplied durable `SettlementIdempotencyStore`. The journal does not
+replace that store: if the store is lost or not shared, a plain retry can pay
+again even when the hook is set. The journal makes recovery possible; recover
+from it before any retry. With neither durable mechanism, the SDK cannot prove
+that a lost response did not move value, so applications must not
+automatically retry.
 The x402, direct ERC-20, and native DEM payment bridges require a caller-supplied
 settlement store when constructed. The SDK cannot check that the store is durable:
 production callers must supply one backed by durable, atomic storage, because an
@@ -573,7 +587,11 @@ import { createIdempotencyStore, evmErc20Settle, payDemSettle, x402Settle } from
 const settlementStore = createIdempotencyStore(durableSettlementLog);
 const x402SettlePayment = x402Settle(x402Rail, x402Paywall, { store: settlementStore });
 const evmSettle = evmErc20Settle(evmRail, evmConfig, { store: settlementStore });
-const demSettle = payDemSettle(demRail, {}, { store: settlementStore, reconcile: demReconcile });
+// demRail is built with journalPreparedTransfer; payDemSettle refuses one without it.
+// readPreparedTransfers reads that journal back by settlement key for recovery.
+const demSettle = payDemSettle(demRail, {}, {
+  store: settlementStore, reconcile: demReconcile, readPreparedTransfers: readDemJournal,
+});
 ```
 
 `durableSettlementLog` is an application-provided `SettlementLog` whose intent
@@ -586,7 +604,8 @@ For registry dispatch, pass the same store as top-level `settlementStore` for
 x402 and ERC-20 or as `payDem.settlementStore` for native DEM.
 When the rail is selected through `settleFromRail`, supply these dependencies
 under `payDem`: `maxTotalDebitOs`, `journalPreparedTransfer`,
-`settlementStore`, and `reconcile`. The rail's timing bounds
+`settlementStore`, `reconcile` and `readPreparedTransfers`. `journalPreparedTransfer` is required
+unless `payDem.allowUnjournaled` is `true`. The rail's timing bounds
 `inclusionTimeoutMs`, `inclusionPollIntervalMs`, `statusRequestTimeoutMs`,
 `nonceVisibilityTimeoutMs` and `transactionRecordTimeoutMs` are forwarded from
 `payDem` to `createPayDemRail` unchanged; see
@@ -616,7 +635,19 @@ even when its rail log is empty. All retained native attempts must name the same
 hash and network (at most 256 entries). The reconciler receives that canonical
 hash as `context.txHash`; it must load the original prepared-transfer journal and
 authenticate its signed nonce and payment tuple, throwing if the journal is
-missing or conflicting. Retained recovery also requires `readOutcome(key, binding)`
+missing or conflicting. The bridge does not rely on the reconciler alone: it
+returns a retained success only when the journal entry it reads through
+`readPreparedTransfers` binds this job, payer, payee and amount, and its own
+rail's read of the node finds that transaction `confirmed` at the reconciled
+block with balance edits that show the payer's debit. The same check applies to
+a repeat of a success the bridge remembers, to a durable success it
+re-authenticates after a restart, and to a call that finds an unfinished payment
+whose lease has expired, including a recovery request without history. Without
+`readPreparedTransfers` it withholds every such success, and the payment stays
+unresolved. A
+history that records a success while reconciliation reports a permanent failure
+leaves the payment unresolved (an error, not a failure result), so it is never
+paid again. Retained recovery also requires `readOutcome(key, binding)`
 on the settlement store (and `readOutcome(key)` on its backing log). This read
 must return the immutable recorded outcome or `null` without claiming or renewing
 a generation. The bridge checks the exact payment binding and transaction
@@ -629,14 +660,11 @@ the two values must match rather than silently defaulting or dropping the
 configured discriminator.
 
 The inclusion wait is bounded independently of the broadcast response and never
-starts a second SDK broadcast. In demosdk 4.0.16, however, the underlying Axios
-requests used by broadcast, status, and nonce reads have no cancellation or
-request timeout. An open transport socket may therefore keep a Node process
-alive after the rail has returned an unresolved result. Terminating that process
-does not make the marked attempt retryable: retain the marker and checkpoint and
-reconcile read-only from another process. demosdk may internally retry the same
-signed transaction on selected transport errors inside that one SDK broadcast
-invocation; every such attempt retains the same canonical hash and nonce.
+starts a second SDK broadcast. Demos SDK 4.0.34 sets a default deadline of
+120 seconds per HTTP attempt. It can retry reads but sends `broadcastTx` only
+once. If the acknowledgement is lost, keep the marker and checkpoint and
+reconcile the original transaction hash with read-only queries. Stopping the
+process does not make the marked attempt retryable.
 
 Run the funded test only with the complete guarded environment described above:
 
@@ -695,12 +723,13 @@ anchor. These success statuses mean the publisher acknowledged the exact binding
 and the configured index read it back; they do not by themselves prove portable
 anchor finality, active-listing eligibility, or complete DACS conformance.
 
-`readListing(logicalAddress)` and `enumerateListings(sellerId)` need only
-`AgentConfig.bindings.index`; the Agent wallet and publisher are optional for a
-read-only consumer. A normative `verified` result has passed the SDK-owned
-ordered DACS-1 reader through step 9 and carries its exact `listingPin`; an
-`authenticated` result is restricted to the explicit historical legacy-read
-arm. Both have passed exact binding-tuple, hash, Listing-context, and authorship
+Normative `readListing(logicalAddress)` and `enumerateListings(sellerId)` reads
+require both `AgentConfig.bindings.index` and `AgentConfig.listingValidationDeps`;
+the Agent wallet and publisher are optional for a read-only consumer. Without
+validation dependencies, a normative candidate is `indeterminate` at the
+validation stage. A normative `verified` result has passed the SDK-owned
+ordered DACS-1 reader through step 9 and carries its exact `listingPin`. It has
+also passed exact binding-tuple, hash, Listing-context, and authorship
 checks. The binding owner is an
 index assertion; direct lookup does not by itself prove that the seller deployed
 the native anchor. Keep physical provenance separate from signed-content and
@@ -787,7 +816,10 @@ In the repository, `examples/hello-world.ts` (not shipped in the package) publis
 it from its logical address. For the purchase itself, see
 [docs/fixed-price-x402-coordinator.md](./docs/fixed-price-x402-coordinator.md). In a checkout of the repository,
 `npm run test:live` runs the funded two-agent flow end to end when funded testnet credentials are set, and
-skips it otherwise; `docs/live-e2e.md` in the repository lists what it needs.
+skips it otherwise; `docs/live-e2e.md` in the repository lists what it needs. In the repository,
+`docs/fixed-price-x402-walkthrough.md` walks through a generated live project on testnet. The page
+marks each step script, manual or not run, and lists what does not work yet, including the buy's
+doctor and its blocked checks.
 
 ### AP2 reference integration (optional)
 
@@ -864,18 +896,19 @@ Stripe, DAHR, the faucet, or Demos.
 
 ### Sealed-envelope procurement
 
-`runSealedEnvelopeCore` supports both the backwards-compatible
+`runSealedEnvelopeCore` supports both the default
 `negotiate-sealed-envelope` demand phase and the explicit
 `negotiate-sealed-envelope-procurement` phase. Demand makes the winning bidder
 the agreement buyer. Procurement requires `auctionMode: "procurement"` and
 makes the listing publisher the agreement buyer and the winning bidder the
 seller, so the bid price always flows from agreement buyer to agreement seller.
 
-Existing demand callbacks may still return only `agreementRef` and
-`agreementHash`. A procurement `commitAgreement` callback must verify both
+The SDK does not build the agreement for this pattern; the caller's
+`commitAgreement` callback does. In both phases the callback must verify both
 agreement-party signatures, call `ctx.validateAgreementForCommit(...)` before
 anchoring, and return the exact agreement plus `verifiedSignerClaims`; the core
-repeats the role/signature gate before returning an `ok` result.
+repeats the role/signature gate before returning an `ok` result. A result with
+only `agreementRef` and `agreementHash` fails the phase.
 
 ### Fault-aware bundle helper
 
@@ -977,10 +1010,8 @@ const resolveAttestationRef: VerifyBundleDeps["resolveAttestationRef"] = async (
 ```
 
 Artifacts emitted by early SDK releases with flat `{ kind, id }` references or
-`{ rail, txHash, kind }` transaction refs are exposed only through the
-explicitly named `LegacyMvp*` read/resume compatibility types and validators.
-Normative producers, including `buildTwoSidedBundle`, reject those legacy
-shapes.
+`{ rail, txHash, kind }` transaction refs fail the current validators, and
+normative producers, including `buildTwoSidedBundle`, reject them.
 
 `verifyBundle` and `verifyBundleCore` no longer read artifacts of those early
 shapes: such an input is refused with `not an attestation bundle`, whether it
@@ -1029,10 +1060,9 @@ node that cannot be reached, has no `/version` endpoint or sends an unusable
 reply is `skip` with `node build unknown (no build RPC)`; a routed or
 credential-bearing URL makes no request. This check never changes the exit code.
 
-The supported runtime range is `^22.22.2 || ^24.15.0`, matching the package
-engine contract: the `@kynesyslabs/demosdk` dependency chain (sigstore 5 and its
-dependencies) requires `^22.22.2 || ^24.15.0 || >=26.0.0`, and `better-sqlite3`
-supports Node up to 25.x.
+The package supports installation on Node `^20.19.0 || >=22.12.0`.
+Purchase, key and wallet operations require `^22.22.2 || ^24.15.0`.
+The doctor's runtime check and generated projects use that narrower range.
 
 Secrets must not be passed directly as command-line values. Direct `--rpc` only
 accepts origin-only URLs such as `https://node2.demos.sh`. For RPC URLs with
@@ -1076,7 +1106,8 @@ used without pulling in `demosdk`:
 | Import | Needs `demosdk` | Use for |
 | --- | --- | --- |
 | `@kynesyslabs/dacs` | optional (`createAgent` needs `demosdk`) | pure verification, or building live agents |
-| `@kynesyslabs/dacs/substrate` | yes at runtime | live Demos adapter; `raw` uses the SDK-owned `DemosRawClient` boundary |
+| `@kynesyslabs/dacs/substrate` | optional (lazy at runtime; `initialize()`/`connect()` need `demosdk`) | Demos adapter (`DemosAdapter`); importing, constructing, and explicit-owner HTTP scans work without `demosdk`; `raw` is available after `await adapter.initialize()` or `await adapter.connect()` |
+| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.34 | a check before each signature and send of one connected demosdk wallet |
 | `@kynesyslabs/dacs/cli` | no by default | read-only doctor helpers |
 | `@kynesyslabs/dacs/rails` | no | x402 buyer settlement and seller paywall, evm-erc20, provider-injected AP2 and Solana SPL safety cores, and optional AP2 admission/provider/replay adapters |
 | `@kynesyslabs/dacs/registry` | no | resolve steward-signed rails/recipes; rail dispatch |
@@ -1085,6 +1116,8 @@ used without pulling in `demosdk`:
 | `@kynesyslabs/dacs/crypto` | no | Ed25519 + §7.7 domain-separated signing |
 | `@kynesyslabs/dacs/artifacts` | no | spine artifact types + validators |
 | `@kynesyslabs/dacs/identity` | no | CCI parsing + canonical Demos agent ClaimReference helpers |
+| `@kynesyslabs/dacs/listing/read-only` | no | signed Listing validation and Ed25519 verification, with no signing helpers |
+| `@kynesyslabs/dacs/seller/pay-dem-observer` | no | the read-only pay-dem transfer observer alone |
 
 The commerce coordinator is an explicit production x402 profile, not a generic
 `pay-*` dispatcher. It binds the supported Standard revision plus the verified
@@ -1120,6 +1153,33 @@ The SDK-owned `DemosRawClient` boundary prevents demosdk's internal declaration
 graph from leaking into consumers; applications can explicitly narrow the
 unstable `raw` escape hatch when they intentionally depend on demosdk types.
 
+### Per-attempt write guard
+
+`installWriteAttemptGuard(demos, guard)` from `@kynesyslabs/dacs/write-attempt-guard`
+makes one connected `Demos` instance call `guard()` right before each signature
+and each POST attempt of a write. The check runs after demosdk's preparation
+awaits and again before every transport or RPC retry, so a stop marker that
+appears while a call waits stops its next attempt. Only an `undefined` return
+passes. A value the guard throws reaches the caller unchanged, even through
+demosdk's `{ result: 500 }` envelopes. Any other return value refuses with
+`WriteAttemptRefusedError` (`code: "write_attempt_refused"`). A refusal before
+the first POST means that call sent nothing; a refusal of a retry does not undo
+an earlier attempt that may have reached the node. Unsigned `nodeCall` reads and
+other instances are not checked. There is no uninstall.
+
+Install it right after connecting the wallet. It supports ed25519 wallets only;
+another algorithm, and the deprecated raw-key signers `tx.signWithAlgorithm`,
+`transactions.sign`/`signWithAlgorithm` and `DemosTransactions.sign`/`signWithAlgorithm`,
+refuse with `write_attempt_unsupported_signer`. The guard was reviewed against
+demosdk 4.0.34 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
+checks requests on that Axios copy. Install exactly those versions, with one
+Axios copy that both demosdk and `@kynesyslabs/dacs` resolve (npm's usual
+hoisted layout). With any other demosdk, a separate Axios copy under demosdk,
+or a request interceptor registered on that Axios before the first install,
+installation throws
+`WriteAttemptInstallError` with `code: "write_attempt_install_invalid"` and
+changes nothing.
+
 ## Package artifacts
 
 `npm pack` runs a clean build before it creates the tarball, so a package made
@@ -1145,8 +1205,17 @@ identical compatibility metadata, for every package of the five-package policy
 that is ready; a private or absent package is reported "not ready" and skipped.
 With `--strict`, which only the gated publish workflow passes, it refuses unless
 all five are releasable at the planned version and every package's internal
-dependencies come earlier in the policy order. It emits exact
-checksums, one CycloneDX SBOM per package and combined release provenance. These
+dependencies come earlier in the policy order, and each archive must hold the
+files the policy requires, byte-equal to their source, and none it forbids. It emits exact
+checksums, one CycloneDX SBOM per package and combined release provenance. Each
+SBOM is rooted at its package's archive, identified by the archive's SHA-512,
+and lists only that archive's dependency closure. It is generated twice and
+must come out byte-identical, with no timestamps, serial numbers or local paths.
+Provenance records each SBOM's SHA-256, the archive digest it is bound to and
+the dependency-graph identity of the consumer lock it was generated from. That
+consumer's `package.json` and `package-lock.json` are kept under
+`sbom-consumers/<label>/`. With `--strict`, a package without such an SBOM
+refuses the set; otherwise it is warned and its SBOM fields are left out. These
 are qualified package candidates, not evidence that the packages were published
 to npm.
 
@@ -1155,8 +1224,8 @@ Registry/container acceptance writes evidence to the new directory passed to
 retain partial evidence in that directory. Power loss or SIGKILL can leave the
 reserved directory empty, and the temporary copies staged under the runner's
 temporary directory may not survive a reboot. Run on a host with Docker/Compose,
-curl 8.4+ and GNU mv. Create the parent first and choose a fresh output
-directory for each run:
+curl 8.4+, GNU mv, Node.js `^22.22.2 || ^24.15.0` and npm. Create the parent
+first and choose a fresh output directory for each run:
 
 ```sh
 mkdir -p registry-container-artifacts
@@ -1164,9 +1233,11 @@ review_parent=$(mktemp -d registry-container-artifacts/review.XXXXXX)
 npm run acceptance:registry-container -- --output-dir "$review_parent/evidence"
 ```
 
-The ignored `registry-container-artifacts/` path keeps evidence out of the Git
-worktree. A directory outside the repository also works; other in-repository
-paths appear as untracked files.
+The ignored `registry-container-artifacts/` path keeps evidence from becoming
+untracked package inputs. A directory outside the repository also works. Other
+nonignored in-repository output paths appear as untracked files and make
+`npm run package:verify` refuse packaging until those files are added, ignored
+or removed.
 Acceptance requires explicit completion and consistent policy outcomes. npm HTTP
 responses have byte and time limits. Commands wrapped with `run_bounded` have
 deadlines. Failed runs retain collected evidence, including structured

@@ -18,20 +18,22 @@ const networkTrap=installNoNetworkTrap();
 const { composeSellerApproval,createExactOperatorApproval,createSellerContextAdmission,parsePolicyLedger,heldPolicyBudget,serializedPolicy }=await import('../src/devnet-demo/operator-approval.mjs');
 after(()=>{networkTrap.restore();assert.deepEqual(networkTrap.calls,[],'the retained approval tests made a network call');});
 const MAX_TOTAL_OS='50000000000',LOCK_FILE='seller-state.lock',OPERATION_TIMEOUT_MS=30_000;
-const purchase=()=>({seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const purchase=()=>({seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const unpaid=()=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen:true});
 const evidence=(options={})=>requestFor({artifactKind:'SettlementEvidence',phase:'pay-dem',...options});
 const secondEvidence=()=>evidence({job:JOBS[1],nonce:2});
 const artifactWrite=()=>requestFor({artifactKind:'Deliverable',job:JOBS[2],nonce:3});
 const sessionWrite=()=>requestFor({artifactKind:'Deliverable',job:JOBS[3],nonce:4});
 const executed=(request)=>confirmationFor(request,{executed:true});
+// The fixture's writes debit 4 DEM, and a 5 DEM write is its waivable fee-cap refusal, so its policy caps one write at 4 DEM unless a test sets another cap.
+const FIXTURE_WRITE_CAP='4000000000';
 async function ledgerFixture(t,{limits={},maxTotalOs=MAX_TOTAL_OS}={}){
  const directory=await mkdtemp(join(tmpdir(),'p21b1-'));t.after(()=>rm(directory,{recursive:true,force:true}));
  const evidencePath=join(directory,'approvals.jsonl'),state={purchase:purchase(),resolved:0,hook:()=>{}};
  const resolvePurchase=async(jobId)=>{state.resolved++;await state.hook();return state.purchase&&{jobId,...state.purchase};};
  const policyInputs={address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex:()=>2,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor};
  // A restart is a new approval over the same file.
- const restart=()=>{const approval=createExactOperatorApproval({maxTotalOs,evidencePath,now:()=>T0,sellerApproval:{mode:'policy',...limits},policy:policyInputs});t.after(()=>approval.stop());return approval;};
+ const restart=()=>{const approval=createExactOperatorApproval({maxTotalOs,evidencePath,now:()=>T0,sellerApproval:{mode:'policy',maxWriteTotalOs:FIXTURE_WRITE_CAP,...limits},policy:policyInputs});t.after(()=>approval.stop());return approval;};
  const compose=(policy,manual=()=>assert.fail('the operator was asked'))=>composeSellerApproval({mode:'policy',policy,manual});
  return {evidencePath,directory,state,restart,compose,maxTotalOs,policyInputs};
 }
@@ -50,7 +52,7 @@ const withinTimeout=(work)=>Promise.race([work,new Promise((_,fail)=>setTimeout(
 const rejectsWith=(work,code)=>assert.rejects(work,error=>error.code===code);
 // The policy lock's identity while it is held: its file text and inode, read from inside a purchase read.
 const lockToken=(directory)=>{const path=join(directory,'approvals.jsonl.policy-lock',LOCK_FILE);assert.ok(existsSync(path),'the policy lock is held while the operation runs');const stat=statSync(path,{bigint:true});return `${readFileSync(path,'utf8')}${stat.ino}:${stat.ctimeNs}`;};
-const manualApprover=(fixture,{authorize=async()=>true,signal=null,now=()=>T0}={})=>createExactOperatorApproval({maxTotalOs:fixture.maxTotalOs,evidencePath:fixture.evidencePath,authorize,signal,now});
+const manualApprover=(fixture,{authorize=async()=>true,signal=null,now=()=>T0}={})=>createExactOperatorApproval({maxTotalOs:fixture.maxTotalOs,evidencePath:fixture.evidencePath,sellerApproval:{mode:'manual'},authorize,signal,now});
 
 test('in policy mode retained.prepare writes one sign-authorized line and returns its ledgerId and exact requestText; manual mode returns ledgerId null and writes no reservation',async t=>{
  const fixture=await ledgerFixture(t),request=evidence(),approval=fixture.compose(fixture.restart());
@@ -279,7 +281,7 @@ test('retained.prepare refuses with no ledger line, as approve.prepare does for 
  const purchaseMutations={
   'agreement binding empty':{agreementHash:''},'agreement binding null':{agreementHash:null},'agreement binding other':{agreementHash:'not-a-hash'},
   'resolved purchase price':{amountOs:'2000000000'},'payment transaction':{paymentTxRef:{...PAYMENT_TX_REF,txHash:'6'.repeat(64)}},'listing pin':{listingPin:{...pin,version:2}},
-  'source binding':{sourceBinding:{...sourceBinding,bindingId:'f'.repeat(64)}},'seller':{seller:`did:demos:agent:${'3'.repeat(64)}`},'job':{jobId:JOBS[4]},
+  'seller':{seller:`did:demos:agent:${'3'.repeat(64)}`},'job':{jobId:JOBS[4]},
  };
  // A request that is not payment evidence is refused at the boundary, before the policy reads anything.
  const refuse=async(name,request)=>{
@@ -291,6 +293,17 @@ test('retained.prepare refuses with no ledger line, as approve.prepare does for 
  fixture.state.purchase=purchase();
  const prepared=await approval.retained.prepare(evidence());
  assert.equal((await openSigns(fixture.evidencePath)).length,1);assert.equal(prepared.requestText,JSON.stringify(evidence()));
+});
+
+test('retained approval refuses a changed buyer chain identity',async t=>{
+ const fixture=await ledgerFixture(t),approval=fixture.compose(fixture.restart(),()=>assert.fail('a final refusal never falls back to the operator'));
+ fixture.state.purchase={...purchase(),sourceBinding:{...sourceBinding,chainIdentity:'f'.repeat(64)}};
+ const before=await text(fixture.evidencePath);
+ await rejectsWith(approval.retained.prepare(evidence()),'approval_refused');
+ assert.equal(await text(fixture.evidencePath),before,'the retained preparation wrote no ledger line');
+ assert.equal(await approval(evidence()),false);
+ assert.equal((await lines(fixture.evidencePath)).at(-1).policyReason,'purchase','the shared slot names the purchase refusal');
+ assert.deepEqual(await openSigns(fixture.evidencePath),[]);
 });
 
 test('manual approval runs the same checks as policy approval, table {purchase closed, purchase unpaid, fee cap manually overridden, debit mismatch} × {retained.prepare, retained.confirm}: retained.prepare after a waivable policy refusal asks the operator and gates again after the yes, so a waived write is a ledger authorization with a ledgerId that counts one write; its confirm is true only with the exact-debit and fresh purchase checks passing, false when the debit does not match, and not refused by the policy fee cap that was manually overridden while the debit is within K9\'s 50 DEM ceiling (above it prepare stays refused); a purchase that closes or becomes unpaid during the manual callback refuses the prepare with no sign line',async t=>{
@@ -415,6 +428,31 @@ test('settle by id still completes after the approval is stopped, and a second s
  await policy.stop();
  await approval.retained.settle(bindingOf(prepared),'spent');await approval.retained.settle(bindingOf(prepared),'spent');
  assert.equal((await completions(fixture.evidencePath,prepared.ledgerId)).length,1);assert.equal((await rowOf(fixture.evidencePath,prepared.ledgerId)).outcome,'spent');
+});
+
+test('the retained ledger\'s revocationGeneration moves by one, synchronously, when a release starts, in manual and policy mode, also when that release then fails; prepare, open, reopen, confirm and a spent or unknown settlement leave it',async t=>{
+ const fixture=await ledgerFixture(t),retained=fixture.compose(fixture.restart()).retained,request=evidence();
+ const g0=retained.revocationGeneration();
+ assert.ok(Number.isSafeInteger(g0)&&g0>=0,'a non-negative safe integer');
+ const first=await retained.prepare(request);
+ assert.deepEqual(await retained.open(first.requestText),bindingOf(first));await retained.reopen(first.ledgerId);
+ assert.equal(await retained.confirm(bindingOf(first),executed(request)),true);
+ assert.equal(retained.revocationGeneration(),g0,'prepare, open, reopen and confirm leave it');
+ const releasing=retained.settle(bindingOf(first),'released');
+ assert.equal(retained.revocationGeneration(),g0+1,'it moved before the release settled');
+ await releasing;
+ const second=await retained.prepare(secondEvidence());
+ await retained.settle(bindingOf(second),'unknown');await retained.settle(bindingOf(second),'spent');
+ assert.equal(retained.revocationGeneration(),g0+1,'an unknown or spent settlement leaves it');
+ await rejectsWith(retained.settle({ledgerId:second.ledgerId,requestText:'TEST-other'},'released'),'approval_reservation_unavailable');
+ assert.equal(retained.revocationGeneration(),g0+2,'a release counts when it starts, also when it then fails');
+ const manualFixture=await ledgerFixture(t),manual=composeSellerApproval({mode:'manual',policy:manualFixture.restart(),manual:async()=>true}).retained;
+ const m0=manual.revocationGeneration(),grant=await manual.prepare(evidence());
+ assert.equal(grant.ledgerId,null);assert.equal(manual.revocationGeneration(),m0,'a manual grant leaves it');
+ const ending=manual.settle(bindingOf(grant),'released');
+ assert.equal(manual.revocationGeneration(),m0+1,'a manual release moved it before its promise settled');
+ await ending;
+ assert.equal(await manual.open(grant.requestText),null,'the released grant is closed');
 });
 
 const SIGN_FORMAT='dacs-node2-seller-policy-sign-authorization/v1';
@@ -613,7 +651,7 @@ test('settle(id, unknown) needs an open retained authorization, and a confirm or
  assert.equal(await text(fixture.evidencePath),before);
 });
 
-// A refusal the operator may waive: 5 DEM against the default 4 DEM fee cap, so the policy refuses only write-fee-cap.
+// A refusal the operator may waive: 5 DEM against the fixture's 4 DEM fee cap, so the policy refuses only write-fee-cap.
 const waivable=(options={})=>evidence({rpcFeeDem:'2',...options});
 
 test('a waived refusal is gated again after the operator\'s yes: a purchase that closes or becomes unpaid, or another limit reached during the answer, refuses approval_refused with its own reason, asks the operator once and appends no sign line; a waiver no caller was given is invalid_params',async t=>{
@@ -651,7 +689,8 @@ test('a waived write is a ledger authorization: it counts against maxWritesPerHo
  // Its wallet nonce is held: no other request for it is signed, by a retained or a session approval.
  const sameNonce=evidence({job:JOBS[4],nonce:2}),signs=(await signLines(fixture.evidencePath)).length;
  await assert.rejects(policy.authorizeRetained(sameNonce),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
- assert.equal(await fixture.compose(fixture.restart())(sameNonce),false);assert.equal((await signLines(fixture.evidencePath)).length,signs);
+ await assert.rejects(fixture.compose(fixture.restart())(sameNonce),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
+ assert.equal((await signLines(fixture.evidencePath)).length,signs);
  // After a restart nothing is lost with the process.
  const restarted=fixture.compose(fixture.restart(),()=>assert.fail('the operator was asked after a restart'));
  assert.deepEqual(await restarted.retained.open(waived.requestText),bindingOf(waived));

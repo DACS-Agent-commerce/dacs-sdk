@@ -10,7 +10,7 @@ import { address,seller,buyer,pin,sourceBinding,artifactAuthority,T0,JOBS,PAYMEN
 
 // stop() and settle() against the approval ledger: a release that fails is reported and retried, and the wallet's
 // outcome for a sign line is still recorded after stop().
-const paidPurchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const paidPurchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const policyInputs=(resolvePurchase)=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex:()=>2,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor});
 async function fixture(t,resolvePurchase=()=>null){
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-stop-'));t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -26,7 +26,7 @@ const attemptReasons=async(f)=>[...(await f.read()).attempts.values()].map(attem
 // After `skip` more ledger append opens, the next `count` fail with EIO; the returned function restores them.
 function failingAppends(t,count,skip=0){
  const{openSync}=fs;let left=count;
- fs.openSync=(path,flags,...rest)=>{if(flags==='a'&&skip-->0)return openSync(path,flags,...rest);if(flags==='a'&&left>0){left--;throw Object.assign(new Error('TEST append failed'),{code:'EIO'});}return openSync(path,flags,...rest);};
+ fs.openSync=(path,flags,...rest)=>{if(flags==='a+'&&skip-->0)return openSync(path,flags,...rest);if(flags==='a+'&&left>0){left--;throw Object.assign(new Error('TEST append failed'),{code:'EIO'});}return openSync(path,flags,...rest);};
  syncBuiltinESMExports();
  const restore=()=>{fs.openSync=openSync;syncBuiltinESMExports();};t.after(restore);return restore;
 }

@@ -180,6 +180,14 @@ export interface DacsPayDemBuyerPaymentTrackOptionsV1 {
    * checks and removes that attestation before storing the settlement or
    * publishing its notice. Missing or other execution evidence stays
    * indeterminate without changing wallet accounting or publishing a notice.
+   *
+   * This is not only the first reconciliation read. The track also calls
+   * `reconcile` each time it replays a payment that has already completed,
+   * to re-authenticate the stored settlement, and that replay fence refuses
+   * checkpoints. `reconcile` must therefore only read: it must never write a
+   * checkpoint or perform any other effect through the fence. A reconciler
+   * that writes a checkpoint leaves an already completed payment
+   * indeterminate on every replay.
    */
   reconcile(input: Readonly<{
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>;
@@ -817,6 +825,28 @@ export function createDacsPayDemBuyerPaymentTrackV1(
   const walletSpendAuthority = options.walletSpendAuthority;
   const deferWalletReservationUntilPrepared = isDacsSdkPreparedPayDemRailV1(rail);
 
+  const readChain = async (
+    payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
+    fence: Readonly<DacsLiveEffectFenceV1>,
+  ) => {
+    const checkpoint = database.loadEffectCheckpoint(
+      "payment",
+      fence.effectId,
+      PREPARED_CHECKPOINT,
+    );
+    const prepared = checkpoint === undefined
+      ? undefined
+      : capturePrepared(checkpoint.value, payment);
+    return captureChainReconciliation(
+      await options.reconcile({
+        payment,
+        ...(prepared === undefined ? {} : { prepared }),
+        fence,
+      }),
+      payment,
+    );
+  };
+
   return createDacsLiveEffectTrackV1<
     DacsPayDemBuyerPaymentInputV1,
     DacsPayDemBuyerPaymentResultV1,
@@ -889,15 +919,20 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         }
         let settlement: Readonly<SettleResult>;
         try {
-          let preparedCheckpointed = false;
+          let preparedNonce: number | undefined;
           let beginEffect: Promise<void> | undefined;
           const beginPreparedEffect = async (): Promise<void> => {
-            if (!preparedCheckpointed) {
+            if (preparedNonce === undefined) {
               throw new DacsPayDemBuyerPaymentError(
                 "pay-dem-prepared-transfer-checkpoint-missing",
               );
             }
             const reserved = await reserveWallet();
+            // A hold that plans a nonce may only be paid by a transfer signed with that nonce.
+            const planned = reserved.permit.plannedTransferNonce;
+            if (planned !== undefined && planned !== preparedNonce) {
+              throw new DacsPayDemBuyerPaymentError("pay-dem-planned-nonce-mismatch");
+            }
             beginEffect ??= reserved.permit.beginEffect();
             await beginEffect;
           };
@@ -912,7 +947,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
                     // Deferred reservation is safe there only while no
                     // prepared checkpoint exists; the mandatory pre-broadcast
                     // hook acquires and begins the wallet effect later.
-                    if (!preparedCheckpointed) return;
+                    if (preparedNonce === undefined) return;
                     throw new DacsPayDemBuyerPaymentError(
                       "pay-dem-wallet-reservation-missing",
                     );
@@ -936,7 +971,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             journalPreparedTransfer: async (rawPrepared) => {
               const captured = capturePrepared(rawPrepared, payment);
               await fence.checkpoint(PREPARED_CHECKPOINT, captured);
-              preparedCheckpointed = true;
+              preparedNonce = captured.nonce;
             },
             assertCurrentBeforeBroadcast: async () => {
               broadcastHookEntered = true;
@@ -983,21 +1018,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             reasonCode: WALLET_POLICY_MISMATCH,
           });
         }
-        const checkpoint = database.loadEffectCheckpoint(
-          "payment",
-          fence.effectId,
-          PREPARED_CHECKPOINT,
-        );
-        let prepared: Readonly<PayDemPreparedTransfer> | undefined;
-        if (checkpoint !== undefined) {
-          prepared = capturePrepared(checkpoint.value, payment);
-        }
-        const reconciled = await options.reconcile({
-          payment,
-          ...(prepared === undefined ? {} : { prepared }),
-          fence,
-        });
-        const captured = captureChainReconciliation(reconciled, payment);
+        const captured = await readChain(payment, fence);
         const reservation = walletReservation(payment, wallet);
         if (captured.status === "completed") {
           try {
@@ -1026,6 +1047,19 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           }));
         }
         return captured;
+      },
+      // A completed payment is read from the node again before it is reported.
+      // This only reads: no wallet accounting and no notice. The payment is
+      // already recorded as made, so a read that shows no transfer is not proof
+      // the transfer never happened: it stays unconfirmed and is read again.
+      async reauthenticate({ input, fence }) {
+        const captured = await readChain(capturePaymentInput(input), fence);
+        return captured.status === "absent"
+          ? Object.freeze({
+              status: "indeterminate" as const,
+              reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+            })
+          : captured;
       },
     },
     projectResult(value) {

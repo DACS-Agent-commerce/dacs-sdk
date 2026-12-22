@@ -2,9 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { ed25519Verify, publicKeyFromRaw, signedBytes } from '@kynesyslabs/dacs/crypto';
+import { purchaseApprovalChallengeText } from '../src/host/purchase-challenges.mjs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
-import { api, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
+import { api, finalization, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
+import { causeChain, spiedWorld } from './helpers/node-wallet-signing-spy.mjs';
+import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { claimForAddress } from '../src/signatures.mjs';
+import { boundJournalId } from '../src/wallet/journal-identity.mjs';
 const refusal = code => error => error.code === code || error.message === code;
+
+test('a fresh wallet connection identifies only its own buyer and durable journal', async t => {
+  const first = await finalizedWorld(t);
+  const { binding, wallet } = await first.build();
+  const buyer = claimForAddress(wallet.getPublicAccount().address);
+  const id = boundJournalId(binding, first.journal, buyer);
+  assert.equal(id, first.journal.journalId);
+  const reopened = await first.restart();
+  const current = reopened.session.binding;
+  assert.notEqual(current.local.connectionId, binding.local.connectionId);
+  assert.equal(boundJournalId(current, reopened.journal, buyer), id);
+  assert.equal(boundJournalId(current, reopened.journal, 'another-buyer'), null);
+  assert.equal(boundJournalId(binding, reopened.journal, buyer), null);
+  assert.equal(boundJournalId({ ...current }, reopened.journal, buyer), null);
+  const other = await finalizedWorld(t);
+  assert.equal(boundJournalId(current, other.journal, buyer), null);
+});
 
 test("admitted through the test seam, a native send signs once, confirms once and broadcasts once on the scripted TP-1 node", async t => {
 const w = await world(t);const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();const original=Demos.prototype.sign;let signs=0;t.mock.method(Demos.prototype,'sign',function(...args){signs++;return Reflect.apply(original,this,args);}); const result = await w.send();assert.equal(signs,1); assert.equal(result.success, true, JSON.stringify(result)); assert.equal(w.node.confirms.length, 1); assert.equal(w.node.broadcasts.length, 1); assert.deepEqual(w.node.confirms[0], w.node.broadcasts[0]);
@@ -13,6 +36,57 @@ const w = await world(t);const {Demos}=await (await import('../src/wallet/node-d
 test("with window, document and location absent, the public factory builds both profile helpers and the session from one fixed descriptor origin, and no request is addressed to that origin", async t => {
 const w = await world(t); const {createDevnetNativeWalletTransport,createDevnetAgreementWalletTransport}=await import('../src/public/portal/embedded-wallet/sdk-provider.mjs'); const relayOrigin='https://node-wallet.invalid'; const descriptor={network:'demos-testnet',rpcUrl:relayOrigin+'/portal/api/devnet-native-wallet-rpc',bindingUrl:relayOrigin+'/portal/api/devnet-native-wallet-binding'}; assert.ok(createDevnetNativeWalletTransport({...descriptor,profile:'devnet-native'},{relayOrigin})); assert.ok(createDevnetAgreementWalletTransport({...descriptor,profile:'devnet-agreement',transportBinding:w.session.wallet.getWriteProfile().transportBinding},{relayOrigin})); for (const key of ['window','document','location']) assert.equal(typeof globalThis[key], 'undefined'); assert.ok(w.session.wallet.getWriteProfile()); const sent = await w.send(); assert.equal(sent.success, true, JSON.stringify(sent)); assert.ok(w.node.calls.every(row => row.url === w.owner.local.endpoint && row.redirect === 'error'));
 });
+
+const heightReadError = new Error('test height read interrupted');
+for (const [name, reply, accepted] of [
+  ['accepts a successful reply', { result: 200, response: 1, require_reply: false, extra: null }, true],
+  ['accepts height zero', { result: 200, response: 0 }, true],
+  ['refuses a failed status', { result: 500, response: 1 }, false],
+  ['refuses a different numeric status', { result: 201, response: 1 }, false],
+  ['refuses a missing status', { response: 1 }, false],
+  ['refuses a string status', { result: '200', response: 1 }, false],
+  ['preserves a transport failure', heightReadError, false],
+]) {
+  test('final height read ' + name + ' before signing', async t => {
+    const { Demos } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
+    // Run the real SDK sign path up to the key operation, without a private key or signature.
+    const sign = t.mock.fn(() => assert.fail('unexpected signature'));
+    let sdk;
+    t.mock.method(Demos.prototype, 'connectWallet', function () {
+      sdk = this;
+      const identity = { publicKey: new Uint8Array(32).fill(1) };
+      this.crypto = { ed25519KeyPair: identity, getIdentity: async () => identity, sign };
+    });
+    const w = await world(t);
+    await sdk.connect('https://node-wallet.invalid/portal/api/devnet-native-wallet-rpc');
+    let reads = 0;
+    w.node.intercept = ({ body }) => {
+      if (body?.method !== 'nodeCall' || body.params[0].message !== 'getLastBlockNumber') return null;
+      reads++;
+      if (reply === heightReadError) throw heightReadError;
+      return Response.json(reply);
+    };
+    const stop = new Error('test stopped before signing');
+    const finalContent = t.mock.fn(() => { throw stop; });
+    const pending = sdk.sign(w.request.params[0], { nonce: 1, finalContent });
+    if (accepted) {
+      await assert.rejects(pending, error => error.cause === stop);
+      assert.equal(finalContent.mock.calls[0].arguments[0].reference_block, reply.response);
+    } else {
+      await assert.rejects(pending, error => {
+        assert.equal(error.code, 'node_wallet_rpc_failed');
+        assert.equal(error.stage, 'dispatched_no_ack');
+        if (reply === heightReadError) assert.ok(causeChain(error).includes(heightReadError));
+        else assert.equal(error.cause.code, 'node_wallet_rpc_invalid');
+        return true;
+      });
+      assert.equal(finalContent.mock.callCount(), 0);
+    }
+    assert.equal(reads, 1);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(w.node.calls.some(row => row.body?.method === 'execute'), false);
+  });
+}
 
 test("with relayOrigin absent, readTransport, both profile helpers and the anchor plan still compare with globalThis.location", async () => {
 const source = readFileSync(new URL('../src/public/portal/embedded-wallet/sdk-provider.mjs', import.meta.url), 'utf8').replace(/^export /gm, '');
@@ -27,6 +101,17 @@ runInNewContext(source + `; globalThis.check = () => {
 }; globalThis.anchorCheck=async(origin)=>{const transport={rpcUrl:origin+'/portal/api/devnet-native-wallet-rpc'}; try{await devnetAgreementAnchorPlan({},'',transport);}catch(error){return error.code;}};`, context);
 assert.equal(context.check(), true);assert.equal(await context.anchorCheck(origin),'invalid_params');assert.equal(await context.anchorCheck('https://other.invalid'),'unsupported');
 assert.match(source, /devnetAgreementAnchorPlan\(request, address, transport, relayOrigin/);
+});
+const agreementDescriptor=(relayOrigin,endpoint)=>({profile:'devnet-agreement',network:'testnet',rpcUrl:relayOrigin+'/portal/api/devnet-native-wallet-rpc',bindingUrl:relayOrigin+'/portal/api/devnet-native-wallet-binding',transportBinding:{source:'devnet-agreement-transport/v1',bindingVersion:'dacs-demos-network-binding/v1',bindingId:'a'.repeat(64),network:'testnet',chainIdentity:'b'.repeat(64),pinVersion:'TEST-origin',endpoint,transportAuthority:'vector-authority'}});
+test("an Agreement transport binding is accepted only with an https root, with no credentials, path, query or fragment, as its endpoint", async () => {
+const {createDevnetAgreementWalletTransport}=await import('../src/public/portal/embedded-wallet/sdk-provider.mjs'); const relayOrigin='https://node-wallet.invalid';
+const descriptor=endpoint=>agreementDescriptor(relayOrigin,endpoint);
+assert.ok(createDevnetAgreementWalletTransport(descriptor('https://rpc.example.invalid/'),{relayOrigin}));
+for(const endpoint of ['https://rpc.example.invalid/rpc?token=x','https://rpc.example.invalid/rpc','https://rpc.example.invalid/?q=1','https://rpc.example.invalid/?','https://rpc.example.invalid/#f','https://rpc.example.invalid/#','https://user:pass@rpc.example.invalid/','https://@rpc.example.invalid/','https://rpc.example.invalid\\rpc/','https://rpc.example.invalid','https://',' https://rpc.example.invalid/','http://rpc.example.invalid/','http://RPC.example.invalid/',42,null]) assert.throws(()=>createDevnetAgreementWalletTransport(descriptor(endpoint),{relayOrigin}),{code:'held_for_review'},String(endpoint));
+});
+test("an Agreement transport binding accepts an https root whose host has capital letters and keeps the endpoint as written", async () => {
+const {createDevnetAgreementWalletTransport}=await import('../src/public/portal/embedded-wallet/sdk-provider.mjs'); const relayOrigin='https://node-wallet.invalid';
+for(const endpoint of ['https://RPC.Example.invalid/','https://rpc.example.INVALID/']){const transport=createDevnetAgreementWalletTransport(agreementDescriptor(relayOrigin,endpoint),{relayOrigin});assert.equal(transport.transportBinding.endpoint,endpoint);}
 });
 
 test("held, every write request rejects profile_not_admitted with signer 0 and node calls 0", async t => {
@@ -58,7 +143,7 @@ test("runtime floor refuses v22.22.1 and v24.14.0 before any file opens and admi
 const original = Object.getOwnPropertyDescriptor(process,'version'); t.after(()=>Object.defineProperty(process,'version',original));
 const w = await world(t); for (const version of ['v22.22.1','v24.14.0','v22.22.2','v24.15.0']) {
  Object.defineProperty(process,'version',{value:version,configurable:true}); const key=mnemonicBytes();
- const construction = api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),approve:async()=>true,clock:w.clock,key});
+ const construction = api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),approve:async()=>true,clock:w.clock,key,...finalization});
  if(version==='v22.22.1'||version==='v24.14.0')await assert.rejects(construction,refusal('runtime_unsupported'));
  else { const session=await construction;assert.equal(session.wallet.isLocked(),false);await session.close(); }
  assert.ok(key.every(v=>v===0)); }
@@ -69,7 +154,7 @@ const w=await world(t); const { wallet }=w.session;
 const current=w.admission.currentLocal; w.admission.currentLocal=()=>{throw new Error('TEST-local');};
 // Use a fresh wallet wrapper so the constructor captures each hostile admission.
 for(const admission of [{binding:structuredClone(w.admission.binding),currentLocal:current},{binding:w.admission.binding,currentLocal:()=>({...current(),connectionId:'TEST-other'})},{binding:w.admission.binding,currentLocal:w.admission.currentLocal}]) {
- const s=await api.createNodeWalletSession({admission,owner:w.owner,journal:w.journal(),key:mnemonicBytes(),approve:async()=>true,clock:w.clock});
+ const s=await api.createNodeWalletSession({admission,owner:w.owner,journal:w.journal(),key:mnemonicBytes(),approve:async()=>true,clock:w.clock,...finalization});
  await assert.rejects(s.wallet.request(w.request),refusal('profile_not_admitted')); s.wallet.lock(); }
 assert.equal(w.node.confirms.length,0); assert.equal(wallet.isLocked(),false);
 });
@@ -97,17 +182,17 @@ test("the key bytes are zero-filled after import and on every construction failu
 const w=await world(t), copies=[], keyLength=mnemonicBytes().length;
 const copy=Uint8Array.from;
 t.mock.method(Uint8Array,'from',function(value,...args){const result=Reflect.apply(copy,this,[value,...args]);if(value instanceof Uint8Array && value.length===keyLength)copies.push(result);return result;});
-const key=mnemonicBytes(); const s=await api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key,approve:async()=>true,clock:w.clock});
+const key=mnemonicBytes(); const s=await api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key,approve:async()=>true,clock:w.clock,...finalization});
 assert.ok(key.every(v=>v===0)); s.wallet.lock(); t.after(()=>s.close());
 for(const options of [{},{admission:w.admission,owner:{}}]){const key=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({...options,key}));assert.ok(key.every(v=>v===0));}
 const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
 const failure=new Error('TEST-connect-import-failed');t.mock.method(Demos.prototype,'connectWallet',async()=>{throw failure;});
-const failedKey=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key:failedKey,clock:w.clock}),error=>error===failure);
+const failedKey=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key:failedKey,clock:w.clock,...finalization}),error=>error===failure);
 assert.ok(failedKey.every(v=>v===0));assert.ok(copies.length>=3);for(const bytes of copies)assert.ok(bytes.every(v=>v===0));
 });
 
 test("an invalid mnemonic refuses invalid_mnemonic before connectWallet is called and every key byte copy is zero-filled", async t => {
-const w=await world(t);const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();let connects=0;t.mock.method(Demos.prototype,'connectWallet',async()=>{connects++;throw new Error('TEST-invalid-connect');}); for (const key of [new TextEncoder().encode('TEST invalid mnemonic'),Uint8Array.of(255)]) { await assert.rejects(api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key,clock:w.clock}),refusal('invalid_mnemonic')); assert.ok(key.every(v=>v===0)); assert.equal(w.node.calls.length,0);assert.equal(connects,0); }
+const w=await world(t);const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();let connects=0;t.mock.method(Demos.prototype,'connectWallet',async()=>{connects++;throw new Error('TEST-invalid-connect');}); for (const key of [new TextEncoder().encode('TEST invalid mnemonic'),Uint8Array.of(255)]) { await assert.rejects(api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key,clock:w.clock,...finalization}),refusal('invalid_mnemonic')); assert.ok(key.every(v=>v===0)); assert.equal(w.node.calls.length,0);assert.equal(connects,0); }
 });
 
 test("an http endpoint, an endpoint with a path or credentials, or a non-canonical origin is refused by the owner", async () => {
@@ -132,6 +217,7 @@ test('walletFactory stays synchronous, shares the identity and hold, and uses th
 });
 
 test('a failed SDK load zeroes key before any wallet or journal is constructed', async t => {
+ const key=mnemonicBytes(),phrase=new TextDecoder().decode(key),serialized=JSON.stringify([...key]);
  const child=runFreshChild(t,`
   import {writeFileSync} from 'node:fs';
   import {registerHooks} from 'node:module';
@@ -142,13 +228,16 @@ test('a failed SDK load zeroes key before any wallet or journal is constructed',
   const journal={get(){opens++;},put(){opens++;},withWalletLock(){opens++;},entries(){opens++;}};
   try{await api.createNodeWalletSession({admission:{binding:{},currentLocal:()=>({})},journal,key});}
   catch(error){writeFileSync('result.json',JSON.stringify({same:error===failure,zero:key.every(v=>v===0),opens}));}
- `,[JSON.stringify([...mnemonicBytes()])]);
- assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');assert.equal(child.stderr,'');assert.deepEqual(child.result,{same:true,zero:true,opens:0});
+ `,[serialized]);
+ assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');
+ // Node may print its own warnings on stderr; only key material or the load error must never appear there.
+ for(const secret of [phrase,serialized,serialized.slice(1,-1),'TEST-load-refused'])assert.equal(child.stderr.includes(secret),false,'the child stderr carries key material or the load error');
+ assert.deepEqual(child.result,{same:true,zero:true,opens:0});
 });
 
 test('construction snapshots admission and the consumed key before its first await and for later wallet views', async t => {
  const w=await world(t),key=mnemonicBytes(),replacement=mnemonicBytes();
- const options={admission:w.admission,owner:w.owner,journal:w.journal(),key,approve:async()=>true,clock:w.clock};
+ const options={admission:w.admission,owner:w.owner,journal:w.journal(),key,approve:async()=>true,clock:w.clock,...finalization};
  const pending=api.createNodeWalletSession(options);options.key=replacement;
  options.admission={binding:structuredClone(w.admission.binding),currentLocal:w.admission.currentLocal};
  const session=await pending;t.after(()=>session.close());assert.ok(key.every(value=>value===0));
@@ -157,20 +246,98 @@ test('construction snapshots admission and the consumed key before its first awa
  assert.ok(replacement.some(value=>value!==0),'the replacement buffer was not consumed');replacement.fill(0);
 });
 
-test("the delta map records the transport owner's port source and every edited line of sdk-provider.mjs, util/http.mjs and network-binding.mjs", async () => {
-const { ledger, locations } = await import('../scripts/delta-map.mjs');
-const map = readFileSync(new URL('../DELTA-MAP.md', import.meta.url), 'utf8');
-assert.match(map, /frontend `d6f0e16` `http-mcp\/src\/devnet-demo\/operator-network\.mjs:197-224`/);
-const record = ledger().changes.find(change => change.subject.startsWith('delta(client): WF P21a1bb '));
-for (const name of ['public/portal/embedded-wallet/sdk-provider.mjs', 'util/http.mjs', 'dacs/network-binding.mjs']) {
-  const path = `packages/dacs-client/src/${name}`;
-  assert.ok(record.files.some(file => file.path === path && file.before !== file.after), `${path} has a P21a1bb delta record`);
-  assert.ok(map.includes(locations(path)), `${path}: the map lists every edited line`);
-}
-});
-
 const TRANSACTION_SHAPED_HASH = 'ab'.repeat(32);
 const generalSign = (w, message) => w.session.wallet.request({ method: 'sign', params: [message] });
+
+test('purchase hosts with reserved prefixes reach approval and sign the exact challenge', async t => {
+  const approvals = [];
+  const w = await world(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  const address = w.session.wallet.getPublicAccount().address;
+  const key = publicKeyFromRaw(Buffer.from(address.slice(2), 'hex'));
+  for (const origin of ['https://dacs-buyer.example', 'https://demos-web2:8080', 'https://l2ps-im:3000', 'https://l2ps-settlement:9000']) {
+    const message = purchaseApprovalChallengeText({
+      origin, purpose: 'approve-purchase', address, binding: { account: `local:${address}` },
+      nonce: 'n', issuedAt: new Date(0).toISOString(), expiresAt: new Date(60000).toISOString(),
+    });
+    const result = await generalSign(w, message);
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.deepEqual(approvals.splice(0), [message]);
+    assert.equal(message.split('\n')[0], `${origin} requests a DACS wallet signature`);
+    assert.ok(ed25519Verify(Buffer.from(message), Buffer.from(result.data.signature, 'hex'), key));
+  }
+});
+
+test('the wallet signs the approved Agreement, VerifyResult and bundle presentation bytes exactly', async t => {
+  const approvals = [];
+  const w = await world(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  const address = w.session.wallet.getPublicAccount().address;
+  const key = publicKeyFromRaw(Buffer.from(address.slice(2), 'hex'));
+  for (const domain of ['dacs-agreement:v1:', 'dacs-verifyresult:v1:', 'dacs-bundle-presentation:v1:']) {
+    const bytes = signedBytes(domain, 'ab'.repeat(32));
+    const message = Buffer.from(bytes).toString('utf8');
+    const result = await generalSign(w, message);
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.deepEqual(approvals.splice(0), [message]);
+    assert.ok(ed25519Verify(bytes, Buffer.from(result.data.signature, 'hex'), key));
+  }
+});
+
+test('Agreement signing requires approval and respects a stop before the signer runs', async t => {
+  let stopped = false;
+  const approvals = [];
+  const w = await spiedWorld(t, { sessionOptions: {
+    approve({ message }) {
+      approvals.push(message);
+      if (approvals.length === 1) return false;
+      stopped = true;
+      return true;
+    },
+    stopped: () => stopped,
+  } });
+  const message = 'dacs-agreement:v1:' + 'ab'.repeat(32);
+  const declined = await generalSign(w, message);
+  assert.equal(declined.error?.code, 'user_rejected');
+  assert.equal(declined.data, null);
+  const halted = await generalSign(w, message);
+  assert.equal(halted.data, null);
+  assert.ok(causeChain(w.session.internalCauseOf(halted)).some(error => error.code === 'writes_stopped'));
+  assert.deepEqual(approvals, [message, message]);
+  assert.deepEqual(w.innerSigns, []);
+});
+
+test('unsupported DACS domains and malformed Agreement or VerifyResult messages never reach approval', async t => {
+  const approvals = [];
+  const w = await spiedWorld(t, { sessionOptions: { approve: request => { approvals.push(request.message); return true; } } });
+  const hash = 'a'.repeat(64);
+  for (const message of [
+    'dacs-unknown:v1:' + hash, 'dacs-verifyresult:v1:' + hash.slice(1),
+    'dacs-agreement:v2:' + hash, 'dacs-agreement:v1:' + hash.slice(1),
+    'dacs-agreement:v1:' + hash.toUpperCase(), 'dacs-agreement:v1:' + hash + '\n',
+  ]) {
+    const result = await generalSign(w, message);
+    assert.equal(result.error?.code, 'unsupported');
+    assert.equal(result.data, null);
+  }
+  assert.deepEqual(approvals, []);
+  assert.deepEqual(w.innerSigns, []);
+});
+
+test('a parameterless Web2 proof is unsupported even with an identities provider and never reaches approval', async () => {
+  const { createSdkWalletSession } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
+  const { Demos, validateMnemonic } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
+  const calls = [];
+  const wallet = createSdkWalletSession({
+    DemosCtor: Demos, validateMnemonic,
+    IdentitiesCtor: class { createWeb2ProofPayload() { calls.push('proof'); } },
+    approve: request => { calls.push(request.method); return true; },
+  });
+  await wallet.importMnemonic(new TextDecoder().decode(mnemonicBytes()));
+  const result = await wallet.request({ method: 'getWeb2IdentityProofPayload', params: [] });
+  wallet.lock();
+  assert.equal(result.error?.code, 'unsupported');
+  assert.deepEqual(calls, []);
+});
+
 const assertMismatch = result => { assert.equal(result.success, false, JSON.stringify(result)); assert.equal(result.error.code, 'payload_mismatch'); };
 
 test('admitted, a general sign request for the hash of a sent transaction is refused payload_mismatch and returns no signature', async t => {

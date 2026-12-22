@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 
+import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -26,32 +27,40 @@ describe("public version metadata", () => {
     );
   });
 
-  it("tests demosdk at the floor of its published peer range", async () => {
-    // The compatibility workflow resolves its newest-in-range leg from the
-    // peer range and its locked leg from package-lock.json.
+  it("pins the demosdk peer, development dependency and lock to one exact release", async () => {
     const packageJson = await import("../package.json", { with: { type: "json" } });
     const peer = packageJson.default.peerDependencies["@kynesyslabs/demosdk"];
     const lock = await import("../package-lock.json", { with: { type: "json" } });
-    const floor = peer.match(/^\^(\d+\.\d+\.\d+)$/);
-    expect(floor).not.toBeNull();
+    expect(peer).toMatch(/^\d+\.\d+\.\d+$/);
     expect(packageJson.default.devDependencies["@kynesyslabs/demosdk"]).toBe(peer);
-    expect(lock.default.packages["node_modules/@kynesyslabs/demosdk"].version).toBe(floor?.[1]);
+    expect(lock.default.packages["node_modules/@kynesyslabs/demosdk"].version).toBe(peer);
   });
 
-  it("documents the published demosdk peer range in SECURITY.md", async () => {
+  it("documents the exact demosdk peer in SECURITY.md", async () => {
     const packageJson = await import("../package.json", { with: { type: "json" } });
     const peer = packageJson.default.peerDependencies["@kynesyslabs/demosdk"];
     const security = await readFile(new URL("../SECURITY.md", import.meta.url), "utf8");
     expect(security).toContain(`peerDependencies: { "@kynesyslabs/demosdk": "${peer}" }`);
   });
 
-  it("limits compatibility PR runs to workflow or dependency changes", async () => {
-    const workflow = await readFile(new URL("../.github/workflows/demosdk-compat.yml", import.meta.url), "utf8");
-    const paths = workflow.match(/  pull_request:\n    paths:\n([\s\S]*?)\n\npermissions:/)?.[1];
-    expect(paths?.trim().split("\n").map((line) => line.trim())).toEqual([
-      '- ".github/workflows/demosdk-compat.yml"', '- "package.json"', '- "package-lock.json"',
+  it("runs the demosdk compatibility workflow on pull requests that change source, tests, type configuration or dependencies", async () => {
+    const workflow = parse(
+      await readFile(new URL("../.github/workflows/demosdk-compat.yml", import.meta.url), "utf8"),
+    ) as { on: { pull_request: { paths: string[] } } };
+    expect(workflow.on.pull_request.paths).toEqual([
+      ".github/workflows/demosdk-compat.yml",
+      "package.json",
+      "package-lock.json",
+      "tsconfig*.json",
+      "src/**",
+      "test/**",
+      "packages/dacs-client/**",
+      "packages/dacs-node/**",
     ]);
-    expect(workflow).not.toContain("ordinary CI never compiles");
-    expect(workflow).toContain("update the matrix entry here too");
+  });
+
+  it("keeps the package.json Standard revision equal to the exported Standard pin", async () => {
+    const packageJson = await import("../package.json", { with: { type: "json" } });
+    expect(packageJson.default.dacs.standardRevision).toBe(DACS_STANDARD_PIN);
   });
 });

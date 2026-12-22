@@ -1,4 +1,8 @@
-import type { AnchorResolution, OwnedAnchorScan } from "./anchorResolution.js";
+import type {
+  AnchorResolution,
+  OwnedAnchorScan,
+  OwnedAnchorScanOptions,
+} from "./anchorResolution.js";
 import type { DemosWriteJournal } from "./demosWriteJournal.js";
 
 /** Expected network: the genesis hash, with an optional genesis-declared id. */
@@ -274,12 +278,16 @@ export interface SubstrateAdapter {
     opts?: AnchorWriteOnceOptions,
   ): Promise<AnchorRef>;
   /**
-   * SR-2 — scan anchors owned by this connected writer whose native program
+   * SR-2 — scan anchors owned by this connected writer, or by
+   * `options.expectedOwner` without a connection, whose native program
    * names begin with `prefix`. Implementations MUST fail closed: transport,
-   * pagination, or candidate-read failures return `indeterminate`, never an
-   * empty successful history.
+   * pagination, bound or candidate-read failures return `indeterminate`,
+   * never an empty successful history.
    */
-  scanOwnAnchorsByNamePrefix(prefix: string): Promise<OwnedAnchorScan>;
+  scanOwnAnchorsByNamePrefix(
+    prefix: string,
+    options?: OwnedAnchorScanOptions,
+  ): Promise<OwnedAnchorScan>;
   /**
    * SR-2 — the storage address a name would anchor to for THIS writer, without
    * writing. NOT third-party derivable: the physical
@@ -294,11 +302,12 @@ export interface SubstrateAdapter {
    * physical address folds in the writer's create-time nonce, so a third party
    * must resolve by name rather than precompute. Owner binding is required — a
    * program name is not exclusive, so name-only resolution is squattable.
+   * `expectedOwner` is the bare native owner (hex), not a DID.
    *
    * Returns a TYPED {@link AnchorResolution}: `present` (owned by the writer),
    * `absent` (readable candidates, none the writer's), or `indeterminate` (the
-   * lookup itself failed) — so a transient substrate failure is never mistaken
-   * for "never created".
+   * lookup failed or its answers could not be confirmed) — so a transient
+   * substrate failure is never mistaken for "never created".
    */
   resolveAnchorByName(
     name: string,

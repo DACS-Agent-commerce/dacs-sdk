@@ -17,13 +17,13 @@ export function fixtureIdentityBundle(wallet, presentedAt) {
   return { ...unsigned, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature: sig }] } };
 }
 
-export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline } = {}) {
+export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, publicEndpoint = 'https://seller.example.test' } = {}) {
   const draft = {
     dacsVersion: '1',
     listingVersion: version,
     listingId,
     requiredCapabilities: ['SR-1', 'SR-2'],
-    seller: { identity: fixtureIdentityBundle(wallet, now - 1000), displayName: 'Fixture Seller', publicEndpoint: 'https://seller.example/agent' },
+    seller: { identity: fixtureIdentityBundle(wallet, now - 1000), displayName: 'Fixture Seller', publicEndpoint },
     offering: {
       title,
       description: 'SIMULATED fixture listing for local tests.',
@@ -51,7 +51,7 @@ export function fixtureLocator(seed) {
   return `stor-${createHash('sha256').update(seed).digest('hex').slice(0, 40)}`;
 }
 
-export function summaryFor(listing, locator, { status = 'active', observedAt = new Date().toISOString() } = {}) {
+export function summaryFor(listing, locator, { status = 'active', observedAt = Date.now() } = {}) {
   return {
     listingId: listing.listingId,
     version: listing.listingVersion,
@@ -63,6 +63,7 @@ export function summaryFor(listing, locator, { status = 'active', observedAt = n
     publicEndpoint: listing.seller.publicEndpoint,
     artifactProfile: 'dacs-v0.1',
     status,
+    transactionReadiness: { disposition: 'unassessed', reason: 'catalog only' },
     catalogObservedAt: observedAt,
     inspection: { artifactType: 'directory-service-profile', maturity: 'listed', href: '/x' },
   };

@@ -1,0 +1,411 @@
+// The admission hook installs before any client source loads.
+import { purchase, setPurchaseAdmission, startWorld, world, FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as turn } from 'node:timers/promises';
+import * as wire from '@kynesyslabs/dacs/wire';
+import { answer, createListingEligibilityReader, discoveryWorld, ENDPOINT, FIXED_TEXT, obtainEndpointProof, serveDiscovery, T0 } from './helpers/discovery-fixture.mjs';
+import { SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
+
+const MAX_DISCOVERY_BYTES = wire.DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes;
+const DISCOVERY_DEADLINE_MS = 15_000;
+const wireRefusal = (code, status) => (error) => error instanceof wire.WireError && error.code === code && (status === undefined || error.status === status);
+const connectorRefusal = (phase, causeCode) => (error) => error instanceof SellerHttpsConnectorError && error.phase === phase && error.causeCode === causeCode;
+const readerFor = (world) => createListingEligibilityReader({ verifier: world.verifier, service: FIXED_TEXT });
+
+test('Listing endpoints spelled without a trailing slash, in upper case or with the default port pass only with a byte-identical discovery value', async (t) => {
+  let served;
+  const seen = await serveDiscovery(t, (req, res) => answer(served)(req, res));
+  for (const [spelled, otherSpelling] of [
+    [ENDPOINT, `${ENDPOINT}/`],
+    ['https://SELLER.example.test', ENDPOINT],
+    [`${ENDPOINT}:443`, ENDPOINT],
+  ]) {
+    const world = await discoveryWorld({ publicEndpoint: spelled });
+    served = await world.document();
+    const { proof, readListingEligibility } = await world.obtain(readerFor(world));
+    assert.equal(proof.payload.publicEndpoint, spelled);
+    assert.equal(proof.ready, true);
+    assert.equal(typeof readListingEligibility, 'function');
+    served = await world.document({ publicEndpoint: otherSpelling });
+    await assert.rejects(world.obtain(readerFor(world)), wireRefusal('discovery_endpoint_mismatch'));
+  }
+  assert.ok(seen.requests.every((request) => request.method === 'GET' && request.path === wire.DACS_SELLER_DISCOVERY_PATH && request.headers.accept === 'application/json'));
+  assert.equal(seen.requests.length, 6);
+});
+
+test('endpoints with path, query, fragment, credentials or trailing junk are refused before any connection', async (t) => {
+  const world = await discoveryWorld();
+  const seen = await serveDiscovery(t, answer(await world.document()));
+  const malformed = [`${ENDPOINT}/path`, `${ENDPOINT}?a=1`, `${ENDPOINT}#f`, 'https://user:pw@seller.example.test', 'http://seller.example.test',
+    'https:seller.example.test', `${ENDPOINT} `, `${ENDPOINT}\\`, `${ENDPOINT}//`];
+  for (const publicEndpoint of malformed) {
+    await assert.rejects(world.obtain(readerFor(world), { listing: { ...world.listing, publicEndpoint } }), connectorRefusal('admit', 'address'), publicEndpoint);
+  }
+  assert.deepEqual({ lookups: seen.lookups, connections: seen.connections, requests: seen.requests.length, reads: world.verifier.queries.length }, { lookups: 0, connections: 0, requests: 0, reads: 0 });
+});
+
+test('discovery over 16 KiB declared or streamed is refused before decode as oversized', async (t) => {
+  const world = await discoveryWorld();
+  const oversized = Buffer.alloc(MAX_DISCOVERY_BYTES + 1, 0x20);
+  let declared = true;
+  const seen = await serveDiscovery(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', ...(declared ? { 'content-length': String(oversized.length) } : {}) });
+    res.end(oversized);
+  });
+  await assert.rejects(world.obtain(readerFor(world)), connectorRefusal('response-headers', 'oversized'));
+  declared = false;
+  await assert.rejects(world.obtain(readerFor(world)), connectorRefusal('response-body', 'oversized'));
+  assert.equal(seen.requests.length, 2);
+  assert.equal(world.verifier.queries.length, 0);
+});
+
+test('a slow discovery reply times out at 15,000 ms with cause timeout (mock timers)', async (t) => {
+  const world = await discoveryWorld();
+  let reached;
+  const requestReached = new Promise((resolve) => { reached = resolve; });
+  await serveDiscovery(t, () => reached());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const pending = world.obtain(readerFor(world));
+  pending.catch(() => {}).finally(() => { settled = true; });
+  await requestReached;
+  t.mock.timers.tick(DISCOVERY_DEADLINE_MS - 1);
+  await turn();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(pending, (error) => error instanceof SellerHttpsConnectorError && error.causeCode === 'timeout');
+  assert.equal(world.verifier.queries.length, 0);
+});
+
+test('duplicate member, non-NFC string, wrong content type and non-object discovery are refused with distinct causes', async (t) => {
+  // The Listing names its endpoint in NFC; the discovery bytes below carry the same text in NFD.
+  const world = await discoveryWorld({ publicEndpoint: 'https://café.example.test' });
+  let reply;
+  await serveDiscovery(t, (req, res) => reply(req, res), { host: 'xn--caf-dma.example.test' });
+  const signed = Buffer.from(await world.document()).toString('utf8');
+  const refusals = [];
+  for (const [respond, refused] of [
+    [answer(signed.replace('{"payload":', '{"signature":"x","payload":')), wireRefusal('discovery_json_rejected')],
+    [answer(signed.replace('café', 'café')), wireRefusal('discovery_endpoint_mismatch')],
+    [answer(signed, { headers: { 'content-type': 'text/json' } }), wireRefusal('discovery_content_type_invalid', 503)],
+    [answer('[]'), wireRefusal('discovery_invalid')],
+  ]) {
+    reply = respond;
+    await assert.rejects(world.obtain(readerFor(world)), (error) => { refusals.push(`${error.code}/${error.cause?.code ?? ''}`); return refused(error); });
+  }
+  assert.equal(refusals[0], 'discovery_json_rejected/DUPLICATE-MEMBER');
+  assert.equal(new Set(refusals).size, 4);
+  reply = answer(signed, { headers: { 'content-type': 'Application/JSON; charset=utf-8' } });
+  assert.equal((await world.obtain(readerFor(world))).proof.ready, true);
+});
+
+test('a redirect on discovery is refused and never followed', async (t) => {
+  const world = await discoveryWorld();
+  const seen = await serveDiscovery(t, answer('', { status: 302, headers: { location: `https://other.example.test${wire.DACS_SELLER_DISCOVERY_PATH}` } }));
+  await assert.rejects(world.obtain(readerFor(world)), wireRefusal('discovery_status_invalid', 503));
+  assert.deepEqual({ connections: seen.connections, requests: seen.requests.length, reads: world.verifier.queries.length }, { connections: 1, requests: 1, reads: 0 });
+});
+
+test('direct `obtainEndpointProof` calls receiving 201, 404 and 503 from the HTTPS rig each throw `WireError(\'discovery_status_invalid\',503)` before wire decode, with no second request; replacing the status check makes the signed 201 fixture pass', async (t) => {
+  const world = await discoveryWorld();
+  const signed = await world.document();
+  let status;
+  const seen = await serveDiscovery(t, (req, res) => answer(signed, { status })(req, res));
+  for (status of [201, 404, 503]) {
+    await assert.rejects(obtainEndpointProof({ listing: world.listing, binding: world.binding, local: { ...world.local }, now: () => T0, readListingEligibility: readerFor(world) }),
+      wireRefusal('discovery_status_invalid', 503));
+  }
+  assert.equal(seen.requests.length, 3);
+  assert.equal(world.verifier.queries.length, 0);
+  const proof = await wire.verifyEndpointProof(signed, { listing: world.listing, binding: world.binding, local: { ...world.local }, now: T0, readListingEligibility: readerFor(world) });
+  assert.equal(proof.ready, true);
+});
+
+// ------------------------------------------------------------------------------------- the production Start and its proof session
+
+const PROOF_LIFETIME_MS = 600_000;
+const OFFLINE_AGREEMENT_MODE = 'dacs-sr2-wallet-agreement';
+const refused = (expected) => (error) => [error, error?.cause].some((value) => value?.code === expected);
+// What a Start world has done: discovery reads, the host verifier's Listing reads, key signatures, seller POSTs and saved wallet messages.
+const startCounts = (s) => ({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length, keyCalls: s.w.state.signs.length, posts: s.posts.length,
+  delegationMessage: s.p.get().state.protocol.delegationMessage !== undefined, identity: s.p.get().state.protocol.identity !== undefined });
+// Moves the stored purchase on as another request would (a protocol revision and progress step), changing `protocol` members.
+function moveOn(s, protocol = {}) {
+  const saved = s.p.get(), p = saved.state.protocol;
+  s.p.ops.transition(saved.id, saved.status, saved.status, { state: { protocol: { ...p, ...protocol, revision: (p.revision ?? 0) + 1, progressGeneration: (p.progressGeneration ?? p.revision ?? 0) + 1 } }, event: 'TEST-moved', data: {} });
+}
+
+test('the production Start action given a valid seller-signed ready false document verifies discovery, then refuses seller_not_ready as OperationError with zero wallet, delegation and presentation signatures and no seller POST', async (t) => {
+  const s = await startWorld(t);
+  s.w.state.discoveryReady = false;
+  await assert.rejects(s.start(), (error) => error.name === 'OperationError' && error.code === 'seller_not_ready');
+  assert.deepEqual(startCounts(s), { reads: 1, listingReads: 1, keyCalls: 0, posts: 0, delegationMessage: false, identity: false });
+});
+
+test('the same Start action given a ready true document reaches the delegation signature', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  assert.ok(delegation.message.startsWith(wire.DACS_SELLER_HTTP_DOMAINS.delegation));
+  assert.deepEqual(startCounts(s), { reads: 1, listingReads: 2, keyCalls: 0, posts: 0, delegationMessage: true, identity: false });
+});
+
+test('a repeated in-process Start rechecks current Listing eligibility against a still-valid proof without a second GET; a stale-state retry does not fetch twice', async (t) => {
+  const s = await startWorld(t);
+  // The first Start loses a save to another request while it reads discovery, so its step answers again from the stored purchase.
+  s.w.state.discoveryGate = () => { s.w.state.discoveryGate = null; moveOn(s); };
+  const first = await s.start(s.p.get());
+  assert.ok(first.delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 2 });
+  const again = await s.start();
+  assert.equal(again.delegation.message, first.delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 3 }, 'a fresh Listing read, no second GET');
+});
+
+test('a repeat Start whose fresh Listing read outlives the retained proof reads discovery again once and still returns the delegation message', async (t) => {
+  const s = await startWorld(t);
+  const first = await s.start();
+  assert.ok(first.delegation.message);
+  // The retained proof has 1 ms left when the repeat Start begins; the fresh Listing read finishes 2 ms later.
+  s.w.state.time = T0 + PROOF_LIFETIME_MS - 1;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    s.w.state.time += 2;
+    return result;
+  };
+  const again = await s.start();
+  assert.ok(again.delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 5 }, 'one fresh discovery GET and its check after the proof expired during the Listing read');
+});
+
+test('a delayed first signature rechecks proof validity and eligibility and refetches once on expiry before prompting', async (t) => {
+  const s = await startWorld(t);
+  await s.start();
+  s.w.state.time += PROOF_LIFETIME_MS + 1;
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 4 });
+});
+
+test('a first Start whose discovery verification read outlives the proof reads discovery again once before returning the delegation message', async (t) => {
+  const s = await startWorld(t);
+  // The proof has 1 ms left when its verification's Listing read finishes 2 ms later.
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time = T0 + PROOF_LIFETIME_MS + 1; }
+    return result;
+  };
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 4 },
+    'one fresh discovery GET after the proof expired during its verification read');
+});
+
+test('a Start whose refreshed proof expires during its own verification read refuses instead of returning the delegation message', async (t) => {
+  const s = await startWorld(t);
+  // The first proof has 1 ms left when its verification's Listing read finishes 2 ms later, so it is read again once; the
+  // replacement proof then expires during its own verification Listing read.
+  let reads = 0;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    reads += 1;
+    if (reads === 1) s.w.state.time = T0 + PROOF_LIFETIME_MS + 1;
+    if (reads === 3) s.w.state.time += PROOF_LIFETIME_MS + 1;
+    return result;
+  };
+  await assert.rejects(s.start(), (error) => error.code === 'discovery_expired');
+  assert.equal(s.p.get().state.protocol.delegationMessage, undefined, 'no delegation message under the expired replacement proof');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 4 },
+    'the replacement was checked, not read a second time');
+});
+
+test('an acceptance whose retained proof has expired reads discovery again and refuses a refreshed proof that is not current before accepting the delegation', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  // The retained proof is dropped at lookup, so the acceptance reads discovery; that proof has 1 ms left when its
+  // verification's Listing read finishes 2 ms later, and the replacement read finds the seller not ready.
+  s.w.state.time += PROOF_LIFETIME_MS + 1;
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time += PROOF_LIFETIME_MS + 1; s.w.state.discoveryReady = false; }
+    return result;
+  };
+  await assert.rejects(s.accept(delegation.message), (error) => error.code === 'seller_not_ready');
+  assert.equal(s.p.get().state.protocol.sessionDelegation?.signature, undefined, 'no delegation was accepted under the expired proof');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, posts: s.posts.length }, { reads: 3, posts: 0 });
+});
+
+test('a Start that reads discovery again because the retained proof was not ready checks the newly ready proof and reads discovery once more when it expired', async (t) => {
+  const s = await startWorld(t);
+  s.w.state.discoveryReady = false;
+  await assert.rejects(s.start(), (error) => error.code === 'seller_not_ready');
+  // The seller is ready now; the refresh's proof has 1 ms left when its verification's Listing read finishes 2 ms later.
+  s.w.state.discoveryReady = true;
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time += PROOF_LIFETIME_MS + 1; }
+    return result;
+  };
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 3, listingReads: 5 },
+    'one fresh discovery GET and its check after the newly ready proof expired during its verification read');
+});
+
+test('with purchases admitted, the test hook re-holds the client and no discovery fetch occurs', async (t) => {
+  const s = await startWorld(t);
+  setPurchaseAdmission('held');
+  await assert.rejects(s.start(), refused('profile_not_admitted'));
+  assert.deepEqual(startCounts(s), { reads: 0, listingReads: 0, keyCalls: 0, posts: 0, delegationMessage: false, identity: false });
+});
+
+test('production Start with an admitted Listing fetches discovery and reaches delegation while the test hook re-holds admission and fetches nothing', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.equal(s.p.discovery.reads.length, 1);
+  const held = await startWorld(t);
+  setPurchaseAdmission('held');
+  await assert.rejects(held.start(), refused('profile_not_admitted'));
+  assert.equal(held.p.discovery.reads.length, 0);
+});
+
+test('a verified Listing with missing or non-public publicEndpoint refuses prepare as seller_agent_unavailable before sellerEndpointOrigin, wallet messages, discovery or POST; reverting the guard exposes the wrong code and fails', async (t) => {
+  const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
+  for (const publicEndpoint of [null, 'http://seller.example.test', 'https://seller.example.test/agent', 'https://user:pw@seller.example.test']) {
+    setPurchaseAdmission('testnet-tp1');
+    t.after(() => setPurchaseAdmission('held'));
+    const composed = await compositionWorld(t, { publicEndpoint });
+    const before = composed.tableCounts();
+    await assert.rejects(composed.prepare(), (error) => error.code === 'seller_agent_unavailable', String(publicEndpoint));
+    assert.deepEqual({ tables: composed.tableCounts(), reads: composed.counters.sellerLookups }, { tables: before, reads: 0 }, String(publicEndpoint));
+  }
+});
+
+test('an expired proof between the returned delegation message and acceptance of its buyer signature triggers a newly signed discovery GET; a newly returned ready:false refuses before delegation acceptance or challenge creation, with no seller POST', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  s.w.state.time += PROOF_LIFETIME_MS + 1;
+  s.w.state.discoveryReady = false;
+  await assert.rejects(s.accept(delegation.message), (error) => error.code === 'seller_not_ready');
+  const p = s.p.get().state.protocol;
+  assert.deepEqual({ reads: s.p.discovery.reads.length, posts: s.posts.length, accepted: p.sessionDelegation.signature, challengeScope: p.challengeScope },
+    { reads: 2, posts: 0, accepted: undefined, challengeScope: undefined });
+});
+
+// A Start world whose purchase was started once: its proof session is in the service's map.
+async function startedOnce(t) {
+  const s = await startWorld(t);
+  await s.start();
+  return s;
+}
+const setTerms = (s, terms) => s.p.db.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(terms), s.p.op.id);
+
+test('a retained purchase whose Listing pin changes cannot reuse its old process-local proof; the next eligible Start gets a new discovery GET, and an expired session is dropped at lookup', async (t) => {
+  const changed = await startedOnce(t), terms = changed.p.get().terms;
+  setTerms(changed, { ...terms, listing: { ...terms.listing, version: terms.listing.version + 1 } });
+  // The seller's documents name the old pin, so the new read is refused; what matters is that it was made.
+  await changed.start().catch(() => {});
+  assert.equal(changed.p.discovery.reads.length, 2, 'a changed pin reads discovery again');
+  const expired = await startedOnce(t);
+  expired.w.state.time += PROOF_LIFETIME_MS;
+  await expired.start();
+  assert.equal(expired.p.discovery.reads.length, 2, 'an expired session is dropped and read again');
+  const control = await startedOnce(t);
+  await control.start();
+  assert.equal(control.p.discovery.reads.length, 1, 'an unchanged, current session is reused');
+});
+
+test('constructing the factory with dacsProtocol.sellerEndpoint throws TypeError(\'sellerEndpoint is no longer accepted\') with nothing fetched or saved; the same construction without it is the active control; reverting the rejection fails', async (t) => {
+  const s = await startWorld(t);
+  const { createProtocolPurchases } = await import('../src/index.mjs');
+  const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+  const options = { db: s.p.db, ops: s.p.ops, admission: s.w.admission, now: () => s.w.state.time, store: createSqlitePurchaseStore(),
+    coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory };
+  const before = JSON.stringify(s.p.get());
+  assert.throws(() => createProtocolPurchases({ ...options, dacsProtocol: { ...s.p.config, sellerEndpoint: () => 'https://seller.example.test' } }),
+    (error) => error instanceof TypeError && error.message === 'sellerEndpoint is no longer accepted');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, row: JSON.stringify(s.p.get()) }, { reads: 0, row: before });
+  assert.equal(typeof createProtocolPurchases({ ...options, dacsProtocol: s.p.config }).identityRequest, 'function');
+});
+
+test('with listingVerifier or service missing, supportsMode is false and prepare throws dacs_protocol_unavailable with no discovery GET; with both present it is the active control; accepting the old callback as enough fails', async (t) => {
+  const w = await world(t);
+  const p = await purchase(t, w, { paid: true });
+  const { createProtocolPurchases } = await import('../src/index.mjs');
+  const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+  const { createPurchaseService } = await import('../src/purchases.mjs');
+  const build = (factory) => createProtocolPurchases({ db: p.db, ops: p.ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(),
+    coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS,
+    dacsProtocol: p.config, ...factory });
+  const { listingVerifier, service } = p.factory;
+  for (const factory of [{ service }, { listingVerifier }, {}]) {
+    const protocol = build(factory);
+    assert.equal(protocol.supportsMode(OFFLINE_AGREEMENT_MODE), false, Object.keys(factory).join(',') || 'neither');
+    const purchases = createPurchaseService({ db: p.db, ops: p.ops, coordinates: { get: () => null }, protocol, chain: { getTransactionFees: async () => 1n }, config: {}, store: createSqlitePurchaseStore(),
+      now: () => w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, accounts: { listWallets: () => [{ address: w.buyer.address }] } });
+    await assert.rejects(purchases.prepare({ accountId: p.op.accountId, listingId: 'TEST', version: 1, seller: w.seller.claim, idempotencyKey: `TEST-${Object.keys(factory).join('-')}`,
+      walletAddress: w.buyer.address, protocol: OFFLINE_AGREEMENT_MODE }), refused('dacs_protocol_unavailable'));
+  }
+  assert.equal(build({ listingVerifier, service }).supportsMode(OFFLINE_AGREEMENT_MODE), true, 'both inputs: the active control');
+  assert.equal(p.discovery.reads.length, 0);
+});
+
+test('a session is dropped at lookup for each of terminal purchase, abandoned purchase, changed binding, changed endpoint and changed pin, each paired with an active control that reuses it with no second GET; removing any one branch changes the discovery count and fails; only state written by current code is used', async (t) => {
+  // Changed binding: a Start under another actor connection is refused by the admission check before any lookup or read.
+  const refusedStart = await startedOnce(t);
+  refusedStart.w.local.connectionId = 'TEST-other-connection';
+  await assert.rejects(refusedStart.start(), refused('profile_not_admitted'));
+  assert.equal(refusedStart.p.discovery.reads.length, 1, 'a Start refused at admission reads nothing');
+  // The connection changes after the admission check, at the session lookup itself: the session is dropped and discovery is read again.
+  // The lookup's own clock read is where the connection changes.
+  const binding = await startedOnce(t), time = binding.w.state.time;
+  Object.defineProperty(binding.w.state, 'time', { configurable: true, get() {
+    if (new Error().stack.includes('retainedSession')) binding.w.local.connectionId = 'TEST-other-connection';
+    return time;
+  } });
+  await binding.start().catch(() => {});
+  assert.equal(binding.p.discovery.reads.length, 2, 'changed binding');
+  // Changed endpoint: the retained Listing names another endpoint.
+  const endpoint = await startedOnce(t), listing = endpoint.p.get().state.protocol.listing;
+  moveOn(endpoint, { listing: { ...listing, seller: { ...listing.seller, publicEndpoint: 'https://seller2.example.test' } } });
+  await endpoint.start().catch(() => {});
+  assert.equal(endpoint.p.discovery.reads.length, 2, 'changed endpoint');
+  assert.equal(endpoint.p.discovery.reads[1].origin, 'https://seller2.example.test');
+  // Changed pin.
+  const pin = await startedOnce(t), terms = pin.p.get().terms;
+  setTerms(pin, { ...terms, listing: { ...terms.listing, contentHash: 'f'.repeat(64) } });
+  await pin.start().catch(() => {});
+  assert.equal(pin.p.discovery.reads.length, 2, 'changed pin');
+  // Terminal and abandoned purchases: a Start that read the purchase before it ended still reaches the lookup, which drops the ended
+  // purchase's session, so the session is not reused.
+  for (const [label, status] of [['terminal', 'settled_verified'], ['abandoned', 'cancelled']]) {
+    const ended = await startedOnce(t), stale = ended.p.get();
+    ended.p.ops.transition(stale.id, stale.status, status, { state: stale.state, event: 'TEST-ended', data: {} });
+    await ended.start(stale).catch(() => {});
+    assert.equal(ended.p.discovery.reads.length, 2, label);
+  }
+  // Abandoned by absence: the purchase row is gone when the lookup runs.
+  const gone = await startedOnce(t), seen = gone.p.get();
+  gone.p.db.prepare('DELETE FROM operation_events WHERE operation_id = ?').run(seen.id);
+  gone.p.db.prepare('DELETE FROM operations WHERE id = ?').run(seen.id);
+  await gone.start(seen).catch(() => {});
+  assert.equal(gone.p.discovery.reads.length, 2, 'purchase row gone');
+  // Abandoned by commitment: the purchase committed after the Start read it, so it is no longer eligible for a new-purchase request.
+  const committed = await startedOnce(t), before = committed.p.get();
+  moveOn(committed, { commitment: { TEST: 'committed' } });
+  await committed.start(before).catch(() => {});
+  assert.equal(committed.p.discovery.reads.length, 2, 'purchase committed');
+  // The active control: the same purchase, unchanged, reuses its session with no second GET.
+  const control = await startedOnce(t);
+  await control.start();
+  assert.equal(control.p.discovery.reads.length, 1, 'active control');
+});

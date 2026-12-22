@@ -17,7 +17,7 @@ import { assertPeerProfile, assertTp1Authority, assertTp1Binding, isTp1WireProfi
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
 import {
   admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isUint, NONCE, ownedArtifact, ownedConfig,
-  ownedFields, sameCanonical, verifyEd25519, type JsonRecord, type ListingPin, type WireSigner,
+  ownedFields, sameCanonical, verifyEd25519, WireError, type JsonRecord, type ListingPin, type WireSigner,
 } from "./validate.js";
 
 /** Most unexpired proofs the in-memory ledger holds; past it a claim is refused rather than a live one forgotten. */
@@ -35,25 +35,38 @@ export interface ExplicitCreateResumePayload {
   seller: string;
   listingPin: ListingPin;
   jobId: string;
-  /** The lane: the effect route the request is sent to. */
+  /** The effect route the request is sent to. */
   path: string;
   agreementHash: string;
   /** `wireRequestHash` of the request that carries the header. */
   requestHash: string;
-  /** Names this proof in the ledger; a nonce is used once per buyer, seller and profile. */
+  /**
+   * Names this proof in the ledger. The ledger key is the buyer, seller, profile
+   * and nonce, without `expiresAt`, so a nonce is refused only while its claim is
+   * live, that is until the earlier proof's `expiresAt`; a ledger that forgets
+   * expired claims lets a new proof reuse the nonce after that.
+   */
   nonce: string;
   expiresAt: number;
   profile: Tp1WireProfile;
+  /** The retained CREATE the buyer asks to resume, as the seller reported it: its non-empty operation id. */
+  operationId: string;
+  /** The seller wallet lane that holds that CREATE, as the seller reported it; non-empty. */
+  lane: string;
+  /** That CREATE's transaction hash: 64 lower-case hex characters. */
+  hash: string;
 }
 
-const FIELDS = ["version", "kind", "buyer", "seller", "listingPin", "jobId", "path", "agreementHash", "requestHash", "nonce", "expiresAt", "profile"];
+const FIELDS = ["version", "kind", "buyer", "seller", "listingPin", "jobId", "path", "agreementHash", "requestHash", "nonce", "expiresAt", "profile", "operationId", "lane", "hash"];
 const CREATE_LANES: ReadonlySet<string> = new Set(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect").map((r) => r.path));
+const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
 function isResumePayload(p: unknown): p is ExplicitCreateResumePayload {
   return hasKeys(p, FIELDS) && p.version === "1" && p.kind === KIND && isClaim(p.buyer) && isClaim(p.seller) && p.buyer !== p.seller &&
     isListingPin(p.listingPin) && isCanonicalJobId(p.jobId) && typeof p.path === "string" && CREATE_LANES.has(p.path) &&
     isHash(p.agreementHash) && isHash(p.requestHash) && typeof p.nonce === "string" && NONCE.test(p.nonce) &&
-    Buffer.from(p.nonce, "base64url").toString("base64url") === p.nonce && isUint(p.expiresAt) && isTp1WireProfile(p.profile);
+    Buffer.from(p.nonce, "base64url").toString("base64url") === p.nonce && isUint(p.expiresAt) && isTp1WireProfile(p.profile) &&
+    isNonEmptyString(p.operationId) && isNonEmptyString(p.lane) && isHash(p.hash);
 }
 
 /** The bytes signed for a payload; `status` is 401 for a received proof and 500 for the signer's own. */
@@ -84,10 +97,14 @@ export interface ExplicitResumeSigningContext {
  * the `x-dacs-seller-resume` header for that copy.
  * Throws `explicit_resume_invalid` (500) for a payload that is not exactly the
  * proof's members, a signer other than the payload's buyer, or an `expiresAt`
- * outside the signer's lifetime; the TP-1 binding and authority errors of the
- * other signers; and `explicit_resume_signature_invalid` for a signature
- * the signer returned malformed. The longest payload the members allow gives a
- * header under `maxHeaderLength`, so no size check is needed here.
+ * outside the signer's lifetime; the TP-1 binding, profile and authority errors
+ * (`tp1_local_binding_changed`, `tp1_binding_required`,
+ * `tp1_participant_profile_mismatch` and the others of `assertTp1Binding`,
+ * `assertPeerProfile` and `assertTp1Authority`); and
+ * `explicit_resume_signature_invalid` (500) for a signature the signer returned
+ * malformed. `operationId` and `lane` have no length bound of their own, so a
+ * header longer than `maxHeaderLength`, which every receiver refuses, is
+ * refused here as `explicit_resume_invalid` (500) instead of being returned.
  */
 export async function signExplicitCreateResume(supplied: ExplicitCreateResumePayload, context: ExplicitResumeSigningContext): Promise<string> {
   const { signer, binding, local, now } = ownedFields(context, ["signer", "binding", "local", "now"]) as unknown as ExplicitResumeSigningContext;
@@ -99,9 +116,11 @@ export async function signExplicitCreateResume(supplied: ExplicitCreateResumePay
   if (!isUint(now) || payload.expiresAt <= now || payload.expiresAt - now > DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs) fail(INVALID, 500, "LIFETIME");
   const participants = [payload.buyer, payload.seller];
   await assertTp1Authority(binding, local, participants, payload.jobId);
-  const signature = envelopeSignatureBytes(await signer.sign(bytes), SIGNATURE_INVALID).toString("base64url");
+  const signature = envelopeSignatureBytes(await signer.sign(bytes), SIGNATURE_INVALID, 500).toString("base64url");
   await assertTp1Authority(binding, local, participants, payload.jobId);
-  return encodeHeader(payload, signature);
+  const header = encodeHeader(payload, signature);
+  if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) fail(INVALID, 500, "HEADER-TOO-LONG");
+  return header;
 }
 
 /** Records proofs as used. A host that must survive a restart supplies a durable one. */
@@ -109,7 +128,9 @@ export interface ExplicitResumeLedger {
   /**
    * Marks `key` used until `expiresAt` by the verifier's clock `time`. Resolves
    * to false if it was already used; throws or rejects if it cannot record the
-   * claim, and the proof is then refused.
+   * claim, and the proof is then refused. A `WireError` from this package whose
+   * code starts with `explicit_resume_` reaches the verifier's caller unchanged;
+   * any other error becomes `explicit_resume_ledger_failed`.
    */
   claim(key: string, expiresAt: number, time: number): boolean | Promise<boolean>;
 }
@@ -117,8 +138,10 @@ export interface ExplicitResumeLedger {
 /**
  * A ledger in process memory. It forgets a claim only once the proof has
  * expired by the latest `time` any caller has passed it, so a caller whose clock
- * is behind cannot use a proof another caller's clock has already released; it
- * returns false for a proof already expired by that clock. It throws
+ * is behind cannot use a proof another caller's clock has already released. It
+ * throws `explicit_resume_expired` (408) for a proof already expired by that
+ * clock, whether or not it was ever claimed, because expired claims are
+ * forgotten; it never reports such a proof as used. It throws
  * `wire_input_invalid` (500) for an `expiresAt` or `time` that is not an unsigned
  * integer, and refuses with `explicit_resume_ledger_full` (503) at `MAX_EXPLICIT_RESUME_CLAIMS`.
  */
@@ -130,7 +153,8 @@ export function createExplicitResumeLedger(): ExplicitResumeLedger {
       if (!isUint(expiresAt) || !isUint(time)) return fail("wire_input_invalid", 500);
       horizon = Math.max(horizon, time);
       for (const [held, until] of claims) if (until <= horizon) claims.delete(held);
-      if (expiresAt <= horizon || claims.has(key)) return false;
+      if (expiresAt <= horizon) return fail("explicit_resume_expired", 408);
+      if (claims.has(key)) return false;
       if (claims.size >= MAX_EXPLICIT_RESUME_CLAIMS) return fail("explicit_resume_ledger_full", 503);
       claims.set(key, expiresAt);
       return true;
@@ -176,24 +200,39 @@ function assertMatchesRequest(p: ExplicitCreateResumePayload, request: WireReque
   }
 }
 
-/** Uses the proof up. A ledger that throws or rejects refuses the proof as `explicit_resume_ledger_failed` (503), with the ledger's error as the cause. */
+/**
+ * Uses the proof up. A `WireError` whose code starts with `explicit_resume_`,
+ * such as the in-memory ledger's `explicit_resume_ledger_full`, is thrown
+ * unchanged. Any other throw or rejection, including a plain `Error` that carries
+ * such a code, refuses the proof as
+ * `explicit_resume_ledger_failed` (503), with the ledger's error as the cause.
+ */
 async function claimProof(ledger: ExplicitResumeLedger, key: string, expiresAt: number, time: number): Promise<void> {
   let claimed: boolean;
-  try { claimed = await ledger.claim(key, expiresAt, time); } catch (cause) { return fail("explicit_resume_ledger_failed", 503, undefined, cause); }
+  try {
+    claimed = await ledger.claim(key, expiresAt, time);
+  } catch (cause) {
+    if (cause instanceof WireError && cause.code.startsWith("explicit_resume_")) throw cause;
+    return fail("explicit_resume_ledger_failed", 503, undefined, cause);
+  }
   if (claimed !== true) fail("explicit_resume_used", 409);
 }
 
 /**
  * Verifies an `x-dacs-seller-resume` header against the request that carries it
  * and uses the proof up; returns a copy of its payload. A refused proof is not
- * used up. Order: scope, TP-1 binding, header size and encoding, admission,
+ * used up. It checks the form of `operationId`, `lane` and `hash` but not their
+ * values: the host compares them with the CREATE it retained. Order: scope, TP-1 binding, header size and encoding, admission,
  * profile, exact members, signature, participants' authority, request match,
  * expiry, one-use claim.
- * Throws `explicit_resume_invalid` (401) for a header past the limit, not
+ * Throws the TP-1 binding, profile and authority errors of `assertTp1Binding`,
+ * `assertPeerProfile` and `assertTp1Authority`;
+ * `explicit_resume_invalid` (401) for a header past the limit, not
  * canonical, or with other than the proof's members or lifetime;
  * `explicit_resume_signature_invalid` (401); `explicit_resume_mismatch` (409)
  * for any difference from the request; `explicit_resume_expired` (408);
- * `explicit_resume_used` (409); `explicit_resume_ledger_failed` (503) when the
+ * `explicit_resume_used` (409); `explicit_resume_ledger_full` (503) when the
+ * in-memory ledger is full; `explicit_resume_ledger_failed` (503) when another
  * ledger cannot record the claim; and `wire_input_invalid` (500) for an incomplete scope.
  */
 export async function verifyExplicitCreateResume(header: unknown, scope: ExplicitResumeScope): Promise<ExplicitCreateResumePayload> {

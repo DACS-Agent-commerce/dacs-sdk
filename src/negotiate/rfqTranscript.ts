@@ -7,7 +7,7 @@ import type {
 import { isAgreementArtifact, isListing } from "../artifacts/validators.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
-import { DacsError } from "../errors.js";
+import { DacsError, isDacsErrorCode, type DacsErrorCode } from "../errors.js";
 import {
   admitChannelMessage,
   prepareChannelMessageSigningInput,
@@ -64,6 +64,17 @@ export interface RfqTranscriptDisclosureVerifiers<TSignature = unknown> {
   verifyConsent: RfqTranscriptConsentVerifier;
 }
 
+/**
+ * A transcript turn that is not an exact proposal or acceptance. `code` is
+ * present when the underlying check raised a catalog-coded `DacsError`, such
+ * as `rfq.transcript_invalid`, so callers can branch without matching text.
+ */
+export interface RfqTranscriptTurnFailure {
+  decision: "fail";
+  reason: string;
+  code?: DacsErrorCode;
+}
+
 export type RfqTranscriptDisclosureAction =
   | "retain-private"
   | "publish-encrypted";
@@ -79,7 +90,8 @@ export type RfqTranscriptDisclosureResult =
       transcriptHash: string;
       reason: string;
     }
-  | ChannelMessageAdmissionFailure;
+  | ChannelMessageAdmissionFailure
+  | RfqTranscriptTurnFailure;
 
 export interface PlanRfqTranscriptDisclosureInput<TSignature = unknown> {
   verifiedListing: VerifiedListingInput;
@@ -209,6 +221,7 @@ export async function prepareRfqTranscript<TSignature = unknown>(
 ): Promise<
   | { decision: "pass"; transcript: Readonly<VerifiedRfqTranscript<TSignature>> }
   | ChannelMessageAdmissionFailure
+  | RfqTranscriptTurnFailure
 > {
   if (typeof verifySignature !== "function" || nodeTypes.isProxy(verifySignature)) {
     return { decision: "error", reason: "RFQ transcript verifier is unsafe" };
@@ -272,7 +285,9 @@ export async function prepareRfqTranscript<TSignature = unknown>(
       if (!final) {
         const expectedType = index === 0 ? "offer" : "counter";
         if (message.type !== expectedType) {
-          throw new DacsError("RFQ transcript proposal type is invalid");
+          throw new DacsError("RFQ transcript proposal type is invalid", {
+            code: "rfq.transcript_invalid",
+          });
         }
         const body = message.body as unknown as DataRecord;
         if (
@@ -281,7 +296,9 @@ export async function prepareRfqTranscript<TSignature = unknown>(
           body.rfqBodyVersion !== "1" ||
           Object.keys(body).length !== 2
         ) {
-          throw new DacsError("RFQ transcript proposal body is malformed");
+          throw new DacsError("RFQ transcript proposal body is malformed", {
+            code: "rfq.transcript_invalid",
+          });
         }
         const proposal = validateRfqProposal(body.proposal, session.pricing);
         standingSequence = message.sequence;
@@ -295,16 +312,20 @@ export async function prepareRfqTranscript<TSignature = unknown>(
         standingSequence === undefined ||
         acceptSequence(message.body) !== standingSequence
       ) {
-        throw new DacsError("RFQ transcript acceptance is not exact");
+        throw new DacsError("RFQ transcript acceptance is not exact", {
+          code: "rfq.transcript_invalid",
+        });
       }
     } catch (cause) {
-      return {
-        decision: "fail",
-        reason:
-          cause instanceof DacsError
-            ? cause.message
-            : "RFQ transcript turn is malformed",
-      };
+      if (cause instanceof DacsError) {
+        const code = cause.code;
+        return {
+          decision: "fail",
+          reason: cause.message,
+          ...(code !== undefined && isDacsErrorCode(code) ? { code } : {}),
+        };
+      }
+      return { decision: "fail", reason: "RFQ transcript turn is malformed" };
     }
     priorSequence = message.sequence;
     lastHash = admitted.envelopeHash;

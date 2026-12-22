@@ -528,7 +528,8 @@ describe("registry/container workflow wiring", () => {
       "scripts/bounded-npm-http.cjs", "scripts/bounded-transport.sh",
       "scripts/acceptance-seal.mjs", "scripts/registry-container-registry.sh",
       "scripts/publish-release-set.mjs", "scripts/verify-release-set.mjs", "scripts/check-npm-advisories.mjs",
-      "scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-identity.mjs",
+      "scripts/release-checks.mjs", "scripts/release-consumer-commands.mjs", "scripts/release-policy.json", "scripts/release-policy-rules.mjs",
+      "scripts/release-identity.mjs",
       // The wrapper, installer and evidence assembly that acceptance executes,
       // and the closure their decisions are imported from.
       "scripts/acceptance-ci.sh", "scripts/acceptance-bootstrap.mjs", "scripts/acceptance-fixtures.mjs",
@@ -653,7 +654,7 @@ async function runToConsumerStage(complete = false, failStart = false, hooks: Co
   const PATH = stubBin(directory, {
     curl: ['case "$*" in', '  *--version*) echo "curl 8.5.0" ;;', '  */-/ping*) printf \'{}\' ;;', '  *org.couchdb.user*) printf \'{"token":"local-acceptance-token"}\' ;;', 'esac', 'exit 0'].join("\n"),
     // The host npm models the bootstrapped client: it is already 11.19.0 and any host-side install fails.
-    npm: ['case "$1" in', `  install) touch '${pinned}'; exit 92 ;;`,
+    npm: ['if [ "$1" = --prefix ]; then shift 2; fi', 'case "$1" in', `  install) touch '${pinned}'; exit 92 ;;`,
       '  --version) echo 11.19.0 ;;', `  root) echo '${npmRoot}' ;;`, '  view) exit 97 ;;',
       `  run) if [ "$2" = release:set:verify ]; then mkdir -p "$5" && cp '${releaseSet}'/* "$5"/; fi ;;`, 'esac', 'exit 0'].join("\n"),
     docker: [`printf '%s\\n' "$*" | tr '\\n' ' ' >> '${commands}'`, `echo >> '${commands}'`, ...(failStart ? ['if [ "$1 $2" = "run --detach" ]; then exit 17; fi'] : []), `if [ "$1" = inspect ]; then echo ${port}; exit 0; fi`,
@@ -2034,6 +2035,21 @@ describe("assessed advisories", () => {
       .securityGate.passed).toBe(false);
     expect(writeSummary({ "audit-policy.json": JSON.stringify({ ...policy, observedAdvisories: [], assessedAdvisories: [] }),
       "npm-audit.exit-code": "1\n" }).securityGate.passed).toBe(false);
+  });
+
+  it("classifies the generated consumer's report whole, with directness from the lock root's own dependencies", async () => {
+    const { registryAuditPolicy } = await import(dispositionModulePath);
+    const via = (name: string, id: string) => ({ source: 1, name, dependency: name, title: "t",
+      url: `https://github.com/advisories/${id}`, severity: "high", cwe: [], cvss: {}, range: "<2" });
+    const vulnerabilities = {
+      direct: { name: "direct", severity: "high", isDirect: true, via: [via("direct", "GHSA-3333-4444-5555"), "transitive"] },
+      transitive: { name: "transitive", severity: "high", isDirect: false, via: [via("transitive", assessedId)] },
+    };
+    const report = auditReport(vulnerabilities);
+    expect(registryAuditPolicy(report, auditLock(vulnerabilities), assessed)).toEqual({
+      schema: "dacs-registry-audit-policy/v1", observed: report.metadata.vulnerabilities,
+      observedAdvisories: [assessedId, "GHSA-3333-4444-5555"], unlistedAdvisories: ["GHSA-3333-4444-5555"],
+      assessedAdvisories: [assessedId], directAdvisories: ["GHSA-3333-4444-5555"], passed: false });
   });
 });
 
@@ -3544,7 +3560,8 @@ describe("acceptance failure class", () => {
     writeFileSync(join(stage, "registry.log"), Buffer.from([0x63, 0x75, 0x72, 0x6c, 0xff]));
     expect(failureSummaryCli(stage, "registry-auth", "7").status).toBe(0);
     expect(JSON.parse(readFileSync(join(stage, "acceptance-summary.json"), "utf8"))).toMatchObject({ complete: false,
-      failureClass: "functional", exitCode: 7, failureEvidence: ["evidence classification failed: evidence is not valid UTF-8"] });
+      failureClass: "functional", exitCode: 7,
+      failureEvidence: [`evidence classification failed: evidence is not valid UTF-8: ${join(stage, "registry.log")}`] });
   });
 
   // The audit stage is the --audit-policy command alone. Run it on `audit` and
