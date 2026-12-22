@@ -68,7 +68,10 @@ export async function frozenSet({ model, root = "/work" } = {}) {
   writeFile(join(receiptsDirectory, "without-native", "package-lock.json"), canonicalBytes(lockWith([])));
   writeFile(join(receiptsDirectory, "with-native", "package-lock.json"), canonicalBytes(lockWith(["better-sqlite3"])));
   for (const plugin of PLUGIN_NAMES) {
-    writeFile(join(evidenceDirectory, "graphs", `plugin-${plugin}`, "package.json"), canonicalBytes({ name: `plugin-${plugin}`, dependencies: { [`${plugin}-transport`]: "1.2.3" } }));
+    writeFile(join(evidenceDirectory, "graphs", `plugin-${plugin}`, "package.json"), canonicalBytes({ name: `plugin-${plugin}`, dependencies: {
+      [`${plugin}-transport`]: "1.2.3", "@kynesyslabs/dacs": VERSION,
+      ...(plugin === "http-mcp" ? { "@kynesyslabs/dacs-client": VERSION } : {}),
+    } }));
     writeFile(join(evidenceDirectory, "graphs", `plugin-${plugin}`, "package-lock.json"), canonicalBytes(lockWith([`${plugin}-transport`])));
   }
   const [build] = QUALIFIED_NODE_BUILDS;

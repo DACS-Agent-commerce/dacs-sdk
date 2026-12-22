@@ -1,0 +1,8 @@
+# The shim checks the payload, account and child directories.
+# Only the fixed preparation and test invocations may cross accounts.
+Defaults:dacs-qualification env_reset
+Defaults:dacs-qualification !secure_path
+Defaults:dacs-qualification env_keep += "PATH HOME TMPDIR LANG LC_ALL TZ NODE_OPTIONS DACS_QUALIFICATION_RESOLUTION_SOCKET DACS_QUALIFICATION_RECORDER_FAILURE"
+Cmnd_Alias DACS_QUAL_PREPARE = /usr/bin/node ^/usr/local/libexec/dacs-qualification-child[.]mjs prepare /var/lib/dacs-qualification/child/[0-9a-f]{32}-home /var/lib/dacs-qualification/child/[0-9a-f]{32}-tmp$
+Cmnd_Alias DACS_QUAL_RUN = /usr/bin/node ^/usr/local/libexec/dacs-qualification-child[.]mjs run [A-Za-z0-9_-]+ /[^ ]+ --test --test-concurrency=1 --test-reporter=/[^ ]+ --test-reporter-destination=stdout( /[^ ]+)+$
+dacs-qualification ALL=(dacs-test) NOPASSWD: DACS_QUAL_PREPARE, DACS_QUAL_RUN

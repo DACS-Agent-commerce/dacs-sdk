@@ -1,3 +1,9 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import files from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import * as plugin from "../../scripts/qualification-plugin.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
@@ -6,15 +12,15 @@ import test from "node:test";
 import { sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { nodeEvidenceFs } from "../../scripts/produce-qualification-manifest.mjs";
 import { verifyObservedProof } from "../../scripts/qualification-observation.mjs";
-import { observeRunner } from "../../scripts/qualification-observer.mjs";
+import { observeRunner, observeRunnerForTest } from "../../scripts/qualification-observer.mjs";
 import { gitBlobId } from "../../scripts/qualification-plugin-tree.mjs";
 import { qualificationGraphIdentities } from "../../scripts/qualification-producer.mjs";
 import { parseResultRecord } from "../../scripts/qualification-result-records.mjs";
 import { assertCompleteTestRun } from "../../scripts/qualification-test-run.mjs";
 import { runReleaseCommand } from "../../scripts/release-command.mjs";
 import { main, QUALIFICATION_COMMANDS } from "../../scripts/run-qualification.mjs";
-import { observedCommand, signedObserver, writes } from "./fixtures/observed-command.fixture.mjs";
-import { passingReport } from "./fixtures/observed-runner.fixture.mjs";
+import { hasHooks, observedCommand, pluginWorld, shippedPlugin, signedObserver, writes } from "./fixtures/observed-command.fixture.mjs";
+import { passingReport, runnerFixture } from "./fixtures/observed-runner.fixture.mjs";
 import { createRunCommandRecorder } from "./fixtures/qualification-run-doubles.mjs";
 import { createScratchSdkRoot } from "./fixtures/scratch-sdk-root.fixture.mjs";
 
@@ -298,7 +304,8 @@ test("the observe command refuses missing, repeated and malformed required optio
   assert.equal(model.operations[0].path, world.set.provenancePath);
 });
 
-test("the command list and main cannot reach either test entry", async () => {
+test("the command list and main cannot reach either test entry", async t => {
+  await shippedPlugin(t);
   const { observeTestRunCommandForTests } = await commandModule();
   const world = await observedCommand(), { context, options } = world;
   for (const [key, command] of Object.entries(QUALIFICATION_COMMANDS)) {
@@ -317,7 +324,14 @@ test("the command list and main cannot reach either test entry", async () => {
   noOutput(world);
 });
 
-test("a test entry refuses a missing observer or the real evidence filesystem", async () => {
+test("a test entry refuses a missing observer or the real evidence filesystem", async t => {
+  const world = await pluginWorld(t), attempt = world.attempt();
+  const call = ports => plugin.pluginCommandForTests(world.options, attempt.context, ports);
+  await assert.rejects(call({ fs: world.model.fs }), { code: "test_entry_requires_observer" });
+  for (const fs of [undefined, nodeEvidenceFs])
+    await assert.rejects(call({ observe: assert.fail, fs }), { code: "test_entry_requires_injected_fs" });
+  attempt.check(0);
+  assert.deepEqual(world.model.operations, []);
   const { observeTestRunCommandForTests } = await commandModule();
   const { options, context, model } = await observedCommand();
   context.observe = () => assert.fail("unexpected observer");
@@ -326,4 +340,172 @@ test("a test entry refuses a missing observer or the real evidence filesystem", 
   for (const fs of [undefined, nodeEvidenceFs])
     await assert.rejects(invoke({ observe: context.observe, fs }), { code: "test_entry_requires_injected_fs" });
   assert.deepEqual(model.operations, []);
+});
+
+test("the runner child gets exactly the allowed names and the plugin preload names", async t => {
+  const locales = ["LANG", "LC_ALL", "TZ"];
+  const saved = { ...process.env };
+  t.after(() => { process.env = saved; });
+  Object.assign(process.env, { NODE_PATH: "excluded", DACS_RELEASE_NODE_RPC_URL: "excluded", DACS_RELEASE_SELLER_CLAIM: "excluded" });
+  for (const kind of ["r1", "r2", "plugin"]) {
+    if (kind === "plugin" && !await hasHooks(t)) continue;
+    const run = await runnerFixture(t, kind === "plugin" ? "r1" : kind);
+    const adapter = kind === "plugin" && await (await pluginWorld(t)).adapter();
+    const tree = adapter ? adapter.checked.tree : run.input.checkoutRealPath;
+    const file = (adapter ? adapter.checked.suite : run.suite).files[0];
+    // Node adds NODE_TEST_CONTEXT in its worker and the report stream discards worker stderr.
+    await files.appendFile(join(tree, file), `
+import { writeFileSync as saveNames } from "node:fs";
+const names = JSON.stringify(Object.keys(process.env).filter(key => key !== "NODE_TEST_CONTEXT").sort());
+console.error(names);
+saveNames("names.json", names);
+`);
+    for (const omit of [null, ...locales]) {
+      Object.assign(process.env, { LANG: "C", LC_ALL: "C", TZ: "UTC" });
+      if (omit) delete process.env[omit];
+      if (adapter) await adapter.observe(adapter.input);
+      else await observeRunnerForTest(run.input, run.host);
+      const names = ["PATH", "HOME", "TMPDIR", ...locales.filter(key => key !== omit)];
+      if (adapter) names.push("NODE_OPTIONS", "DACS_QUALIFICATION_RESOLUTION_SOCKET", "DACS_QUALIFICATION_RECORDER_FAILURE");
+      assert.deepEqual(JSON.parse(await files.readFile(join(tree, "names.json"))), names.sort());
+    }
+  }
+});
+
+test("the sudoers rule permits only the two child shim forms", async () => {
+  const rules = (await files.readFile(join(sdk, "deploy/qualification-observer.sudoers"), "utf8"))
+    .split("\n").filter(line => line && !line.startsWith("#"));
+  const defaults = "Defaults:dacs-qualification ";
+  assert.deepEqual(rules.slice(0, 3), ["env_reset", "!secure_path",
+    'env_keep += "PATH HOME TMPDIR LANG LC_ALL TZ NODE_OPTIONS DACS_QUALIFICATION_RESOLUTION_SOCKET DACS_QUALIFICATION_RECORDER_FAILURE"'
+  ].map(value => defaults + value));
+  assert.equal(rules.length, 6);
+  assert.equal(rules[5], "dacs-qualification ALL=(dacs-test) NOPASSWD: DACS_QUAL_PREPARE, DACS_QUAL_RUN");
+  const [prepare, run] = ["PREPARE", "RUN"].map((name, i) => {
+    const prefix = "Cmnd_Alias DACS_QUAL_" + name + " = /usr/bin/node ";
+    assert.ok(rules[i + 3].startsWith(prefix));
+    const expression = rules[i + 3].slice(prefix.length);
+    assert.match(expression, /^\^(?:[\w/ =()-]|\[(?:[.]|0-9a-f|A-Za-z0-9_-|\^ )\]|\{32\}|\+)+\$$/);
+    return new RegExp(expression);
+  });
+  const shim = "/usr/local/libexec/dacs-qualification-child.mjs";
+  const path = "/var/lib/dacs-qualification/child/" + "a".repeat(32);
+  const setup = shim + " prepare " + path + "-home " + path + "-tmp";
+  const args = shim + " run a_- /usr/bin/node --test --test-concurrency=1 --test-reporter=/reporter --test-reporter-destination=stdout";
+  const good = args + " /suite";
+  assert.match(setup, prepare);
+  assert.match(good, run);
+  for (const bad of ["/usr/bin/node /runner", "/bin/tsx", "/usr/bin/env node", good.replace(shim, "/other"),
+    setup.replaceAll(path, "/other"), good.replace("--test ", "--test --only "), good.replace("--test --test-concurrency=1",
+      "--test-concurrency=1 --test"), args]) assert.ok(!prepare.test(bad) && !run.test(bad));
+});
+
+async function recorderChild(t, { source, listen = true, env = {}, lost = false, testFile = false, pause = false } = {}) {
+  const root = await files.mkdtemp(join(tmpdir(), "rec-"));
+  t.after(() => files.rm(root, { force: true, recursive: true }));
+  const socket = join(root, "s"), marker = join(root, "failure"), log = join(root, "old");
+  const file = join(root, "entry.mjs"), local = join(root, "local.mjs");
+  if (!listen) {
+    await files.writeFile(log, "");
+    Object.assign(env, { DACS_QUALIFICATION_TREE: root, DACS_QUALIFICATION_RESOLUTION_LOG: log });
+  }
+  await files.writeFile(local, "export default 42;");
+  await files.writeFile(file, source ?? `import test from "node:test";
+    import value from "./local.mjs";
+    import assert from "node:assert/strict";
+    test("local", async () => { assert.equal(value, 42); await import("./local.mjs"); });`);
+  let child;
+  const chunks = [], connections = [];
+  if (listen) {
+    const server = createServer(connection => {
+      if (lost) {
+        connection.once("close", () => child.stdin.end("continue"));
+        return connection.destroy();
+      }
+      if (pause) {
+        connection.pause();
+        child.once("exit", () => connection.resume());
+      }
+      connections.push(once(connection, "end"));
+      connection.on("data", chunk => chunks.push(chunk));
+    });
+    server.listen(socket);
+    await once(server, "listening");
+    t.after(() => server.close());
+  }
+  const preload = new URL("../../scripts/qualification-resolution-recorder.mjs", import.meta.url);
+  child = spawn(process.execPath, testFile ? ["--test", file] : [file], { cwd: root, timeout: 10000,
+    env: { NODE_OPTIONS: "--import=" + preload.href, DACS_QUALIFICATION_RESOLUTION_SOCKET: socket,
+      DACS_QUALIFICATION_RECORDER_FAILURE: marker, ...env } });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", bytes => { stdout += bytes; });
+  child.stderr.on("data", bytes => { stderr += bytes; });
+  const [code, signal] = await once(child, "close");
+  assert.equal(signal, null, stderr);
+  await Promise.all(connections);
+  const bytes = Buffer.concat(chunks).toString();
+  const failure = await files.readFile(marker, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; });
+  return { code, failure, bytes, stdout, stderr, local, connections };
+}
+
+test("the recorder sends every resolution that is not a built-in to the parent socket", async t => {
+  if (!await hasHooks(t)) return;
+  const { bytes, code, stderr, local } = await recorderChild(t, { testFile: true });
+  assert.equal(code, 0, stderr);
+  const lines = bytes.trimEnd().split("\n");
+  assert.equal(new Set(lines).size, lines.length);
+  const rows = lines.map(line => JSON.parse(line));
+  assert.ok(rows.some(row => row.specifier === "./local.mjs" && row.resolved === local));
+  assert.ok(rows.every(row => !row.resolved.startsWith("node:") && !row.resolved.endsWith("qualification-test-reporter.mjs")));
+});
+
+test("the recorder refuses to load without a connectable absolute socket path", async t => {
+  for (const env of [{ DACS_QUALIFICATION_RESOLUTION_SOCKET: undefined }, { DACS_QUALIFICATION_RESOLUTION_SOCKET: "relative" }, {}]) {
+    const result = await recorderChild(t, { listen: false, env, source: 'console.log("started");' });
+    assert.notEqual(result.code, 0);
+    assert.equal(result.stdout, "");
+    assert.ok(result.failure);
+  }
+});
+
+test("the recorder ignores the old log and tree variables", async t => {
+  for (const name of ["DACS_QUALIFICATION_RECORDER_FAILURE", "DACS_QUALIFICATION_RESOLUTION_SOCKET"]) {
+    const result = await recorderChild(t, { listen: false, env: { [name]: undefined } });
+    assert.notEqual(result.code, 0);
+    assert.equal(Boolean(result.failure), name.endsWith("SOCKET"));
+  }
+  if (!await hasHooks(t)) return;
+  const run = await recorderChild(t, { env: { DACS_QUALIFICATION_TREE: "ignored", DACS_QUALIFICATION_RESOLUTION_LOG: "ignored" } });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.failure, undefined);
+});
+
+test("a child that ends right after a resolution still delivers its lines", async t => {
+  if (!await hasHooks(t)) return;
+  const result = await recorderChild(t, { source: 'await import("./local.mjs");' });
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(result.bytes.includes(result.local));
+  const pending = await recorderChild(t, { pause: true, source: `
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    for (let i = 0; i < 2000; i++) require("./" + "./".repeat(i) + "local.mjs");
+    process.exit(0);` });
+  assert.notEqual(pending.code, 0);
+});
+
+test("a child whose socket was lost exits with a failure", async t => {
+  if (!await hasHooks(t)) return;
+  const result = await recorderChild(t, { lost: true, source: 'for await (const chunk of process.stdin) await import("./local.mjs");' });
+  assert.notEqual(result.code, 0);
+  assert.ok(result.failure);
+});
+
+test("the recorder sends only resolution lines and closes its socket without control frames", async t => {
+  if (!await hasHooks(t)) return;
+  const { code, failure, bytes, connections } = await recorderChild(t);
+  assert.equal(code, 0);
+  assert.ok(connections.length);
+  assert.equal(failure, undefined);
+  assert.ok(bytes.endsWith("\n"));
+  for (const line of bytes.trimEnd().split("\n")) assert.deepEqual(Object.keys(JSON.parse(line)).sort(), ["parent", "resolved", "specifier"]);
 });

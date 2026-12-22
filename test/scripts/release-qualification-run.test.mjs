@@ -1953,7 +1953,7 @@ test("a run record publication failure leaves the install evidence and no passin
 
 const pluginModule = () => import("../../scripts/qualification-plugin.mjs");
 const pluginTreeModule = () => import("../../scripts/qualification-plugin-tree.mjs");
-const pluginArgs = options => ["plugin", ...Object.entries(options).flatMap(([key, values]) =>
+const pluginArgs = options => ["plugin", "--receipts", join(dirname(options.provenance), "receipts"), ...Object.entries(options).flatMap(([key, values]) =>
   [values].flat().flatMap(value => ["--" + key, value]))];
 const writeJson = (dir, name, value) => writeFile(join(dir, name), JSON.stringify(value));
 const writeManifest = (dir, value) => writeJson(dir, "package.json", value);
@@ -2428,8 +2428,10 @@ test("plugin wrapper refuses a declared build output that overlaps installed mod
 
 test("the plugin command is registered with the fixed option set and refuses an unknown option as a usage error", async t => {
   const fixture = await pluginControl(t);
-  const { pluginCommand } = await pluginModule();
-  assert.equal(QUALIFICATION_COMMANDS.plugin, pluginCommand);
+  const { pluginCommand, observedPluginCommand } = await pluginModule();
+  assert.equal(QUALIFICATION_COMMANDS.plugin, observedPluginCommand);
+  assert.equal(observedPluginCommand.usage, pluginCommand.usage + " --receipts <dir>");
+  assert.deepEqual(observedPluginCommand.options, { ...pluginCommand.options, required: [...pluginCommand.options.required, "receipts"] });
   assert.equal(pluginCommand.usage, "plugin --evidence <dir> --run-id <id> --plugin <http-mcp|stdio> --checkout <dir> --tree <dir> "
     + "--provenance <file> --node-record <file> --plugin-revision http-mcp=<sha> --plugin-revision stdio=<sha>");
   assert.deepEqual(pluginCommand.options, {
@@ -2437,7 +2439,8 @@ test("the plugin command is registered with the fixed option set and refuses an 
     optional: [], repeatable: ["plugin-revision"],
   });
   const args = pluginArgs(fixture.options);
-  for (const argv of [[...args, "--pass", "yes"], withoutOption(args, "--tree"), [...args, "--name=value"], [...args, "--tree", "duplicate"]]) {
+  for (const argv of [withoutOption(args, "--receipts"), [...args, "--receipts", "duplicate"],
+    [...args, "--pass", "yes"], withoutOption(args, "--tree"), [...args, "--name=value"], [...args, "--tree", "duplicate"]]) {
     await pluginUsage(fixture, argv);
   }
 });

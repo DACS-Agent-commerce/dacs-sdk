@@ -77,29 +77,37 @@ complete the receipt. Different files need a new evidence directory.
 
 ```sh
 npm run release:qualification:run -- plugin --evidence <dir> --run-id <id> --plugin <http-mcp|stdio> \
-  --checkout <adapter-repo> --tree <candidate-dir> --provenance <file> --node-record <file> \
+  --checkout <adapter-repo> --tree <candidate-dir> --receipts <dir> --provenance <file> --node-record <file> \
   --plugin-revision http-mcp=<40-hex> --plugin-revision stdio=<40-hex>
 ```
 
 Use a new run id for every attempt. Releases use Node 22.22.2. Recording requires synchronous module hooks
 (Node 22.15+ in the 22 line or 23.5+). On older versions the recorder refuses and the failed run uses up its id.
-Set `DACS_RELEASE_NODE_RPC_URL` and `DACS_RELEASE_SELLER_CLAIM` for the node check. Neither reaches the build or tests.
+Set `DACS_RELEASE_NODE_RPC_URL` and `DACS_RELEASE_SELLER_CLAIM` for the node check. Neither reaches the tests.
 Keep the checkout at the frozen revision. Use the frozen set of five archives for the SDK dependencies in a separate candidate tree and record
 its graph first. The command checks the revision, reviewed suite, source, manifest, lock, graph receipt and node.
-It clears declared output folders, runs the optional build and checks the source and graph again before testing.
-The reviewed files run once with Node or the tree's locked tsx and the qualification reporter. Each stage has 1,800 seconds. Each stream, report and log has a 32 MiB limit.
-The report and log start fresh outside both trees. After an interruption remove any leftover `dacs-plugin-run-*`
-directory under the temporary directory once its processes have stopped. The suite goes in `test-runs/<digest>.json`
-and report and log in `test-runs/<digest>.jsonl` before `runs/<run-id>/plugin-regression%3A<name>.json` is linked.
-Success prints the result id, kind, digests and counts. Failed builds and regressions also produce records.
-Input, recheck, runner selection and directory errors stop before publication. A changed result cannot replace an earlier record.
+Pass the directory containing both consume locks as `--receipts`. Use the clean SDK checkout described below.
+A plugin whose test suite declares a build step is refused with `plugin_build_refused` before any build script runs.
+The command does not build plugins. Otherwise it checks the source and graph again and selects Node or the tree's locked tsx.
+The observer runs the suite under the test account and collects import resolutions over its socket.
+The run has 1,800 seconds. Each stream, report and log has a 32 MiB limit.
+
+Before linking `runs/<run-id>/plugin-regression%3A<name>.json`, a pass retains the suite and signed observation
+(`.json`), report and resolution log (`.jsonl`) and runner stderr (`.log`) under `test-runs/<digest>` with those suffixes.
+Success prints `<record sha256>  <record path>`. Build and observation refusals leave failed fixture records.
+Input, recheck, runner selection and SDK source errors stop before publication. A changed result cannot replace an earlier record.
+The observer checks socket framing and drain, process exit, the report, the failure marker and then import locations before signing.
+Inspect `<childRoot>/<nonce>-recorder-failure` for a recorder refusal. After an interruption the operator clears old folders
+and markers under the test account's child root once its processes have stopped.
 
 | Refusal | Meaning |
 | --- | --- |
-| `plugin_revision_invalid`, `plugin_revision_mismatch`, `plugin_git_failed` | Invalid revision pair, wrong checkout HEAD or failed Git read, including after build. |
-| `plugin_tree_not_isolated`, `plugin_tree_source_mismatch`, `plugin_graph_mismatch` | Overlapping or unsafe roots, changed or unsafe source or output, or a graph that differs from its receipt. |
-| `suite_invalid`, `plugin_runner_unavailable`, `plugin_run_directory_invalid` | Invalid suite, unchecked runner or failure to prepare private output files. |
-| `plugin_build_failed`, `plugin_regression_failed` | The command failed to start, exited unsuccessfully, timed out or exceeded its output limit. |
+| `plugin_revision_invalid`, `plugin_revision_mismatch`, `plugin_git_failed` | Invalid revision pair, wrong checkout HEAD or failed Git read, including the source recheck. |
+| `plugin_tree_not_isolated`, `plugin_tree_source_mismatch`, `plugin_graph_mismatch` | Overlapping or unsafe roots, changed or unsafe source, or a graph that differs from its receipt. |
+| `suite_invalid`, `plugin_runner_unavailable` | Invalid suite or unchecked runner. |
+| `plugin_build_refused` | The suite declares a build step. |
+| `test_run_unobserved` | The SDK checkout is dirty, at the wrong commit or one of seven supporting files differs (`suite-source`). The tests could not start, failed, timed out or were cut short (`process-exit`), ran with other inputs (`runner-invocation`) or have an incomplete import log (`resolution-mismatch`). |
+| `observation_input_invalid`, `observation_signer_unavailable` | The command and observer disagree on inputs or the signing key cannot be used. |
 | `test_run_incomplete` | Missing, oversized, malformed or inconsistent report, failed or cancelled test, missing, unlisted or unsuccessful file, or missing, repeated or unsuccessful required check. |
 | `plugin_regression_resolution_log_invalid` | Any test child's recorder refused, or its log was empty, oversized, truncated or malformed. |
 | `plugin_regression_outside_tree`, `plugin_regression_sdk_mismatch` | A judged import left the tree or used an unverified SDK copy. Unlisted package manifests are limited to 256 KiB. |
@@ -108,8 +116,8 @@ Input, recheck, runner selection and directory errors stop before publication. A
 | `evidence_write_failed`, `evidence_sync_failed`, `run_record_conflict` | Evidence could not be saved or synchronized, or the id already has different bytes. |
 
 Only imports from the tree and parentless suite entries count. Other parentless loads, including separate child
-entries, can go unseen. Code running under the same account can change files after loading.
-A plugin result is not release evidence until a trusted observed run with two accounts and the manifest producer’s recheck exist.
+entries, can go unseen. The tests run under a separate test account. Code of that account can still change files it owns after loading.
+A passing plugin result carries a signed observation. The producer still stops before checking observations, so this result cannot qualify a release.
 
 ## Recording a regression test run
 
@@ -162,6 +170,31 @@ Verify the account switch on the host before committing the public key. An obser
 run record. Success prints the record digest and path after the suite, report, stderr and proof are durable.
 Retry identical bytes after an interrupted write. Use a new run id for a changed result.
 The manifest producer still stops before rechecking observations, so a recorded run cannot qualify a release.
+
+### Provisioning the observer
+
+Use separate `dacs-qualification` and `dacs-test` accounts. The observer owns `/etc/dacs-qualification` (0700)
+and its private `observer-key.pk8` (0400). Keep the key outside the checkout. Use sudo 1.9.10 or later with
+anchored argument expressions. From the clean frozen checkout, check the rule and install these files as root.
+
+```sh
+visudo -c -f deploy/qualification-observer.sudoers || exit 1
+install -o root -g root -m 0555 deploy/qualification-child.mjs /usr/local/libexec/dacs-qualification-child.mjs
+stat -c '%U %G %a %n' / /usr /usr/local /usr/local/libexec /usr/local/libexec/dacs-qualification-child.mjs
+```
+
+Stop on any error or unsupported rule. Verify root ownership and that only root can write to every parent.
+Check the shim's mode is 0555. Only then run
+`install -o root -g root -m 0440 deploy/qualification-observer.sudoers /etc/sudoers.d/dacs-qualification`
+and check the installed owner and mode with `stat`.
+
+Verify both `prepare` and `run` with the prefix
+`/usr/bin/sudo -n -u dacs-test -- /usr/bin/node /usr/local/libexec/dacs-qualification-child.mjs`.
+The observer starts sudo with only `PATH=/usr/bin:/bin`, without `-E` or `SETENV`.
+The shim restores the observer's PATH, HOME, TMPDIR and any admitted LANG, LC_ALL and TZ.
+Plugin runs add NODE_OPTIONS for the recorder, DACS_QUALIFICATION_RESOLUTION_SOCKET and DACS_QUALIFICATION_RECORDER_FAILURE.
+Check for at most six or nine names plus SUDO_COMMAND, SUDO_USER, SUDO_UID and SUDO_GID on the host.
+Verify access to the socket and separation from the key before committing the public trust key.
 
 ## Produce the manifest
 

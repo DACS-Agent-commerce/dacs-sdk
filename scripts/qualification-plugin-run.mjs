@@ -9,7 +9,6 @@ import { QualificationRunError } from "./qualification-mode-guard.mjs";
 import { RELEASE_COMMAND_OUTPUT_MAX_BYTES, withoutCredentials } from "./release-command.mjs";
 import { isRecord } from "./release-policy-rules.mjs";
 
-const reporter = realpathSync(new URL("./qualification-test-reporter.mjs", import.meta.url));
 const recorder = new URL("./qualification-resolution-recorder.mjs", import.meta.url);
 const inside = (root, path) => path === root || path.startsWith(root + sep);
 const refusal = (code, detail, cause) => new QualificationRunError(code, code + " (" + detail + ")", { detail, cause });
@@ -54,12 +53,6 @@ export function regressionRunner({ suite, tree, rootLock, execPath }) {
     }
   } catch (cause) { throw refusal("plugin_runner_unavailable", form, cause); }
   throw refusal("plugin_runner_unavailable", form);
-}
-
-/** Returns the fixed reporter arguments and every reviewed suite file. */
-export function regressionCommand({ suite, runner, tree, reportPath }) {
-  return { command: runner.executable, args: ["--test", "--test-concurrency=1", "--test-reporter=" + reporter,
-    "--test-reporter-destination=" + reportPath, ...suite.files.map(file => join(tree, file))] };
 }
 
 /** Returns the regression environment with only the resolution recorder preloaded. */

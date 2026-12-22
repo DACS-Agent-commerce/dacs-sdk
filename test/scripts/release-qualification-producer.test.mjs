@@ -1347,3 +1347,22 @@ test("the shipped manifest command still refuses a production test-run record on
   assert.deepEqual(retainedReads(model), []);
   assert.deepEqual(writesOf(model), []);
 });
+
+test("a fixture result still cannot take production authority", async () => {
+  const { model, set } = await modelSet();
+  set.writeFile("/work/suite", testRunSuite("r1"));
+  set.writeFile("/work/report", testRunReport());
+  const argv = ["record-test-run", "--kind", "r1", "--run-id", "fixture", "--suite", "/work/suite",
+    "--report", "/work/report", "--exit-code", "0", "--evidence", set.evidenceDirectory,
+    "--node-record", set.nodeRecordPath, "--provenance", set.provenancePath, "--receipts", set.receiptsDirectory,
+    ...PLUGIN_NAMES.flatMap(name => ["--plugin-revision", name + "=" + set.pluginRevisions[name]])];
+  const stdout = [];
+  assert.equal(await main(argv, { fs: model.fs, env: {}, execArgv: [], stdout: { write: text => stdout.push(text) },
+    stderr: { write: assert.fail } }), 0);
+  assert.equal(stdout.length, 1);
+  const bytes = model.read(join(set.evidenceDirectory, "runs/fixture", resultFileName("r1")));
+  model.seedFile(join(set.evidenceDirectory, "results", resultFileName("r1")), bytes);
+  model.operations.length = 0;
+  await assert.rejects(produceQualificationManifest(set, { fs: model.fs }), { code: "result_authority_refused" });
+  assert.deepEqual(writesOf(model), []);
+});

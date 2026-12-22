@@ -1,8 +1,7 @@
-import { lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { QualificationRunError } from "./qualification-mode-guard.mjs";
-import { credentialFreeNpmEnvironment, RELEASE_COMMAND_OUTPUT_MAX_BYTES, runReleaseCommand, withoutCredentials } from "./release-command.mjs";
+import { runReleaseCommand, withoutCredentials } from "./release-command.mjs";
 
 /** Deadline for each Git read, in seconds. */
 export const PLUGIN_GIT_TIMEOUT_SECONDS = 60;
@@ -83,34 +82,36 @@ export async function preflightPlugin(options, context) {
 
 /** Build deadline in seconds. */
 export const PLUGIN_BUILD_TIMEOUT_SECONDS = 1800;
-/** Regression deadline in seconds. */
-export const PLUGIN_REGRESSION_TIMEOUT_SECONDS = 1800;
 const MAX_CAUSE_LENGTH = 512;
-const logInvalid = "plugin_regression_resolution_log_invalid";
-const removeRun = directory => rm(directory, { recursive: true, force: true }).catch(() => {});
+const GIT_COMMAND_SECONDS = 30, GIT_OUTPUT_MAX_BYTES = 64 * 1024, SOURCE_FILE_MAX_BYTES = 16 * 1024 * 1024;
+const SUPPORT_FILES = ["scripts/qualification-test-reporter.mjs", "scripts/qualification-observer.mjs",
+  "scripts/qualification-observation.mjs", "scripts/qualification-resolution-recorder.mjs",
+  "scripts/qualification-resolution-socket.mjs", "scripts/qualification-plugin-run.mjs", "scripts/release-policy.json"];
 
-async function createRunDirectory({ tree, checkout }) {
-  let directory;
-  try {
-    directory = await mkdtemp(join(tmpdir(), "dacs-plugin-run-"));
-    directory = await realpath(directory);
-    if ([tree, checkout].some(root => directory === root || directory.startsWith(root + sep))) throw new Error(directory);
-    const logPath = join(directory, "resolution.jsonl");
-    await (await open(logPath, "wx")).close();
-    return { directory, logPath, reportPath: join(directory, "report.jsonl"), failurePath: join(directory, "recorder-failure") };
-  } catch (cause) {
-    if (directory) await removeRun(directory);
-    throw new QualificationRunError("plugin_run_directory_invalid", "cannot prepare a private run directory", { cause });
+async function checkPluginSdkSource({ runCommand = runReleaseCommand, env, fs, sdkRoot, sourceCommit }) {
+  const { QualificationEvidenceError } = await import("./produce-qualification-manifest.mjs");
+  const { gitBlobId } = await import("./qualification-plugin-tree.mjs");
+  const options = { cwd: sdkRoot, env, seconds: GIT_COMMAND_SECONDS, maxOutputBytes: GIT_OUTPUT_MAX_BYTES };
+  async function check(args, expected) {
+    const result = await runCommand("git", args, options);
+    if (result.exitCode !== 0 || result.signal !== null || result.timedOut !== false || result.cause || result.stdout !== expected)
+      throw result.cause ?? new Error("Git did not confirm " + step, { cause: { expected, ...result } });
   }
-}
-
-function commandFailure(code, { timedOut, cause, signal, exitCode }) {
-  let detail;
-  if (timedOut) detail = "timeout";
-  else if (cause) detail = cause.code === "output_oversized" ? cause.code : "spawn:" + cause.code;
-  else if (signal) detail = "signal:" + signal;
-  else if (exitCode !== 0) detail = "exit:" + exitCode;
-  if (detail) return new QualificationRunError(code, detail, { detail, cause });
+  let step = "HEAD";
+  try {
+    await check(["rev-parse", "HEAD"], sourceCommit + "\n");
+    step = "status";
+    await check(["status", "--porcelain", "--untracked-files=all"], "");
+    for (const path of SUPPORT_FILES) {
+      step = path;
+      const bytes = await fs.readFile(join(sdkRoot, path), SOURCE_FILE_MAX_BYTES + 1);
+      if (bytes.length > SOURCE_FILE_MAX_BYTES) throw new Error("SDK file exceeds the source limit");
+      await check(["rev-parse", sourceCommit + ":" + path], gitBlobId(bytes) + "\n");
+    }
+  } catch (cause) {
+    throw Object.assign(new QualificationEvidenceError("test_run_unobserved", "Cannot verify SDK source at " + step, { cause }),
+      { reason: "suite-source" });
+  }
 }
 
 async function recheck({ tree, git, plugin, suite, identities, graphIdentity }, evidence, fs) {
@@ -122,88 +123,91 @@ async function recheck({ tree, git, plugin, suite, identities, graphIdentity }, 
   return roots;
 }
 
-async function readRunFile(read, path) {
-  try { return { bytes: await read(path, RELEASE_COMMAND_OUTPUT_MAX_BYTES) }; }
-  catch (error) {
-    if (!["evidence_unreadable", "evidence_unsafe", "evidence_oversized"].includes(error.code)) throw error;
-    return { bytes: Buffer.alloc(0), oversized: error.code === "evidence_oversized" };
-  }
+function preflightOptions(options) {
+  return Object.fromEntries(pluginCommand.options.required.filter(key => Object.hasOwn(options, key)).map(key => [key, options[key]]));
 }
 
-/** Runs the checked suite and returns its evidence digests. Publishes run failures before rethrowing them. */
-export async function runPluginRegression(checked, options, context) {
-  const { plugin, suite, tree, identities, graphIdentity, suiteBytes } = checked;
-  const { fs, env, runCommand = runReleaseCommand } = context;
+async function runObservedRegression(checked, options, context, { observe, fs }) {
+  const { plugin, suite, tree, identities, suiteBytes } = checked;
   const evidence = resolve(options.evidence), runId = options["run-id"];
-  const { createEvidencePublisher, nodeEvidenceFs, publishRunRecord, QualificationEvidenceError } = await import("./produce-qualification-manifest.mjs");
-  const { readNoFollowEvidence } = await import("./qualification-result-records.mjs");
-  const { recordBindings } = await import("./qualification-producer.mjs");
+  const { createEvidencePublisher, publishRunRecord, QualificationEvidenceError } = await import("./produce-qualification-manifest.mjs");
+  const { qualificationGraphIdentities, recordBindings } = await import("./qualification-producer.mjs");
   const { publishTestRunFile } = await import("./qualification-test-run-files.mjs");
   const { assertCompleteTestRun } = await import("./qualification-test-run.mjs");
   const tools = await import("./qualification-plugin-run.mjs");
+  if (!suite.build) {
+    const roots = await recheck(checked, evidence, fs);
+    tools.regressionRunner({ suite, tree, rootLock: roots.lock, execPath: process.execPath });
+  }
+  if (typeof options.receipts !== "string" || !options.receipts) throw usage("the receipts directory option is required");
+  const graphs = await qualificationGraphIdentities({ provenance: identities.provenance,
+    receiptsDirectory: resolve(options.receipts), evidenceDirectory: evidence }, fs);
+  const bindings = recordBindings(identities, graphs);
+  const kind = "plugin-regression:" + plugin, id = kind + ":" + runId;
   const publisher = createEvidencePublisher(fs);
 
-  async function publish(error, reportBytes, logBytes, passedRequired = tools.countPassedRequired(suite, reportBytes)) {
-    const kind = "plugin-regression:" + plugin, id = kind + ":" + runId;
+  async function publishFailure(error, reportBytes = Buffer.alloc(0), logBytes = Buffer.alloc(0)) {
+    const passedRequired = tools.countPassedRequired(suite, reportBytes);
     const requiredChecks = suite.required.length;
-    const detail = error?.reason ?? error?.detail;
-    const cause = error ? (error.code + (detail ? " (" + detail + ")" : "")).slice(0, MAX_CAUSE_LENGTH) : null;
+    const detail = error.reason ?? error.detail?.reason ?? error.detail;
+    const cause = (error.code + (detail ? " (" + detail + ")" : "")).slice(0, MAX_CAUSE_LENGTH);
     try {
       const { sha256: suiteSha256 } = await publishTestRunFile(publisher, evidence, suiteBytes, ".json");
       const { sha256: reportSha256 } = await publishTestRunFile(publisher, evidence, reportBytes, ".jsonl");
       const { sha256: resolutionLogSha256 } = await publishTestRunFile(publisher, evidence, logBytes, ".jsonl");
-      const { contentSha256: recordSha256 } = await publishRunRecord(publisher, evidence, runId, {
-        kind, id, status: error ? "failed" : "passed", authority: "fixture", cause,
-        bindings: recordBindings(identities, { ["plugin:" + plugin]: graphIdentity }),
+      await publishRunRecord(publisher, evidence, runId, {
+        kind, id, status: "failed", authority: "fixture", cause, bindings,
         evidence: [{ name: "report", sha256: reportSha256 }, { name: "resolution-log", sha256: resolutionLogSha256 },
           { name: "suite", sha256: suiteSha256 }],
         testRun: { suiteSha256, reportSha256, requiredChecks, passedRequired },
       });
-      return { kind, id, recordSha256, suiteSha256, reportSha256, resolutionLogSha256, requiredChecks };
     } catch (failure) {
-      if (error) failure.cause = error;
+      failure.cause = error;
       throw failure;
     }
+    throw error;
   }
 
-  if (suite.build) {
-    await tools.resetBuildOutput(tree, suite.buildOutput);
-    const result = await runCommand("npm", ["run", suite.build], { cwd: tree, seconds: PLUGIN_BUILD_TIMEOUT_SECONDS,
-      env: credentialFreeNpmEnvironment(tools.pluginChildEnvironment(env)) });
-    const error = commandFailure("plugin_build_failed", result);
-    if (error) {
-      await publish(error, Buffer.alloc(0), Buffer.alloc(0));
-      throw error;
-    }
-  }
-  const roots = await recheck(checked, evidence, fs);
-  const runner = tools.regressionRunner({ suite, tree, rootLock: roots.lock, execPath: process.execPath });
-  const { directory, reportPath, logPath, failurePath } = await createRunDirectory(checked);
+  if (suite.build) return publishFailure(new QualificationRunError("plugin_build_refused",
+    "this suite declares a build step, and this command does not run one"));
+  const { sourceGitEnvironment, publishObservedRun } = await import("./qualification-observe-command.mjs");
+  const { PLUGIN_FOLDERS } = await import("./qualification-plugin-tree.mjs");
+  await checkPluginSdkSource({ runCommand: context.runCommand, env: sourceGitEnvironment(context.env), fs,
+    sdkRoot: await realpath(resolve(import.meta.dirname, "..")), sourceCommit: identities.source.commit });
+  const suiteSource = { repository: "plugin", revision: identities.pluginRevisions[plugin],
+    path: PLUGIN_FOLDERS[plugin] + "/qualification-suite.json" };
+  let observed, counts;
   try {
-    const { command, args } = tools.regressionCommand({ suite, runner, tree, reportPath });
-    const result = await runCommand(command, args, { cwd: tree, seconds: PLUGIN_REGRESSION_TIMEOUT_SECONDS,
-      env: tools.regressionEnvironment({ env, tree, logPath, failurePath, runner }), maxOutputBytes: RELEASE_COMMAND_OUTPUT_MAX_BYTES });
-    const read = readNoFollowEvidence.bind(null, nodeEvidenceFs);
-    const report = await readRunFile(read, reportPath), log = await readRunFile(read, logPath);
-    const reportBytes = report.bytes, logBytes = log.bytes;
-    let passedRequired, admitted;
-    try {
-      const marker = await lstat(failurePath).catch(error => error.code !== "ENOENT");
-      if (marker) throw new QualificationRunError(logInvalid, "recorder refused", { detail: "recorder-refused" });
-      const failure = commandFailure("plugin_regression_failed", result);
-      if (failure) throw failure;
-      if (report.oversized) throw Object.assign(new QualificationEvidenceError("test_run_incomplete", "report-oversized"),
-        { reason: "report-oversized" });
-      if (log.oversized) throw new QualificationRunError(logInvalid, "oversized", { detail: "oversized" });
-      passedRequired = assertCompleteTestRun({ suite, reportBytes, exitCode: 0 }).passedRequired;
-      admitted = tools.assertResolutionsAdmitted({ logBytes, tree, rootManifest: roots.manifest, rootLock: roots.lock,
-        admittedArchives: identities.archives, suiteFiles: suite.files });
-    } catch (error) {
-      await publish(error, reportBytes, logBytes, passedRequired);
-      throw error;
-    }
-    return { ...await publish(null, reportBytes, logBytes, passedRequired), ...admitted };
-  } finally { await removeRun(directory); }
+    observed = await observe({ kind, runId, suiteBytes, suiteSource, bindings, plugin: { options: preflightOptions(options) } });
+    counts = assertCompleteTestRun({ suite, reportBytes: observed.reportBytes, exitCode: 0 });
+    if (observed.counts?.requiredChecks !== counts.requiredChecks || observed.counts.passedRequired !== counts.passedRequired)
+      throw Object.assign(new QualificationEvidenceError("test_run_incomplete", "Observer counts differ from the report"), { reason: "counts-mismatch" });
+  } catch (error) {
+    return publishFailure(error, observed?.reportBytes, observed?.resolutionBytes);
+  }
+  return publishObservedRun({ fs, evidenceDirectory: evidence, kind, runId, bindings, observed, counts });
+}
+
+function printReceipt(context, receipt) {
+  context.stdout.write(`${receipt.recordSha256}  ${receipt.recordPath}\n`);
+  return receipt;
+}
+
+/** Observes the checked suite and returns its receipt. Publishes regression failures before rethrowing them. */
+export async function runPluginRegression(checked, options, context) {
+  const { observeRunner } = await import("./qualification-observer.mjs");
+  return runObservedRegression(checked, options, context, { observe: observeRunner, fs: context.fs });
+}
+
+/** Returns the receipt using test ports. Rejects a missing observer or the real evidence filesystem. */
+export async function pluginCommandForTests(options, context, { observe, fs, checked } = {}) {
+  const { nodeEvidenceFs, QualificationEvidenceError } = await import("./produce-qualification-manifest.mjs");
+  if (typeof observe !== "function") throw Object.assign(
+    new QualificationEvidenceError("test_entry_requires_observer", "Provide a test observer"), { reason: "observer" });
+  if (!fs || fs === nodeEvidenceFs) throw Object.assign(
+    new QualificationEvidenceError("test_entry_requires_injected_fs", "Provide a test filesystem"), { reason: "fs" });
+  checked ??= await preflightPlugin(preflightOptions(options), { ...context, fs });
+  return printReceipt(context, await runObservedRegression(checked, options, context, { observe, fs }));
 }
 
 /** Runs a plugin qualification. Returns zero on success or throws the refusal. */
@@ -215,8 +219,15 @@ export const pluginCommand = {
     optional: [], repeatable: ["plugin-revision"],
   },
   async run(options, context) {
-    const checked = await preflightPlugin(options, context);
-    context.stdout.write(JSON.stringify(await runPluginRegression(checked, options, context)) + "\n");
+    const checked = await preflightPlugin(preflightOptions(options), context);
+    printReceipt(context, await runPluginRegression(checked, options, context));
     return 0;
   },
+};
+
+/** Requires the consume receipts at dispatch. Returns zero on success or throws the plugin refusal. */
+export const observedPluginCommand = {
+  usage: pluginCommand.usage + " --receipts <dir>",
+  options: { ...pluginCommand.options, required: [...pluginCommand.options.required, "receipts"] },
+  run: (options, context) => pluginCommand.run(options, context),
 };
