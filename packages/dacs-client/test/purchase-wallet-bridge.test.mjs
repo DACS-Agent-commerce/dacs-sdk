@@ -4,12 +4,14 @@ import { fixtureApproval, offlineBinding, seedApproval } from './helpers/approva
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { registerHooks } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalize, contentHash } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { hostDelivery } from './helpers/host-delivery.mjs';
 import { agreementRequest, ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { resolve } from './helpers/stored-request-flow-loader.mjs';
@@ -22,7 +24,7 @@ const { createPurchaseService } = await import('../src/purchases.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
 const { createDemosSr2Adapter, DemosSr2Error } = await import('../src/dacs/demos-sr2-adapter.mjs');
-const { walletLane, walletLaneKey, DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
+const { openDurableWalletJournal, walletLane, walletLaneKey, DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
 const { createPurchaseWalletBridge } = await import('@kynesyslabs/dacs-client/purchase/wallet-bridge');
 const { DemosSr2BridgeError } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../src/devnet-demo/commitment-consumer.mjs');
@@ -30,7 +32,7 @@ const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await import('./helpers/keystore-world.mjs');
-const { PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { agreementRequestHash, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 const { bindRequestFeeCeiling } = await import('../src/wallet/signed-write-fees.mjs');
 
 const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
@@ -82,16 +84,19 @@ async function paidWalletWorld(t) {
 }
 
 // The packaged wallet one operation's bridge requests. It records each request with the options passed beside it and forwards
-// every argument. With `loseAnswer` the node takes the CREATE but the answer is lost; with `withholdSend` the answer is unknown
-// and nothing reaches the wallet; with `inPass` the request runs in a plain effect pass at `passCeilingOs`, by default the
-// exported paid-write ceiling.
-function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, inPass = false, passCeilingOs = () => PAID_WRITE_FEE_CEILING_OS, ...members } = {}) {
+// every argument. With `loseAnswer` the node takes the CREATE but the answer is lost; with `withholdSend` the answer is unknown,
+// nothing reaches the wallet and `saveRequest`, when given, takes the request; with `inPass` the request runs in a plain effect pass
+// at `passCeilingOs`, by default the exported paid-write ceiling.
+function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, saveRequest, inPass = false, passCeilingOs = () => PAID_WRITE_FEE_CEILING_OS, ...members } = {}) {
   return options => {
     const wallet = w.session.walletFactory(options);
     const own = { ...wallet, ...members, request: async (input, ...rest) => {
       operation.requests.push(input);
       operation.options.push(rest);
-      if (withholdSend) return { success: false, error: { code: 'outcome_unknown' } };
+      if (withholdSend) {
+        saveRequest?.(input);
+        return { success: false, error: { code: 'outcome_unknown' } };
+      }
       const send = () => wallet.request(input, ...rest);
       const answer = await (inPass ? inPlainPass(w, send, passCeilingOs()) : send());
       return loseAnswer && answer.success ? { success: false, error: { code: 'outcome_unknown' } } : answer;
@@ -675,7 +680,7 @@ test('a purchase restarted while the host was approving drops its stale intent a
 });
 
 const retired = { retired: true };
-const retiredPlan = plan => ({ ...plan, stage: 'denied-unsigned', retirement: { reason: 'purchase-ended-before-handoff' } });
+const retiredPlan = (plan, reason = 'purchase-ended-before-handoff') => ({ ...plan, stage: 'denied-unsigned', retirement: { reason } });
 
 function purchasesFor({ share: { db, ops }, coordinates, service: protocol }) {
   return createPurchaseService({ db, ops, coordinates, protocol, config: {}, store: { transaction, isUniqueViolation },
@@ -699,12 +704,13 @@ async function endablePurchase(t, world, { jobId, answer = () => null, sending, 
   const marks = () => ({ ...sendMarks(w, world.counts, operation), nodes: w.node.calls.length, fees: purchase.feeReads(),
     bridges, wallets: operation.wallets.length, captures: host.calls.length });
   const retire = (call = () => service.retireUnsentAgreementPlan(request)) => withoutEffects(marks, call);
-  const refused = async (code, call, check = () => {}) => {
+  // `byPlan` is false for a refusal the purchase's own records or the host's delivery record decide, not the saved plan.
+  const refused = async (code, call, check = () => {}, byPlan = code.startsWith('agreement_') && code !== 'agreement_anchor_unproven') => {
     const before = await snapshot();
     await assert.rejects(retire(call), error => {
       assert.equal(error.code, code, error.stack);
       if (!code.startsWith('journal-')) assert.ok(error instanceof OperationError);
-      if (code.startsWith('agreement_') && code !== 'agreement_anchor_unproven') assert.ok(error.cause instanceof DemosSr2Error);
+      if (byPlan) assert.ok(error.cause instanceof DemosSr2Error);
       check(error);
       return true;
     });
@@ -976,7 +982,8 @@ test('a retired plan is never handed out, adopted or sent again', async t => {
   assert.equal(await p.snapshot(), before);
 });
 
-async function openRetirer(t, p, lockTimeoutMs = 0) {
+// A child process with its own openers. Each call opens the stores of `p` in it and returns the start of its one call on them.
+function storeProcess(t) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const child = fork(new URL('./helpers/unsent-plan-child.mjs', import.meta.url), [], { env, execArgv: [] });
@@ -986,15 +993,19 @@ async function openRetirer(t, p, lockTimeoutMs = 0) {
     child.once('exit', exited);
     child.once('message', value => { child.off('exit', exited); resolve(value); });
   });
-  const ready = reply();
-  child.send({ path: p.w.path, dbPath: p.purchase.share.path, expected: p.config.sourceCapability.pins, lockTimeoutMs, request: p.request });
-  assert.equal(await ready, 'ready');
-  return async () => {
-    const result = reply();
-    child.send('retire');
-    return await result;
+  return async (p, { lockTimeoutMs, mode }) => {
+    const ready = reply();
+    child.send({ path: p.w.path, dbPath: p.purchase.share.path, expected: p.config.sourceCapability.pins, lockTimeoutMs, request: p.request, mode });
+    assert.equal(await ready, 'ready');
+    return async () => {
+      const result = reply();
+      child.send('go');
+      return await result;
+    };
   };
 }
+
+const openRetirer = (t, p, lockTimeoutMs = 0) => storeProcess(t)(p, { lockTimeoutMs });
 
 test('a retirement and an open approval page in two processes never both win', async t => {
   for (const approve of [false, true]) {
@@ -1101,4 +1112,252 @@ test('both handoff paths save the mark before anything leaves', async t => {
       assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT);
     }
   }
+});
+
+const END_STATUSES = ['cancelled', 'expired', 'agreement_rejected'];
+
+// A purchase whose approved Agreement request went into the host's delivery, not to the wallet. `retirer(read, config)` is the release of
+// a service whose host gives `read` as its delivery record. With `saved: false` the host stopped before it saved its row.
+async function deliveredPurchase(t, { world, saved = true } = {}) {
+  let delivery;
+  const p = await endablePurchase(t, world ?? await paidWalletWorld(t), { answer: approve => approve(),
+    sending: { withholdSend: true, saveRequest: request => { if (saved) delivery.save(request); } } });
+  delivery = hostDelivery(p.purchase.share);
+  await p.submit();
+  assert.equal((await p.plan()).stage, 'handoff-issued');
+  const end = status => status === 'cancelled' ? p.cancel() : p.purchase.ops.transition(p.request.operationId, 'agreement_pending', status);
+  const retirer = (readAgreementDelivery = delivery.read, config = p.config) => {
+    const hosted = purchaseService(t, { ...config, readAgreementDelivery }, p.input, { share: p.purchase.share });
+    return async () => {
+      try { return await purchasesFor(hosted).retireUnsentAgreementPlan(p.request); } finally { assert.equal(hosted.feeReads(), 0); }
+    };
+  };
+  const refusedByRecord = (code, call, check) => p.refused(code, call, check, false);
+  return { ...p, delivery, end, retirer, refusedByRecord };
+}
+
+// The same purchase after a restart of its host: both stores are opened again, and a release that reached a wallet would fail.
+async function restartedDelivery(t, p) {
+  const { db, path, op } = p.purchase.share;
+  db.close();
+  const w = await p.w.restart(), share = { ...openPurchase(t, path), op }, delivery = hostDelivery(share);
+  const config = { ...agreementConfiguration(w), readAgreementDelivery: delivery.read, bridgeFor: () => assert.fail('the release asked for a wallet') };
+  const purchase = purchaseService(t, config, p.input, { share });
+  const marks = () => ({ nodes: w.node.calls.length, broadcasts: w.node.broadcasts.length, fees: purchase.feeReads() });
+  return { w, share, delivery, plan: () => planOf(w, p.input),
+    retire: () => withoutEffects(marks, () => purchasesFor(purchase).retireUnsentAgreementPlan(p.request)) };
+}
+
+const hostRefusal = { code: 'purchase_ended' };
+
+test('an ended purchase whose Agreement request was never fetched frees the wallet, with an issued record and with none', async t => {
+  for (const status of END_STATUSES) {
+    for (const saved of [true, false]) {
+      const p = await deliveredPurchase(t, { saved }), before = await p.plan(), label = status + ', saved: ' + saved;
+      assert.deepEqual(p.delivery.read(p.request).delivery, saved
+        ? { state: 'issued', requestHash: sha256Hex(canonicalize(p.operation.requests[0].params[0])) } : null, label);
+      await secondCapture(t, p, true);
+      await p.refusedByRecord('invalid_state', p.retirer());
+      await p.end(status);
+      const steps = [], { db } = p.purchase.share;
+      const journal = { ...p.w.journal, withWalletLock: (key, work) => p.w.journal.withWalletLock(key, async () => {
+        steps.push('lock ' + key);
+        try { return await work(); } finally { steps.push('release ' + key); }
+      }) };
+      const read = request => {
+        steps.push('read');
+        assert.deepEqual(request, p.request);
+        assert.throws(() => db.exec('BEGIN'), /within a transaction/);
+        return p.delivery.read(request);
+      };
+      assert.deepEqual(await p.retire(p.retirer(read, { ...p.config, journal })), retired, label);
+      const purchaseLock = 'plugin/agreement/' + p.request.operationId, lane = laneFor(p, before);
+      assert.deepEqual(steps, ['lock ' + purchaseLock, 'lock ' + lane, 'read', 'release ' + lane, 'release ' + purchaseLock], label);
+      assert.deepEqual(await p.plan(), retiredPlan(before, 'purchase-ended-before-fetch'), label);
+      assert.equal(p.purchase.get().status, status);
+      assert.equal(p.purchase.get().state.protocol.walletAnchor, null, label);
+      assert.deepEqual(droppedIntents(p.purchase, p.purchase.get()), ['request-not-fetched'], label);
+      const after = await p.snapshot(), readOnly = { ...p.config, journal: { ...p.w.journal, put: () => assert.fail('a repeat wrote to the journal') } };
+      for (const repeat of [p.retirer(p.delivery.read, readOnly), p.retirer(() => assert.fail('a repeat needs no record'), readOnly), undefined]) {
+        assert.deepEqual(await p.retire(repeat), retired, label);
+        assert.equal(await p.snapshot(), after, label);
+      }
+      await (await secondCapture(t, p))();
+    }
+  }
+});
+
+test('a fetched Agreement request keeps the wallet locked, whatever ended its purchase', async t => {
+  for (const status of END_STATUSES) {
+    const p = await deliveredPurchase(t);
+    assert.equal(canonicalize(p.delivery.fetch(p.request.operationId)), canonicalize(p.operation.requests[0]));
+    await p.end(status);
+    await p.refusedByRecord('agreement_handoff_issued', p.retirer());
+    await secondCapture(t, p, true);
+  }
+});
+
+test('a delivery record of another purchase or request, or one that is incomplete or unreadable, frees nothing', async t => {
+  const p = await deliveredPurchase(t);
+  await p.end('cancelled');
+  const record = p.delivery.read(p.request), { operationId, delivery } = record;
+  const failure = new Error('the delivery store cannot be read');
+  for (const answer of [{ ...record, operationId: 'other' }, { ...record, delivery: { ...delivery, requestHash: 'b'.repeat(64) } },
+    { ...record, complete: false }, { ...record, complete: false, delivery: null }, { ...record, complete: 1 },
+    { operationId, delivery }, { operationId, complete: true }, { ...record, delivery: undefined }, { ...record, delivery: { state: 'issued' } }, { ...record, delivery: { ...delivery, state: 'stored' } },
+    { ...record, more: 1 }, { ...record, delivery: { ...delivery, more: 1 } }, undefined, null, {}, [], 'issued']) {
+    await p.refusedByRecord('agreement_delivery_unproven', p.retirer(() => answer), error => assert.equal(error.cause, undefined));
+  }
+  // A Promise is refused whatever it holds, and one that rejects leaves no unhandled rejection behind.
+  for (const read of [async () => record, async () => { throw failure; }]) {
+    await p.refusedByRecord('agreement_delivery_unproven', p.retirer(read), error => assert.equal(error.cause, undefined));
+  }
+  // An unhandled rejection is reported on the next turn of the event loop, so the test is still open for it.
+  await new Promise(resolve => setImmediate(resolve));
+  await p.refusedByRecord('agreement_delivery_unproven', p.retirer(() => { throw failure; }), error => assert.equal(error.cause, failure));
+  assert.deepEqual(await p.retire(p.retirer()), retired);
+});
+
+test('a plan that is not the one behind the saved Agreement request frees nothing', async t => {
+  const p = await deliveredPurchase(t), plan = await p.plan(), { journal } = p.w, lane = laneFor(p, plan);
+  await p.end('cancelled');
+  const nonce = plan.payload.content.nonce + 1;
+  const put = change => journal.put(planKey(plan), JSON.parse(JSON.stringify({ ...plan, ...change })));
+  for (const [code, ...changes] of [
+    ['agreement_plan_missing', { hash: 'b'.repeat(64) }, { writer: 'another' }, { artifact: { ...plan.artifact, jobId: SECOND_JOB } }],
+    ['agreement_handoff_unproven', { handoffMark: undefined }, { handoffMark: 2 }],
+    ['agreement_handoff_issued', { authorizedTransaction: {} }, { stage: 'authorization-issued' }, { stage: 'verified' }, { stage: 'unknown' },
+      { authorizationProfile: undefined }],
+  ]) {
+    for (const change of changes) {
+      await put(change);
+      await p.refused(code, p.retirer());
+    }
+  }
+  await put({ nonce, payload: { ...plan.payload, content: { ...plan.payload.content, nonce } } });
+  await p.refusedByRecord('agreement_delivery_unproven', p.retirer());
+  await put({});
+  await journal.put(lane, { approved: { logicalAddress: plan.logicalAddress } });
+  await p.refused('agreement_signed_record_present', p.retirer());
+  await journal.put(lane, { nonce: plan.nonce });
+  assert.deepEqual(await p.retire(p.retirer()), retired);
+});
+
+// A copy of a store none of whose openers is in a transaction.
+function copyStore(from, to) {
+  const db = new DatabaseSync(from);
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  db.close();
+  copyFileSync(from, to);
+  return to;
+}
+
+test('ending a purchase and fetching its Agreement request in two processes never both win', async t => {
+  const ROUNDS = 40, p = await deliveredPurchase(t), directory = mkdtempSync(join(tmpdir(), 'agreement-race-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const openers = { end: storeProcess(t), fetch: storeProcess(t) };
+  let endings = 0;
+  for (let round = 0; round < ROUNDS; round++) {
+    const path = copyStore(p.w.path, join(directory, round + '-wallet.sqlite')), dbPath = copyStore(p.purchase.share.path, join(directory, round + '-state.sqlite'));
+    // Held open here for the whole round, so neither child is the first opener or the last closer of a store.
+    const { db, ops } = openPurchase(t, dbPath), journal = openDurableWalletJournal({ path, mode: 'open' });
+    const stores = { ...p, w: { path }, purchase: { share: { path: dbPath } } };
+    // Each side is told to go first in half of the rounds.
+    const modes = round % 2 ? ['fetch', 'end'] : ['end', 'fetch'];
+    const contenders = await Promise.all(modes.map(mode => openers[mode](stores, { lockTimeoutMs: 30000, mode })));
+    const results = await p.retire(() => Promise.all(contenders.map(start => start())));
+    const ended = results[modes.indexOf('end')], fetched = results[modes.indexOf('fetch')], label = 'round ' + round;
+    const plan = await planOf({ journal }, p.input), { state } = hostDelivery({ db }).read(p.request).delivery;
+    assert.equal(ops.get(p.request.accountId, p.request.operationId).status, 'cancelled', label);
+    if (fetched.won) assert.deepEqual([ended.won, ended.code, plan.stage, state], [false, 'agreement_handoff_issued', 'handoff-issued', 'claimed'], label);
+    else assert.deepEqual([ended.won, fetched.code, plan.stage, state], [true, 'purchase_ended', 'denied-unsigned', 'issued'], label);
+    if (ended.won) endings++;
+    journal.close();
+    db.close();
+  }
+  t.diagnostic(`the end won ${endings} of ${ROUNDS} rounds`);
+});
+
+test('a stop after the purchase ended, or inside the release, is finished by a repeat that reads the delivery again', async t => {
+  for (const releaseFirst of [true, false]) {
+    const p = await deliveredPurchase(t);
+    await p.end('cancelled');
+    const next = await restartedDelivery(t, p), lateFetch = () => assert.throws(() => next.delivery.fetch(p.request.operationId), hostRefusal);
+    if (!releaseFirst) lateFetch();
+    assert.deepEqual(await next.retire(), retired);
+    lateFetch();
+    assert.equal((await next.plan()).stage, 'denied-unsigned');
+  }
+  const p = await deliveredPurchase(t), events = () => droppedIntents(p.purchase, p.purchase.get());
+  await p.end('cancelled');
+  const failure = new DurableWalletJournalError('journal-error', 'plan write failed');
+  const stopped = { ...p.config, journal: { ...p.w.journal, put: async () => { throw failure; } } };
+  await assert.rejects(p.retire(p.retirer(p.delivery.read, stopped)), error => error === failure);
+  assert.deepEqual(events(), ['request-not-fetched']);
+  assert.equal((await p.plan()).stage, 'handoff-issued');
+  await p.refusedByRecord('agreement_delivery_unproven', p.retirer(() => { throw new Error('the delivery store cannot be read'); }));
+  await p.refused('agreement_handoff_issued');
+  assert.deepEqual(await p.retire(p.retirer()), retired);
+  assert.deepEqual(events(), ['request-not-fetched']);
+  assert.equal((await p.plan()).stage, 'denied-unsigned');
+});
+
+test('an Agreement request released before it was fetched is refused for good, also after a restart', async t => {
+  const p = await deliveredPurchase(t), refusedByHost = delivery => {
+    assert.throws(() => delivery.fetch(p.request.operationId), hostRefusal);
+    assert.throws(() => delivery.save(p.operation.requests[0]), hostRefusal);
+  };
+  await p.end('cancelled');
+  await p.retire(p.retirer());
+  refusedByHost(p.delivery);
+  const { w, delivery, plan } = await restartedDelivery(t, p), released = await plan();
+  refusedByHost(delivery);
+  const host = paidHost(), retry = paidBridge(w, agreementConfiguration(w), host), broadcasts = w.node.broadcasts.length;
+  const answer = await retry.bridge.anchor(p.input);
+  assert.deepEqual([answer.status, answer.code], ['rejected', 'authorization-required']);
+  assert.deepEqual([host.calls.length, retry.requests.length, w.node.broadcasts.length], [0, 0, broadcasts]);
+  assert.deepEqual(await plan(), released);
+});
+
+test('an unfetched Agreement request frees the wallet after the wallet has sent something else, but not beside another open plan', async t => {
+  const p = await deliveredPurchase(t), plan = await p.plan(), { journal } = p.w, elsewhere = 'dacs3:agreement:' + SECOND_JOB;
+  await p.end('cancelled');
+  await journal.put(laneFor(p, plan), { nonce: plan.nonce + 1, approved: { logicalAddress: elsewhere } });
+  const other = { ...plan, planId: 'd'.repeat(64), logicalAddress: elsewhere };
+  await journal.put(planKey(other), other);
+  await p.refused('agreement_lane_held', p.retirer());
+  await journal.put(planKey(other), retiredPlan(other));
+  assert.deepEqual(await p.retire(p.retirer()), retired);
+});
+
+test('a host without a delivery record keeps the earlier refusal, and a record reader that is not a function is refused', async t => {
+  const p = await deliveredPurchase(t), { share } = p.purchase;
+  await p.end('cancelled');
+  await p.refused('agreement_handoff_issued');
+  await p.refused('agreement_handoff_issued', () => p.service.retireUnsentAgreementPlan({ ...p.request, readAgreementDelivery: p.delivery.read, delivery: null }));
+  const config = { ...p.config, readAgreementDelivery: undefined };
+  const unhosted = purchaseService(t, config, p.input, { share });
+  config.readAgreementDelivery = p.delivery.read;
+  await p.refused('agreement_handoff_issued', () => purchasesFor(unhosted).retireUnsentAgreementPlan(p.request));
+  for (const readAgreementDelivery of [null, {}, 'read', true]) {
+    assert.throws(() => purchaseService(t, { ...p.config, readAgreementDelivery }, p.input, { share }), TypeError);
+  }
+  const hosted = purchaseService(t, config, p.input, { share });
+  config.readAgreementDelivery = undefined;
+  assert.deepEqual(await p.retire(() => purchasesFor(hosted).retireUnsentAgreementPlan(p.request)), retired);
+});
+
+test('the record that the chat server really saved is accepted for the same Agreement request, and the hash of the whole call is not', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: T0 });
+  const row = JSON.parse(readFileSync(new URL('./fixtures/agreement-delivery-row.json', import.meta.url)));
+  const p = await deliveredPurchase(t, { saved: false }), [request] = p.operation.requests, [createRequest] = request.params;
+  assert.equal(canonicalize(createRequest), row.requestBytes);
+  assert.equal(agreementRequestHash(JSON.parse(row.requestBytes)), row.requestHash);
+  for (const value of [request, { params: request.params }, { method: request.method }, request.params, row.requestBytes, null, undefined]) {
+    assert.throws(() => agreementRequestHash(value), TypeError);
+  }
+  await p.end('cancelled');
+  const reader = requestHash => ({ operationId }) => ({ operationId, complete: true, delivery: { state: row.state, requestHash } });
+  await p.refusedByRecord('agreement_delivery_unproven', p.retirer(reader(sha256Hex(canonicalize(request)))));
+  assert.deepEqual(await p.retire(p.retirer(reader(row.requestHash))), retired);
 });
