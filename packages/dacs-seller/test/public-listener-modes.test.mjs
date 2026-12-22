@@ -7,13 +7,14 @@ import https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { chmodSync, readFileSync, readdirSync } from 'node:fs';
-import { connect as netConnect, createServer as createNetServer } from 'node:net';
+import { Server, connect as netConnect, createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect as tlsConnect } from 'node:tls';
 import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
+import { sellerDiagnostic } from '../src/seller-diagnostics.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { LISTING_AUTHORITY, captureServers, fetchAsHost, proxyListener, rawExchange, requestText, tlsListener } from './helpers/listener-host.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
@@ -189,6 +190,18 @@ test('every listener refusal leaves no lock file and no bound port', async (t) =
     // The lock's own holders entry and the factory's journal remain; no state of the host's own was opened.
     assert.deepEqual((await readdir(f.dataDirectory)).sort(), ['TEST-payment-evidence.sqlite', 'holders']);
     assert.equal(await bindable(port), true);
+  }
+});
+
+test('a host that cannot listen refuses with listener_unavailable and the reason, keeps the system error as its cause and releases the lock', async (t) => {
+  const f = await contextHostFixture(t), listen = t.mock.method(Server.prototype, 'listen');
+  for (const [systemCode, reason] of [['EADDRINUSE', 'address-in-use'], ['EACCES', 'not-permitted'], ['EPERM', 'not-permitted'], ['EADDRNOTAVAIL', 'address-not-available'], ['EMFILE', 'other']]) {
+    const failure = Object.assign(new Error(`listen ${systemCode}: TEST system message`), { code: systemCode });
+    listen.mock.mockImplementationOnce(function listenFails() { process.nextTick(() => this.emit('error', failure)); return this; });
+    const refusal = await f.start().then(() => null, (error) => error);
+    assert.deepEqual([refusal?.code, refusal?.reason, refusal?.cause], ['listener_unavailable', reason, failure], systemCode);
+    assert.deepEqual(sellerDiagnostic(refusal.code, { reason: refusal.reason, message: refusal.message }), { code: 'listener_unavailable', reason }, `${systemCode}: the operator reads the code and the reason only`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${systemCode}: the state lock was released`);
   }
 });
 

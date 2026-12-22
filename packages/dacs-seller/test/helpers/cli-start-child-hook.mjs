@@ -1,7 +1,8 @@
 // Unshipped preload for a `dacs-seller start` child that runs from a test copy of the package (cli-start-child.mjs). Loaded with
 // --import, it admits the copy's operation guard and the client's purchase actions, pins the clock (pinned-deployment-clock.mjs)
-// and points a few of the copy's own imports at recording stand-ins, each of which calls the real export. Each recorder appends
-// one JSON line to the record file; a failure the test names makes one step fail. Its options are the JSON of
+// and points a few of the copy's own imports at recording stand-ins, each of which calls the real export. The host listens on a
+// free port of its own choosing, not on seller.json's (listeningOnFreePort). Each recorder appends one JSON line to the record
+// file; a failure the test names makes one step fail. Its options are the JSON of
 // DACS_SELLER_TEST_START_CHILD:
 // `{ kit, recordFile, failures, advanceAtFirstAskMs, haltAt }`, `kit` being the copy's root URL and `failures` a list of:
 // - 'demDeliveryContext': building the DEM delivery context throws, after the approvers exist;
@@ -33,7 +34,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { registerKitGuardFixture } from './kit-guard-fixture.mjs';
-import { redirectImport } from './cli-start-hooks.mjs';
+import { listeningOnFreePort, redirectImport } from './cli-start-hooks.mjs';
 import { TERMINAL_CHILD_ENV } from './terminal-approval-child.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../../dacs-client/test/helpers/purchase-admission-hook.mjs';
 
@@ -173,7 +174,7 @@ const recorders = {
       const result = await build(lease);
       record({ event: 'factoryResult', lockHeld, members: Object.keys(result).sort(), signerRoles: ['sign', 'readOnlyAnswerSigner', 'integritySigner'].filter((role) => result.signer[role]),
         receiptFeeCeilings: { ...result.receiptFeeCeilings } });
-      return result;
+      return listeningOnFreePort(result);
     };
   },
   createExactOperatorApproval: (real) => (options) => {

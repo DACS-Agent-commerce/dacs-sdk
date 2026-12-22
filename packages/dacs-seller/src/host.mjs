@@ -116,6 +116,7 @@ import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { trackConnections } from './host-connections.mjs';
 import { createHostEffectGate } from './host-effect-gate.mjs';
+import { listenOrRefuse } from './host-listen.mjs';
 import { createOwnedWork, startDeadline } from './host-owned-work.mjs';
 import { createHostPhases } from './host-phases.mjs';
 import { watchStartupAbort } from './host-startup-abort.mjs';
@@ -382,6 +383,7 @@ function admitListener(listener, listing) {
 // directory is refused `seller_state_locked` and its factory never runs. A factory's error is the startup error
 // itself. After the lock and the factory, and before any state of the host's own, it refuses with a TypeError a result
 // member that is missing, unknown, malformed or not private (`listener_invalid` or `listener_origin_mismatch` for the listener).
+// A host that cannot listen on its address refuses with `listener_unavailable` and a `reason` (host-listen.mjs).
 // It rejects with the startup error, unchanged, once every registered stop settled and everything opened before it closed. A
 // failed start whose cleanup also fails, or one of whose registered stops rejected, rejects with an AggregateError of code
 // `host_start_unsettled`: its `cause` is the startup error, its `errors` the cleanup failures and its `pending` the names still
@@ -726,10 +728,7 @@ export async function startSellerHost(options) {
     const connections = trackConnections(server, { closingGate: () => closingGate, onOwedChange: checkIdle });
     ownership.adopt('listener', connections.closeServer);
     Object.assign(server, { headersTimeout: TIMEOUTS.headersTimeout, requestTimeout: TIMEOUTS.requestTimeout, keepAliveTimeout: TIMEOUTS.keepAliveTimeout, maxHeadersCount: MAX_HEADERS_COUNT });
-    await startup.step('listen', new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen({ host: listenerPolicy.host, port: listenerPolicy.port, exclusive: true }, () => { server.off('error', reject); resolve(); });
-    }));
+    await startup.step('listen', listenOrRefuse(server, listenerPolicy));
     // An abort that arrived as the listen resolved: the abort branch below cleans up instead of returning a running host.
     if (startup.aborted()) throw new Error('startup aborted after listen');
     // Unfinished context rows are swept again while the host runs, one sweep at a time, and the units of purchases whose session has ended
