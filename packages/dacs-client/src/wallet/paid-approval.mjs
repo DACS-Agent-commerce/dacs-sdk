@@ -213,3 +213,26 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     },
   });
 }
+
+/**
+ * createRequestFeeLimit({EmbeddedWalletError}) checks one request's own gas and fee limit for a wallet without paid approvals. `viewFor(send)` returns
+ * `{request, enforcesFeeCeiling}`: `request(request, {feeCeilingOs})` passes the request on under that limit, a positive decimal OS amount or undefined.
+ * `signedContentCheck(content, debit)` runs right before the signature and throws EmbeddedWalletError(write-fee-cap) for an unreadable or higher fee.
+ */
+export function createRequestFeeLimit({ EmbeddedWalletError }) {
+  const requestLimit = new AsyncLocalStorage();
+  return Object.freeze({
+    viewFor: send => ({
+      request(request, { feeCeilingOs } = {}) {
+        if (feeCeilingOs !== undefined && (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs))) throw new TypeError('feeCeilingOs must be a positive decimal OS amount');
+        return requestLimit.run(feeCeilingOs, () => send(request));
+      },
+      enforcesFeeCeiling: true,
+    }),
+    signedContentCheck(content, debit) {
+      const limit = requestLimit.getStore(), fees = limit === undefined ? 0n : signedGasAndFeesOs(content.transaction_fee);
+      if (fees === null || (limit !== undefined && fees > BigInt(limit))) throw new EmbeddedWalletError('write-fee-cap', 'the finalized gas and fees are above the limit of this write; nothing was signed');
+      return debit;
+    },
+  });
+}
