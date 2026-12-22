@@ -1,19 +1,16 @@
-// A purchase whose transaction number was used by something else ends once, and only with proof that its own payment can't
-// arrive any more; until then it stays held and nothing is sent again. An older payment reference never replaces a newer one, and
-// nothing is signed or paid under a permission about to end. The purchase service, protocol, stores, wallet journal and transport
-// are the real ones, in one or two processes over the same files; the node, the seller and the clock are stand-ins.
+// A purchase whose transaction number was used by something else ends once, and only with proof that its own payment can't arrive any
+// more; until then it stays held. An older payment reference replaces no newer one, and nothing is signed or paid under a permission
+// about to end. The service, protocol, stores, journal and transport are real; the node, the seller and the clock are stand-ins.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-
 const standIns = installRetainedReadbackStandIns();
 const { overtakenWorld, intentKey, NUMBER } = await import('./helpers/overtaken-purchase-world.mjs');
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
-
 const [PAID, OWN, OTHER, NEWER] = ['a1', 'b2', 'c3', 'd4'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
 const FENCED = { blockNumber: 5, nonceFence: NUMBER - 1 };
 const code = (expected) => (error) => error?.code === expected;
@@ -25,7 +22,6 @@ async function assertWalletFree(s, one) {
   assert.deepEqual(blocking(s, one), []);
   await one.release(await one.lease((await s.reserve('TEST-next', { nonce: NUMBER + 1 })).payload));
 }
-
 // An earlier purchase, cancelled, and the purchase that took its number after it. The earlier payment lands at that number.
 async function overtaken(t) {
   const s = await overtakenWorld(t, standIns);
@@ -38,7 +34,7 @@ async function overtaken(t) {
 // The purchase ended once and unpaid. Its own transfer, if one was sent, is closed with its signed bytes kept; nothing goes out.
 async function assertEndedOnce(s, one, failure = { supersededByHash: PAID, blockNumber: 7 }) {
   const { observation, verifiedAt } = one.coordinates.get(s.p.operationId), row = await one.journal.get(intentKey(OWN));
-  assert.deepEqual([one.operation(s.p).status, observation.supersededBy, observation.nativeLaneResolved, verifiedAt], ['superseded', s.earlier.operationId, true, null]);
+  assert.deepEqual([one.operation(s.p).status, observation?.supersededBy, observation?.nativeLaneResolved, verifiedAt], ['superseded', s.earlier.operationId, true, null]);
   assert.deepEqual([one.events(s.p, 'superseded').length, one.events(s.p, 'native_supersession_resolved').length, s.node.broadcasts], [1, 1, []]);
   if (row) assert.deepEqual([row.stage, row.failure, row.signedTransaction], ['failed', failure, { hash: OWN, content: s.p.content }]);
 }
@@ -47,7 +43,6 @@ async function assertUnresolved(s, one, lane) {
   assert.deepEqual([one.operation(s.p).status, one.coordinates.get(s.p.operationId).observation.nativeLaneResolved], ['superseded', undefined]);
   assert.deepEqual([await one.lane(), one.events(s.p, 'native_supersession_resolved'), s.node.broadcasts], [lane, [], []]);
 }
-
 for (const [label, rows, { writes = ['native-transfer', 'native-wallet'], failure, late = false } = {}] of [
   ['was never sent', null, { writes: [] }],
   ['was being sent', { stage: 'broadcast-started' }],
@@ -77,7 +72,6 @@ for (const [label, rows, { writes = ['native-transfer', 'native-wallet'], failur
     await assertWalletFree(s, second);
   });
 }
-
 test('ending an overtaken purchase leaves a newer payment on the lane, and another chain\'s transfer, as they were', async (t) => {
   const s = await overtaken(t), newer = await s.reserve('TEST-newer', { nonce: NUMBER + 1 });
   await s.retain(OWN, s.p.content, { lane: null });
@@ -90,7 +84,6 @@ test('ending an overtaken purchase leaves a newer payment on the lane, and anoth
   assert.deepEqual([await kept(), s.one.operation(newer).status, transferWrites(s.one)], [before, 'payment_handoff', ['native-transfer']]);
   await assertLaneHeld(s, s.one);
 });
-
 for (const [label, interrupt, repaired] of [
   ['the node stops answering after the earlier payment was saved', (s) => s.one.ops.onTransition(({ status }) => { s.node.down ||= status === 'settled_verified'; }), ['native-transfer', 'native-wallet']],
   ['the write that frees the lane is interrupted', (s) => { s.one.faults.put = (key) => key.startsWith('devnet/native-wallet/'); }, ['native-wallet']],
@@ -120,7 +113,6 @@ for (const [label, interrupt, repaired] of [
     await assertWalletFree(s, restarted);
   });
 }
-
 for (const state of ['pending', 'unknown']) {
   test(`while the earlier payment is ${state} the purchase stays held, and its own payment settles it`, async (t) => {
     const s = await overtaken(t), readback = { phase: 'readback', address: s.w.wallet.address, hash: OWN };
@@ -138,7 +130,6 @@ for (const state of ['pending', 'unknown']) {
     assert.deepEqual([(await s.one.lane()).stage, s.one.operation(s.earlier).status, s.node.broadcasts], ['observed', 'cancelled', []]);
   });
 }
-
 test('a payment the wallet replaced itself is closed once when the replacement settles the purchase, and the wallet is free', async (t) => {
   const s = await overtaken(t);
   await s.retain(OWN, s.p.content);
@@ -149,7 +140,6 @@ test('a payment the wallet replaced itself is closed once when the replacement s
   assert.deepEqual([(await second.lane()).failure, transferWrites(second), s.node.broadcasts], [{ supersededByHash: OTHER, blockNumber: 7 }, [], []]);
   await assertWalletFree(s, second);
 });
-
 const mayBroadcast = (s, lease, tx) => s.one.source.binding({ phase: 'broadcast', address: s.w.wallet.address, leaseId: lease.leaseId, hash: tx.hash });
 async function stillUnresolvedAt(s, ms) {
   s.one.clock.ms = ms;
@@ -191,7 +181,6 @@ for (const [label, end, held] of [
     await assertWalletFree(s, s.one);
   });
 }
-
 // A purchase whose payment the wallet's source refuses, as another purchase's payment with the same terms was cancelled. The
 // refusal is met in another process, and a later cancellation prunes the record it was made for.
 async function refused(t) {
@@ -236,7 +225,6 @@ for (const [label, rows, cancelled, status] of [
     assert.deepEqual([second.coordinates.get(s.p.operationId).reportedTxHash, second.events(s.p, 'settled_verified').length, s.node.broadcasts], [OWN, 1, []]);
   });
 }
-
 test('what used the number is read back only for a refused purchase of this wallet\'s own network and chain', async (t) => {
   const s = await refused(t), coords = s.one.coordinates.get(s.p.operationId), operation = s.one.operation(s.p), { terms } = operation;
   await s.retain(OTHER, s.other);
@@ -248,7 +236,6 @@ test('what used the number is read back only for a refused purchase of this wall
   for (const options of [{}, { consumer: true }]) assert.equal(await s.one.protocol.nativePaymentRefused(operation, open, options), null);
   assert.deepEqual(transferWrites(s.one), []);
 });
-
 test('an open page\'s older reference never replaces the corrected one, which is only read back, before and after it paid', async (t) => {
   const s = await overtaken(t), page = await s.open();
   for (const reference of [OTHER, OWN]) await s.one.verify(s.p, reference);
@@ -260,7 +247,6 @@ test('an open page\'s older reference never replaces the corrected one, which is
   await assert.rejects(page.verify(s.p, OTHER), code('hash_conflict'));
   assert.deepEqual([page.coordinates.get(s.p.operationId).reportedTxHash, page.events(s.p, 'reported_hash_replaced').length, page.events(s.p, 'settled_verified').length], [OWN, 1, 1]);
 });
-
 const MARGIN_MS = 300_000, expiring = code('seller_delegation_expiring');
 test('with less than five minutes of the permission left nothing is planned or signed, and with five minutes it still is', async (t) => {
   const w = await delegatedBuyerWorld(t), { p, signature } = await plannedPurchase(w), stored = () => w.stored(p.id).state.protocol;
@@ -275,7 +261,6 @@ test('with less than five minutes of the permission left nothing is planned or s
   await p.call('agreementSubmit', { agreementSignature });
   assert.deepEqual([stored().signatures.agreement, w.commandSends().length > sends], [agreementSignature, true]);
 });
-
 test('with less than five minutes of the permission left no payment is approved or handed to the wallet, and with five minutes it is', async (t) => {
   const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-expiring'), request = { operationId: p.operationId, token: p.token };
   const leave = (ms) => w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json_object('payload', json_object('expiresAt', ?))) WHERE id = ?`).run(NOW + ms, p.operationId);

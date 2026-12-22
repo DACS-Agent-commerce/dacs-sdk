@@ -14,12 +14,10 @@ import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
 import { networkInfo } from './network-info.mjs';
 import { DAY_MS, IDENTITY, NOW, retainedLaneWorld, transferContent } from './retained-native-lane-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
-
 export const NUMBER = 2; // the transaction number the purchases meet at
 export const intentKey = (hash) => `devnet/native-transfer/${hash}`;
 const BLOCK = 7, FEE = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null };
 const sha = (value) => createHash('sha256').update(value).digest('hex');
-
 // `lands(hash, content, state)` puts a transaction on the node, `nonce` is the wallet's used number, and `down` fails its reads.
 function createNode() {
   const known = new Map(), stateOf = (hash) => known.get(hash)?.state;
@@ -49,7 +47,6 @@ function createNode() {
   };
   return node;
 }
-
 // One process. `clock.ms` is its transport's time, `writes` the journal keys it wrote, and `faults.put(key)` may refuse a write.
 async function openProcess(w, node, headers) {
   const { pins } = w.native.source, address = w.wallet.address, clock = { ms: NOW }, now = () => NOW, writes = [], faults = { put: () => false };
@@ -62,13 +59,10 @@ async function openProcess(w, node, headers) {
   } };
   const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
   let tail = Promise.resolve(), closing = null;
-  const owner = { getContext: () => ({ ...context }), async acquireConnectionFence() {
-    const before = tail;
-    let release;
-    tail = new Promise((resolve) => { release = resolve; });
-    await before;
-    return { context: { ...context }, release };
-  } };
+  // One holder at a time: the next one waits until the fence is released.
+  const owner = { getContext: () => ({ ...context }), acquireConnectionFence: () => new Promise((granted) => {
+    tail = tail.then(() => new Promise((release) => { granted({ context: { ...context }, release }); }));
+  }) };
   // The real boundary's approved binding has its own pin version, while the world's source is pinned under a TEST one.
   const real = writingBoundary({ owner, journal }), bound = (operation) => ({ ...operation, pinVersion: BOUND_PIN_VERSION });
   const boundary = { ...real, holdFence: (operation) => real.holdFence(bound(operation)), signPass: (operation, ...rest) => real.signPass(bound(operation), ...rest),
@@ -104,7 +98,6 @@ async function openProcess(w, node, headers) {
     keepCancelled: (p) => source.cancelNativeTransfer({ address, operationId: p.operationId, payload: p.payload, unissued: async () => true }),
     close: () => (closing ??= source.close().then(() => { durable.close(); db.close(); })) };
 }
-
 /** The world and its node. `open()` starts a process, `reserve` hands off a purchase at NUMBER, and `retain` keeps a sent transfer's rows. */
 export async function overtakenWorld(t, standIns) {
   const cleanups = [];
