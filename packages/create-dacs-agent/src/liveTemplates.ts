@@ -5135,9 +5135,9 @@ function testnetAuthorityReadme(options: LiveProjectTemplateOptions): string {
    first purchase, run \`npm run dacs:doctor -- --phase post-start --for buy\`${both ? `,
    adding \`--rail x402\` or \`--rail pay-dem\`,` : ""}
    and buy on a rail only when its ${checks} check passes.
-   If the buyer's pins differ from the service, the buyer refuses the answer
-   only after the service has recorded the hold, and that hold then waits for
-   the rule in point 7. The doctor's check records nothing.
+   If the buyer's pins differ from the service, the buyer cannot pay.${x402 ? ` An x402
+   purchase also leaves a hold on the service, which waits for the rule in point 7.` : ""}
+   The doctor's check records nothing.
 6. Changing any wallet limit, the wallet or the rail asset changes the policy.
    Write the policy again and start a new lineage: a new data directory and a
    new epoch. A new lineage starts its spend totals from zero. The service
