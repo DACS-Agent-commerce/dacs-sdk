@@ -16,6 +16,7 @@ import {
   main, parseQualificationOptions, PLUGIN_LOCK_MAX_BYTES, PLUGIN_PACKAGE_MAX_BYTES, QUALIFICATION_COMMANDS,
 } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
+import { hasHooks, manifestRefusal, signedSet } from "./fixtures/observed-command.fixture.mjs";
 import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
 import { pluginFixture } from "./fixtures/plugin-trees/fixture-tree.mjs";
 import { QUALIFICATION_SUITE_MAX_BYTES } from "../../scripts/qualification-test-run.mjs";
@@ -432,14 +433,23 @@ test("a failed fsync on a graph directory or a receipt file refuses with evidenc
   }
 });
 
-test("the manifest command refuses with the producer's own code, prints no digest and writes nothing when the producer stops it", async () => {
+test("the manifest command refuses with the producer's own code, prints no digest and writes nothing when the producer stops it", async t => {
+  if (!await hasHooks(t)) return;
+  const signed = await signedSet(t);
+  await manifestRefusal(signed, "production_proof_required");
+  signed.assertReads();
+});
+
+test("the manifest command refuses a set of unsigned test runs as unobserved, prints no digest and writes nothing", async () => {
   const model = createEvidenceFsModel();
   const set = await frozenSet({ model });
   model.operations.length = 0;
   const revisions = PLUGIN_NAMES.flatMap((plugin) => ["--plugin-revision", `${plugin}=${set.pluginRevisions[plugin]}`]);
   const result = await runCommand(["produce-manifest", "--evidence", set.evidenceDirectory, "--provenance", set.provenancePath, "--receipts", set.receiptsDirectory,
     "--node-record", set.nodeRecordPath, ...revisions], { fs: model.fs });
-  assert.equal(refusalOf(result).code, "production_proof_required");
+  const { code, message } = refusalOf(result);
+  assert.equal(code, "test_run_unobserved");
+  assert.match(message, /proof-missing/);
   assert.ok(model.operations.length > 0, "the producer read the evidence");
   assert.deepEqual(writesOf(model), []);
 });

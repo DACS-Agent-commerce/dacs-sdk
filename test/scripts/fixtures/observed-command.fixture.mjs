@@ -18,6 +18,7 @@ import { createEvidenceFsModel } from "./evidence-fs-model.mjs";
 import { frozenSet } from "./qualification-fixtures.mjs";
 import { createNodePorts, createRunCommandRecorder, fixedClock } from "./qualification-run-doubles.mjs";
 import { ownerView, passingReport, runnerFixture } from "./observed-runner.fixture.mjs";
+import { createScratchSdkRoot } from "./scratch-sdk-root.fixture.mjs";
 
 const sdk = resolve(import.meta.dirname, "../../..");
 const output = () => ({ text: "", write(line) { this.text += line; } });
@@ -342,4 +343,58 @@ export async function hasHooks(t) {
   t.diagnostic("Checking the recorder refusal on " + process.version);
   await (replacement ??= hooksRefusal(t));
   return false;
+}
+
+/** Publishes the four test-run records through their commands and stages them. Plugin runs use real children.
+ * Returns the set and the producer modules of an SDK copy whose trust file names only the keys used here. */
+export async function signedSet(t) {
+  const model = createEvidenceFsModel(), set = await frozenSet({ model }), trustKeys = [], retained = [];
+  const { observeTestRunCommandForTests } = await import("../../../scripts/qualification-observe-command.mjs");
+  for (const kind of ["r1", "r2", "plugin-regression:http-mcp", "plugin-regression:stdio"]) {
+    if (kind.startsWith("plugin")) {
+      const world = await pluginWorld(t, { model, set, kind: kind.split(":")[1] });
+      const { observe, host } = await world.adapter(), attempt = world.attempt();
+      await attempt.run(observe);
+      attempt.check();
+      trustKeys.push(...JSON.parse(host.trustBytes).keys);
+    } else {
+      const world = await observedCommand(kind), { observe, trustBytes } = await signedObserver(t, kind);
+      for (const file of world.files) set.writeFile(join(sdk, file), world.model.read(join(sdk, file)));
+      assert.equal(await observeTestRunCommandForTests(world.options, { ...world.context, fs: model.fs }, { fs: model.fs, observe }), 0);
+      trustKeys.push(...JSON.parse(trustBytes).keys);
+    }
+    const bytes = model.read(join(set.evidenceDirectory, "runs/sample", resultFileName(kind)));
+    model.seedFile(join(set.evidenceDirectory, "results", resultFileName(kind)), bytes);
+    const record = set.records[kind] = JSON.parse(bytes);
+    retained.push(record.testRun.suiteSha256 + ".json", record.testRun.reportSha256 + ".jsonl");
+    for (const { name, sha256 } of record.evidence)
+      retained.push(sha256 + { "observed-run": ".json", "runner-stderr": ".log", "resolution-log": ".jsonl" }[name]);
+  }
+  const entries = ["scripts/qualification-producer.mjs", "scripts/run-qualification.mjs", "scripts/qualification-observation.mjs"];
+  const scratch = createScratchSdkRoot({ entries, trustKeys });
+  t.after(scratch.remove);
+  const [producer, { main }, { recheckObservedTestRun }] = await Promise.all(entries.map(scratch.importModule));
+  /** Asserts that every retained file was read once per record and nothing was written, then clears the log. */
+  const assertReads = () => {
+    const reads = model.operations.filter(op => op.operation === "readFile" && op.path.includes("/test-runs/"));
+    assert.deepEqual(reads.map(op => op.path).sort(), retained.map(file => join(set.evidenceDirectory, "test-runs", file)).sort());
+    assert.deepEqual(writes(model), []);
+    model.operations.length = 0;
+  };
+  model.operations.length = 0;
+  return { model, set, producer, main, recheckObservedTestRun, assertReads };
+}
+
+/** Runs the manifest command and checks its one refusal line, its empty output and that nothing was written. */
+export async function manifestRefusal({ main, model, set }, code) {
+  const stdout = output(), stderr = output();
+  const revisions = Object.entries(set.pluginRevisions).flatMap(([name, value]) => ["--plugin-revision", name + "=" + value]);
+  assert.equal(await main(["produce-manifest", "--evidence", set.evidenceDirectory, "--provenance", set.provenancePath,
+    "--receipts", set.receiptsDirectory, "--node-record", set.nodeRecordPath, ...revisions],
+  { fs: model.fs, stdout, stderr, env: {}, execArgv: [] }), 1);
+  assert.equal(stdout.text, "");
+  const { message } = JSON.parse(stderr.text);
+  assert.equal(stderr.text, JSON.stringify({ code, message }) + "\n");
+  assert.deepEqual(writes(model), []);
+  return message;
 }

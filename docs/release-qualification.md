@@ -117,7 +117,8 @@ and markers under the test account's child root once its processes have stopped.
 
 Only imports from the tree and parentless suite entries count. Other parentless loads, including separate child
 entries, can go unseen. The tests run under a separate test account. Code of that account can still change files it owns after loading.
-A passing plugin result carries a signed observation. The producer still stops before checking observations, so this result cannot qualify a release.
+A passing plugin result carries a signed observation, and the manifest producer checks it again. The producer still refuses to
+write a manifest until the node record is admitted, so this result cannot qualify a release on its own.
 
 ## Recording a regression test run
 
@@ -169,7 +170,8 @@ The observer needs a provisioned signing key, reviewed trust and a separate loca
 Verify the account switch on the host before committing the public key. An observation refusal leaves no
 run record. Success prints the record digest and path after the suite, report, stderr and proof are durable.
 Retry identical bytes after an interrupted write. Use a new run id for a changed result.
-The manifest producer still stops before rechecking observations, so a recorded run cannot qualify a release.
+The manifest producer checks the signed observation again. It still refuses to write a manifest, so a recorded run
+cannot qualify a release on its own.
 
 ### Provisioning the observer
 
@@ -208,10 +210,11 @@ node scripts/produce-qualification-manifest.mjs --evidence <dir> --provenance <f
 `<sha256>  <manifest path>` only after the manifest is published and read back. Give the manifest bytes and
 that digest to the release owner.
 
-The producer re-checks no recorded test run, so it cannot admit a result of a test-run kind.
+The producer re-checks every recorded test run against its signed observation and refuses a result without one.
+That refusal is `test_run_unobserved`, or `test_run_incomplete` when a retained file is missing or changed.
 
-No trusted source of production authority is installed, so after its checks it refuses every result set
-with `production_proof_required` and writes nothing. It cannot qualify a release.
+It still refuses to write a manifest, because the node record is not yet admitted for production. It cannot
+qualify a release. Do not use its output as one. This refusal is `production_proof_required`, and nothing is written.
 
 ## The node record
 
