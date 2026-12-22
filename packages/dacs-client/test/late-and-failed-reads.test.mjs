@@ -93,7 +93,6 @@ for (const [asker, cases] of Object.entries(LATE_COMMITMENT_READS)) {
         if (!handoff) w.restart(); // a verified commitment is reused for a short while; after a restart it is read again
         const hold = reads.hold(finalityCommitmentAddress(x.p.jobId));
         const late = handoff ? x.approve(approval) : x.challenge();
-        late.catch(() => {});
         await hold.reached;
         const status = await end(world, x);
         const { result, added } = await endsLate(x, hold, late, how);
@@ -120,7 +119,6 @@ test('a failed commitment read that ends after a newer read saved the commitment
     return hold.wait();
   });
   const late = x.submit();
-  late.catch(() => {});
   await hold.reached;
   await x.recheck();
   assert.deepEqual([x.stored().status, protocolOf(x).stage], ['awaiting_approval', 'seller-committed']);
@@ -156,8 +154,32 @@ test('a slow recheck that ends after a newer one saved the seller\'s answer and 
   }
 });
 
+test('a plan step that ends after the purchase was cancelled plans nothing, and a second one is refused at once', async (t) => {
+  const { w, next, payments } = await readsWorld(t);
+  const { purchase } = w;
+  let p;
+  // The seller leaves the context step's answer open, so the plan step asks once more; that request waits.
+  w.purchase = (input) => {
+    p = purchase(input);
+    return { ...p, call: (name, body) => p.call(name, body).catch((error) => assert.equal(name, 'agreementContextAccept', error)) };
+  };
+  const asked = Promise.withResolvers();
+  w.changeNext(PATHS.context, (answer) => {
+    asked.resolve(w.holdNext(PATHS.context));
+    return resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST pending' }), 503)(answer);
+  });
+  const planning = next();
+  const held = await asked.promise;
+  await held.reached;
+  await w.service.cancel({ accountId: w.stored(p.id).accountId, operationId: p.id });
+  await assert.rejects(p.call('agreementPlan', { signature: w.walletSign('TEST') }), { code: 'invalid_state', message: 'purchase is cancelled' });
+  held.release();
+  await assert.rejects(planning, { code: 'invalid_state' });
+  assert.deepEqual([w.stored(p.id).status, w.stored(p.id).state.protocol.planned, payments()], ['cancelled', undefined, 0]);
+});
+
 test('a paid purchase keeps its delivery while a read or the seller fails, and shows no report after a signed change', async (t) => {
-  const { w, reads, next, payments, replace } = await readsWorld(t);
+  const { w, reads, next, payments, signAnother, replace } = await readsWorld(t);
   const x = await next();
   await x.submit();
   await w.handOff(x.p);
@@ -183,7 +205,6 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
     assert.deepEqual(protocolOf(x).delivery, delivery, label);
   };
   shows('the delivery is verified, its evidence is not there yet', 'delivery-ready', report, 'delivery', 'verified');
-
   // Until the evidence is there the purchase asks the seller, unless it holds the seller's answer to its payment command.
   const forgetAnswer = () => {
     const commands = Object.entries(protocolOf(x).delegatedCommandHandoffs);
@@ -197,12 +218,23 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
   reads.heal();
   await x.recheck();
   shows('the delivery is readable, the seller is still off', 'delivery-ready', report, 'delivery', 'verified');
+  const { sellerAnswer, chainReadback: { [deliverable]: kept } } = protocolOf(x);
+  const anotherReport = (artifact) => ({ ...artifact, title: 'TEST another report' });
+  const { signed: other } = signAnother(deliverable, w.native.sellerKey, anotherReport);
+  reads.answer(evidence, FAILS);
+  for (const [label, offered] of [['another delivery it signed', other], ['a delivery it did not sign', { ...kept, signature: other.signature }]]) {
+    forgetAnswer();
+    w.changeNext(PATHS.payments, resignedAnswer(w, (answer) => ({ ...answer, publicSignedCreates: { ...answer.publicSignedCreates, [deliverable]: JSON.stringify(offered) } })));
+    await x.recheck();
+    shows(`the seller offers ${label}`, 'delivery-ready', report, 'delivery', 'verified');
+    assert.deepEqual(protocolOf(x).sellerAnswer, sellerAnswer, 'the saved answer stays');
+  }
+  reads.heal();
   forgetAnswer();
   await x.recheck();
   shows('the seller is back', 'delivered', report, 'delivery', 'verified');
   const asked = w.commandSends(PATHS.payments).length;
-  assert.equal(asked, 3, 'one request for the payment and one for each lost answer');
-
+  assert.equal(asked, 5, 'one request for the payment and one for each lost answer');
   for (const [record, address] of [['Agreement', agreementOf(x)], ['delivery', deliverable], ['delivery evidence', evidence]]) {
     for (const [name, failure] of Object.entries(FAILED_READS)) {
       reads.answer(address, failure);
@@ -217,7 +249,7 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
   const changes = [
     ['the buyer signed another Agreement', agreementOf(x), w.native.buyerKey, (artifact) => ({ ...artifact, terms: { ...artifact.terms, deadline: artifact.terms.deadline + 1 } }),
       (signed) => ({ agreement: { ...agreement, signedProjection: signed } }), 'payment-evidenced', 'native-evidence', 'held'],
-    ['the seller signed another delivery', deliverable, w.native.sellerKey, (artifact) => ({ ...artifact, title: 'TEST another report' }),
+    ['the seller signed another delivery', deliverable, w.native.sellerKey, anotherReport,
       (signed) => ({ chainReadback: { ...chainReadback, [deliverable]: signed } }), 'delivery-rejected', 'delivery', 'rejected'],
   ];
   for (const [label, address, key, change, saved, stage, ...attempt] of changes) {

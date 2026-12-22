@@ -31,7 +31,6 @@ for (const lost of [false, true]) {
     assert.equal(await asked, lost ? 'seller_unavailable' : 'commitment-held');
     writtenOnce('before the restart');
     assert.ok(w.f.local.rows.has(core.finalityCommitmentAddress(job.jobId)), 'the commitment is on the chain');
-
     const client = w.clientFor(await w.start(ON), job);
     w.f.advance(PAST_LEASE_MS);
     assert.equal(await ask(client), 'commitment-held', 'the restarted seller answers the repeated request');

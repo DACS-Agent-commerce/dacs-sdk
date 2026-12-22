@@ -24,21 +24,18 @@ const onlyProgram = (storageAddress) => async (read) => {
 
 /** A gate: `reached` resolves once `wait()` is called, which then waits for `release(value)`. */
 export function gate() {
-  let arrive;
-  let release;
-  const reached = new Promise((resolve) => { arrive = resolve; });
-  const released = new Promise((resolve) => { release = resolve; });
+  const arrived = Promise.withResolvers();
+  const released = Promise.withResolvers();
   const wait = () => {
-    arrive();
-    return released;
+    arrived.resolve();
+    return released.promise;
   };
-  return { reached, release, wait };
+  return { reached: arrived.promise, release: released.resolve, wait };
 }
 
 /**
- * Takes over the buyer's look-up of a record by its logical address; the seller keeps reading the node itself. `answer(address, how)`
- * answers every look-up with `how(read)` until `heal()`. `hold(address)` pauses the next look-up only, until `release(how)`; without
- * a `how` the node's own answer ends it.
+ * Takes over the buyer's look-up of a record by its logical address, not the seller's. `answer(address, how)` answers each with
+ * `how(read)` until `heal()`; `hold(address)` pauses the next one until `release(how)`, or ends it with the node's answer without `how`.
  */
 function buyerReads(node) {
   const read = node.fetchImpl;
@@ -63,14 +60,14 @@ function buyerReads(node) {
 
 /**
  * The world `w`, its buyer `reads` and `payments()`, the buyer's transfers on the node; `next()` plans one more purchase of it.
- * `replace(address, key, change)` puts another record, changed and signed by the same writer, in place of the one at `address` for
- * the buyer's reads, and returns its `signed` CREATE and `undo()`, after which they see only the first one.
+ * `signAnother(address, key, change)` returns the `signed` CREATE of a changed copy of the record at `address` by the same writer;
+ * `replace` also puts it on the node in place of the first one for the buyer's reads, until `undo()`.
  */
 export async function readsWorld(t, options = {}) {
   const w = await delegatedBuyerWorld(t, { paid: true, ...options });
   const { node, buyerKey } = w.native;
   const reads = buyerReads(node);
-  const replace = (address, key, change) => {
+  const signAnother = (address, key, change) => {
     const { pins, transportBinding } = w.chainSource;
     const [ownAddress, own] = node.retain().programs.find(([, program]) => program.metadata.logicalAddress === address);
     const { deliveryBinding, artifactKind } = own.metadata;
@@ -80,7 +77,10 @@ export async function readsWorld(t, options = {}) {
       content.gcr_edits[1].context.data = structuredClone({ variables: content.data[1], metadata: content.data[1].metadata });
     }
     const hash = sha256Hex(JSON.stringify(content));
-    const signed = { hash, content, signature: { type: 'ed25519', data: key.signWallet(hash) } };
+    return { ownAddress, signed: { hash, content, signature: { type: 'ed25519', data: key.signWallet(hash) } } };
+  };
+  const replace = (address, key, change) => {
+    const { ownAddress, signed } = signAnother(address, key, change);
     node.apply(signed);
     reads.answer(address, onlyProgram(signed.content.to));
     return { signed, undo: () => reads.answer(address, onlyProgram(ownAddress)) };
@@ -96,5 +96,5 @@ export async function readsWorld(t, options = {}) {
     const report = () => p.call('reportWalletResult', { txHash: w.buyerPays(p) });
     return { p, stored, events, recheck, submit, challenge, approve, report };
   };
-  return { w, reads, replace, next, payments: () => node.blockHeight() - node.applied.length };
+  return { w, reads, signAnother, replace, next, payments: () => node.blockHeight() - node.applied.length };
 }
