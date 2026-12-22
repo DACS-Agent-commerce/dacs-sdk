@@ -21,6 +21,7 @@ Standard wins — open an issue rather than diverging.
 ```bash
 npm ci
 npm run conformance:sync   # pull the pinned DACS-Standard §14 vectors
+npm cache add npm@11.19.0  # the release tests install this npm from npm's cache
 npm run typecheck
 npm run build
 npm test

@@ -147,6 +147,12 @@ jobs:
         if: matrix.suite == 'unit'
         run: npm run generator:build
 
+      # The real consume test (test/scripts/publish-gated-workflow.test.ts) installs this npm client from npm's cache. The
+      # lock does not pin npm, so `npm ci` does not cache it.
+      - name: Cache the pinned release npm client for the unit suite
+        if: matrix.suite == 'unit'
+        run: npm cache add npm@11.19.0
+
       # The root Vitest suite (`npm test`, every test file once), split into shards. Every event runs it on both Node
       # legs, pull requests included, so a node 24 failure shows before the merge.
       - name: Test (unit + conformance harness)

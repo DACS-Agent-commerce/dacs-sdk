@@ -11,9 +11,14 @@
 // served only once the bytes match every pinned integrity. Each upstream read has a
 // byte limit and a deadline, and each answer is fetched once and reused. A local
 // archive replaces an upstream package of the same name. Anything else is 404.
+//
+// With `npmCache`, npm's cache directory, nothing is read from the public registry:
+// a pinned version's document is the manifest the lock keeps for it, and its tarball
+// is the archive `npm ci` cached, checked against every pinned integrity as above.
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import semver from "semver";
+import { cachedArchive } from "../../../scripts/installation-closure.mjs";
 
 const UPSTREAM_REGISTRY = "https://registry.npmjs.org/";
 const VERSION_MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
@@ -21,13 +26,24 @@ const TARBALL_MAX_BYTES = 64 * 1024 * 1024;
 const UPSTREAM_DEADLINE_MS = 15_000;
 const TARBALL_PATH = /^\/(.+)\/-\/(.+)\.tgz$/;
 
-/** The public registry tarballs `lock` pins at any location, as { name, version, resolved, integrity }. */
+// The lock fields that describe an install or a source; npm copied every other field from the package's own document.
+const INSTALL_FIELDS = new Set(["resolved", "integrity", "link", "dev", "optional", "devOptional", "peer", "extraneous", "inBundle", "hasShrinkwrap"]);
+
+/** The package manifest a lock `entry` keeps for `name`: its version and every field npm resolves a dependency tree from. */
+export function lockedManifest(name, entry) {
+  const published = Object.fromEntries(Object.entries(entry).filter(([field]) => !INSTALL_FIELDS.has(field)));
+  return { ...published, name, ...(entry.hasShrinkwrap ? { _hasShrinkwrap: true } : {}) };
+}
+
+/** The public registry tarballs `lock` pins at any location, as { name, version, resolved, integrity, manifest }. */
 export function registryClosureOf(lock) {
   return Object.values(lock.packages)
     .filter((entry) => typeof entry.resolved === "string" && entry.resolved.startsWith(UPSTREAM_REGISTRY))
-    .map(({ resolved, version, integrity }) => ({
-      name: decodeURIComponent(resolved.slice(UPSTREAM_REGISTRY.length).split("/-/")[0]), version, resolved, integrity,
-    }));
+    .map((entry) => {
+      const { resolved, version, integrity } = entry;
+      const name = decodeURIComponent(resolved.slice(UPSTREAM_REGISTRY.length).split("/-/")[0]);
+      return { name, version, resolved, integrity, manifest: lockedManifest(name, entry) };
+    });
 }
 
 const integrityOf = (bytes, algorithm = "sha512") => `${algorithm}-${createHash(algorithm).update(bytes).digest("base64")}`;
@@ -64,13 +80,15 @@ function decodeSegment(text) {
   }
 }
 
-// Pinned versions per package name: version -> { resolved, integrities }.
+const sha512Pin = (integrities) => [...integrities].find((integrity) => integrity?.startsWith("sha512-"));
+
+// Pinned versions per package name: version -> { resolved, manifest, integrities }.
 function pinnedVersions(upstream) {
   const pinned = new Map();
-  for (const { name, version, resolved, integrity } of upstream) {
+  for (const { name, version, resolved, integrity, manifest } of upstream) {
     if (!pinned.has(name)) pinned.set(name, new Map());
     const versions = pinned.get(name);
-    if (!versions.has(version)) versions.set(version, { resolved, integrities: new Set() });
+    if (!versions.has(version)) versions.set(version, { resolved, manifest, integrities: new Set() });
     versions.get(version).integrities.add(integrity);
   }
   return pinned;
@@ -78,11 +96,12 @@ function pinnedVersions(upstream) {
 
 /**
  * Starts the registry; resolves to { url, requests, failures, close }. `requests` holds one { method, path, headers }
- * per request; `failures` holds each refused upstream read's message. `archives` is [{ manifest, bytes }].
+ * per request; `failures` holds each refused upstream or cache read's message. `archives` is [{ manifest, bytes }].
+ * `npmCache` answers the `upstream` packages from the lock and that npm cache directory instead of the public registry.
  * `responseFor(request, response)` sees every request after it is recorded and returns true when it answered it; false
  * leaves the request to the publish and GET answers above. `close` ends every open connection, stalled ones included.
  */
-export async function startLoopbackNpmRegistry({ requiredToken, archives = [], upstream = [], responseFor = () => false } = {}) {
+export async function startLoopbackNpmRegistry({ requiredToken, archives = [], upstream = [], npmCache, responseFor = () => false } = {}) {
   const requests = [];
   const failures = [];
   const local = new Map(archives.map(({ manifest, bytes }) => [manifest.name, { manifest, bytes }]));
@@ -95,23 +114,35 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
     return cache.get(key);
   };
 
-  // Built from each pinned version's own registry document, which stays small where a whole packument does not.
+  async function versionDocument(name, version, { integrities, manifest: locked }) {
+    if (npmCache !== undefined) return { ...locked, dist: { integrity: sha512Pin(integrities) } };
+    const body = await fetchBounded(`${UPSTREAM_REGISTRY}${encodeURIComponent(name).replace(/^%40/, "@")}/${version}`, VERSION_MANIFEST_MAX_BYTES);
+    const manifest = JSON.parse(body.toString("utf8"));
+    if (manifest.name !== name || manifest.version !== version) throw new Error(`${name}@${version}: registry answered another package`);
+    if (![...integrities].every((integrity) => documentCarries(manifest.dist, integrity))) throw new Error(`${name}@${version}: registry integrity differs from the lock`);
+    return manifest;
+  }
+
+  // Built from each pinned version's own document, which stays small where a whole packument does not.
   async function upstreamPackument(name) {
     const versions = pinned.get(name);
     const served = {};
-    await Promise.all([...versions].map(async ([version, { integrities }]) => {
-      const body = await fetchBounded(`${UPSTREAM_REGISTRY}${encodeURIComponent(name).replace(/^%40/, "@")}/${version}`, VERSION_MANIFEST_MAX_BYTES);
-      const manifest = JSON.parse(body.toString("utf8"));
-      if (manifest.name !== name || manifest.version !== version) throw new Error(`${name}@${version}: registry answered another package`);
-      if (![...integrities].every((integrity) => documentCarries(manifest.dist, integrity))) throw new Error(`${name}@${version}: registry integrity differs from the lock`);
+    await Promise.all([...versions].map(async ([version, pin]) => {
+      const manifest = await versionDocument(name, version, pin);
       served[version] = { ...manifest, dist: { ...manifest.dist, tarball: tarballUrl(name, version) } };
     }));
     return Buffer.from(JSON.stringify({ name, "dist-tags": { latest: semver.rsort([...versions.keys()])[0] }, versions: served }));
   }
 
+  function cachedTarball(name, version, integrities) {
+    try {
+      return cachedArchive(npmCache, sha512Pin(integrities), { archiveBytes: TARBALL_MAX_BYTES });
+    } catch (cause) { throw new Error(`${name}@${version}: ${cause.message}`, { cause }); }
+  }
+
   async function upstreamTarball(name, version) {
     const { resolved, integrities } = pinned.get(name).get(version);
-    const bytes = await fetchBounded(resolved, TARBALL_MAX_BYTES);
+    const bytes = npmCache === undefined ? await fetchBounded(resolved, TARBALL_MAX_BYTES) : cachedTarball(name, version, integrities);
     for (const integrity of integrities) {
       if (integrityOf(bytes, integrity.split("-")[0]) !== integrity) throw new Error(`${name}@${version}: tarball integrity differs from the lock`);
     }
