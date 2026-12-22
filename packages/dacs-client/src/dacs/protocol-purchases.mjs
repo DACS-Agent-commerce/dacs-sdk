@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWriteWithinFeeCeiling } from '../public-admission.mjs';
-import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
+import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
 import { findIssuedNativeTransfer, observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
@@ -36,7 +36,8 @@ import { purchaseListingPin } from './retained-seller-continuation.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
-import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { createAgreementCreateClaim, createReadbackDue } from './agreement-create-claim.mjs';
+import { createDemosSr2WalletBridge, createPathOf, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -2103,6 +2104,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   const continueAgreement = (operation) => continueWalletAgreement(operation);
 
+  const walletBridgeFor = (operation) => (walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge);
+  const createClaim = createAgreementCreateClaim({ db, ops, transaction, now, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
+    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: walletBridgeFor });
+
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
   // identity again writes nothing; another one for this purchase is refused. Throws StaleProtocolCheck when the save loses its race.
@@ -2175,7 +2180,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function continueWalletAgreement(operation) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
-    const walletBridgeForOperation = walletConfig.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge;
+    const walletBridgeForOperation = walletBridgeFor(operation), createPath = createPathOf(walletBridgeForOperation);
     let current = operation;
     const p = current.state.protocol;
     const writer = buyerClaim(current);
@@ -2191,12 +2196,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // `invalid` (bytes or a node answer that did not authenticate, or local input) proves nothing.
     const bridgeError = (error) => ({ disposition: isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
       reason: `wallet anchor: ${error?.code ?? 'unavailable'}: ${String(error?.message ?? error).slice(0, 180)}` });
-    // The bridge proves no wallet handoff was issued, so nothing was signed or sent: drop the retained intent, and the next
-    // submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE that never existed.
-    const dropUnissuedIntent = (error) => {
-      if (!(error instanceof DemosSr2BridgeError && PAID_WRITE_NOT_ISSUED_CODES.includes(error.code))) return;
-      current = save(current, { walletAnchor: null }, { event: 'protocol_wallet_anchor_not_issued', data: { logicalAddress, agreementHash, reason: error.code } });
+    // The bridge proves no wallet handoff was issued, so nothing was signed or sent.
+    const provesNotIssued = (error) => error instanceof DemosSr2BridgeError && PAID_WRITE_NOT_ISSUED_CODES.includes(error.code);
+    // After an attempt that failed with `error`. If the purchase closed meanwhile it cannot ask again, so its unused plan is released
+    // here; a release that fails is finished before this wallet's next CREATE, and `error` stands. When nothing was issued, drop the
+    // retained intent: the next submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE
+    // that never existed.
+    const settleFailedAttempt = async (error, notIssued) => {
+      if (createPath) await createClaim.releaseUnusedPlans(createPath, writer).catch(() => undefined);
+      if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
+    const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
     function nativeResult(result) {
       if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'native readback is unavailable' };
       return { disposition: 'present', value: { artifact: result.artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: result.receipt.contentHash }, anchorReceipt: result.receipt } };
@@ -2210,19 +2220,21 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const expected = { logicalAddress, artifact: plainJson(input.artifact), writer, artifactKind: 'Agreement', jobId, receiptContentHash: agreementHash };
         const previous = retainedInput();
         if (previous && canonicalize(previous) !== canonicalize(expected)) return { disposition: 'rejected', reason: 'retained CREATE scope differs from the signed Agreement' };
-        if (!previous) current = save(current, { walletAnchor: expected }, { event: 'protocol_wallet_anchor_intent', data: { logicalAddress, agreementHash: input.agreementHash } });
+        if (!previous) {
+          // Only a bridge that lets the purchase claim its CREATE under the wallet lock may be asked for one.
+          if (!createPath) return { disposition: 'indeterminate', reason: 'this wallet bridge cannot claim the Agreement CREATE; nothing was sent' };
+          try { await createClaim.releaseUnusedPlans(createPath, writer); } catch (error) { return bridgeError(error); }
+          current = save(current, { walletAnchor: expected }, { event: 'protocol_wallet_anchor_intent', data: { logicalAddress, agreementHash: input.agreementHash } });
+        }
         let result;
-        try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected); }
+        try { result = previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }); }
         catch (error) {
           // In the pinned adapter `wallet-fenced` precedes any new
           // plan/handoff/wallet request, so a fresh intent is discarded for it.
-          // A bridge code that proves no handoff was issued discards any intent.
+          // A bridge code that proves no handoff was issued discards any unclaimed intent.
           // Every other pre-existing intent stays readback-only, including
           // issued/unknown handoffs and wallet rejections.
-          if (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced') {
-            current = save(current, { walletAnchor: null }, { event: 'protocol_wallet_anchor_not_issued', data: { logicalAddress, agreementHash, reason: 'wallet-fenced' } });
-          }
-          dropUnissuedIntent(error);
+          await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
           return bridgeError(error);
         }
         return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'wallet CREATE outcome is unknown' };
@@ -2232,8 +2244,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const retained = retainedInput();
         if (!retained) return { disposition: 'absent', reason: 'this operation has not issued a wallet CREATE intent' };
         if (!sameRetainedScope(retained)) return { disposition: 'rejected', reason: 'retained wallet CREATE owner or Agreement scope changed' };
-        try { return nativeResult(await walletBridgeForOperation.resume(retained)); }
-        catch (error) { dropUnissuedIntent(error); return bridgeError(error); }
+        try { return nativeResult(await readRetainedCreate(retained)); }
+        catch (error) { await settleFailedAttempt(error, provesNotIssued(error)); return bridgeError(error); }
       },
       verifyAnchorReceipt: async ({ expectedWriter, ref, receipt }) => {
         const retained = retainedInput();
@@ -2669,6 +2681,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       throw error;
     }
+    if (createReadbackDue(operation)) return createClaim.readBackClosed(operation);
     // A sent resume of a withheld delegated payment is read back before a recheck that names no suspension, and the suspension it
     // stands for is written back before anything else runs.
     const holder = { get: () => operation, set: (row) => { operation = row; } };

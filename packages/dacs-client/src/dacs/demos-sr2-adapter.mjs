@@ -32,6 +32,10 @@ export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
 const SIGNALLED_REPLY_MAX_BYTES = 1048576;
 // Terminal stage for an explicitly denied, provably unsigned handoff only.
 export const DENIED_UNSIGNED = 'denied-unsigned';
+// Terminal stage for a plan that was never issued and whose purchase is over.
+const RETIRED_UNISSUED = 'retired-unissued';
+/** The plan stages that no longer hold the wallet: a new CREATE plan and a payment may follow each of them. */
+export const FINISHED_PLAN_STAGES = Object.freeze(['verified', DENIED_UNSIGNED, RETIRED_UNISSUED]);
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
@@ -427,7 +431,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         await persist(complete);
         return descriptor(complete);
       }
-      if ((await ownRecords()).some((r) => r.writer === requested.writer && !['verified', DENIED_UNSIGNED].includes(r.stage))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
+      if ((await ownRecords()).some((r) => r.writer === requested.writer && !FINISHED_PLAN_STAGES.includes(r.stage))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
       const current = await nodeCall('getAddressNonce', { address: requested.owner });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
@@ -564,7 +568,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // authorizer is unchanged; it never accepts SDK-added fields implicitly.
   // With `issue` false it is a read-only preview: the same checks and payload,
   // nothing persisted, and the plan stays prepared.
-  async function storageAnchorHandoff({ planId, walletAddress, network }, issue) {
+  // `claim(handoff)`, when given, is the caller's synchronous last decision on
+  // the exact handoff, under the lane lock and after every other check: a throw
+  // there issues nothing.
+  async function storageAnchorHandoff({ planId, walletAddress, network }, issue, claim) {
     if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) reject('invalid', 'an explicit fixture network label is required');
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
@@ -579,14 +586,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if(sourceCapability && network!==sourceCapability.pins.network) reject('invalid-chain','the CREATE network differs from the opaque source capability');
       current.payload.content.chainIdentity = expectedIdentity;
       current.authorizationProfile = 'embedded-storage-anchor-create';
+      const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
+        claim?.(handoff());
         current.stage = 'handoff-issued';
         await persist(current);
       }
-      return { ...descriptor(current), unsignedTransaction: clone(current.payload) };
+      return handoff();
     });
   }
-  const takeStorageAnchorHandoff = (request) => storageAnchorHandoff(request, true);
+  const takeStorageAnchorHandoff = (request, claim) => storageAnchorHandoff(request, true, claim);
   const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
 
   // The caller must supply the exact signed/approved envelope retained by the
@@ -648,6 +657,36 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt,
+  // The retained plan `planId` when it is exactly this CREATE, or null. It never plans.
+  async function retainedPlan(planId, input) {
+    const wanted = { ...sourceInputs(input), scope }, saved = await journal.get(planId);
+    return saved && ['scope', 'writer', 'logicalAddress', 'hash', 'envelopeHash', 'artifactKind'].every((name) => saved[name] === wanted[name]) ? descriptor(saved) : null;
+  }
+
+  // Terminal retirement of this writer's plans that were never issued. Each is
+  // reread under the lane lock, which also covers every issue, and needs its own
+  // identity and nonce intact. `reasonFor(plan)` gives the reason, or null to
+  // keep the plan. The account nonce is not read: a retired plan can never issue,
+  // so a moved nonce neither allows nor prevents it. The record is kept.
+  // Resolves the retired plans, those of an earlier call included.
+  async function retireUnissuedPlans(writer, reasonFor) {
+    return journal.withWalletLock(walletKey(writer), async () => {
+      const retired = [];
+      for (const plan of (await ownRecords()).filter((r) => r.writer === writer)) {
+        const unissued = plan.stage === 'prepared' && !plan.authorizationProfile && !plan.authorizedTransaction && !plan.transactionHash
+          && plan.planId === exactHash([scope, writer, plan.logicalAddress]) && plan.nativeAddress === deriveStorageAddress(plan.owner, plan.programName, plan.nonce, '');
+        const reason = unissued ? await reasonFor(clone(plan)) : null;
+        if (reason) {
+          plan.stage = RETIRED_UNISSUED;
+          plan.retirement = { reason };
+          await persist(plan);
+        }
+        if (plan.stage === RETIRED_UNISSUED) retired.push(plan);
+      }
+      return retired;
+    });
+  }
+
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retainedPlan, retireUnissuedPlans, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

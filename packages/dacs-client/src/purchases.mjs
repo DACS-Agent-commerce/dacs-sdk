@@ -51,6 +51,8 @@ import { buyerFundingError } from './buyer-funding.mjs';
 import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, CREATE_STORAGE_RESERVE_OS } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
+import { approvalWindowElapsed, expireElapsed, expiryClock } from './host/purchase-ops.mjs';
+import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
 
 // A wrapped protocol call that refuses admission never ran its original: it is no
@@ -278,7 +280,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
   function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
-    const at = new Date(expiryClock()).toISOString();
+    const at = new Date(expiryClock(now)).toISOString();
     if (unpaidAccount.get(exceptId, at, accountId).n >= limits.maxUnpaidPerAccount) {
       throw new OperationError('unpaid_purchase_account_limit', `This account already has ${limits.maxUnpaidPerAccount} unpaid purchase(s) open. Pay or cancel an open purchase before starting another; no seller write or wallet approval was requested.`);
     }
@@ -315,26 +317,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return `${config.publicOrigin}/portal/purchase/${operation.id}#t=${token}`;
   }
 
-  function expireIfNeeded(operation) {
-    if (approvalElapsed(operation)) {
-      return ops.transition(operation.id, operation.status, 'expired', { data: { reason: 'approval window elapsed' } });
-    }
-    return operation;
-  }
-
-  // An approval has expired once either the service clock or the wall clock
-  // has reached its expiry. The wall clock is read directly, as for handoff
-  // expiry, so an injected clock cannot hold an elapsed approval open.
-  const expiryClock = () => Math.max(now(), Date.now());
-
-  function approvalElapsed(operation) {
-    return (operation.status === 'awaiting_approval' || operation.status === 'agreement_pending') && Date.parse(operation.expiresAt) <= expiryClock();
-  }
+  const expireIfNeeded = (operation) => expireElapsed(ops, operation, now);
 
   // Read-side projection: reads show an elapsed approval as expired without
   // saving the transition. Actions use the same check through expireIfNeeded.
   function projectExpiry(operation) {
-    return approvalElapsed(operation) ? { ...operation, status: 'expired' } : operation;
+    return approvalWindowElapsed(operation, now) ? { ...operation, status: 'expired' } : operation;
   }
 
   function selectWallet(accountId, requested) {
@@ -886,7 +874,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // one that names a suspension is refused and leaves that suspension, with its id, as it was.
   async function continueProtocol(result, resumeSuspensionId) {
     const operation = result.operation;
-    if (!continuesProtocol(operation)) return result;
+    // A closed purchase continues nothing, but the Agreement CREATE it claimed may still need its one readback.
+    if (!continuesProtocol(operation)) return protocol?.available && createReadbackDue(operation) ? { ...result, operation: await protocol.recheck(operation, coordinates.get(operation.id)) } : result;
     const stored = ops.get(operation.accountId, operation.id);
     // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain.
     if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())) return { ...result, operation: stored };

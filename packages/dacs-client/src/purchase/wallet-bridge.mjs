@@ -3,7 +3,7 @@
 // only the three members the purchase service calls. That inner bridge keeps the journal, the
 // source reads, the wallet handoff, the readback and the receipt verifier; this module adds no
 // key, signer, state or acceptance rule of its own.
-import { createDemosSr2WalletBridge, DemosSr2BridgeError } from '../dacs/demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, createPathOf, DemosSr2BridgeError, registerCreatePath } from '../dacs/demos-sr2-wallet-bridge.mjs';
 
 const refuse = (message) => { throw new DemosSr2BridgeError('wallet-required', message); };
 
@@ -38,9 +38,9 @@ export function createPurchaseWalletBridge({ walletFactory } = {}) {
   }
   const { rpcUrl, network, journal, sourceCapability, requestWallet, obtainPaidWritePermit } = configuration;
   const inner = createDemosSr2WalletBridge({ rpcUrl, network, journal, sourceCapability, walletFactory: requestWallet, obtainPaidWritePermit });
-  return Object.freeze({
+  return registerCreatePath(Object.freeze({
     anchor: (input) => inner.anchor(input),
     resume: (input) => inner.resume(input),
     verifyReceipt: (input) => inner.verifyReceipt(input),
-  });
+  }), createPathOf(inner));
 }
