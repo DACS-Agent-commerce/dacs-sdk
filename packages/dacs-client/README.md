@@ -111,7 +111,7 @@ The seller is reached only at the verified chain Listing's `publicEndpoint`. `pr
 
 A delegated purchase can recover its authenticated saved command answer. The contribution must match the fresh state read and verify against the planned Agreement before the result is saved and anchoring starts.
 
-Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `retireUnsentAgreementPlan`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 
@@ -159,7 +159,30 @@ The ceilings are the buyer's own limits. They need not equal the seller's, but a
 
 ### createPurchaseService
 
-Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
+Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
+
+
+After a buyer declines the Agreement CREATE page or lets it expire, call
+`await service.retireUnsentAgreementPlan({ accountId, operationId })` to free the wallet for another purchase.
+The service calls `protocol.retireUnsentAgreementPlan(operation)`. Both check the stored purchase.
+The purchase must be `cancelled`, `expired` or `agreement_rejected`.
+For an elapsed approval, call `cancel` first. It saves `expired` and then rejects with `invalid_state`.
+Check the stored status before continuing.
+
+The preview the host approves is unsigned. Nothing is signed or sent before `handoff-issued`.
+Retirement checks the purchase history and matching prepared plan under the purchase and wallet locks.
+If the purchase ended with its page open, it saves the missing non-issuance record before retiring the plan.
+It needs no unlocked wallet, approval callback or node read for evidence.
+It returns `{ retired: true }` and keeps the plan. A repeat after a lost reply or restart returns the same result without writing.
+
+- Access and configuration errors are `not_found`, `buyer_access_closed` and `dacs_protocol_unavailable`. The usual admission and stop checks apply.
+- `invalid_state` reports the stored status in `details.status`. `agreement_anchor_unproven` means the purchase history and intent do not establish this Agreement. `agreement_plan_missing` means the matching plan was not found.
+- `agreement_handoff_issued` or `agreement_signed_record_present` requires readback. `agreement_lane_held` means another plan holds this wallet.
+- `journal-busy` or `journal-reentrant` means no work started. Retry after the lock is released. For any other journal error the outcome is uncertain. Repeat the call to finish or confirm retirement.
+- `agreement_handoff_unproven` means the saved plan came from an older version or its record is damaged.
+  The client cannot prove that nothing was handed out. No setting or repeat can free this wallet.
+  Use a new wallet with its own journal for purchases. Keep the old journal intact as the only record of what may have been sent.
+  The owner can still move the DEM with a wallet app that holds the key.
 
 Passive: `status`, `portalOperation`, `portalEvidence`, `verifyDeal`, `planRunning` (synchronous), `nativePaymentLaneRead`, `verifyDealPassive`
 
@@ -238,7 +261,7 @@ For a delegated purchase, call `agreementContextAccept` after identity acceptanc
 `import { createPurchaseWalletBridge } from '@kynesyslabs/dacs-client/purchase/wallet-bridge'`. It builds the bridge that `createProtocolPurchases` takes from `dacsProtocol.walletAgreement.bridgeFor(operation)`, for one purchase. Build a new one, with its own callback, for each operation; nothing is cached between them.
 
 `createPurchaseWalletBridge({ walletFactory })` calls `walletFactory()` once, when it is built. The callback only gathers configuration: it must not sign, send or write. It returns `{ rpcUrl, network, journal, sourceCapability, requestWallet }`:
-- `rpcUrl` and `network` equal the `walletAgreement` values of the purchase service that receives the bridge, and `journal` and `sourceCapability` are the same objects. The journal is the buyer wallet's one durable journal from `./wallet/durable-journal`, shared by all of that wallet's purchases. The purchase service finds the verified Agreement CREATE there, and a wallet request still unresolved for one purchase refuses the next one on the same wallet with `wallet-fenced`.
+- `rpcUrl` and `network` equal the `walletAgreement` values of the purchase service that receives the bridge, and `journal` and `sourceCapability` are the same objects. The journal is the buyer wallet's one durable journal from `./wallet/durable-journal`, shared by all of that wallet's purchases. The purchase service finds the verified Agreement CREATE there, and an unresolved plan or wallet request blocks the next purchase on the same wallet with `wallet-fenced`. Use `retireUnsentAgreementPlan` for an unsent Agreement when the purchase has ended.
 - `requestWallet({ anchorJournal })` returns this operation's packaged wallet `{ request, getPublicAccount, getWriteProfile }`. A wallet request factory alone is not enough: without the four values above there is no source to read the CREATE back from and no journal.
 - `obtainPaidWritePermit(request, { preparePaidWrite, authorizePaidWrite })` is optional: the host's paid-write callback. A keystore wallet (`openKeystoreWalletSession`) carries those two members on its views and sends a paid write only with a permit; it needs this callback. Other wallet sessions do not need it.
 - Other members are ignored. The bridge takes no `anchor`, `resume` or `verifyReceipt` from the host.
