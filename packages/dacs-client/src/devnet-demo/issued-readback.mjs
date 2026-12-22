@@ -111,7 +111,7 @@ export async function findIssuedNativeTransfer({ sourceCapability, operation, co
   return { status: 'issued', hash, signedTransaction: intent.signedTransaction, journalStage: intent.stage };
 }
 
-// Whether every record agrees that this withheld transfer was never sent: the purchase still waits at its handoff with no
+// Whether every record agrees that this withheld transfer was never sent: the purchase is handed off or uncertain with no
 // reported hash, the lane row is the same row, neither holds a receipt, the dispatch history shows only withheld dispatches
 // of these bytes, and the node has not used the nonce and does not know the hash. A record that disagrees answers false, so
 // the transfer stays issued and its purchase cannot be cancelled. A claim, or a nonce or status that cannot be read, rejects
@@ -119,7 +119,7 @@ export async function findIssuedNativeTransfer({ sourceCapability, operation, co
 // and again after it, so a send that starts during the node reads rejects too. One that starts later is decided by the
 // cancel, which reads the claim and the nonce again under the payer's lane lock.
 async function neverSent({ sourceCapability, operation, coordinates, laneKey, laneRow, intent, fail }) {
-  if (operation.status !== 'payment_handoff' || coordinates.reportedTxHash) return false;
+  if (!['payment_handoff', 'payment_uncertain'].includes(operation.status) || coordinates.reportedTxHash) return false;
   if (!laneRow || canonicalize(laneRow) !== canonicalize(intent) || Object.hasOwn(intent, 'receipt')) return false;
   if (!await onlyWithheldDispatches({ sourceCapability, coordinates, laneKey, intent, fail })) return false;
   await assertUnclaimed({ sourceCapability, coordinates, fail });

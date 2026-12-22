@@ -816,6 +816,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return { operation: ops.get(operation.accountId, operation.id), payload: usesNativeAgreementPayment(operation) && !issued ? null : coords.payload, expectedNonce };
   }
 
+  // Whether the recovery lookup protocolRecheck uses finds no transfer issued for this handoff. An issued transfer, a claim on
+  // it, a hash ever reported for it, or any record or node answer that cannot be read is not that proof.
+  async function noPaymentIssued(operation) {
+    const coords = coordinates.get(operation.id);
+    if (coords.reportedTxHash || ops.history(operation.id).some((event) => ['pointer_rejected', 'reported_hash_replaced'].includes(event.type))) return false;
+    try { return (await protocol.readIssuedPaymentForHandoff(operation, coords)).status === 'none'; } catch { return false; }
+  }
+
   // Wallet result from the portal. A hash is only a pointer for verification.
   async function nativePaymentLane({ operationId, token, key }) {
     assertPurchaseOpen();
@@ -866,6 +874,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           if (refused) {
             ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', gate: refused.refusal?.gate ?? null });
             return { operation, verification: null };
+          }
+          // The buyer declined, the payment was refused before the source saw it, or its send was withheld: with no issued
+          // transfer in the buyer's own records the purchase stays payment_handoff. That frees nothing: cancel decides, with
+          // its own proof under the payer's lane lock, and the source then refuses the transfer for good.
+          if (await noPaymentIssued(operation)) {
+            ops.record(operation.id, 'handoff_not_issued', { ...(code ? { code } : {}) });
+            return { operation: ops.get(operation.accountId, operation.id), verification: { outcome: 'no_transaction_reported' } };
           }
         }
         if (operation.status === 'payment_handoff') operation = move(operation, 'payment_uncertain', { reason: 'one-time native wallet delivery returned an error; readback only' });
@@ -1843,7 +1858,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         // purchase is not cancelled: the wallet may be signing or sending it.
         // The claim is asked first, with no network read (a live lease holds
         // the source's connection), and again under the lock.
-        if (operation.status === 'payment_handoff' && typeof protocol?.cancelNativePayment === 'function') {
+        // A purchase left uncertain with no hash, by a wallet error or a
+        // cancel that met a live claim, is decided the same way once the
+        // buyer's own records show nothing issued.
+        if (typeof protocol?.cancelNativePayment === 'function' && (operation.status === 'payment_handoff' || await noPaymentIssued(operation))) {
           let claimed = await protocol.nativePaymentClaimed(operation, coords);
           if (!claimed) {
             await assertBoundDomain(operation);

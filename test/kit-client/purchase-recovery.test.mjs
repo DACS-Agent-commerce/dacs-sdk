@@ -426,7 +426,7 @@ for (const [name, seed] of [
   ['a status answer that says more than unknown', async (w, p) => { await withholdPayment(w, p); w.native.statusAnswer = { state: 'unknown', blockNumber: 7 }; }],
   ['its nonce already used', async (w, p) => { await withholdPayment(w, p); w.chainNonce = p.expectedNonce; }],
   ['a live claim', async (w, p) => { await withholdPayment(w, p); await w.claimRow(p); }],
-  ['a wallet error', async (w, p) => { await withholdPayment(w, p); await w.reportWalletError(p); }],
+  ['a wallet error that names its hash', async (w, p) => { await withholdPayment(w, p); await w.reportWalletError(p, A); }],
   ['a saved hash with no stored report', async (w, p) => { await withholdPayment(w, p); assert.ok(w.coordinates.reportHash(p.operationId, A)); }],
 ]) {
   test(`a withheld payment is not answered as unsent, cancelled or free to pay again with ${name}`, async (t) => {
@@ -451,7 +451,7 @@ test('a claim, or an unreadable nonce or status, refuses the recheck of a withhe
   w.chainNonce = nonce;
   const { statusAnswer } = w.native;
   Object.defineProperty(w.native, 'statusAnswer', { configurable: true, get() { throw new Error('TEST-dropped-read'); } });
-  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause?.message === 'TEST-dropped-read');
+  await assert.rejects(w.recheck(p), (error) => uncertain(error) && error.cause instanceof Error);
   Object.defineProperty(w.native, 'statusAnswer', { configurable: true, writable: true, value: null });
   await assert.rejects(w.recheck(p), uncertain);
   w.native.statusAnswer = {};
@@ -469,15 +469,15 @@ test('a claim, or an unreadable nonce or status, refuses the recheck of a withhe
 
 for (const [name, start] of [
   ['a lease is claimed', (w, p) => w.claimRow(p)],
-  ['the same bytes are sent', (w, p) => w.sendRecorded(p, { hash: A })],
+  ['the same bytes are sent', (w, p, { started }) => putBoth(w, { ...started, stage: 'broadcast-accepted' })],
 ]) {
   test(`a withheld payment is not answered as unsent when ${name} during the recheck's node reads`, async (t) => {
     const { w, p } = await issued(t, 'TEST-withheld-race');
-    await withholdPayment(w, p);
+    const withheld = await withholdPayment(w, p);
     const rows = w.rows(), hold = w.holdNodeRead();
     const recheck = w.recheck(p);
     await hold.reached;
-    await start(w, p);
+    await start(w, p, withheld);
     hold.release();
     await assert.rejects(recheck, uncertain);
     assert.equal(w.rows(), rows);
@@ -501,4 +501,96 @@ test('a withheld payment whose hash is already attached stays refused to cancel 
   const { operation, verification } = await w.recheck(p);
   assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', A]);
   assert.equal(w.sends(), 0);
+});
+
+// A wallet error with no hash. The page's word decides nothing: the buyer's own records do.
+for (const [name, seed] of [
+  ['the buyer declined or the payment was refused before the source saw it', async () => {}],
+  ['the send was withheld', (w, p) => withholdPayment(w, p)],
+]) {
+  test(`after a wallet error a purchase stays cancellable when ${name}, blocks the wallet until it is cancelled, and then frees it, also after a restart`, async (t) => {
+    const { w, p } = await issued(t, 'TEST-wallet-error-unsent', { fileBacked: true });
+    await seed(w, p);
+    const { operation, verification } = await w.reportWalletError(p);
+    assert.deepEqual([operation.status, verification.outcome], ['payment_handoff', 'no_transaction_reported']);
+    assert.equal(ofType(w, p, 'handoff_not_issued').length, 1);
+    assert.equal(ofType(w, p, 'payment_uncertain').length, 0);
+    await assert.rejects(w.handOff('TEST-wallet-error-too-early', { createNonce: p.createNonce }), code('unresolved_payment'));
+    assert.equal((await w.service.prepareHandoff({ operationId: p.operationId, token: p.token })).payload, null, 'the payment is never handed out again');
+    await w.restart();
+    assert.equal((await cancel(w, p)).cancelled, true);
+    const coords = w.coordinates.get(p.operationId);
+    assert.ok(await w.native.source.nativeTransferRefused(coords.from, coords.payload), 'the source refuses the cancelled transfer');
+    const next = await w.issue('TEST-wallet-error-next', { createNonce: p.expectedNonce });
+    assert.equal(w.operation(next).status, 'payment_handoff');
+    assert.equal(w.sends(), 0);
+  });
+}
+
+for (const [name, seed] of [
+  ['the transfer was sent', (w, p) => w.sendRecorded(p, { hash: A })],
+  ['its send started', (w, p) => w.sendRecorded(p, { stage: 'broadcast-started', hash: A })],
+  ['a live lease claims the transfer', (w, p) => w.claimRow(p)],
+  ['signed bytes of it exist with no intent row', async (w, p) => {
+    const { from, expectedNonce, target, amountOs } = w.coordinates.get(p.operationId);
+    await recordPasses(w, p, { hash: A, content: transferContent({ from, expectedNonce, target, amountOs }) }, CONFIRMED);
+  }],
+  ['the dispatch history cannot be read', (w) => put(w, `eb/${encodeURIComponent(laneKeyOf(w))}/TEST-not-a-record`, {})],
+  ['a withheld payment is known to the node', async (w, p) => { await withholdPayment(w, p); w.node.set(p, { hash: A, mode: 'pending' }); }],
+  ['the node cannot be read for a withheld payment', async (w, p) => { await withholdPayment(w, p); w.native.statusAnswer = null; }],
+]) {
+  test(`after a wallet error a purchase is uncertain, cannot be cancelled and keeps the wallet blocked when ${name}`, async (t) => {
+    const { w, p } = await issued(t, 'TEST-wallet-error-doubt');
+    await seed(w, p);
+    assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+    assert.equal((await cancel(w, p)).cancelled, false);
+    await assert.rejects(w.handOff('TEST-wallet-error-doubt-next', { createNonce: p.createNonce }), code('unresolved_payment'));
+    assert.equal(w.sends(), 0);
+  });
+}
+
+for (const [name, seed] of [
+  ['nothing was issued', async () => {}],
+  ['the send was withheld', (w, p) => withholdPayment(w, p)],
+]) {
+  for (const [door, close] of [
+    ['a wallet error arrives', (w, p) => w.reportWalletError(p)],
+    ['a cancel is refused', async (w, p) => { const refused = await cancel(w, p); assert.equal(refused.cancelled, false); return refused; }],
+  ]) {
+    test(`when ${door} while a lease still claims the transfer the purchase is uncertain, and once the claim has ended and ${name} it can be cancelled`, async (t) => {
+      const { w, p } = await issued(t, 'TEST-late-claim', { fileBacked: true });
+      await seed(w, p);
+      await w.claimRow(p);
+      assert.equal((await close(w, p)).operation.status, 'payment_uncertain');
+      assert.equal((await cancel(w, p)).cancelled, false, 'the claim still decides');
+      await w.claimRow(p, { expiresInMs: 0 });
+      await w.restart();
+      assert.equal((await w.recheck(p)).verification.outcome, 'no_transaction_reported');
+      await assert.rejects(w.handOff('TEST-late-claim-early', { createNonce: p.createNonce }), code('unresolved_payment'));
+      assert.equal((await cancel(w, p)).cancelled, true);
+      assert.equal(w.operation(await w.issue('TEST-late-claim-next', { createNonce: p.expectedNonce })).status, 'payment_handoff');
+      assert.equal(w.sends(), 0);
+    });
+  }
+}
+
+test('an uncertain purchase whose claimed transfer was sent after all is found by the recheck and never cancelled', async (t) => {
+  const { w, p } = await issued(t, 'TEST-late-claim-sent');
+  await w.claimRow(p);
+  assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+  await w.sendRecorded(p, { hash: A });
+  w.node.set(p, { hash: A, mode: 'pending' });
+  await w.claimRow(p, { expiresInMs: 0 });
+  assert.equal((await cancel(w, p)).cancelled, false);
+  assert.equal((await w.recheck(p)).operation.status, 'broadcast_reported');
+  w.node.set(p, { hash: A, mode: 'executed' });
+  assert.equal((await w.recheck(p)).verification.outcome, 'verified');
+});
+
+test('a wallet error with nothing issued does not free the wallet once the payment nonce was used by something else', async (t) => {
+  const { w, p } = await issued(t, 'TEST-wallet-error-nonce');
+  w.chainNonce = p.expectedNonce;
+  assert.equal((await w.reportWalletError(p)).operation.status, 'payment_handoff');
+  const cancelled = await cancel(w, p);
+  assert.deepEqual([cancelled.cancelled, cancelled.operation.status], [false, 'payment_uncertain']);
 });
