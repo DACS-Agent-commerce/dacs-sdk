@@ -6,7 +6,7 @@ import { sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { resultFileName } from "../../scripts/produce-qualification-manifest.mjs";
 import { QUALIFICATION_GRAPH_NAMES, validateQualificationManifest } from "../../scripts/qualification-manifest.mjs";
 import { produceQualificationManifestForTests } from "../../scripts/qualification-producer.mjs";
-import { observedCommand, signedObserver, writes } from "./fixtures/observed-command.fixture.mjs";
+import { hasHooks, observedCommand, pluginWorld, signedObserver, writes } from "./fixtures/observed-command.fixture.mjs";
 import { createScratchSdkRoot } from "./fixtures/scratch-sdk-root.fixture.mjs";
 
 const entry = "scripts/qualification-observe-command.mjs";
@@ -68,3 +68,55 @@ test("a r1 record published by its command is accepted by the producer with the 
 test("a r1 record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", t => refused(t, "r1"));
 test("a r2 record published by its command is accepted by the producer with the other required records and a manifest is created", t => accepted(t, "r2"));
 test("a r2 record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", t => refused(t, "r2"));
+
+async function pluginGraph(t, name, mutate = false) {
+  if (!await hasHooks(t)) return;
+  const entry = "scripts/qualification-plugin.mjs";
+  const scratch = mutate && createScratchSdkRoot({ entries: [entry] });
+  if (scratch) t.after(scratch.remove);
+  const changes = ['bindings.graphs.extra = "0".repeat(64)', 'bindings.graphs = { ["plugin:" + plugin]: bindings.graphs["plugin:" + plugin] }'];
+  for (const key of QUALIFICATION_GRAPH_NAMES) {
+    const claim = "bindings.graphs[" + JSON.stringify(key) + "]";
+    changes.push("delete " + claim, claim + ' = "0".repeat(64)');
+  }
+  assert.equal(changes.length, 20);
+  for (const [i, change] of (mutate ? changes : [null]).entries()) {
+    let command;
+    if (mutate) {
+      const source = readFileSync(join(scratch.root, entry), "utf8"), point = "observed = await observe(";
+      const mutant = source.replace(point, change + ";\n    " + point);
+      assert.notEqual(mutant, source);
+      const path = `scripts/changed-plugin-${i}.mjs`;
+      writeFileSync(join(scratch.root, path), mutant);
+      command = (await scratch.importModule(path)).pluginCommandForTests;
+    }
+    const world = await pluginWorld(t, { kind: name, sdkRoot: scratch ? scratch.root : undefined });
+    const { model, set, path } = world, { observe, calls } = await world.adapter();
+    const attempt = world.attempt();
+    await attempt.run(observe, undefined, command);
+    attempt.check();
+    const bytes = model.read(path), record = JSON.parse(bytes);
+    assert.deepEqual(record.bindings, calls[0].bindings);
+    assert.equal(record.kind, "plugin-regression:" + name);
+    model.seedFile(join(set.evidenceDirectory, "results", resultFileName(record.kind)), bytes);
+    model.operations.length = 0;
+    const produce = () => produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "graphs", recheckTestRun() {} });
+    if (mutate) {
+      assert.notDeepEqual(record.bindings.graphs, set.graphs, change);
+      await assert.rejects(produce(), { code: "result_graph_incomplete" }, change);
+      assert.deepEqual(writes(model), []);
+    } else {
+      assert.deepEqual(record.bindings.graphs, set.graphs);
+      const result = await produce(), published = model.read(result.manifestPath), manifestSha256 = sha256Hex(published);
+      assert.deepEqual(result, { outcome: "created", manifestSha256,
+        manifestPath: join(set.evidenceDirectory, "manifests", manifestSha256 + ".json") });
+      const manifest = validateQualificationManifest(published);
+      assert.deepEqual(manifest.results.find(item => item.record.kind === record.kind).record, record);
+    }
+  }
+}
+
+test("a plugin-regression:http-mcp record published by its command is accepted by the producer with the other required records and a manifest is created", t => pluginGraph(t, "http-mcp"));
+test("a plugin-regression:http-mcp record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", t => pluginGraph(t, "http-mcp", true));
+test("a plugin-regression:stdio record published by its command is accepted by the producer with the other required records and a manifest is created", t => pluginGraph(t, "stdio"));
+test("a plugin-regression:stdio record whose command left out, changed or added a graph claim is refused with result_graph_incomplete and nothing is written", t => pluginGraph(t, "stdio", true));

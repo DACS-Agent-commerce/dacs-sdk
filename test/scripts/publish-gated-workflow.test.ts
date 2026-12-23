@@ -272,7 +272,8 @@ describe("code ownership", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
     const paths = ["scripts/qualification-observe-command.mjs", "scripts/qualification-observation.mjs",
       "scripts/qualification-observer.mjs", "scripts/qualification-suites/", "scripts/qualification-trust.json",
-      "deploy/qualification-child.mjs"];
+      "deploy/qualification-child.mjs", "deploy/qualification-observer.sudoers",
+      "scripts/qualification-resolution-recorder.mjs"];
     const covered = (lines: string[]) => paths.every(path => lines.includes(`/${path} @randomblocker`));
     expect(covered(owners)).toBe(true);
     for (const path of paths) expect(covered(owners.filter(line => !line.startsWith(`/${path} `))), path).toBe(false);
