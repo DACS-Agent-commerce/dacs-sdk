@@ -142,9 +142,8 @@ buyer asks the service for the preparation step before it takes a hold. If the
 service does not have that step, the purchase stops with
 `wallet-spend-authority-update-required`, with nothing held, stored or signed.
 Update the service, then start a new purchase.
-A service that has the step but does not store the `unpaid` end takes payments in
-time, but no order can end unpaid until it is updated: each stays open, and one
-that stopped after signing keeps its hold.
+If the answer does not say whether the service has the step, the purchase waits
+and asks again, with nothing held, stored or signed.
 
 **The deadline comes from the signed Agreement.** The buyer uses SQLite time
 in milliseconds. It remembers a passed deadline in its database even if the

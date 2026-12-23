@@ -4,7 +4,9 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createFsWalletSpendStateStoreV1 } from "@kynesyslabs/dacs";
+import {
+  createFsWalletSpendStateStoreV1, createInMemoryWalletSpendStateStore, type WalletSpendStateStore,
+} from "@kynesyslabs/dacs";
 
 import { localWallet, privateFolder, removeBuyerWallets, v1Wallet, v2Wallet } from "./helpers/buyerWallets.js";
 import { closePayDemBuyers, payDemBuyer, type BuyerOptions } from "./helpers/payDemBuyer.js";
@@ -83,6 +85,20 @@ describe.each(WALLETS)("an order seen from both sides of its deadline over $name
     expect(late.record).toEqual(NOTHING);
     expect((await late.wallet().inspect()).revision).toBe(stored.revision);
   });
+});
+
+it("leaves an order open when its wallet has no record of the hold that the order took", async () => {
+  let store = createInMemoryWalletSpendStateStore();
+  const transact: WalletSpendStateStore["transact"] = (scope, action) => store.transact(scope, action);
+  const wallet = localWallet({ transact });
+  const subject = await payDemBuyer({ workerLeaseMs: 700, hostAuthority: wallet });
+  const resume = await subject.startUntil("after the hold");
+  store = createInMemoryWalletSpendStateStore();
+  subject.passDeadline();
+  await resume();
+  expect(await subject.paymentTrack()).toMatchObject(HOLD_UNCLEAR);
+  expect(subject.record).toEqual(NOTHING);
+  expect(await wallet.inspect()).toMatchObject({ revision: 0, retainedReservations: 0 });
 });
 
 describe("a wallet that answers not-held without storing the end", () => {

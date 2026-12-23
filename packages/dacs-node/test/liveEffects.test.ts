@@ -365,11 +365,14 @@ describe("durable live irreversible-effect track", () => {
     const DONE: EffectResult = { reference: "evm:payment:taken-up", authenticationHash: "6".repeat(64) };
 
     /** A track over an effect whose input is stored, or not, as an earlier worker left it. */
-    async function takingUp(stored: boolean, adapter: Partial<DacsLiveEffectAdapterV1<EffectInput, EffectResult>> = {}) {
+    async function takingUp(
+      stored: boolean, adapter: Partial<DacsLiveEffectAdapterV1<EffectInput, EffectResult>> = {},
+      bindingHash = LOCAL_BINDING_HASH,
+    ) {
       const opened = await database();
       if (stored) {
         opened.putEffectIntent({
-          kind: "payment", effectId: EFFECT_ID, bindingHash: LOCAL_BINDING_HASH, input: INPUT,
+          kind: "payment", effectId: EFFECT_ID, bindingHash, input: INPUT,
           idempotencyKey: EFFECT_ID, jobId: JOB_ID,
         });
       }
@@ -403,6 +406,14 @@ describe("durable live irreversible-effect track", () => {
       expect(calls.beforeFirstClaim).toHaveBeenLastCalledWith(INPUT, expect.objectContaining({ order: order() }));
       expect(calls.buildInput).not.toHaveBeenCalled();
       expect(calls.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask for an effect that is stored under another binding", async () => {
+      const { opened, calls, run } = await takingUp(true, {}, "3".repeat(64));
+      await expect(run()).resolves.toMatchObject({ status: "operator-action", reasonCode: "effect-intent-conflict" });
+      expect(calls.beforeFirstClaim).not.toHaveBeenCalled();
+      expect(calls.execute).not.toHaveBeenCalled();
+      expect(opened.loadEffect("payment", EFFECT_ID)).toMatchObject({ state: "intent", generation: 0 });
     });
 
     it("does not ask for an input that this worker has just built", async () => {
