@@ -1191,9 +1191,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const steps=Array.isArray(content.gcr_edits) ? content.gcr_edits.filter((edit) => edit?.type==='nonce') : [];
     return steps.length===1 && steps[0].operation==='add' && steps[0].amount===1 && steps[0].isRollback!==true && nativeAddress(steps[0].account)===nativeAddress(address);
   };
-  // Whether the transaction `content` is a write for the logical address of the CREATE `create`, by its metadata or its program name.
-  const sameLogicalAddress = (content, create) => content.type==='storageProgram' && (content.data?.[1]?.programName===create.programName
-    || content.data?.[1]?.metadata?.logicalAddress===create.metadata.logicalAddress);
+  // Whether the transaction `content` is a write for the logical address of the CREATE `create`, by its program address, its program
+  // name or its metadata; a storage write whose operation cannot be read counts as one.
+  const sameLogicalAddress = (content, create) => content.type==='storageProgram' && (typeof content.data?.[1]?.programName!=='string'
+    || content.to===create.storageAddress || content.data[1].programName===create.programName || content.data[1].metadata?.logicalAddress===create.metadata.logicalAddress);
   // A CREATE released because another transaction used its account number: it stays released while the node knows nothing of it or lists
   // it as failed, and an interrupted lane write is repaired. Any other answer holds. Its rows never change back.
   async function releasedStorageWrite(address,hash,r,binding,status,latest) {

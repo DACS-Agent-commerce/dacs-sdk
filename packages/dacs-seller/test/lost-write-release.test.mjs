@@ -19,6 +19,7 @@ import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-an
 const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
 const { resumeDevnetDemoListingPublication } = await import('../src/devnet-demo/listing.mjs');
+const { dispatchRetainedListingCreate, readListingCreateHistory } = await import('../src/cli/seller-composition.mjs');
 const { classifyDispatchHistory, createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 
 const ROW_TIMEOUT_MS = 120_000, CHILD = new URL('./helpers/lost-write-release-child.mjs', import.meta.url);
@@ -226,11 +227,11 @@ test('a replaced write seen after all signs nothing', { timeout: 2 * ROW_TIMEOUT
 const eventsIn = (file) => readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
 const signaturesIn = (file) => eventsIn(file).at(-1).events.filter((event) => event === 'sign').length;
 // `signatures` counts what the key signed for both writes, `sends` every broadcast of them, and `wait` is the time after the crash.
-// A signature whose bytes were not saved for a send never goes out, and the wallet refuses every other one for the same replacement:
-// the address stays unpublished and the wallet is free. A write saved in only one of its two rows is not sent again and holds it.
+// A signature whose bytes were not saved for a send never goes out, and no other one is made for the same replacement:
+// the address stays unpublished, the wallet is free and the answer names the write. A write saved in only one of its two rows is not sent again and holds it.
 const CUTS = {
   search: {}, proof: {}, 'between the rows': {}, released: {}, prepared: {}, approved: {},
-  signed: { signed: 2, signatures: 4, sends: 1, wait: GAP, end: 'indeterminate', state: 'free' },
+  signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'free' },
   kept: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   sent: { signed: 2, sends: 3, wait: GAP },
 };
@@ -245,7 +246,11 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
     assert.equal(signaturesIn(logFile), signed, `${cut}: signed before the crash`);
     const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
     w.clock.time += wait;
-    for (let run = 0; run < 2; run += 1) assert.equal((await w.publish()).status, end, `${cut}: run ${run}`);
+    for (let run = 0; run < 2; run += 1) {
+      const { status, reason } = await w.publish();
+      assert.equal(status, end, `${cut}: run ${run}`);
+      if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and its bytes were not kept; it is not signed again, a person must decide$/);
+    }
     assert.deepEqual([signed + w.effects()[0], w.node.broadcasts.length, (await w.held()).state], [signatures, sends, state], `${cut}: signatures, sends and wallet`);
     assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, `${cut}: one signed replacement`);
     if (end === 'present') await assertReplacedOnce(w, lost, cut);
@@ -271,10 +276,10 @@ async function stoppedReplacement(t, at) {
   w.onNode(null);
   assert.deepEqual([stop.on, stopped.value], [true, undefined], 'the replacement was stopped');
   Object.assign(stop, { on: false, armed: false });
-  const logicalAddress = await w.logicalAddress();
+  const logicalAddress = await w.logicalAddress(), publication = await w.operationId();
   await w.world.restart();
   const rows = () => createEffectHistoryReader(w.world.session.transport.journal).readOperation({ lane: w.lane, operationId });
-  return { w, lost, signed: async () => (await rows()).filter(({ state }) => state === 'signed').length, dispatch: async () => classifyDispatchHistory(await rows()).status,
+  return { w, lost, logicalAddress, publication, signed: async () => (await rows()).filter(({ state }) => state === 'signed').length, dispatch: async () => classifyDispatchHistory(await rows()).status,
     intent: async () => (await w.world.session.artifactJournal.entries()).map(([, row]) => row).find((row) => row?.input?.logicalAddress === logicalAddress),
     publish: (listingId) => { const draft = listingDraft(w.world); return settled(listingPublisher(w.world)(listingId ? { ...draft, listingId } : draft)); },
     resume: () => settled(resumeDevnetDemoListingPublication({ anchor: w.world.port.artifactAnchor, logicalAddress })),
@@ -296,6 +301,17 @@ test('a replacement stopped after its signature goes out once, by the explicit r
   assert.equal((await resume()).code, 'not_resumable');
   assert.equal((await publish()).value?.txRef, replacement.hash, 'publishing it again reads it back');
   assert.deepEqual([effects(), await signed(), (await intent()).hash], [[2, 2], 1, replacement.hash], 'never a second signature or replacement');
+});
+
+test('listing publish sends a stopped replacement in a pass that names its Listing too', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { w, lost, logicalAddress, publication, signed, effects } = await stoppedReplacement(t, 'confirmTx'), { port, session, signer } = w.world;
+  const history = await readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress });
+  const own = { operationId: `demo/replacement/${lost.hash}`, suspensionOf: [publication] }, opened = [];
+  assert.deepEqual([history.signed.operationId, history.signed.suspensionOf], [own.operationId, own.suspensionOf]);
+  await dispatchRetainedListingCreate({ session, history, signer, approve: async () => true, currentAuthorization: () => true,
+    runCreate: (operation, work) => { opened.push(operation); return port.runCreate(operation, work); } });
+  assert.deepEqual(opened.map(({ operationId, suspensionOf }) => ({ operationId, suspensionOf })), [own]);
+  assert.deepEqual([effects(), await signed(), w.node.broadcasts[1].hash], [[2, 2], 1, history.signed.tx.hash], 'the kept bytes go out once');
 });
 
 test('a replacement stopped before its signature is never signed, by a resume or by publishing it again', { timeout: ROW_TIMEOUT_MS }, async (t) => {

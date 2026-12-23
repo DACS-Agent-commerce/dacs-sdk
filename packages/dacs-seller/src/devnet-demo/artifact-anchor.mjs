@@ -546,6 +546,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         }
       }
       if(!retained&&(await snapshot()).addresses.has(logicalAddress)) return {answer:{status:'indeterminate',reason:'signed CREATE retained without an intent',noResend:true}};
+      // A replacement is signed once, also when the process ended before the wallet kept its bytes: nothing more is asked or signed.
+      const made=supersedes&&(await sourceCapability.journal.entries()).find(([key,row])=>key.startsWith('eb/')&&row?.state==='signed'&&row.operationId===operationOf(keyFor(logicalAddress),supersedes).operationId);
+      if(made) return {answer:{status:'indeterminate',reason:`the replacement ${JSON.parse(Buffer.from(made[1].bytes,'base64').toString()).hash} was signed and its bytes were not kept; it is not signed again, a person must decide`,noResend:true}};
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
       // Another application seam (for example native SettlementEvidence)
