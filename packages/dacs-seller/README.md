@@ -2161,6 +2161,13 @@ again once, at a new account number and with a new approval: an order's record o
 a Listing only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without
 the full proof the wallet stays held and `reason` says why; no command skips the proof.
 
+A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
+free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were
+sent, only an explicit resume sends those bytes, with a new approval. If the seller process ends between the
+signature and the end of the save, a person must decide: the seller never signs the record again. It then
+either stays unpublished with the wallet free, or keeps the wallet held. Look the write up by its hash, and do
+not edit or delete the journals.
+
 `dacs-seller status` shows the write in its last section:
 
 ```text
