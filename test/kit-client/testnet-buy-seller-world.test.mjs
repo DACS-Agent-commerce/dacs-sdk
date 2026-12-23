@@ -155,9 +155,13 @@ test('the receipt reader verifies the seller commitment and distinguishes anothe
   const { anchorReceipt: receipt, record: artifact } = JSON.parse(Buffer.from(protocol.commitment.anchoredB64, 'base64'));
   const { logicalAddress } = receipt;
   assert.equal(receipt.writer, world.signer.claim);
-  assert.equal(world.node.applied.get(receipt.transactionRef.value).content.from, world.signer.address);
-  const input = { receipt, logicalAddress, artifact, expectedWriter: world.signer.claim,
+  const { hash, content, signature } = world.node.applied.get(receipt.transactionRef.value);
+  assert.equal(content.from, world.signer.address);
+  const unsupported = { receipt, logicalAddress, artifact, expectedWriter: world.signer.claim,
     artifactKind: 'FinalityCommitmentRecord', receiptContentHash: contentHash(artifact) };
+  // The node's storage answer does not name the CREATE that made the program, so the reader needs the signed CREATE as well.
+  const input = { ...unsupported, signedProjection: { hash, content, signature } };
+  assert.equal(await reader.verifyReceipt(unsupported), 'indeterminate');
   assert.equal(await reader.verifyReceipt(input), 'valid');
   assert.equal(await reader.verifyReceipt({ ...input, artifactKind: 'Deliverable' }), 'invalid');
   assert.equal(await reader.verifyReceipt({ ...input, expectedWriter: buyer.walletAddress }), 'indeterminate');
