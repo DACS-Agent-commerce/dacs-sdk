@@ -2,6 +2,7 @@
 // its request and ends when the test says so, and the time is the test's own.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { setImmediate as turn } from 'node:timers/promises';
 import { createPaymentDispatch, PAYMENT_ANSWER_WAIT_MS, PAYMENT_IN_PROGRESS, SELLER_BACKGROUND_PAYMENTS_MAX } from '../src/dacs/seller-payment-dispatch.mjs';
 
@@ -65,4 +66,21 @@ test('one payment more than a host lets go on in the background keeps its comman
   await w.pass(PAYMENT_ANSWER_WAIT_MS);
   assert.deepEqual(later.answer(), [200, PAYMENT_IN_PROGRESS]);
   for (const payment of [...background.slice(1), later]) await payment.finish();
+});
+
+test('a finished payment whose sources cannot be read again is answered in progress while stderr takes no line, and the line has only the code', async (t) => {
+  const lines = [], ends = [];
+  t.mock.method(fs, 'write', (fd, line, done) => { assert.equal(fd, 2); lines.push(line); ends.push(done); });
+  const dispatch = createPaymentDispatch({ now: Date.now, trackWork: (start) => start(), uncertain: {}, agent: { retainsPaymentWork: () => false },
+    runRoute: async (answer, { body, onOpened, onReserved }) => {
+      const request = { jobId: body.jobId, expiresAt: Date.now() + REQUEST_LIFE_MS };
+      onOpened(request);
+      onReserved(request);
+      write(answer, 503, { error: 'seller_source_unavailable', message: 'private-test-marker' });
+    },
+    send: async (answer, status, value) => write(answer, status, value) });
+  const answer = await dispatch({ body: { jobId: 'TEST-unread', txHash: '1'.repeat(64), payerPayingKey: `did:demos:agent:${'2'.repeat(64)}` }, onOpened: () => {} });
+  assert.deepEqual([answer.status, JSON.parse(answer.text)], [200, PAYMENT_IN_PROGRESS]);
+  assert.deepEqual(lines, ["seller-payment: a payment's sources could not be read again: seller_source_unavailable\n"]);
+  for (const done of ends) done();
 });

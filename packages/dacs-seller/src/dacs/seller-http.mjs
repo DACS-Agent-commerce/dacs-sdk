@@ -13,7 +13,7 @@
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
 import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
-import { createRefusalDiagnostics } from '../seller-diagnostics.mjs';
+import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -26,10 +26,10 @@ import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
-import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
+import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
-import { signedProjectionOfText } from './commit-on-signature.mjs';
+import { commitmentBody } from './commit-on-signature.mjs';
 import { createPaymentAskTurns } from './payment-ask-turns.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
@@ -53,7 +53,7 @@ const ASK_LEASE_MARGIN_MS = 90_000;
 const ASK_PLACE_KEPT_MS = 300_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 // A request that repeats one of these is refused before its body is read: Node joins or drops the later copies in `req.headers`.
-const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER, EXPLICIT_RESUME_SCOPE_HEADER]);
+const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER, EXPLICIT_RESUME_SCOPE_HEADER, REPLAY_ONLY_HEADER]);
 const DEFAULT_HTTPS_PORT = 443;
 // The header that carries a session route answer's seller-signed proof (seller-session-answer.mjs).
 const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
@@ -130,25 +130,12 @@ const ROUTES = {
   '/dacs/v1/bundles/countersignature': (agent, body, options) => agent.countersign(body, options),
   '/dacs/v1/bundles/buyer-copy': (agent, body, options) => agent.confirmBuyerCopy(body, options),
 };
-// The routes whose successful answers may carry publicSignedCreates. The buyer
-// takes pointers only from these answers. The host's callback adds the
-// commitment's signed CREATE to the commit answer, and the Deliverable's and the
-// delivery evidence's to a payments answer that reports its delivery ready
-// (public-signed-creates.mjs).
-// The buyer never reads the
-// answer to /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it
-// without waiting); its commitment pointer comes with the ordinary commit answer
-// that follows its own Agreement readback, so the early route is not pointed.
+// The routes whose successful answers may carry publicSignedCreates; the buyer takes pointers only from these answers. The host's
+// callback adds the commitment's signed CREATE to the commit answer, and the Deliverable's and the delivery evidence's to a payments
+// answer that reports its delivery ready (public-signed-creates.mjs). The buyer never reads the answer to
+// /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it without waiting); its commitment pointer comes with the ordinary
+// commit answer that follows its own Agreement readback, so the early route is not pointed.
 const POINTED_ROUTES = new Set(['/dacs/v1/commitments', '/dacs/v1/payments']);
-// A commitment route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
-// its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
-// other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
-function commitmentBody(body) {
-  if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
-  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
-  if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
-  return { ...rest, signedProjection };
-}
 // Registered only with DACS_COMMIT_ON_SIGNATURE=on; off keeps main's route table.
 const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(commitmentBody(body), options) };
 
@@ -320,11 +307,12 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   const diagnostic = createRefusalDiagnostics(new Set([...Object.values(DACS_SELLER_HTTP_PATHS), DELEGATED_COMMANDS_PATH, ...Object.keys(sessionRoutes?.handlers ?? {})]), now);
   const report = (res, status, error) => {
     if (status < 500 || res instanceof DispatchedAnswer || res.headersSent || res.destroyed) return;
-    try {
-      const line = diagnostic(res.req?.url, status, error);
-      if (line) process.stderr.write(JSON.stringify(line) + '\n');
-    } catch { /* Diagnostics cannot change the HTTP answer. */ }
+    const line = diagnostic(res.req?.url, status, error);
+    if (line) writeDiagnosticLine(JSON.stringify(line));
   };
+  // Offers a successful commit or payment answer to `publicSignedCreates(jobId, answer, path)`, which may add the seller's current verified
+  // signed CREATEs for its job. Only the sent text carries them: the stored answer is unchanged, and an addition too large to send is
+  // left out. A callback that throws (the seller's store cannot be read) refuses the answer signed_create_unavailable.
   const pointed = async (status, text, jobId, path) => {
     if (!publicSignedCreates || status !== 200 || !POINTED_ROUTES.has(path)) return text;
     const answer = JSON.parse(text);
@@ -504,8 +492,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const row = rowOfRoute();
       return { noEffect: outcome.noEffect, retry: outcome.retry, ...(row === undefined ? {} : { decision: row.endAfter({ ...outcome, text }, routeEvidence(agent, path, request.jobId, outcome)) }) };
     };
-    // A payment route's work runs as a payment claim, whose operator asks take turns. An order's first claim does not ask: its checks
-    // end with its request, long before an operator can be expected to answer.
+    // A payment route's work runs as a payment claim, whose operator asks take turns. An order's first claim does not ask, so it ends
+    // without waiting for an operator; a claim that finds an earlier attempt does.
     const asPaymentClaim = (work) => (path === PAYMENT_PATH ? runPaymentClaim({ jobId: request.jobId, asks: reservation.disposition !== 'perform',
       windowMs: () => reservation.leaseUntil - ASK_LEASE_MARGIN_MS - wire.now() }, work) : work());
     const finishWith = (outcome) => conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)), () => auth.store.assertPending(reservation));

@@ -14,6 +14,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
 import { createDeliverableWalletJournal } from '../src/index.mjs';
 import { EXPLICIT_RESUME_SCOPE_HEADER } from '../src/dacs/explicit-resume.mjs';
+import { REPLAY_ONLY_HEADER } from '../src/dacs/seller-delegated-commands.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { openApprovalChannel } from '../src/cli/approval-channel.mjs';
 import { currentCreateOperation } from '../src/devnet-demo/create-operation.mjs';
@@ -483,6 +484,7 @@ test('the command mount rejects invalid resume headers before dispatch', async (
     ['a lone surrogate operation', encoded(`{"hash":"${scope.hash}","lane":"L","operationId":"\\udc00"}`)],
   ]) await refusedBeforeCommand(header(value), BAD, label);
   await refusedBeforeCommand(header([scopeText(scope), scopeText(scope)]), [400, 'duplicate_header'], 'repeated');
+  await refusedBeforeCommand({ [REPLAY_ONLY_HEADER]: ['1', '1'] }, [400, 'duplicate_header'], 'a repeated lookup header');
   await refusedBeforeCommand({ [DACS_SELLER_RESUME_HEADER]: 'AAAA' }, [409, 'explicit_resume_mismatch'], 'a signed resume proof on the commands path');
   await refusedBeforeCommand({ [DACS_SELLER_RESUME_HEADER]: 'not base64url!' }, [401, 'explicit_resume_invalid'], 'a malformed signed resume proof');
 

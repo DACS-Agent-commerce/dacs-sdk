@@ -2,6 +2,7 @@
 // payment can outlast the signed request that brought it. The command is therefore answered inside that request's life: with the
 // payment's own answer when it is ready in time, else with the signed answer that the payment is in progress. The payment itself goes
 // on in this host, under the agent's job lock and its own wire attempt, and stores its outcome there; a later command reads it back.
+import { refusalIdentity, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { paymentTxHash } from './seller-agent.mjs';
 
 /** The longest a payment command waits for its payment's own answer; it never waits longer than half of what its request has left. */
@@ -51,14 +52,14 @@ export function createPaymentDispatch({ agent, now, trackWork, runRoute, send, u
   // another transaction or payer is refused by name. The route's refusal stays when the credit check fails.
   const answerOf = async (own, { opened, reserved, body }) => {
     if (opened === null || own.status !== 503) return own;
-    const { error, message } = JSON.parse(own.text), unread = error === 'seller_source_unavailable';
+    const { error } = JSON.parse(own.text), unread = error === 'seller_source_unavailable';
     if (!unread && !(error === 'seller_effect_pending' && reserved === null)) return own;
     const later = new DispatchedAnswer();
     try {
       if (ownsPayment(opened.jobId, body)) await send(later, 200, PAYMENT_IN_PROGRESS, opened);
       else await send(later, 409, { error: 'payment_already_recorded', message: 'payment_already_recorded' }, opened);
     } catch { return own; }
-    if (unread) process.stderr.write(`seller-payment: a payment's sources could not be read again: ${message}\n`);
+    if (unread) writeDiagnosticLine(`seller-payment: a payment's sources could not be read again: ${error}`);
     return later;
   };
 
@@ -86,7 +87,7 @@ export function createPaymentDispatch({ agent, now, trackWork, runRoute, send, u
     }
     detached++;
     // The work's own refusals are answers it writes; one that escapes it is reported here, since no command waits for it any more.
-    void work.catch((error) => { process.stderr.write(`seller-payment: a running payment stopped: ${String(error?.code ?? error?.name ?? 'error')}\n`); })
+    void work.catch((error) => { writeDiagnosticLine(`seller-payment: a running payment stopped: ${JSON.stringify(refusalIdentity(error))}`); })
       .finally(() => { detached--; });
     const early = new DispatchedAnswer();
     try { await send(early, 200, PAYMENT_IN_PROGRESS, met.reserved); } catch { if (!early.headersSent) await send(early, 503, uncertain, met.reserved); }

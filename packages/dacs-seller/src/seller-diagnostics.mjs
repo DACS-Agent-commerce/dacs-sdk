@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { types as nodeTypes } from 'node:util';
 import { isCanonicalJobId } from '@kynesyslabs/dacs';
 import { SUSPENSION_BOUNDARIES, SUSPENSION_CAUSES } from './dacs/operation-suspension.mjs';
@@ -120,31 +121,13 @@ const REFUSAL_CODES = new Set(['operation_uncertain', 'seller_session_unavailabl
   'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);
 const ERROR_CLASSES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'WireError',
   'SellerTransportError', 'SellerKeyError', 'OperationError', 'DacsError', 'SqliteError', 'SubstrateError']);
-const stackGetter = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
-const PACKAGE_SOURCE = new URL('./', import.meta.url).href;
 const own = (object, key) => object && !nodeTypes.isProxy(object) ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
-function refusalIdentity(error) {
-  const code = own(error, 'code'), name = own(own(Object.getPrototypeOf(error), 'constructor'), 'name');
+/** What an operator's line may say of `error`: its code, or `seller_diagnostic_unknown` for one that is not known, and its class, each null when it has none. */
+export function refusalIdentity(error) {
+  const code = own(error, 'code'), known = error !== null && typeof error === 'object' && !nodeTypes.isProxy(error);
+  const name = known ? own(own(Object.getPrototypeOf(error), 'constructor'), 'name') : undefined;
   return { code: code === undefined ? null : REFUSAL_CODES.has(code) ? code : sellerDiagnostic(code).code,
     class: ERROR_CLASSES.has(name) ? name : null };
-}
-
-// Ignore the entire message (including any embedded lines that look like frames) and all absolute paths.
-function packageFrame(error) {
-  if (!nodeTypes.isNativeError(error)) return null;
-  const descriptor = Object.getOwnPropertyDescriptor(error, 'stack');
-  if (descriptor?.get !== stackGetter || ['name', 'message'].some((key) => Object.getOwnPropertyDescriptor(error, key)?.get)) return null;
-  const message = own(error, 'message'), stack = error.stack;
-  if (typeof stack !== 'string') return null;
-  const start = typeof message === 'string' && message ? stack.indexOf(message) + message.length : 0;
-  for (const line of stack.slice(start).split('\n').slice(1)) {
-    const [prefix, location] = line.split(PACKAGE_SOURCE);
-    if (!location) continue;
-    const frame = /^    at (?:async )?(?:([\w.$<>]+) \()?$/.exec(prefix);
-    const source = /^([\w/-]+\.mjs)(?:\?[\w-]+)?:(\d+):\d+\)?$/.exec(location);
-    if (frame && source) return { function: frame[1] ?? null, file: source[1], line: Number(source[2]) };
-  }
-  return null;
 }
 
 /** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. */
@@ -153,16 +136,32 @@ export function createRefusalDiagnostics(paths, now) {
   return (path, status, error) => {
     const route = paths.has(path) ? path : null;
     const errors = [];
-    let frame = null;
     for (let i = 0; i <= 4 && error && typeof error === 'object' && !nodeTypes.isProxy(error); i++) {
       errors.push(refusalIdentity(error));
-      frame ??= packageFrame(error);
       error = own(error, 'cause');
     }
     const first = errors.shift() ?? { code: null, class: null };
     const key = JSON.stringify([route, first.code]), last = recent.get(key), at = now();
     if (last && at - last.at < 10_000) { last.omitted++; return null; }
     recent.set(key, { at, omitted: 0 });
-    return { route, status, ...first, causes: errors, frame, omitted: last?.omitted ?? 0 };
+    return { route, status, ...first, causes: errors, omitted: last?.omitted ?? 0 };
   };
+}
+
+const STDERR = 2;
+/** How many lines may wait while an earlier one is still being written; a line that finds no place is dropped. */
+export const DIAGNOSTIC_LINES_WAITING_MAX = 32;
+const waitingLines = [];
+let writingLine = false;
+function writeNextLine() {
+  const line = waitingLines.shift();
+  writingLine = line !== undefined;
+  // A failed write loses its line only.
+  if (writingLine) fs.write(STDERR, line, writeNextLine);
+}
+/** Writes `line` to the operator's log without waiting for it, one line at a time, so a slow or stuck stderr delays no answer. */
+export function writeDiagnosticLine(line) {
+  if (waitingLines.length >= DIAGNOSTIC_LINES_WAITING_MAX) return;
+  waitingLines.push(`${line}\n`);
+  if (!writingLine) writeNextLine();
 }
