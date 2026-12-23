@@ -8,7 +8,7 @@ import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 import { EXPLICIT_RESUME_REQUIRED, sellerFailureCause } from './seller-http.mjs';
 import { classifySellerAnswer } from './seller-response-class.mjs';
-import { admitNewSessionRequest } from './seller-session-records.mjs';
+import { admitNewSessionRequest, sessionRequestKey } from './seller-session-records.mjs';
 
 /** The most UTF-16 code units of stored strings one purchase row keeps in its handoff entries: 64 MiB. */
 const HANDOFF_STRINGS_MAX = 64 * 1024 * 1024;
@@ -101,6 +101,34 @@ export function selectedEffectEntry(p, route, payload) {
   return null;
 }
 
+/** The routes whose command is asked again after an answer without a result: the commitment and the payment. */
+const REASKED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
+/** The shortest time from one send of a command the seller answered without a result to the next ask. */
+export const REASK_GAP_MS = 5_000;
+
+/**
+ * Whether the seller's signed `refusal` of a command on `route` says only that the request got no result: any status of 500 or
+ * higher, whatever its code, and the 408 `peer_expired`, of a commitment or a payment. The command is then asked again under a new
+ * request ID. Any other refusal is final, and a withheld payment (cause `explicit_resume_required`) waits for the buyer's own act.
+ */
+export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route) && refusal !== undefined && refusal.cause !== EXPLICIT_RESUME_REQUIRED
+  && (refusal.status >= 500 || (refusal.status === 408 && refusal.error === 'peer_expired'));
+
+/**
+ * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
+ * or null when it may be asked now. An ask is held back while one of them was answered without a result and the latest send of any
+ * of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
+ */
+export function reaskHeldBack(p, firstId, time) {
+  const asks = Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId);
+  const [, refused] = asks.find(([, entry]) => refusedWithoutResult(entry.route, entry.refusal)) ?? [];
+  const sinceSent = time - Math.max(...asks.map(([requestId]) => p.sellerRequests?.[sessionRequestKey(requestId)]?.sentAt ?? 0));
+  return refused && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? refused : null;
+}
+
+/** What the buyer is told while its payment has no final answer; `why` says what the last ask came to. */
+export const paidAndOpen = (why) => `paid, delivery not confirmed yet; do not pay again (${why})`;
+
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
 // The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
 function signedCreateOf(text) {
@@ -146,10 +174,13 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
 /**
  * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
  * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
- * seller_command_answer_invalid.
+ * seller_command_answer_invalid. A payment refused without a result is thrown with the buyer's own message, that the order is still open.
  */
 export function savedAnswer(entry) {
-  if (entry.refusal) throw new OperationError(entry.refusal.error, entry.refusal.message, { status: entry.refusal.status });
+  if (entry.refusal) {
+    const { status, error, message } = entry.refusal, open = entry.route === DACS_SELLER_HTTP_PATHS.payments && refusedWithoutResult(entry.route, entry.refusal);
+    throw new OperationError(error, open ? paidAndOpen(`the seller answered ${status} ${error}; a later check asks it again about the same payment`) : message, { status });
+  }
   return withSignedCreates(entry.answer.result.answer);
 }
 

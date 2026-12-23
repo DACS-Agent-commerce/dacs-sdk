@@ -59,7 +59,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, paidAndOpen, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -741,7 +741,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     const bodyB64 = Buffer.from(text).toString('base64url');
     if (!prior) admitNewSessionRequest(protocol, bodyB64);
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
-    const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN };
+    const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN, sentAt: now() };
     const saved = resumed ? writeProtocol(row, { ...resumed, sellerRequests: { ...protocol.sellerRequests, [key]: record } }, 'seller_resumed', { requestId: body.requestId })
       : write(row, key, record);
     // A withheld payment's suspension names the payment route for its resume; the record stays under its session key.
@@ -1052,17 +1052,25 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // An effect command on `route` with `payload`, selected as the proposal is. A commitment or payment first needs the seller's
-  // binding of the Agreement on the stored row. A payment answer that is not final (a delivery still pending, or a re-ask left
-  // unanswered) is asked again under a new command ID; a ready delivery, a signed rejection or a saved refusal is reused.
+  // binding of the Agreement on the stored row. An answer that is not final (a commitment or payment refused without a result, a
+  // delivery still pending, or a re-ask left unanswered) is asked again under a new command ID, after a refusal without a result
+  // only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused.
   async function effectCommand(pipe, route, payload) {
-    const selected = selectedEffectEntry(pipe.holder.get().state.protocol, route, payload);
+    const p = pipe.holder.get().state.protocol, selected = selectedEffectEntry(p, route, payload);
     if (BINDING_GATED_ROUTES.has(route)) pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
-    const payments = route === DACS_SELLER_HTTP_PATHS.payments;
-    const entry = selected === null ? undefined : pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected];
-    const candidate = payments && !selected ? paymentCandidate(pipe.holder.get().state.protocol) : undefined;
+    const payments = route === DACS_SELLER_HTTP_PATHS.payments, entry = selected === null ? undefined : p.delegatedCommandHandoffs[selected];
+    const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (payments && (deliveryPending(entry) || (entry?.stage === 'pending' && entry.reaskOf))) return runCommand(pipe, admitCommand(pipe, route, payload, { members: { reaskOf: entry.reaskOf ?? selected } }));
-    return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
+    if (!answerOpen(entry)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload));
+    const reaskOf = entry.reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
+    return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }));
+  }
+  // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
+  function admitEffect(pipe, route, payload, options) {
+    try { return admitCommand(pipe, route, payload, options); } catch (error) {
+      if (route !== DACS_SELLER_HTTP_PATHS.payments || error?.code !== 'seller_request_limit') throw error;
+      throw new OperationError(error.code, paidAndOpen(error.message), undefined, { cause: error });
+    }
   }
   // Refuses invalid_state unless the stored purchase row holds the seller's binding of the row's Agreement hash. The stored row is
   // read, not the caller's copy, so a binding removed or changed since that copy was taken is seen.
@@ -1094,10 +1102,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
   const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
     && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
-  // An answered payment entry that is not final: the seller did not reject the payment and its delivery is not ready, so a
-  // recheck asks the seller again. A saved refusal, a signed rejection and a ready delivery are final.
-  function deliveryPending(entry) {
-    if (entry?.stage !== 'answered' || entry.refusal) return false;
+  // Whether effect entry `entry` still waits for its final answer, so a recheck asks the seller again: a commitment or payment refused
+  // without a result, a payment the seller did not reject whose delivery is not ready, or a re-ask left unanswered. Any other saved
+  // refusal, a signed rejection, a commitment's answer and a ready delivery are final; an unanswered first command is sent again as it is.
+  function answerOpen(entry) {
+    if (entry?.stage !== 'answered') return entry?.reaskOf !== undefined;
+    if (entry.refusal) return refusedWithoutResult(entry.route, entry.refusal);
+    if (entry.route !== DACS_SELLER_HTTP_PATHS.payments) return false;
     const answer = savedAnswer(entry);
     return answer.status !== 'rejected' && !DELIVERY_READY.has(answer.delivery?.status);
   }
