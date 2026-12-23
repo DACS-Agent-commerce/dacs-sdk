@@ -895,9 +895,9 @@ also none that is already paid. Installing a release with a newer record is the 
 
 So the seller stops taking new orders while there is still time to finish the open ones: from the Listing's order deadline
 (`deadlineSecAfterCommit`) plus 26 hours before the record ends. A new order is then refused `seller_not_ready` (503) before
-anything is signed, and readiness gives `deployment_record_ending`. The order's own time counts too: an order from a buyer whose clock is
-ahead is refused `context_generated_at` (409) once that time is past the last one. Open orders go on. A Listing whose deadline is so long
-that no order fits takes none.
+anything is signed, and readiness gives `deployment_record_ending`. A session begin with a new request ID is a new order too. The order's
+own time counts too: an order from a buyer whose clock is ahead is refused `context_generated_at` (409) once that time is past the last
+one. Open orders go on, and so does a session begin that is already stored. A Listing whose deadline is so long that no order fits takes none.
 
 `doctor` passes its `node-qualification` check with `deployment_record_near_expiry` and `daysLeft` from seven days before the
 end, and `dacs-seller status` always shows when the record ends. Once it has ended, `status` says that paid orders are kept and wait
