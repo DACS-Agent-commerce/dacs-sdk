@@ -459,7 +459,7 @@ describe("a purchase the buyer already committed continues while the seller drai
     expect(reads).toBe(2);
     expect(x.buyer.calls).toBe(1);
   });
-  it("refuses forged, future and backdated times at both signers and at proof refresh", async () => {
+  it("refuses forged and backdated times at both signers and at proof refresh, and takes a block's time ahead of the signer's clock", async () => {
     const { x, purchase, commitment } = await committed(), drained = await proof(x, false), kept = await proof(x, true), now = NOW + 5000;
     // Forged: a time the caller states (the removed agreedAt) leaves a new purchase.
     await refuses(() => w.signWireRequest({ ...x.input, path: "/dacs/v1/payments", job: { ...x.input.job, agreedAt: COMMITTED } as w.WireJobContext, endpointProof: drained, now }), "continuation_commitment_invalid", 500);
@@ -495,12 +495,11 @@ describe("a purchase the buyer already committed continues while the seller drai
     await refuses(async () => (await proof(x, true, ENDED, { commitment: foreign })), "continuation_commitment_invalid", 500);
     // The Listing it pins is presented by the seller, not by the proof's: refused at the Listing, before the record's signer is read.
     await refuses(async () => (await proof((await world({ ...purchase, seller: seededParty(44) })), true, ENDED, { commitment })), "continuation_listing_invalid", 500);
-    // Future: a receipt time after the signer's clock, beyond the 30 s skew, has not finalized by it.
-    const future = await commitPurchase(purchase, now + 30_001), skewed = await commitPurchase(purchase, now + 30_000);
-    for (const sign of signers(x, { commitment: future }, drained, now)) await refuses(sign, "continuation_commitment_invalid", 500);
-    await refuses(async () => (await proof(x, true, now, { commitment: future })), "continuation_commitment_invalid", 500);
     expect(x.buyer.calls).toBe(0);
-    for (const sign of signers(x, { commitment: skewed }, drained, now)) await sign();
+    // The receipt's time is the chain's, and the reader says the block is final: a signer's clock behind it refuses nothing.
+    const ahead = await commitPurchase(purchase, now + 30_001);
+    for (const sign of signers(x, { commitment: ahead }, drained, now)) await sign();
+    await proof(x, true, now, { commitment: ahead });
     expect(x.buyer.calls).toBe(2);
     // Backdated: an Agreement generated inside the window whose commitment finalized after it ended. Only the
     // receipt's committedAt is compared, so the Agreement's own generatedAt extends nothing.

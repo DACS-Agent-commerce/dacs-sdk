@@ -83,12 +83,12 @@ jobs:
     timeout-minutes: 40
     name: release-candidate archives (node 22.22.2)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Require the checked-out commit to be the run's commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
       - name: Pin release npm client
@@ -130,7 +130,7 @@ jobs:
       - name: Check the candidates hold only publishable content
         run: node scripts/release-candidate-content.mjs package-artifacts/release-candidates
       - name: Upload the release candidates and their records
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-candidates-${{ github.sha }}
           path: |

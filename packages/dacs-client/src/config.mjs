@@ -235,7 +235,7 @@ export function loadConfig(env = process.env) {
   const demAmountEncoding = env.DACS_DEM_AMOUNT_ENCODING || 'os-string';
   if (!['os-string', 'dem-number'].includes(demAmountEncoding)) throw new ConfigError('DACS_DEM_AMOUNT_ENCODING must be os-string (post denomination fork) or dem-number');
   const nonceSlotProof = env.DACS_NONCE_SLOT_PROOF || 'off';
-  if (!['off', 'account'].includes(nonceSlotProof)) throw new ConfigError('DACS_NONCE_SLOT_PROOF must be off, or account once P40 has shown that the bound network counts one account nonce for every key it accepts');
+  if (!['off', 'account'].includes(nonceSlotProof)) throw new ConfigError('DACS_NONCE_SLOT_PROOF must be off, or account on a network shown to count one account nonce for every key it accepts; set wrongly, a buyer can pay twice, or pay for a purchase that has already ended');
 
   const config = {
     publicOrigin,

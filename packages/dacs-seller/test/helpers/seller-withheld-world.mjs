@@ -34,7 +34,8 @@ const messageOf = (row) => row.body?.params[0]?.message || row.body?.params[0]?.
  * process left), `stopped` (the host stop check, `() => false` by default), `policy` (policy approval mode over the kit's composition, whose
  * manual approval records each answer; manual mode otherwise; `operator` answers each ask, true by default; `signal` is the manual
  * approval's stop signal, or a function returning it, as createExactOperatorApproval takes it). The deployment evidence is the reviewed
- * build's until `controls.evidenceUnavailable` is set, after which reading it fails. Resolves the world:
+ * build's until `controls.evidenceUnavailable` is set, after which reading it fails.
+ * Optional `checkSetup` can throw synchronously before session setup opens purchase admission. Resolves the world:
  * - `publish()` and `resume(logicalAddress?)`: the Listing publisher and the explicit Listing resume, each settled;
  * - `withhold()`: one publication whose first CREATE broadcast the purchase hold, re-applied as the node answers its first
  *   confirmTx, withholds; the hold is lifted after it;
@@ -46,7 +47,8 @@ const messageOf = (row) => row.body?.params[0]?.message || row.body?.params[0]?.
  * - `onNode(hook)`: `hook(message, row)` runs on each node request first; a Response it returns answers the request;
  * - `onStop(hook)`: `hook()` runs synchronously at each host stop check, before the check answers.
  */
-export async function listingResumeWorld(t, { directory = privateDataDirectory(t), node = replayNode(), journalMode = 'create', stopped, policy = false, operator = async () => true, signal = null } = {}) {
+export async function listingResumeWorld(t, { directory = privateDataDirectory(t), node = replayNode(), journalMode = 'create',
+  stopped, policy = false, operator = async () => true, signal = null, checkSetup } = {}) {
   const signatures = await spyTransactionSignatures(t.mock), rpcSignatures = [], controls = { evidenceUnavailable: false };
   const evidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const readDeploymentEvidence = (request) => (controls.evidenceUnavailable ? Promise.reject(new Error('TEST-evidence-unavailable')) : evidence(request));
@@ -62,6 +64,7 @@ export async function listingResumeWorld(t, { directory = privateDataDirectory(t
   const policyApproval = policy ? composeSellerApproval({ mode: 'policy', policy: policyDecider, manual }) : null;
   let stopHook = null;
   const stopCheck = stopped ?? (() => false);
+  checkSetup?.();
   const world = await walletSessionWorld(t, { directory, node, stopped: () => { stopHook?.(); return stopCheck(); },
     ...(policy ? {} : { manualOperator: manualAsk, manualSignal: signal }),
     options: { journalMode, signer: countedSigner, readDeploymentEvidence, ...(policy ? { approve: policyApproval, approvalMode: 'policy' } : {}) } });

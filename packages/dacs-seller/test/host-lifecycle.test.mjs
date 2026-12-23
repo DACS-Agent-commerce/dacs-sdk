@@ -331,7 +331,7 @@ test('a listen failure releases the state lock and everything opened before it',
  const f=await fixture(t),blocker=createServer();
  await new Promise(resolve=>blocker.listen({host:'127.0.0.1',port:0,exclusive:true},resolve));
  const port=blocker.address().port;
- try{await assert.rejects(f.start({listener:proxyListener({port})}),error=>error.code==='EADDRINUSE');}
+ try{await assert.rejects(f.start({listener:proxyListener({port})}),error=>error.code==='listener_unavailable'&&error.reason==='address-in-use'&&error.cause.code==='EADDRINUSE');}
  finally{await new Promise(resolve=>blocker.close(resolve));}
  const host=await f.start();await host.close();
 });

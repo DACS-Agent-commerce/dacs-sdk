@@ -17,6 +17,7 @@ import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
 import { HOST_CLOSED } from '../host-effect-gate.mjs';
 import { createStopCheck, killState } from '../kill-switch.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
+import { readOpenOrders } from './doctor-reports.mjs';
 import { listingRefusal, publishListingStage, readListingPublication } from './listing-publication-record.mjs';
 import { LISTING_PRESENTATION_LANE, dispatchRetainedListingCreate, readListingCreateHistory, sellerJournalMode, sellerListingRailResolution, sellerPublicationAuthority,
   sellerPublications, sellerStageInputs } from './seller-composition.mjs';
@@ -125,19 +126,21 @@ async function closeInOrder(steps) {
  * under `stateLock` with the command's stop checks and local hook, and the Listing publisher over the port, `reader` and
  * `historyScanner`. The wallet's stop check answers true for KILL and throws the marked seller_stopped for a command stop; the
  * kit boundary's answers false for a command stop, so its local hook right after refuses with the mark. `now` is the one wall
- * clock of the wallet, the approval and the stages; `openKey`, `isStopped` and
- * `policyApproval` replace the key opener, the KILL check and the policy approval slot. Resolves `{ publisher,
- * signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history, { signedHeldListingCreate }), close() }`
- * (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held right after its signature); `close()` stops
+ * clock of the wallet, the approval and the stages. The Listing takes no room of the wallet journals that an open order of the
+ * stopped seller keeps. `openKey`, `isStopped` and `policyApproval` replace the key opener, the KILL check and the policy approval
+ * slot. Resolves `{ publisher, signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history,
+ * { signedHeldListingCreate }), close() }` (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held right after its signature); `close()` stops
  * the approval, closes the stages and the port, then the key, each once. Rejects listing_input_invalid for a `now` that is not a
- * function and listing_evidence_invalid for a rail record that does not verify, both before anything opens; otherwise the
- * first opening step's error, after closing what was opened.
+ * function, listing_evidence_invalid for a rail record that does not verify and seller_not_ready for a store whose open orders
+ * cannot be read (doctor's readiness check says why), all before anything opens; otherwise the first opening step's error, after
+ * closing what was opened.
  */
 export async function openListingPublication({ dataDirectory, config, expectedClaim, identity, stateLock, authorize, version, historyScanner, railAuthority,
   readDeploymentEvidence, connection, reader, openKey = openSellerKey, isStopped = createStopCheck(dataDirectory), policyApproval = null, now = () => Date.now() }) {
   if (typeof now !== 'function') throw listingRefusal('listing_input_invalid', { detail: 'now' });
   const loadRailResolution = sellerListingRailResolution(railAuthority);
-  const { listingId } = config.listing;
+  const { listingId } = config.listing, openOrders = readOpenOrders(dataDirectory);
+  if (openOrders.status !== 'ok') throw listingRefusal('seller_not_ready');
   let key = null, exact = null, port = null, stages = null;
   try {
     key = await openKey({ filePath: config.keyPath, dataDirectory, keyFormat: SELLER_KEY_FORMAT, listingSeller: expectedClaim, validateMnemonic: identity.validateMnemonic,
@@ -163,6 +166,7 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     // pass's current authorization, which refuse it plainly, so it is recorded where the boundaries record it.
     const assertLocalEffectAdmission = () => { earlyPublicationRunning(dataDirectory); };
     const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock, now });
+    session.journalRoom.bindOpenOrders(() => openOrders.orders);
     const publisher = createDevnetDemoListingPublisher({ anchor: port.artifactAnchor, runCreate: port.runCreate, reader, currentAuthorization: publicationRunning,
       earlyCheck: () => earlyPublicationRunning(dataDirectory), sign: storedListingSigner({ dataDirectory, listingId, key }), loadRailResolution,
       scanOwnListings: (prefix) => historyScanner({ owner: addressForClaim(key.claim), prefix }) });

@@ -168,6 +168,21 @@ test('later delegated requests read the approval with read', async t => {
   }
 });
 
+test('the begin request without both reader methods or with a changed endpoint returns no wallet message and saves nothing, also when repeated', async t => {
+  const b = await delegatedBuyerWorld(t), working = () => ({ endpoint: b.host.native.listing.seller.publicEndpoint, approval: b.reader });
+  const p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE }), request = () => p.call('agreementBeginRequest', { address: b.address });
+  for (const asked of ['first', 'repeated']) {
+    for (const missing of ['both', 'begin', 'read', 'bad read', 'bad begin', 'origin']) {
+      const changed = missing === 'origin', before = JSON.stringify(b.stored(p.id)), signatures = b.signatures();
+      b.setEndpoint(() => (changed ? { ...working(), endpoint: 'https://other.invalid' } : { ...working(), approval: incompleteReader(b.reader, missing) }));
+      await assert.rejects(request(), { code: changed ? 'seller_agent_changed' : 'seller_agent_unavailable' }, `${asked}: ${missing}`);
+      assert.deepEqual([JSON.stringify(b.stored(p.id)), b.signatures(), b.records(p.id).length, b.sent(begin).length], [before, signatures, 0, 0], `${asked}: ${missing}`);
+    }
+    b.setEndpoint(working);
+    assert.equal((await request()).message, protocol(b, p).sessionBegin.buyerProofMessage, asked);
+  }
+});
+
 test('a delegated client without both reader methods is not built', async t => {
   for (const branch of ['begin', 'command']) {
     for (const missing of ['both', 'begin', 'read', 'bad read', 'bad begin', 'origin']) {

@@ -81,6 +81,10 @@ test('the evidence file names the ruled testnet node, a UTC time, the exact requ
     assert.equal(request.params[0].message, read.message);
     assert.equal(JSON.parse(read.rawAnswer).result, 200);
   }
+  // The exact recorded request bodies: the exact-name query with its paging options, and the block number above zero.
+  assert.deepEqual(JSON.parse(pageRead.request), { method: 'nodeCall', params: [{ message: 'searchStoragePrograms',
+    data: { query: 'dacs3%3Acommit%3A01M5Y3MEF9CHTJS67KDBTMB140', options: { exactMatch: true, limit: 50, offset: 0 } } }] });
+  assert.deepEqual(JSON.parse(blockRead.request), { method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber: 1 } }] });
   assert.ok(Buffer.byteLength(fileText) < 64 * 1024);
 });
 

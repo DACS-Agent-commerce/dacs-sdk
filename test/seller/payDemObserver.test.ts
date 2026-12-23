@@ -117,13 +117,39 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     });
   });
 
-  it("fails closed on a malformed present ed25519 owner instead of falling back to the signer", async () => {
-    const fixture = includedFixture();
-    fixture.transaction.content.from_ed25519_address = "not-an-address";
+  it.each([["missing", undefined], ["null", null], ["empty", ""], ["malformed", "not-an-address"]])(
+    "leaves the transfer unknown when the ed25519 owner is %s", async (_label, owner) => {
+      const fixture = includedFixture();
+      const content = fixture.transaction.content as Record<string, unknown>;
+      if (owner === undefined) delete content.from_ed25519_address;
+      else content.from_ed25519_address = owner;
 
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({ status: "invalid" });
+      await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+        status: "unavailable",
+        reason: "the node gives no readable payer account for the transfer",
+      });
+    },
+  );
+
+  it("names the agreed block for a confirmed transaction that is no native transfer", async () => {
+    const fixture = includedFixture();
+    fixture.transaction.content.type = "storageProgram";
+
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "invalid",
+      reason: "transaction is not a native DEM transfer",
+      blockNumber: BLOCK_NUMBER,
+    });
+  });
+
+  it("names no block when the transaction body gives another one than its status", async () => {
+    const fixture = includedFixture();
+    fixture.transaction.blockNumber = BLOCK_NUMBER + 1;
+
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "invalid",
+      reason: "transaction and status block numbers do not match",
+    });
   });
 
   it.each(["included", "confirmed", "finalized"])(
@@ -166,8 +192,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       else content.nonce = nonce;
 
       const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
-      // Negative zero is rejected at the JSON-read boundary before nonce parsing.
-      expect(observation.status).toBe(Object.is(nonce, -0) ? "unavailable" : "invalid");
+      expect(observation.status).toBe("unavailable");
       expect(observation).not.toHaveProperty("execution");
     },
   );
@@ -265,15 +290,42 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
         args: [PAYEE, "1250000001"],
       };
     }],
-    ["block timestamp", (fixture: ReturnType<typeof includedFixture>) => {
-      fixture.block.content.timestamp = -1;
-    }],
   ] as const)("rejects contradictory included facts: %s", async (_name, mutate) => {
     const fixture = includedFixture();
     mutate(fixture);
     await expect(
       observePayDemTransferCore(HASH, fixtureClient(fixture)),
     ).resolves.toMatchObject({ status: "invalid" });
+  });
+
+  // Each fact the observation needs, left out or in a form that cannot be read.
+  const facts = (fixture: ReturnType<typeof includedFixture>) => ({
+    body: fixture.transaction as Record<string, any>,
+    block: fixture.block as Record<string, any>,
+  });
+  it.each<[string, (world: ReturnType<typeof facts>) => void]>([
+    ["transaction body", ({ body }) => { delete body.content; }],
+    ["inclusion block", ({ block }) => { delete block.content; }],
+    ["transaction hash", ({ body }) => { body.hash = "TEST-unreadable"; }],
+    ["transaction state", ({ body }) => { delete body.status; }],
+    ["transaction block number", ({ body }) => { body.blockNumber = "42 "; }],
+    ["block number", ({ block }) => { delete block.number; }],
+    ["block state", ({ block }) => { block.status = null; }],
+    ["block transaction list", ({ block }) => { block.content.ordered_transactions = {}; }],
+    ["transaction type", ({ body }) => { delete body.content.type; }],
+    ["native payload", ({ body }) => { delete body.content.data; }],
+    ["native operation", ({ body }) => { delete body.content.data[1].nativeOperation; }],
+    ["native arguments", ({ body }) => { body.content.data[1].args = [`0x${PAYEE}`]; }],
+    ["payee", ({ body }) => { body.content.to = "TEST-unreadable"; }],
+    ["payload payee", ({ body }) => { body.content.data[1].args[0] = null; }],
+    ["amount", ({ body }) => { body.content.amount = null; }],
+    ["payload amount", ({ body }) => { body.content.data[1].args[1] = "12.5"; }],
+    ["block timestamp", ({ block }) => { block.content.timestamp = -1; }],
+  ])("leaves the transfer unknown when the node gives no readable %s", async (_name, change) => {
+    const fixture = includedFixture();
+    change(facts(fixture));
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
+      .resolves.toMatchObject({ status: "unavailable" });
   });
 
   it("keeps node/read failures retryable instead of authorizing delivery", async () => {

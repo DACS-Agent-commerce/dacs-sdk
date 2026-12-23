@@ -7,12 +7,13 @@ import { setPurchaseAdmission, T0 } from './helpers/wire-client-fixture.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { agreementRequest } from './helpers/tp1-node-fixture.mjs';
 
+const { receiptWorld } = await import('./helpers/seller-receipt-reservation-world.mjs');
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { readAnchorReservedWriteId, OperationError, createCoordinateStore } = await import('../src/index.mjs');
 const { buildAnchorWrite } = await import('../src/dacs/protocol-purchases.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
-const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+const { createDemosSr2WalletBridge, registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
 
@@ -72,6 +73,7 @@ test('the anchor write record is unchanged when the wallet bridge is asked for t
     anchor: async () => { bridgeCalls.push({ call: 'anchor', seen: observe(flow.p.get()) }); return { status: 'indeterminate' }; },
     resume: async () => { bridgeCalls.push({ call: 'resume' }); return { status: 'indeterminate' }; },
   };
+  registerCreatePath(bridge, { anchor: bridge.anchor, observe: bridge.resume });
   let atStart;
   const outcome = await sellerFlow(t, 'agreement', (s, state) => {
     flow = s;
@@ -163,15 +165,16 @@ test('the anchor write never touches the payment\'s write coordinates', async (t
   const { operation } = await world.prepare();
   assert.equal(world.coordinates.get(operation.id), null);
   assert.equal(world.tableCounts().write_coordinates, 0);
-  // The payment handoff still saves and offers its own transfer.
-  const purchase = world.seed({ status: 'approved', key: 'TEST-payment', currentListing: true });
-  const handoff = await world.service.prepareHandoff({ operationId: purchase.operation.id, token: purchase.token });
+  // The payment handoff of a purchase that keeps an anchor write record still saves and offers its own transfer.
+  const paying = await receiptWorld(t), { terms } = paying.get();
+  const anchorWrite = buildAnchorWrite({ network: terms.network, from: terms.buyer.wallet, nonceFence: 0, jobId: terms.protocol.jobId });
+  paying.change({ anchorWrite });
+  await paying.commit();
+  const handoff = await paying.approve();
   assert.ok(handoff.payload, 'the payment is offered');
-  const coordinates = world.coordinates.get(purchase.operation.id);
-  assert.equal(coordinates.kind, 'dem-transfer');
-  assert.deepEqual(coordinates.payload, handoff.payload);
-  assert.equal(world.tableCounts().write_coordinates, 1);
-  assert.equal(world.coordinates.get(operation.id), null);
+  const saved = paying.p.db.prepare('SELECT operation_id, kind, payload FROM write_coordinates').all();
+  assert.deepEqual(saved.map((row) => ({ ...row, payload: JSON.parse(row.payload) })), [{ operation_id: paying.get().id, kind: 'dem-transfer', payload: handoff.payload }]);
+  assert.deepEqual(paying.get().state.protocol.anchorWrite, { ...anchorWrite }, 'the anchor write record is unchanged');
 });
 
 test('two purchases prepared for the same wallet and nonce get different anchor write ids, and a replayed prepare returns the saved id unchanged', async (t) => {
