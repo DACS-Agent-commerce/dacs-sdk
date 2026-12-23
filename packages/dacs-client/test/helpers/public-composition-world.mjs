@@ -4,7 +4,7 @@
 // are stand-ins; no protocol stand-in is used. Self-contained so a packed consumer can run it: it reaches
 // the package only through ../../src (a symlink to the installed package there).
 import { DatabaseSync } from 'node:sqlite';
-import { compositeVerificationAddress, contentHash } from '@kynesyslabs/dacs';
+import { compositeVerificationAddress, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, PURCHASE_STATE_SCHEMA,
   createPurchaseOperations, createPurchaseChallenges, createLocalPurchaseAccount, createNativePaymentEvidenceConsumer, createSourceDemoSellerTransport, PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
@@ -131,7 +131,8 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const compose = ({ ops, accounts, challenges }, now) => {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped, chain, feeCeilingOs, ...(passiveOnly ? { passiveOnly } : {}), now, buyerAccess: buyerAccess ?? { assertWallet() { counters.buyerAccess++; } }, ...RECEIPT_LIMITS,
       listingVerifier: verifier, service: { kind: 'fixed-text' },
-      dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
+      // The stand-in bridge sends nothing, so no write of it can cost more than the limit.
+      dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({ keepsFeeLimit: () => true }) },
         nativeSellerCommitment: commitment,
         ...(unpaid ? {} : { nativeAgreementPayment: native.source, sellerTransport,
           nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }) }),
@@ -189,9 +190,14 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   };
   // The `protocolTerms` that make a seeded row a native Agreement purchase bound to this world's own source.
   const nativeTerms = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: native.source.transportBinding };
+  // The saved state of a seeded native purchase whose signed Agreement CREATE cost can be read; the payment's fee limit needs it.
+  const debit = { type: 'balance', operation: 'remove', account: wallet.address, amount: 1 };
+  const createContent = { from: wallet.address, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, gcr_edits: [debit, debit] };
+  const createHash = sha256Hex(JSON.stringify(createContent));
+  const createdState = { protocol: { agreement: { signedProjection: { hash: createHash, content: createContent }, anchorReceipt: { transactionRef: { value: createHash } } } } };
   const rows = () => JSON.stringify(['operations', 'operation_events', 'write_coordinates', 'wallet_nonce_consumptions', 'approvals']
     .map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
-  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, nativeTerms, rows, tableCounts, contextReads, wallet,
+  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, nativeTerms, createdState, rows, tableCounts, contextReads, wallet,
     accountId, rebuild };
 }
 

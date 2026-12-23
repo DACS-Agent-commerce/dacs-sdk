@@ -45,6 +45,11 @@ const CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'
 const ALT_KEY = '0x' + 'c'.repeat(64);
 const SELLER_PROTOCOL = { jobId: 'TEST-job', transportBinding: { source: 'TEST-seller-transport' } };
 const NATIVE_PROTOCOL = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
+// The signed Agreement CREATE a native purchase keeps; the service counts what it cost before it hands out the payment.
+const DEBIT = { type: 'balance', operation: 'remove', account: WALLET, amount: 1 };
+const CREATE_CONTENT = { from: WALLET, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, gcr_edits: [DEBIT, DEBIT] };
+const CREATE_HASH = createHash('sha256').update(JSON.stringify(CREATE_CONTENT)).digest('hex');
+const AGREEMENT = { signedProjection: { hash: CREATE_HASH, content: CREATE_CONTENT }, anchorReceipt: { transactionRef: { value: CREATE_HASH } } };
 const store = { transaction, isUniqueViolation }, purposes = { APPROVE_PURCHASE: 'approve-purchase' };
 const ok = (response: any) => new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } });
 
@@ -116,7 +121,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const coordinates = createCoordinateStore({ db });
   const protocol = { available: true, assertBuyerAccess() {}, recheckCommitment: async () => {}, withNativePaymentLane: (_operation: any, work: () => any) => work(),
     assertSellerReceiptReservation() {}, nativePaymentTermsCancelled: async () => false, ...(o.sellerRecheck ? { recheck: o.sellerRecheck } : {}) };
-  // The per-write fee ceiling the cancel release is checked against.
+  // The fee ceiling the payment and the cancel release are checked against.
   const purchases = createPurchaseService({ db, ops, coordinates, config: { demAmountEncoding: 'os-string', nonceSlotProof: gate }, chain: chainApi, verifier, protocol, store, purposes,
     feeCeilingOs: '50000000000' });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date().toISOString());
@@ -125,7 +130,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: CHAIN } };
   const buy = (key: string) => {
     const protocolTerms = key !== 'one' ? NATIVE_PROTOCOL : o.sellerRecheck ? SELLER_PROTOCOL : null;
-    return ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: { k: key }, status: 'approved', state: { protocol: { commitment: { contentHash: CHAIN } } },
+    return ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: { k: key }, status: 'approved', state: { protocol: { commitment: { contentHash: CHAIN }, ...(protocolTerms === NATIVE_PROTOCOL ? { agreement: AGREEMENT } : {}) } },
       terms: { ...terms, ...(protocolTerms ? { protocol: protocolTerms } : {}) }, termsHash: CHAIN, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }).operation;
   };
   // Saves the coordinates and status the first purchase's row holds once its payment was handed to the wallet.
