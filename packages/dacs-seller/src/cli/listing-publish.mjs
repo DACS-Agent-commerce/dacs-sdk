@@ -195,7 +195,9 @@ async function publishStoredStages(run, effects) {
   earlyPublicationRunning(dataDirectory);
   let published;
   try { published = await effects.publisher(draft); } catch (error) {
-    // The core reports a refused CREATE as an indeterminate publication; once the command was asked to stop, the stop is the cause.
+    // The core reports a refused CREATE as an indeterminate publication. No room in the wallet journals is reported as itself, and
+    // once the command was asked to stop, the stop is the cause.
+    if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
     if (stopRequested() && error?.code !== 'seller_stopped') throw new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED, error);
     throw error;
   }
@@ -281,8 +283,8 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
- * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped,
- * listing_durability_failed and eb_history_unavailable.
+ * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped, seller_wallet_journal_full (nothing was
+ * signed for the CREATE; a rerun asks again), seller_not_ready, listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
   fetchImpl = globalThis.fetch, historyScanner = null }) {

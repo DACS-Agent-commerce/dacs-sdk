@@ -1,0 +1,387 @@
+// The room the seller keeps in its wallet journals for the orders it has accepted: the real wallet session and its artifact anchor
+// over real journal files with a small limit, a real purchase capacity and the scripted node. Every test counts the transaction
+// signatures made and the broadcasts the node got.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { jobId, jobRecords, journalRows } from './helpers/wallet-journal-room-world.mjs';
+import { roomShop } from './helpers/wallet-journal-room-shop.mjs';
+import { evidenceInput } from './helpers/seller-node-wallet-world.mjs';
+
+const { evidenceAt } = await import('./helpers/effect-path-controls.mjs');
+const { signInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
+
+const JOURNAL_FULL = 'seller_wallet_journal_full';
+// One order with no delivery evidence: four writes of six rows, each with eighteen rows kept for it.
+const ORDER_ROWS = 72, WRITE_ROWS = 18, STRAIGHT_ROWS = 6;
+const GIGABYTE = 1024 ** 3, MEGABYTE = 1024 ** 2;
+
+const historyRows = (shop) => journalRows(shop.world.directory).history.length;
+const since = (shop, before) => { const { signed, sent } = shop.counts(); return { signed: signed - before.signed, sent: sent - before.sent }; };
+const setAside = (report) => report.stores.map(({ rowsSetAside, bytesSetAside }) => ({ rows: rowsSetAside, bytes: bytesSetAside }));
+const minus = (left, right) => left.map((store, at) => ({ rows: store.rows - right[at].rows, bytes: store.bytes - right[at].bytes }));
+
+// The rows and bytes the records in `rows` that belong to one write take, per store, given what was stored before it.
+function written(before, after) {
+  const fresh = (store) => after[store].filter(({ key }) => !before[store].some((row) => row.key === key) && !/^(?:demo\/wallet|devnet\/(?:native-wallet|signer-reservation))\//.test(key));
+  return ['history', 'native', 'artifact'].map((store) => ({ rows: fresh(store).length, bytes: fresh(store).reduce((sum, { bytes }) => sum + bytes, 0) }));
+}
+
+for (const deliveryEvidence of [false, true]) {
+  test(`every kind of write stays inside the room kept for it, straight and sent twice${deliveryEvidence ? ', with delivery evidence on' : ''}`, async (t) => {
+    const shop = await roomShop(t, { deliveryEvidence }), { world } = shop;
+    // What the seller keeps for each kind, read from its own account while an accepted order gives its slots back unused.
+    const nothing = setAside(shop.report());
+    assert.equal(shop.accept(1), true);
+    const whole = setAside(shop.report());
+    shop.returned(1, PATHS.context);
+    const vetDone = setAside(shop.report());
+    shop.returned(1, PATHS.commitments);
+    const committed = setAside(shop.report());
+    shop.finish(1);
+    assert.deepEqual(setAside(shop.report()), nothing, 'a finished order keeps nothing');
+    const vets = minus(whole, vetDone), kept = { buyerVet: vets.map(({ rows, bytes }) => ({ rows: rows / 2, bytes: bytes / 2 })), commitment: minus(vetDone, committed) };
+    kept.sellerVet = kept.buyerVet;
+    const paid = minus(committed, nothing);
+    if (!deliveryEvidence) kept.delivery = paid;
+
+    const largest = await jobRecords(world.signer, jobId(2));
+    const inside = async (name, record, room, passes, how) => {
+      const before = journalRows(world.directory);
+      const answer = await shop.publishRecord(record, how);
+      assert.equal(answer.status, 'present', `${name}: ${answer.code ?? answer.reason}`);
+      const used = written(before, journalRows(world.directory));
+      assert.deepEqual(used.map(({ rows }) => rows), how?.twice ? [2 * STRAIGHT_ROWS, 1, 2] : [STRAIGHT_ROWS, 1, 1], `${name}: rows written`);
+      for (const [at, store] of ['history', 'native', 'artifact'].entries()) {
+        assert.ok(used[at].rows <= room[at].rows, `${name}: ${used[at].rows} ${store} rows of ${room[at].rows}`);
+        // One straight write takes at most its share: a third of the bytes kept for an order's write, half of a Listing's history bytes.
+        const share = how?.twice ? room[at].bytes : room[at].bytes / (store === 'history' ? passes : 3);
+        assert.ok(used[at].bytes <= share, `${name}: ${used[at].bytes} ${store} bytes of ${share}`);
+      }
+    };
+    if (deliveryEvidence) {
+      // The delivery's room is known from the run without delivery evidence; here the rest of the paid order's room is the evidence's.
+      const plain = await roomShop(t);
+      const empty = setAside(plain.report());
+      plain.accept(1);
+      plain.returned(1, PATHS.context);
+      plain.returned(1, PATHS.commitments);
+      kept.evidence = minus(paid, minus(setAside(plain.report()), empty));
+      await inside('evidence', largest.evidence, kept.evidence, 3);
+      await inside('evidence sent twice', (await jobRecords(world.signer, jobId(3))).evidence, kept.evidence, 3, { twice: true });
+      return;
+    }
+    const again = await jobRecords(world.signer, jobId(3));
+    for (const name of ['buyerVet', 'sellerVet', 'commitment', 'delivery']) {
+      assert.equal(kept[name][0].rows, WRITE_ROWS, `${name}: history rows kept`);
+      await inside(name, largest[name], kept[name], 3);
+      await inside(`${name} sent twice`, again[name], kept[name], 3, { twice: true });
+    }
+    // A Listing's room is held from the start of its publication: what it used so far plus what is still set aside for it.
+    const before = journalRows(world.directory), idle = setAside(shop.report());
+    await shop.missingListing({ size: 'largest', listingId: 'TEST-largest' });
+    const used = written(before, journalRows(world.directory)), left = minus(setAside(shop.report()), idle);
+    const listing = used.map(({ rows, bytes }, at) => ({ rows: rows + left[at].rows, bytes: bytes + left[at].bytes }));
+    assert.deepEqual(listing.map(({ rows }) => rows), [12, 1, 2], 'the rows kept for a Listing');
+    assert.ok(used[0].bytes <= listing[0].bytes / 2 && used[1].bytes <= listing[1].bytes / 3 && used[2].bytes <= listing[2].bytes / 3, JSON.stringify({ used, listing }));
+  });
+}
+
+test('an order accepted earlier is delivered however many later orders ask for room', async (t) => {
+  const shop = await roomShop(t, { limits: { maxRecords: 120 } });
+  assert.equal(shop.accept(1), true);
+  await shop.prepare(1);
+  for (let index = 2; index <= 7; index += 1) {
+    if (!shop.accept(index)) continue;
+    for (const name of ['buyerVet', 'sellerVet', 'commitment']) await shop.write(index, name);
+  }
+  const before = shop.counts();
+  assert.equal((await shop.deliver(1)).status, 'present');
+  assert.deepEqual(since(shop, before), { signed: 1, sent: 1 });
+});
+
+for (const [label, how, accepted, rows] of [['straight', {}, 4, 96], ['with every write sent twice', { twice: true }, 3, 144]]) {
+  test(`every accepted order is delivered in reverse order, ${label}, and the next new order is refused before anything is signed`, async (t) => {
+    const shop = await roomShop(t, { limits: { maxRecords: 200 } }), open = [];
+    for (let index = 1; index <= 12 && shop.accept(index); index += 1) { await shop.prepare(index, how); open.push(index); }
+    assert.equal(open.length, accepted, 'orders accepted');
+    const before = shop.counts();
+    assert.equal(shop.accept(20), false, 'the next new order is refused');
+    assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+    for (const index of open.reverse()) assert.equal((await shop.deliver(index, how)).status, 'present', `order ${index} is delivered`);
+    assert.deepEqual(since(shop, before), { signed: accepted, sent: how.twice ? 2 * accepted : accepted });
+    assert.equal(historyRows(shop), rows);
+  });
+}
+
+test('the room kept for an order is the same before and after a restart at every stage', async (t) => {
+  const shop = await roomShop(t), kept = [];
+  const sameAfterRestart = async (stage) => {
+    const { stores, ordersFit } = shop.report();
+    await shop.restart();
+    const again = shop.report();
+    assert.deepEqual({ stores: again.stores, ordersFit: again.ordersFit }, { stores, ordersFit }, stage);
+    kept.push(stores[0].rowsSetAside);
+  };
+  await sameAfterRestart('no order');
+  shop.accept(1);
+  await sameAfterRestart('accepted');
+  await shop.write(1, 'buyerVet');
+  await sameAfterRestart('one Vet record');
+  await shop.write(1, 'sellerVet');
+  shop.returned(1, PATHS.context);
+  await sameAfterRestart('both Vet records');
+  await shop.write(1, 'commitment', { stop: true });
+  await sameAfterRestart('a commitment stopped at its last check');
+  await shop.write(1, 'commitment');
+  shop.returned(1, PATHS.commitments);
+  await sameAfterRestart('the commitment');
+  await shop.write(1, 'delivery', { stop: true });
+  await sameAfterRestart('a delivery stopped at its last check');
+  assert.equal((await shop.deliver(1)).status, 'present');
+  await sameAfterRestart('delivered');
+  assert.deepEqual(kept, [0, 72, 66, 36, 33, 18, 15, 0]);
+});
+
+test('a write and its resend go out only when all their rows fit, and are never left signed and unsent', async (t) => {
+  const shop = await roomShop(t);
+  shop.accept(1);
+  await shop.prepare(1);
+  shop.accept(2);
+  await shop.prepare(2);
+  for (let free = 0; free < STRAIGHT_ROWS; free += 1) {
+    await shop.restart({ maxRecords: historyRows(shop) + free });
+    const before = shop.counts(), rows = journalRows(shop.world.directory);
+    const refused = await shop.write(1, 'delivery');
+    assert.deepEqual([refused.status, refused.code], ['refused', JOURNAL_FULL], `${free} free rows: ${refused.message ?? refused.reason}`);
+    assert.deepEqual(since(shop, before), { signed: 0, sent: 0 }, `${free} free rows`);
+    assert.deepEqual(journalRows(shop.world.directory), rows, `${free} free rows: nothing was stored`);
+  }
+  await shop.restart({ maxRecords: historyRows(shop) + STRAIGHT_ROWS });
+  const straight = shop.counts();
+  assert.equal((await shop.write(1, 'delivery')).status, 'present', 'six free rows');
+  assert.deepEqual(since(shop, straight), { signed: 1, sent: 1 });
+
+  // A resend signs no transaction: it sends the kept bytes, so the node's confirmations are counted too.
+  await shop.restart({});
+  await shop.missingDelivery(2);
+  for (const free of [0, 5]) {
+    await shop.restart({ maxRecords: historyRows(shop) + free });
+    const before = shop.counts(), rows = historyRows(shop), confirms = shop.world.node.confirms.length;
+    assert.equal((await shop.write(2, 'delivery')).code, JOURNAL_FULL, `${free} free rows for a resend`);
+    assert.deepEqual([since(shop, before), historyRows(shop), shop.world.node.confirms.length], [{ signed: 0, sent: 0 }, rows, confirms]);
+  }
+  await shop.restart({ maxRecords: historyRows(shop) + STRAIGHT_ROWS });
+  const resend = shop.counts();
+  await shop.write(2, 'delivery');
+  assert.deepEqual(since(shop, resend), { signed: 0, sent: 1 }, 'six free rows: the kept bytes are sent again');
+});
+
+test('a Listing never takes room kept for an open order', async (t) => {
+  // One order's room and one row less than a Listing needs beside it.
+  const shop = await roomShop(t, { limits: { maxRecords: ORDER_ROWS + 11 } });
+  shop.accept(1);
+  assert.equal((await shop.listing()).code, JOURNAL_FULL);
+  assert.deepEqual(shop.counts(), { signed: 0, sent: 0 });
+  await shop.restart({ maxRecords: ORDER_ROWS + 12 });
+  assert.equal((await shop.listing()).status, 'present');
+  await shop.prepare(1, { twice: true });
+  assert.equal((await shop.deliver(1, { twice: true })).status, 'present');
+});
+
+for (const short of ['history', 'native', 'artifact']) {
+  test(`a journal short of ${short} rows refuses a new order and a Listing and still delivers the open order`, async (t) => {
+    const shop = await roomShop(t);
+    shop.accept(1);
+    await shop.prepare(1);
+    const report = shop.report().stores, maxRecords = 200;
+    // Every row of this store that is neither used nor kept for the open order is taken.
+    const store = report.find((entry) => entry.store === short);
+    await shop.fill(short, maxRecords - store.rowsUsed - store.rowsSetAside);
+    await shop.restart({ maxRecords });
+    const before = shop.counts();
+    assert.equal(shop.accept(2), false);
+    assert.equal(shop.report().short, short);
+    assert.equal((await shop.listing()).code, JOURNAL_FULL);
+    assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+    assert.equal((await shop.deliver(1, { twice: true })).status, 'present');
+  });
+}
+
+test('a new order leaves room for the wallet\'s own rows before they are written', async (t) => {
+  // The rows of one order in the store, and the wallet's own that are overwritten in place.
+  for (const [store, orderRows, ownRows] of [['native', 4, 2], ['artifact', 8, 1]]) {
+    const maxRecords = 100, shop = await roomShop(t, { limits: { maxRecords } });
+    await shop.fill(store, maxRecords - orderRows - ownRows);
+    assert.equal(shop.fits(), true, store);
+    await shop.fill(store, 1);
+    assert.equal(shop.accept(1), false, store);
+    assert.equal(shop.report().short, store);
+  }
+});
+
+test('too little free disk space refuses a new order and a write before anything is signed', async (t) => {
+  const shop = await roomShop(t), { statfsSync } = fs;
+  shop.accept(1);
+  const freeDisk = (bytes) => { fs.statfsSync = () => ({ bavail: bytes, bsize: 1 }); syncBuiltinESMExports(); };
+  t.after(() => { fs.statfsSync = statfsSync; syncBuiltinESMExports(); });
+  freeDisk(GIGABYTE);
+  assert.equal(shop.fits(), true);
+  freeDisk(64 * MEGABYTE);
+  assert.equal(shop.accept(2), false);
+  assert.equal(shop.report().short, 'disk');
+  assert.equal((await shop.write(1, 'buyerVet')).status, 'present', 'an open order goes on');
+  freeDisk(8 * MEGABYTE - 1);
+  const before = shop.counts();
+  assert.equal((await shop.write(1, 'sellerVet')).code, JOURNAL_FULL);
+  assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+  freeDisk(8 * MEGABYTE);
+  assert.equal((await shop.write(1, 'sellerVet')).status, 'present');
+});
+
+test('payment evidence of a paid order is accepted when no free room is left, and a new order is refused before anything is signed', async (t) => {
+  // Three open orders with their commitments made: eighteen rows used and eighteen kept for each, which is the limit.
+  const shop = await roomShop(t), { world } = shop;
+  for (const index of [1, 2, 3]) { shop.accept(index); await shop.prepare(index); }
+  await shop.restart({ maxRecords: 3 * 2 * WRITE_ROWS });
+  const evidenceOf = async (label) => {
+    const before = shop.counts();
+    const answer = await evidenceAt(world.session.paymentEvidence, evidenceInput({ wallet: world.session }, label));
+    assert.deepEqual(since(shop, before), { signed: 1, sent: 1 }, `the payment evidence ${label} is signed and sent once: ${JSON.stringify(answer)}`);
+  };
+  const refused = shop.counts();
+  assert.equal(shop.accept(4), false, 'a new order is refused');
+  assert.deepEqual(since(shop, refused), { signed: 0, sent: 0 });
+  await evidenceOf('a');
+  await evidenceOf('b');
+  // A signature with no send, as a Vet record's or a presentation's, adds no row and is made too.
+  let signed = 0;
+  await signInPass({ runCreate: world.port.runCreate, operationId: 'TEST-vet-signature', lane: `job-${jobId(1)}`, operationClass: 'job-create', currentAuthorization: () => true },
+    (bytes) => { signed += 1; return world.signer.signBytes(bytes); }, Buffer.from('TEST-vet-record'));
+  assert.equal(signed, 1);
+  await shop.restart();
+  await evidenceOf('c');
+  assert.equal(shop.accept(4), false, 'a new order is still refused');
+  for (const index of [1, 2, 3]) {
+    const before = shop.counts();
+    assert.equal((await shop.deliver(index)).status, 'present', `order ${index} is delivered`);
+    assert.deepEqual(since(shop, before), { signed: 1, sent: 1 });
+  }
+});
+
+test('a Listing with room for its write but not for its resend is refused before it is stored and before the operator is asked', async (t) => {
+  let asked = 0;
+  const shop = await roomShop(t, { limits: { maxRecords: 11 }, manualOperator: () => { asked += 1; return true; } });
+  assert.equal((await shop.listing()).code, JOURNAL_FULL);
+  assert.deepEqual([asked, shop.counts(), journalRows(shop.world.directory)], [0, { signed: 0, sent: 0 }, { history: [], native: [], artifact: [] }]);
+  await shop.restart({ maxRecords: 12 });
+  assert.equal((await shop.listing()).status, 'present');
+  assert.deepEqual([asked, shop.counts()], [1, { signed: 1, sent: 1 }]);
+});
+
+test('a Listing that is missing on the chain keeps its room while orders are accepted, and its resend blocks no delivery', async (t) => {
+  // Six rows used and six kept for the Listing, and one order's room.
+  const shop = await roomShop(t, { limits: { maxRecords: 12 + ORDER_ROWS } }), { node } = shop.world, answers = node.reply;
+  await shop.missingListing();
+  await shop.restart({ maxRecords: 12 + ORDER_ROWS - 1 });
+  assert.equal(shop.accept(1), false, 'an order never takes the Listing\'s room');
+  await shop.restart({ maxRecords: 12 + ORDER_ROWS });
+  assert.equal(shop.accept(1), true);
+  assert.equal(shop.accept(2), false);
+  // The order's first write settles the wallet's lane: it sends the Listing again, and then the chain has it.
+  const missing = node.reply, before = shop.counts();
+  node.reply = (row) => {
+    if (row.body?.params?.[0]?.extra !== 'broadcastTx') return missing(row);
+    node.reply = answers;
+    return answers?.(row);
+  };
+  await shop.prepare(1);
+  assert.equal((await shop.deliver(1)).status, 'present');
+  assert.deepEqual(since(shop, before), { signed: 4, sent: 5 }, 'four writes and the Listing\'s one resend');
+});
+
+// Two paid orders whose commitments are made, and a limit of just their room. Order 1's delivery then stops at its last check five
+// times, with the same bytes each time: fifteen rows, so one more pass would go past the eighteen kept for it.
+async function stoppedFiveTimes(t) {
+  const shop = await roomShop(t);
+  for (const index of [1, 2]) { shop.accept(index); await shop.prepare(index); }
+  const limit = historyRows(shop) + 2 * WRITE_ROWS;
+  await shop.restart({ maxRecords: limit });
+  for (let stops = 1; stops <= 5; stops += 1) await shop.write(1, 'delivery', { stop: true });
+  assert.equal(historyRows(shop), limit - 2 * WRITE_ROWS + 15);
+  return { shop, limit };
+}
+// Order 2 uses all eighteen of its rows: two stops, the write, and its one resend.
+async function deliverWithEveryRow(shop) {
+  for (let stops = 1; stops <= 2; stops += 1) await shop.write(2, 'delivery', { stop: true });
+  const before = shop.counts();
+  assert.equal((await shop.deliver(2, { twice: true })).status, 'present', 'order 2 is delivered');
+  assert.deepEqual(since(shop, before), { signed: 1, sent: 2 });
+}
+
+test('an order whose write keeps stopping takes no room of another paid order', async (t) => {
+  const { shop, limit } = await stoppedFiveTimes(t), before = shop.counts();
+  assert.equal((await shop.write(1, 'delivery')).code, JOURNAL_FULL, 'its next pass is refused before it signs');
+  assert.equal(shop.accept(3), false, 'a new order is refused');
+  assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+  await deliverWithEveryRow(shop);
+  assert.equal(historyRows(shop), limit - 3, 'only the three rows order 1 has left are free');
+  const after = shop.counts();
+  assert.equal((await shop.write(1, 'delivery')).code, JOURNAL_FULL, 'which is not a whole pass');
+  assert.deepEqual(since(shop, after), { signed: 0, sent: 0 });
+});
+
+test('an order past its own room goes ahead from free room alone, and another paid order keeps its own', async (t) => {
+  const { shop, limit } = await stoppedFiveTimes(t);
+  await shop.restart({ maxRecords: limit + 3 });
+  const before = shop.counts();
+  assert.equal((await shop.deliver(1)).status, 'present', 'three free rows beside its last three are a whole pass');
+  assert.deepEqual(since(shop, before), { signed: 1, sent: 1 });
+  await deliverWithEveryRow(shop);
+  assert.equal(historyRows(shop), limit + 3);
+});
+
+test('a new order leaves room for one more pass of an open order whose write keeps stopping', async (t) => {
+  const shop = await roomShop(t);
+  shop.accept(1);
+  await shop.prepare(1);
+  for (let stops = 1; stops <= 5; stops += 1) await shop.write(1, 'delivery', { stop: true });
+  // Three of the eighteen rows are left, which is less than the six of a pass.
+  const enough = historyRows(shop) + STRAIGHT_ROWS + ORDER_ROWS;
+  await shop.restart({ maxRecords: enough - 1 });
+  assert.equal(shop.accept(2), false);
+  await shop.restart({ maxRecords: enough });
+  assert.equal(shop.accept(2), true);
+  assert.equal((await shop.deliver(1)).status, 'present');
+});
+
+test('the room a running pass has taken counts until the pass ends', async (t) => {
+  const shop = await roomShop(t), { node } = shop.world;
+  // A Listing stopped four times has used all twelve of its rows, so its next pass runs in free room.
+  for (let stops = 1; stops <= 4; stops += 1) await shop.listing({ stop: true });
+  assert.equal(historyRows(shop), 12);
+  await shop.restart({ maxRecords: 12 + ORDER_ROWS + STRAIGHT_ROWS - 1 });
+  assert.equal(shop.fits(), true, 'an order fits before the pass');
+  let reached, release;
+  const atConfirm = new Promise((resolve) => { reached = resolve; }), held = new Promise((resolve) => { release = resolve; }), answers = node.reply;
+  node.reply = async (row) => {
+    if (row.body?.params?.[0]?.extra === 'confirmTx') { reached(); await held; }
+    return answers?.(row);
+  };
+  const pass = shop.listing({ stop: true });
+  await atConfirm;
+  assert.equal(shop.accept(1), false, 'not while the pass may still write');
+  release();
+  await pass;
+  node.reply = answers;
+  assert.equal(shop.accept(1), true, 'the stopped pass gave its room back');
+});
+
+test('a write whose room was taken while the operator decided is refused before it is signed', async (t) => {
+  // Another writer of the same journal takes one row while the operator decides, so the pass asks again before it opens.
+  const shop = await roomShop(t, { limits: { maxRecords: 12 }, manualOperator: async () => { await shop.fill('history', 1); return true; } });
+  assert.equal((await shop.listing()).code, JOURNAL_FULL);
+  assert.deepEqual(shop.counts(), { signed: 0, sent: 0 });
+});
