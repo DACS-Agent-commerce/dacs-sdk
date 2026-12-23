@@ -1,19 +1,23 @@
 // `dacs-seller status`: what it shows of a seller data directory, the bounds on what it reads, and that it only reads. Status runs
 // through `main` in this process under the guard fixture, unless a test runs the bin in a child. The read spy is imported first,
-// so every SQLite open of the seller modules loaded below is recorded; the start harness runs `start` in a child process,
-// which then holds the state lock.
+// so the seller modules loaded below use the counting SQLite constructors. The start harness runs `start` in a child
+// process, which then holds the state lock.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installStatusReadSpy, snapshotTree, writesWith } from './helpers/status-read-spy.mjs';
 import { importSellerKey, loaderSpy } from './helpers/seller-key-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
+
+// Capture the first require before the seller imports. A later ESM import could replace the constructor and hide a missed open.
+const { DatabaseSync: RequiredDatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 
 // The key module loads first, with its secret loader served by the spy; then the start harness registers its redirects.
 await importSellerKey();
@@ -77,6 +81,18 @@ async function readOnlyStatus(t, ...trees) {
 // A lock record in the lock's own format for `fields` over this host and boot.
 const lockRecord = (fields) => `${JSON.stringify({ format: LOCK_FORMAT, host: hostname(), process: randomUUID(), pid: process.pid,
   namespace: { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: Date.now(), ...fields })}\n`;
+
+test('the status spy records opens from the first require of node:sqlite', () => {
+  const spy = installStatusReadSpy();
+  try {
+    new RequiredDatabaseSync(':memory:').close();
+    new RequiredDatabaseSync(':memory:', { readOnly: true }).close();
+  } finally { spy.restore(); }
+  assert.deepEqual(spy.sqliteOpens(), [
+    { path: ':memory:', readonly: false },
+    { path: ':memory:', readonly: true },
+  ]);
+});
 
 test('status reports guard, KILL, lock holder and pending asks, while start runs and while it is stopped', { timeout: 120_000 }, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
@@ -316,4 +332,47 @@ test('status shows the suspensions section unreadable, with no rows, when a susp
   const foreign = await status(dataDirectory);
   assert.deepEqual({ status: foreign.status, lines: foreign.lines.slice(2, 4) }, { status: 0, lines: ['suspensions: unreadable{foreign-entry}', 'lock: absent'] });
   for (const run of [corrupt, foreign]) assert.equal(run.lines.includes('suspensions: ok'), false);
+});
+
+test('the status spy records node:sqlite opens through ESM and require in order', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const spy = installStatusReadSpy();
+  try {
+    new DatabaseSync(':memory:').close();
+    const sqlite = createRequire(import.meta.url)('node:sqlite');
+    const db = new sqlite.DatabaseSync(':memory:', { readOnly: true });
+    try { assert.ok(db instanceof DatabaseSync); } finally { db.close(); }
+  } finally { spy.restore(); }
+  assert.deepEqual(spy.sqliteOpens(), [
+    { path: ':memory:', readonly: false },
+    { path: ':memory:', readonly: true },
+  ]);
+});
+
+test('the status spy counts a deferred database only when it opens', async () => {
+  const spy = installStatusReadSpy();
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:', { open: false });
+    assert.deepEqual(spy.sqliteOpens(), []);
+    db.open();
+    db.close();
+    assert.deepEqual(spy.sqliteOpens(), [{ path: ':memory:', readonly: false }]);
+  } finally { spy.restore(); }
+});
+
+test('the status spy excludes imports and database opens outside its window', async () => {
+  const { default: Database } = await import('better-sqlite3');
+  const { DatabaseSync } = await import('node:sqlite');
+  new DatabaseSync(':memory:').close();
+  const spy = installStatusReadSpy();
+  try {
+    await import('node:sqlite');
+    assert.deepEqual(spy.sqliteOpens(), []);
+    new Database(':memory:').close();
+  } finally { spy.restore(); }
+  new DatabaseSync(':memory:').close();
+  new Database(':memory:').close();
+  spy.restore();
+  assert.deepEqual(spy.sqliteOpens(), [{ path: ':memory:', readonly: false }]);
 });

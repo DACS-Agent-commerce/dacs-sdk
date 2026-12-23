@@ -4,8 +4,10 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { createDelegatedPurchaseApprovalReader, PURCHASE_STATE_SCHEMA } from '../src/index.mjs';
 import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
-import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { LOADING_MODULES, closureOf, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
 import { validateFiles } from '../../../scripts/release-checks.mjs';
 
 test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
@@ -93,8 +95,6 @@ test('the packed client ships no session key or wire authentication module, and 
     assert.equal(manifest.files.includes(retired), false);
     assert.equal(existsSync(join(packageDir, retired)), false);
   }
-  assert.equal(entryPointClosure().includes('src/dacs/session-delegation-revision.mjs'), false);
-  assert.equal(manifest.files.includes('src/dacs/session-delegation-revision.mjs'), false);
   assert.equal(existsSync(join(packageDir, 'src/dacs/keyless-brands.mjs')), true);
   const { app, run } = installPackedPair(t);
   for (const retired of removed) assert.equal(existsSync(join(app, 'node_modules/@kynesyslabs/dacs-client', retired)), false, retired);
@@ -108,6 +108,31 @@ test('the packed client ships no session key or wire authentication module, and 
     assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
   `);
   run(process.execPath, ['keyless-brands.mjs'], app);
+});
+
+test('the packed client ships the approval reader and the delegation revision it reads, and the reader reaches no key, signing or wire authentication module and takes no signer', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const READER = 'src/host/delegated-approval-reader.mjs', REVISION = 'src/dacs/session-delegation-revision.mjs';
+  for (const path of [READER, REVISION]) assert.ok(manifest.files.includes(path), `${path} is listed in files`);
+  assert.ok(entryPointClosure().includes(READER), 'the reader is reached from a package entry point');
+  const reached = closureOf([READER]);
+  assert.ok(reached.includes(REVISION), 'the reader reaches the revision');
+  const named = /(?:session-keys|wire-authentication|transport-auth|keystore-[a-z-]+|node-wallet-session|effect-boundary|sdk-provider|paid-approval|keyless-(?:agreement|inner)-transport)\.mjs$/;
+  const keyed = /createPrivateKey|generateKeyPair|privateKey|secretKey|mnemonic|passphrase|import\s*\{[^}]*\bsign\b[^}]*\}\s*from\s*['"]node:crypto['"]/;
+  const offending = paths => paths.filter(path => named.test(path) || keyed.test(readFileSync(join(packageDir, path), 'utf8')));
+  assert.deepEqual(offending(reached), []);
+  // Two modules it reaches can call a signer their caller gives them. The reader imports neither, names no signer and takes none.
+  assert.doesNotMatch(readFileSync(join(packageDir, READER), 'utf8'), /endpoint-proof|storage-write-recovery|\b(?:signer|sign)\b/);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(PURCHASE_STATE_SCHEMA);
+  const inputs = { db, accountId: 'TEST-buyer', purchaseId: `pur_${'0'.repeat(16)}`, binding: {} };
+  const reader = createDelegatedPurchaseApprovalReader(inputs), missing = { current: false, code: 'approval_missing' };
+  assert.deepEqual([reader.readBeginState(inputs.purchaseId), reader.read(inputs.purchaseId)], [missing, missing]);
+  assert.throws(() => createDelegatedPurchaseApprovalReader({ ...inputs, signer: { sign() { assert.fail('a signer was called'); } } }), { name: 'TypeError', message: 'approval_reader_invalid' });
+  // The same check finds the modules that open the wallet's key.
+  const wallet = offending(closureOf(['src/wallet/node-wallet-session.mjs']));
+  for (const path of ['src/wallet/node-wallet-session.mjs', 'src/wallet/keystore-file.mjs']) assert.ok(wallet.includes(path), path);
 });
 
 test('the packed client has no keyless boundary subpath, and its installed root exports no seller session key creator', t => {

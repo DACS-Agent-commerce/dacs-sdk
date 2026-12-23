@@ -89,13 +89,9 @@ test('issuance is recorded from the selected walletFactory journal and from the 
   assert.deepEqual(outcomes(transportOnly), ['unknown'], 'the transport journal marks a request that selects no journal');
 });
 
-test('two overlapping wallet requests run one at a time, each in its own attempt with its own settlement', async t => {
-  let active = 0, mostActive = 0;
-  const approve = settlingApproval({ gate: async () => {
-    active++; mostActive = Math.max(mostActive, active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
-  } });
+test('two overlapping wallet requests each get their own approval attempt and their own settlement', async t => {
+  // The gate yields once so the two requests overlap inside the approver; nothing queues them.
+  const approve = settlingApproval({ gate: () => new Promise(resolve => setImmediate(resolve)) });
   const world = await settlingWorld(t, { approve });
   withheldAcknowledgement(world);
   const write = await preparedWrite(world);
@@ -103,9 +99,12 @@ test('two overlapping wallet requests run one at a time, each in its own attempt
   const [sent, signed] = await Promise.all([sendWrite(world, write), write.wallet.request({ method: 'sign', params: ['TEST-overlapping-message'] })]);
   assert.equal(sent.success, false, 'the write whose acknowledgement was lost fails');
   assert.equal(signed.success, true, JSON.stringify(signed));
-  assert.equal(mostActive, 1, 'the approver never saw two requests at once');
-  assert.deepEqual(approve.settled.slice(settledBefore).map(({ request, outcome }) => [request.method, outcome]).sort(), [['sendTransaction', 'unknown'], ['sign', 'released']],
-    'the write is unknown, and the signature that overlapped it is released: it did not inherit the write\'s issuance');
+  const settled = approve.settled.slice(settledBefore);
+  const settlementsOf = method => settled.filter(({ request }) => request.method === method).map(({ outcome }) => outcome);
+  assert.equal(settled.length, 2, 'each request has exactly one settlement');
+  assert.deepEqual(settlementsOf('sendTransaction'), ['unknown'], 'the write whose acknowledgement was lost is settled unknown, once');
+  assert.deepEqual(settlementsOf('sign'), ['released'],
+    'the signature that overlapped the write is settled released, once: it did not inherit the write\'s issuance');
 });
 
 test('a settlement error or a logger error never puts the message, nested cause or thrown-object text on stdout or stderr, and the wallet result is unchanged', async t => {

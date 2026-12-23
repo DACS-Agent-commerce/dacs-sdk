@@ -690,7 +690,7 @@ describe("testnet wallet-spend authority service", () => {
       ]);
     });
 
-    it("a DEM hold recorded before a restart keeps its planned nonce and is released once the chain shows that nonce used", async () => {
+    it("a DEM hold recorded before a restart keeps its planned nonce and stays held after the chain shows that nonce used", async () => {
       const node = await approvedNode();
       const settings = await withDemLane();
       const first = await startDem(settings);
@@ -711,11 +711,15 @@ describe("testnet wallet-spend authority service", () => {
       node.state.history = [selfAfterPlanned, selfAtPlanned];
       node.state.accountNonce = CONFIRMED_NONCE + 1;
       pastLease();
-      await expect(client.reconcile(demosHold(), { disposition: "not-invoked", evidenceHash: "9".repeat(64) }))
-        .resolves.toBe("released");
-      await expect(client.reserve(demosHold("job-two"))).resolves.toMatchObject({ status: "reserved" });
-      expect(headState(settings.demDirectory).reservations.find(({ reservation }) => reservation.jobId === "job-two"))
-        .toMatchObject({ plannedTransferNonce: CONFIRMED_NONCE + 2 });
+      for (const disposition of ["not-invoked", "terminal-absent"] as const) {
+        await expect(client.reconcile(demosHold(), { disposition, evidenceHash: "9".repeat(64) }))
+          .rejects.toMatchObject(rejected);
+      }
+      await expect(client.reserve(demosHold("job-two")))
+        .resolves.toEqual({ status: "denied", reason: "concurrency-limit" });
+      expect(headState(settings.demDirectory).reservations).toEqual([
+        expect.objectContaining({ stage: "reserved", plannedTransferNonce: CONFIRMED_NONCE }),
+      ]);
     });
 
     it("a DEM hold binds the planned nonce from a node that answers the account nonce as { nonce }", async () => {

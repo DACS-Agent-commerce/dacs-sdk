@@ -14,19 +14,21 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
 
 /**
  * One scripted node. `now` is the world's wall clock; blocks are stamped at least two seconds apart and never before it. `onApply(entry, bytes)`
- * is told of each signed transaction that reaches the node, with the exact bytes when it came through `receive`.
+ * is told of each signed transaction that reaches the node, with the exact bytes when it came through `receive`. With `stampedAt(kind, now)`
+ * each block is stamped with that time instead, in whole seconds; `kind` is the CREATE's artifact kind, or `native` for a transfer.
  * Returns `fetchImpl` (the node's RPC), `reader` (the SR-2 adapter over it), `pay` (a buyer transfer), `create` (a CREATE the seller's wallet
  * signs; the node does not know it until it is sent), `receive` (the exact bytes a wallet broadcasts: applied once per nonce), `apply` (a
  * signed transaction that reaches the node), the reads the wallet journal needs: `accountNonce`, `transactionState`, `blockHeight`, and
  * `retain()` / `restore(state)`, which carry the node's records to a node in another process.
  */
-export function scriptedDemosNode(now, { onApply = () => {} } = {}) {
+export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } = {}) {
   const chain = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
   const blocks = [{ number: 0, status: 'confirmed', hash: chain, content: { timestamp: 0, ordered_transactions: [] }, validation_data: { simulated: true, chainIdentity: chain } }];
   const transactions = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), applied = [];
   let clock = Math.ceil(now() / 1000);
   const include = (transaction) => {
-    clock = Math.max(clock + BLOCK_SPACING_S, Math.ceil(now() / 1000));
+    clock = stampedAt === null ? Math.max(clock + BLOCK_SPACING_S, Math.ceil(now() / 1000))
+      : Math.floor(stampedAt(transaction.content.data[1].metadata?.artifactKind ?? transaction.content.type, now()) / 1000);
     const number = blocks.length;
     blocks.push({ number, status: 'confirmed', hash: core.sha256Hex(`TEST-block:${number}:${transaction.hash}`), content: { timestamp: clock, ordered_transactions: [transaction.hash] },
       validation_data: { simulated: true, chainIdentity: chain } });

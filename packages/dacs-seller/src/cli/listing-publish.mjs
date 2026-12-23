@@ -11,8 +11,8 @@ import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesysla
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
-import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, isReportableTitle, logicalListingAddress, normalizeDemAmount,
-  purchaseSupport } from '../dacs/listing.mjs';
+import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize, isReportableTitle,
+  logicalListingAddress, normalizeDemAmount, purchaseSupport } from '../dacs/listing.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
@@ -110,14 +110,19 @@ function assertSameAttempt([intent], config, claim) {
   if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim))) throw listingRefusal('listing_terms_differ_from_attempt');
 }
 
+// The Listing draft of stage 1's `intent` with `identityBundle` as its seller's identity.
+const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
-// unsigned identity bundle and its presentation message are built from it. Nothing is signed.
+// unsigned identity bundle and its presentation message are built from it. Nothing is signed. A Listing too large to store
+// once signed is refused listing_too_large before stage 1, so no attempt is left that a shortened seller.json would differ from.
 async function publishIntent({ dataDirectory, config, claim }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
   const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
+  const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
+  await assertListingFitsStorage(intentDraft(intent, identityBundleAtSignedSize(bundle)));
   earlyPublicationRunning(dataDirectory);
-  await publishListingStage(dataDirectory, listingId, 1, { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS,
-    unsignedIdentityBundle: bundle, bundleHash, message });
+  await publishListingStage(dataDirectory, listingId, 1, intent);
 }
 
 // The signed rail record and verified deployment reader the effects need: the loader's, or the explicit pair. A mixed or
@@ -174,7 +179,7 @@ async function publishStoredStages(run, effects) {
     earlyPublicationRunning(dataDirectory);
     const presentationSignature = await effects.signPresentation(intent);
     const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
-    const draft = buildListingDraft({ ...intent.terms, identityBundle, listingVersion: intent.listingVersion, notBefore: intent.notBefore, notAfter: intent.notAfter });
+    const draft = intentDraft(intent, identityBundle);
     if (!purchaseSupport(draft).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
     await publishListingStage(dataDirectory, listingId, 3, { draft });
   }
@@ -190,7 +195,9 @@ async function publishStoredStages(run, effects) {
   earlyPublicationRunning(dataDirectory);
   let published;
   try { published = await effects.publisher(draft); } catch (error) {
-    // The core reports a refused CREATE as an indeterminate publication; once the command was asked to stop, the stop is the cause.
+    // The core reports a refused CREATE as an indeterminate publication. No room in the wallet journals is reported as itself, and
+    // once the command was asked to stop, the stop is the cause.
+    if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
     if (stopRequested() && error?.code !== 'seller_stopped') throw new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED, error);
     throw error;
   }
@@ -273,11 +280,11 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * `readDeploymentEvidence`. `fetchImpl` is the node connection's fetch; `historyScanner` replaces the keyless history scanner.
  * Throws, among others, kit_operation_guard_off, runtime_unsupported, SellerConfigError refusals (assertTp1ListingTerms'
  * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
- * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_evidence_unavailable,
+ * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
- * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped,
- * listing_durability_failed and eb_history_unavailable.
+ * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped, seller_wallet_journal_full (nothing was
+ * signed for the CREATE; a rerun asks again), seller_not_ready, listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
   fetchImpl = globalThis.fetch, historyScanner = null }) {

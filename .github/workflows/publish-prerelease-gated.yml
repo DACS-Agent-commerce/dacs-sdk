@@ -115,6 +115,10 @@ jobs:
           npm run host:build
           npm run generator:build
 
+      # The real consume test in `npm test` installs this npm client from npm's cache; `npm ci` does not cache it.
+      - name: Cache the pinned release npm client
+        run: npm cache add npm@11.19.0
+
       - name: Conformance, types and tests
         run: |
           npm run conformance:sync

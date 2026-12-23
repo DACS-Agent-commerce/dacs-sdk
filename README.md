@@ -660,7 +660,7 @@ the two values must match rather than silently defaulting or dropping the
 configured discriminator.
 
 The inclusion wait is bounded independently of the broadcast response and never
-starts a second SDK broadcast. Demos SDK 4.0.34 sets a default deadline of
+starts a second SDK broadcast. Demos SDK 4.0.35 sets a default deadline of
 120 seconds per HTTP attempt. It can retry reads but sends `broadcastTx` only
 once. If the acknowledgement is lost, keep the marker and checkpoint and
 reconcile the original transaction hash with read-only queries. Stopping the
@@ -1107,7 +1107,7 @@ used without pulling in `demosdk`:
 | --- | --- | --- |
 | `@kynesyslabs/dacs` | optional (`createAgent` needs `demosdk`) | pure verification, or building live agents |
 | `@kynesyslabs/dacs/substrate` | optional (lazy at runtime; `initialize()`/`connect()` need `demosdk`) | Demos adapter (`DemosAdapter`); importing, constructing, and explicit-owner HTTP scans work without `demosdk`; `raw` is available after `await adapter.initialize()` or `await adapter.connect()` |
-| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.34 | a check before each signature and send of one connected demosdk wallet |
+| `@kynesyslabs/dacs/write-attempt-guard` | yes, exactly 4.0.35 | a check before each signature and send of one connected demosdk wallet |
 | `@kynesyslabs/dacs/cli` | no by default | read-only doctor helpers |
 | `@kynesyslabs/dacs/rails` | no | x402 buyer settlement and seller paywall, evm-erc20, provider-injected AP2 and Solana SPL safety cores, and optional AP2 admission/provider/replay adapters |
 | `@kynesyslabs/dacs/registry` | no | resolve steward-signed rails/recipes; rail dispatch |
@@ -1171,7 +1171,7 @@ Install it right after connecting the wallet. It supports ed25519 wallets only;
 another algorithm, and the deprecated raw-key signers `tx.signWithAlgorithm`,
 `transactions.sign`/`signWithAlgorithm` and `DemosTransactions.sign`/`signWithAlgorithm`,
 refuse with `write_attempt_unsupported_signer`. The guard was reviewed against
-demosdk 4.0.34 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
+demosdk 4.0.35 and the Axios 1.22.0 ESM module that demosdk itself resolves; it
 checks requests on that Axios copy. Install exactly those versions, with one
 Axios copy that both demosdk and `@kynesyslabs/dacs` resolve (npm's usual
 hoisted layout). With any other demosdk, a separate Axios copy under demosdk,
@@ -1224,8 +1224,8 @@ Registry/container acceptance writes evidence to the new directory passed to
 retain partial evidence in that directory. Power loss or SIGKILL can leave the
 reserved directory empty, and the temporary copies staged under the runner's
 temporary directory may not survive a reboot. Run on a host with Docker/Compose,
-curl 8.4+ and GNU mv. Create the parent first and choose a fresh output
-directory for each run:
+curl 8.4+, GNU mv, Node.js `^22.22.2 || ^24.15.0` and npm. Create the parent
+first and choose a fresh output directory for each run:
 
 ```sh
 mkdir -p registry-container-artifacts
@@ -1233,9 +1233,11 @@ review_parent=$(mktemp -d registry-container-artifacts/review.XXXXXX)
 npm run acceptance:registry-container -- --output-dir "$review_parent/evidence"
 ```
 
-The ignored `registry-container-artifacts/` path keeps evidence out of the Git
-worktree. A directory outside the repository also works; other in-repository
-paths appear as untracked files.
+The ignored `registry-container-artifacts/` path keeps evidence from becoming
+untracked package inputs. A directory outside the repository also works. Other
+nonignored in-repository output paths appear as untracked files and make
+`npm run package:verify` refuse packaging until those files are added, ignored
+or removed.
 Acceptance requires explicit completion and consistent policy outcomes. npm HTTP
 responses have byte and time limits. Commands wrapped with `run_bounded` have
 deadlines. Failed runs retain collected evidence, including structured
