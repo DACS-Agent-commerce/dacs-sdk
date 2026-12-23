@@ -935,6 +935,7 @@ function consumerWalletPrelude(app, endpoint = 'https://rpc.example.invalid/') {
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs', 'payment-evidence-approval-double.mjs']) {
     cpSync(new URL(`../../dacs-client/test/helpers/${name}`, import.meta.url), join(app, name));
   }
+  cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
@@ -943,6 +944,7 @@ function consumerWalletPrelude(app, endpoint = 'https://rpc.example.invalid/') {
     import { realpathSync } from 'node:fs';
     import { pathToFileURL } from 'node:url';
     import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
+    import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from './node-transaction-answer.mjs';
     installPurchaseAdmissionHook(); (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
     const fromSeller = createRequire(realpathSync('node_modules/@kynesyslabs/dacs-seller/package.json'));
     const clientEntry = realpathSync(fromSeller.resolve('@kynesyslabs/dacs-client/node-wallet'));

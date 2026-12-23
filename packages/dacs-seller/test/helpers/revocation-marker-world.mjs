@@ -4,7 +4,7 @@ import { sellerWalletWorld } from './sr2-live-fixture.mjs';
 
 // The world's client fixtures install the purchase-admission double first, so every module that reaches the client loads after it.
 const { contentHash, encodeAddressSegment, signComponentArtifact } = await import('@kynesyslabs/dacs');
-const { productionObserveIdentity, registeredSource, resign } = await import('./sr2-live-fixture.mjs');
+const { answerRicher, productionObserveIdentity, registeredSource, resign } = await import('./sr2-live-fixture.mjs');
 const { readbackFixture } = await import('./sr2-readback-fixture.mjs');
 const { NOW, JOB, protocolFixture, seller } = await import('./protocol-fixture.mjs');
 const { createNodeChainReaders } = await import('../../src/devnet-demo/node-chain-readers.mjs');
@@ -13,7 +13,8 @@ const { listingRevocationProblem } = await import('../../src/dacs/session-admiss
 const fx = await protocolFixture();
 
 /**
- * A seller wallet world whose source serves the seller's signed revocation marker for the fixture Listing at its marker address.
+ * A seller wallet world whose source serves the seller's signed revocation marker for the fixture Listing at its marker address, in
+ * richer answers than a TP-1 node gives (answerRicher), because the marker reader holds no signed CREATE to compare.
  * `alterMarker(marker)` (sync or async) changes the signed marker before it is written into the fixture's CREATE, `change(fixture)` changes the
  * fixture after it is signed, and with `storageMiss` the node answers every native storage read 404.
  * The world records each `readRpc` call of its readers in `world.rpc` as `{ path, body, options }`; `world.answer(path, body, options)`,
@@ -29,6 +30,7 @@ export async function markerWorld(t, { change = () => {}, storageMiss = false, a
   const logicalAddress = `dacs1-revoked:${encodeAddressSegment(seller.claim)}:${listingPin.listingId}:v${listingPin.version}`;
   const f = readbackFixture({ logicalAddress, artifact: marker, artifactKind: 'RevocationMarker' });
   resign(f, (content) => { content.network = source.pins.network; content.chainIdentity = source.pins.chainIdentity; content.data[1].metadata.networkBinding = structuredClone(source.transportBinding); });
+  answerRicher(f);
   change(f);
   Object.assign(world, { fixture: f, listingPin, marker, logicalAddress, rpc: [], answer: null });
   const served = registeredSource(world, { fixture: f });

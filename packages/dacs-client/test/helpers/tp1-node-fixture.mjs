@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { createAuthorityFixture } from '../fixtures/tp1-authority-reader.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 import { recordingApproval } from './payment-evidence-approval-double.mjs';
@@ -42,6 +43,8 @@ export function scriptedNode() {
       .slice(options.offset, options.offset + options.limit).map(tx => ({ ...row, programName: query, storageAddress: tx.content.to }));
     return answer;
   };
+  const applied = tx => nodeTransactionAnswer(tx, { blockNumber: node.blockOf(tx) });
+  const storageHistory = address => [...node.applied.values()].filter(tx => tx.content.from === address && tx.content.type === 'storageProgram').reverse().map(applied);
   node.fetch = async (url, init) => {
     const body = init.body === undefined ? null : JSON.parse(init.body), call = body?.params[0];
     const row = { url: String(url), body, headers: { ...init.headers }, redirect: init.redirect };
@@ -54,8 +57,7 @@ export function scriptedNode() {
       const address = new URL(url).pathname.split('/storage-program/')[1];
       const created = [...node.applied.values()].find(tx => tx.content.to === address && tx.content.data?.[0] === 'storageProgram');
       if (!created) return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
-      const operation = created.content.data[1];
-      answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
+      answer = nodeStorageAnswer(created);
     } else if (body.method === 'nodeCall') {
       const { message, data } = call;
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
@@ -66,7 +68,8 @@ export function scriptedNode() {
       else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: node.blockOf(node.applied.get(data.hash)) }) : { result: 400, response: 'error' };
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error' };
+      else if (message === 'getTransactionHistory') answer = ok(nodeHistoryPage(storageHistory(data.address), data));
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));

@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +18,8 @@ import {
   logicalToStorageProgramName,
   sha256Hex,
 } from "../../src/canonical/index.js";
+
+import { nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
 
 const WALLET = `0x${"ab".repeat(32)}`;
 let fixtureId = 0;
@@ -202,7 +205,7 @@ async function makeAdapter(options?: {
       .reverse()
       .find(([, item]) => item.payload.storageAddress === address);
     if (!entry) throw notFound();
-    const [txRef, { payload }] = entry;
+    const [, { payload }] = entry;
     return {
       success: true,
       storageAddress: address,
@@ -210,9 +213,6 @@ async function makeAdapter(options?: {
       programName: payload.programName,
       data: payload.data,
       metadata: payload.metadata,
-      createdByTx: txRef,
-      lastModifiedByTx: txRef,
-      interactionTxs: [txRef],
     };
   });
   raw.storagePrograms.sign = vi.fn(
@@ -627,6 +627,60 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(receipt).toMatchObject({ state: "read-visible" });
     await expect(adapter.verifyDemosWriteEvidence(receipt.demosEvidence!))
       .resolves.toBe(true);
+  });
+
+  it("authenticates a write and its evidence when the node returns the reference block in attrs, and refuses each answer that does not prove it", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
+    const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
+    raw.getNetworkInfo = vi.fn(async () => ({ chainId: 1, forks: { signatureDomain: { activated: false, activationHeight: null } } }));
+    const signed = { hash: "", content: {} as Record<string, unknown>, signature: {} as unknown };
+    raw.storagePrograms.sign.mockImplementation(async (payload: Record<string, unknown>, options: { nonce: number }) => {
+      const content = {
+        type: "storageProgram", from: wallet, to: payload.storageAddress, amount: "0", data: ["storageProgram", payload], nonce: options.nonce, timestamp: 123,
+        transaction_fee: { network_fee: "1000", rpc_fee: "0", additional_fee: "0", rpc_address: null },
+        from_ed25519_address: wallet, gcr_edits: [{ type: "nonce", amount: 1, txhash: "" }], reference_block: 40,
+      };
+      const hash = sha256Hex(JSON.stringify(content));
+      Object.assign(signed, { hash, content, signature: { type: "ed25519", data: `0x${sign(null, Buffer.from(hash), privateKey).toString("hex")}` } });
+      recordSignedPayload(hash, payload, options.nonce);
+      return structuredClone(signed);
+    });
+    let change: Record<string, unknown> = {};
+    raw.getTxByHash.mockImplementation(async () => ({ ...nodeTransactionAnswer(signed, { blockNumber: 42 }), ...change }));
+    raw.getBlockByNumber.mockImplementation(async (number: number) => ({ number, hash: `block-${number}`, status: "confirmed",
+      content: { timestamp: 120, ordered_transactions: [signed.hash] }, validation_data: { signatures: ["validator-test-signature"] } }));
+    const write = (name: string) => adapter.anchorAndWait(name, { value: 1 }, { completion: "read-visible", timeoutMs: 1_000, pollMs: 1 });
+
+    const { demosEvidence } = await write("reference-block-in-attrs");
+    const receipt = demosWriteEvidenceToAnchorReceipt({ logicalAddress: "reference-block-in-attrs", contentHash: contentHash({ value: 1 }), writer: wallet, evidence: demosEvidence! });
+    await expect(adapter.verifyDemosWriteEvidence(demosEvidence!)).resolves.toBe(true);
+    await expect(adapter.verifyDemosAnchorReceipt(receipt)).resolves.toBe(true);
+
+    const refused = { ...unprovedReferenceBlocks(nodeTransactionAnswer(signed, { blockNumber: 42 }), 40),
+      "another signature": { signature: { type: "ed25519", data: `0x${"11".repeat(64)}` } } };
+    for (const [name, answer] of Object.entries(refused)) {
+      change = answer;
+      expect(await adapter.verifyDemosWriteEvidence(demosEvidence!), name).toBe(false);
+      expect(await adapter.verifyDemosAnchorReceipt(receipt).catch(() => false), name).toBe(false);
+    }
+    // An answer that just does not prove the block leaves the write unresolved: the wallet signs and sends nothing else until it is
+    // proved. Only an answer that changes another signed member is called changed.
+    const contradicted = ["another timestamp", "another nonce", "another amount", "another fee", "another edit"];
+    const answers = () => unprovedReferenceBlocks(nodeTransactionAnswer(signed, { blockNumber: 42 }), 40) as Record<string, Record<string, unknown>>;
+    const sent = raw.tx.broadcast.mock.calls.length;
+    for (const name of Object.keys(answers())) {
+      // The first name changes only `attrs`; from then on `signed` is the write under test.
+      change = answers()[name]!;
+      const error = asAnchorError(await write("reference-block-not-proved").catch((caught: unknown) => caught));
+      expect(error.code, name).toBe(contradicted.includes(name) ? "inclusion-failed" : "demos-write-unresolved");
+      // From the second write on, the adapter names the unresolved previous write and keeps the reason as the cause.
+      expect((error.cause as Error | undefined)?.message ?? error.message, name).toMatch(contradicted.includes(name) ? /changed its signed content/ : /does not prove the signed reference block/);
+      expect(raw.tx.broadcast.mock.calls.length, name).toBe(sent + 1);
+    }
+    change = {};
+    await expect(write("reference-block-proved-later")).resolves.toMatchObject({ state: "read-visible" });
+    expect(raw.tx.broadcast.mock.calls.length).toBe(sent + 2);
   });
 
   it("refuses a mutable create signed with a different nonce", async () => {
@@ -1226,8 +1280,6 @@ describe("DemosAdapter.anchorAndWait", () => {
       owner: wallet,
       programName: name,
       data: value,
-      createdByTx: "tx-cross-surface-1",
-      interactionTxs: ["tx-cross-surface-1"],
     });
     immutable.raw.broadcastAndWait = vi.fn(async () => ({
       broadcast: { response: { hash: "tx-cross-surface-1" } },
@@ -1680,7 +1732,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   });
 
   it("refuses an immutable create signed with a different nonce", async () => {
-    const { adapter, raw, wallet } = await makeAdapter();
+    const { adapter, raw } = await makeAdapter();
     raw.storagePrograms.sign.mockResolvedValue({
       hash: "tx-wrong-immutable-nonce",
       content: { nonce: 2 },

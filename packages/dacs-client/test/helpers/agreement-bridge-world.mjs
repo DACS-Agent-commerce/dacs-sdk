@@ -1,11 +1,12 @@
 // The scripted node a wallet bridge reads its CREATE back from, that bridge's configuration, and the Agreement CREATE it anchors.
 import { agreementRequest, ok, T0 } from './tp1-node-fixture.mjs';
+import { nodeStorageAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
 export const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
 export const reply = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
 
 // The scripted node plus what a full native readback needs: the name index, the block's validation data and the
-// program's creating transaction. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
+// created program. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
 export function readableNode(node, chainIdentity) {
   const control = { unavailable: false, networkFee: undefined };
   node.intercept = async row => {
@@ -13,8 +14,7 @@ export function readableNode(node, chainIdentity) {
     if (row.body === null) {
       const address = new URL(row.url).pathname.split('/storage-program/')[1], tx = created.find(c => c.content.to === address);
       if (!tx) return undefined;
-      const op = tx.content.data[1];
-      return reply({ success: true, data: op.data, owner: tx.content.from, programName: op.programName, storageAddress: address, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] });
+      return reply(nodeStorageAnswer(tx));
     }
     const { message, data } = row.body.params[0];
     if (message === 'getTxByHash' && control.unavailable) throw new Error('TEST-node-unavailable');

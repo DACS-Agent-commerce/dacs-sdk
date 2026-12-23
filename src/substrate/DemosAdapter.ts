@@ -33,6 +33,7 @@ import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.
 import { AnchorWaitError } from "./AnchorWaitError.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
+import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import {
   assertDemosWriteEvidence,
   decodeDemosAnchorReceiptProof,
@@ -1561,12 +1562,46 @@ export class DemosAdapter implements SubstrateAdapter {
       this.#requireDemos().getBlockByNumber(evidence.blockNumber),
       this.#requireDemos().storagePrograms.read(evidence.nativeAddress),
     ]) as unknown[];
+    const signed = JSON.parse(evidence.signedTransaction) as { content: Record<string, unknown> };
     return this.demosEvidenceMatchesObservations(
       evidence,
-      observations[0],
+      await this.transactionToCompare(
+        observations[0],
+        evidence.transactionRef,
+        evidence.writer,
+        signed.content.reference_block,
+      ),
       observations[1],
       observations[2],
     );
+  }
+
+  /**
+   * The transaction of a `getTxByHash` answer for comparison with its signed content: a reference block the node returns in
+   * `attrs` is part of `content` when the hash and the sender's signature prove it was signed. Null when the answer names two.
+   */
+  private async transactionToCompare(
+    transactionResult: unknown,
+    hash: string,
+    sender: string,
+    signedReferenceBlock: unknown,
+    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().getNetworkInfo(),
+  ): Promise<unknown> {
+    const transaction = isRecord(transactionResult) &&
+        isRecord(transactionResult.response)
+      ? transactionResult.response
+      : transactionResult;
+    if (!isRecord(transaction)) return transaction;
+    const content = await withSignedReferenceBlock({
+      hash,
+      sender,
+      signedReferenceBlock,
+      content: transaction.content,
+      transaction,
+      signedMessage: async () =>
+        demosSignedMessage(await readNetworkInfo(), hash, transaction.blockNumber),
+    });
+    return content === transaction.content ? transaction : { ...transaction, content };
   }
 
   /** Re-authenticate a compact portable CORE AnchorReceipt without name-index IO. */
@@ -1598,6 +1633,16 @@ export class DemosAdapter implements SubstrateAdapter {
         block.validation_data === undefined) {
       return false;
     }
+    // The receipt holds only a hash of the signed transaction. The answer is taken as served when it has that hash.
+    const served = demosSignedTransactionProofHash(transaction) === proof.signedTransactionHash;
+    const holder = served ? transaction.content : transaction.attrs;
+    const compared = await this.transactionToCompare(
+      transaction,
+      receipt.transactionRef.value,
+      proof.writer,
+      isRecord(holder) ? holder.reference_block : undefined,
+    );
+    if (!isRecord(compared) || !isRecord(compared.content)) return false;
     const evidence: DemosWriteEvidence = {
       evidenceVersion: "1",
       chainIdentity: proof.chainIdentity,
@@ -1607,7 +1652,7 @@ export class DemosAdapter implements SubstrateAdapter {
       operation: proof.operation,
       nonce,
       transactionRef: receipt.transactionRef.value,
-      signedTransaction: serializeSignedTransaction(transaction),
+      signedTransaction: serializeSignedTransaction(compared),
       signedTransactionHash: proof.signedTransactionHash,
       blockNumber,
       blockHash: receipt.blockRef!.id,
@@ -1632,7 +1677,7 @@ export class DemosAdapter implements SubstrateAdapter {
     )) return false;
     return this.demosEvidenceMatchesObservations(
       evidence,
-      observations[0],
+      compared,
       observations[1],
       observations[2],
     );
@@ -2621,8 +2666,19 @@ export class DemosAdapter implements SubstrateAdapter {
       );
     }
     const content = isRecord(signed.content) ? signed.content : undefined;
-    const canonicalContent = isRecord(transaction.content)
-      ? transaction.content
+    const compared = await this.transactionToCompare(
+      transaction,
+      record.txRef ?? "",
+      record.owner,
+      content?.reference_block,
+      () => this.waitFor(
+        ctx,
+        () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+        "signature domain read",
+      ),
+    ) as Record<string, unknown>;
+    const canonicalContent = isRecord(compared.content)
+      ? compared.content
       : undefined;
     const contentDifferences = content && canonicalContent
       ? demosTransactionContentDifferencePaths(
@@ -2631,6 +2687,26 @@ export class DemosAdapter implements SubstrateAdapter {
           record.txRef ?? "",
         )
       : ["content"];
+    // An answer in which only the signed reference block is missing or
+    // different does not prove that block and says nothing against the write.
+    if (
+      contentDifferences.length > 0 &&
+      content?.reference_block !== undefined &&
+      isRecord(transaction.content) &&
+      demosTransactionContentDifferencePaths(
+        content,
+        { ...transaction.content, reference_block: content.reference_block },
+        record.txRef ?? "",
+      ).length === 0
+    ) {
+      throw this.unresolvedWrite(
+        ctx,
+        record.txRef ?? "",
+        record.nonce,
+        await this.readLastBlock(ctx),
+        "the node does not prove the signed reference block",
+      );
+    }
     if (
       transaction.content !== undefined &&
       contentDifferences.length > 0

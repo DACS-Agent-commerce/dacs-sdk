@@ -23,7 +23,7 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet
 import { readTransactionSignaturePrefix } from './transaction-signature-domain.mjs';
 
 // Supported public core helper for signed-to-executed content comparison.
-import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
+import { demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 
@@ -324,8 +324,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const mark = pinned ? contradict : unmarked;
     if (signed.content.from !== owner) mark('transaction lacks the exact writer authorization');
     if (c.from !== owner || c.from_ed25519_address !== owner) (executedIsSigned ? mark : unmarked)('transaction lacks the exact writer authorization');
-    const comparison = sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content,
-      executedContent: c, authenticated: embedded || projected });
+    // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
+    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx,
+      content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
+      signedMessage: () => `${signaturePrefix}${txHash}` });
+    if (comparison === null) reject('invalid', 'executed transaction names two reference blocks');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.
     if (embedded && !demosTransactionContentMatches(signed.content, c, txHash)

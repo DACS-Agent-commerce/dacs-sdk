@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { networkInfo } from './helpers/network-info.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDevnetAgreementTransport, createDevnetNativeTransport, DEVNET_NATIVE_BINDING_PATH } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
@@ -42,7 +43,7 @@ function testNode() {
    else if(message==='getNetworkInfo')answer=ok(networkInfo());
    else if(message==='getNetworkParameters')answer=ok({networkFee:1,rpcFee:1,additionalFee:0});
    else if(message==='getTransactionStatus')answer=ok(node.status??(node.applied.has(data.hash)?{state:'included',blockNumber:1}:{state:'unknown'}));
-   else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx({...structuredClone(node.applied.get(data.hash)),status:'confirmed',blockNumber:1})):{result:400,response:'error',require_reply:false,extra:null};
+   else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx(nodeTransactionAnswer(node.applied.get(data.hash),{blockNumber:1}))):{result:400,response:'error',require_reply:false,extra:null};
    else throw new Error(`unexpected TEST node read ${message}`);
    answer=node.tamper.read(answer);
   } else if(call.extra==='confirmTx'){node.confirms++;answer=node.tamper.confirm(ok({data:{valid:true,gas_operation:null,transaction:call.data}}),call.data.hash);}
