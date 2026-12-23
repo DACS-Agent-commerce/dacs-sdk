@@ -99,7 +99,8 @@ async function setup(t, options = {}) {
   const traceFile = join(directory, "trace");
   writeFileSync(traceFile, "", { mode: 0o600 });
   const trace = () => text(traceFile).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
-  const loader = { ...world.loader, fixture: !options.held, traceFile: options.trace ? traceFile : undefined,
+  node.leavesTestnet = options.held === true;
+  const loader = { ...world.loader, traceFile: options.trace ? traceFile : undefined,
     control: options.control };
   const passphraseFd = openSync(passphraseFile, "r");
   t.after(() => closeSync(passphraseFd));
@@ -132,7 +133,7 @@ const failedRun = async (w, setting) => {
   return answer;
 };
 
-caseTest("the public verifier holds the payment rail before any operation or signature", async t => {
+caseTest("the public verifier holds the DEM rail off the approved testnet, before any operation or signature", async t => {
   const w = await setup(t, { held: true });
   const answer = await w.run();
   refusal(answer, "listing_not_transactable");
@@ -351,7 +352,7 @@ caseTest("the factories share one verifier and use separate public and settlemen
     "createProtocolPurchases", "createPurchaseService", "driveCompletedPublicPurchase"];
   assert.deepEqual(rows.map(row => row.name).filter(name => order.includes(name)), order);
   const answers = rows.filter(row => row.name === "verify");
-  assert.ok(answers.length > 1 && answers.every(row => row.held));
+  assert.ok(answers.length > 1 && answers.every(row => row.transactable && row.refused.length === 0), JSON.stringify(answers));
   for (const key of protocolKeys) {
     const copy = await setup(t, { trace: true, control: "omit-" + key });
     refusal(await copy.run(), "driver_input_missing");
