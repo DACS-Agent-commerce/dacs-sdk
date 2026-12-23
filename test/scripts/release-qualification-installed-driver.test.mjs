@@ -123,6 +123,14 @@ async function setup(t, options = {}) {
 }
 
 const completed = (result, total) => assertCompletedPurchase(result, results.get(result), total);
+/** Runs a buyer that must fail. A wrong exit code names the changed setting and how the child ended. */
+const failedRun = async (w, setting) => {
+  const answer = await w.run(), rows = w.trace();
+  assert.equal(answer.exitCode, 1, JSON.stringify({ setting, exitCode: answer.exitCode, lines: answer.lines, stderr: answer.stderr.slice(-1500),
+    checkpoint: w.checkpoint(), calls: rows.map(row => row.name), refused: rows.filter(row => row.name === "refused"),
+    signals: rows.filter(row => row.name === "signal"), exit: rows.find(row => row.name === "exit") ?? null }));
+  return answer;
+};
 
 caseTest("the public verifier holds the payment rail before any operation or signature", async t => {
   const w = await setup(t, { held: true });
@@ -309,7 +317,7 @@ caseTest("the factories share one verifier and use separate public and settlemen
     const original = protocolOptions.join(", ");
     const keys = key === "buyerAddress" ? [...protocolOptions, key] : protocolOptions.filter(name => name !== key);
     const copy = await setup(t, { trace: true, edits: [["createBuyerProtocolInputs({ " + original, "createBuyerProtocolInputs({ " + keys.join(", ")]] });
-    assert.equal((await copy.run()).exitCode, 1);
+    await failedRun(copy, key);
     assert.deepEqual(event(copy, "createBuyerProtocolInputs").keys, keys);
   }
   for (const [from, to] of [
@@ -321,13 +329,12 @@ caseTest("the factories share one verifier and use separate public and settlemen
     ["nativeDemDelivery }", "nativeDemDelivery: { ...nativeDemDelivery } }"],
   ]) {
     const copy = await setup(t, { trace: true, edits: [[from, to]] });
-    assert.equal((await copy.run()).exitCode, 1, from);
+    await failedRun(copy, from);
     assert.equal(copy.checkpoint().agreements, 0);
   }
   for (const replacement of [" }", ", nativeDemDelivery: null }"]) {
     const copy = await setup(t, { trace: true, edits: [[", nativeDemDelivery }", replacement]] });
-    const answer = await copy.run();
-    assert.equal(answer.exitCode, 1);
+    const answer = await failedRun(copy, replacement);
     assert.equal(copy.checkpoint().payments, 1);
     assert.ok(!answer.lines.some(line => line.outcome));
   }
