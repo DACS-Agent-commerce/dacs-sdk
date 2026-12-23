@@ -155,6 +155,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'createWireSellerContextRoute', 'scopeTermsProblem'] },
   'src/dacs/seller-durable-state.mjs': { effect: { createSellerDurableState: ['signOnce', 'anchor'] }, pure: ['SellerRecoveryError'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
+  // The seller client's error classes and cause codes only describe a failure.
+  'src/dacs/seller-client-failures.mjs': { effect: {}, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'failureCause', 'sellerFailureAttempt', 'sellerFailureCause'] },
   'src/dacs/seller-http.mjs': { effect: { createSellerHttpHandler: ['createSellerHttpHandler'], createSellerAgentClient: ['createSellerAgentClient'] }, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'createCompletedOutcomeReader', 'createOrdinaryCompletionPort', 'endWireAttempt', 'loopbackSocket', 'refusalMessage', 'sellerFailureAttempt', 'sellerFailureCause'] },
   'src/dacs/seller-obsolete-store-tables.mjs': { effect: {  }, pure: ['dropEmptyObsoleteTables'] },
   'src/dacs/seller-planned-agreement.mjs': { effect: {  }, pure: ['createPlannedAgreementReader', 'plannedStateRecords'] },
@@ -223,6 +225,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
   'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
   'src/host-startup-abort.mjs': { effect: {}, pure: ['watchStartupAbort'] },
+  // The bounded view of the operator's anchor adds a deadline to its reads and hands every other call to that anchor, which has its own guard.
+  'src/bounded-artifact-reads.mjs': { effect: {}, pure: ['boundedArtifactReads'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
