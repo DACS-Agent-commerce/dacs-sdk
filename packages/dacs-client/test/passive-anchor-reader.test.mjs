@@ -205,7 +205,7 @@ test('the anchor is bound to the exact signed CREATE', async () => {
     assert.deepEqual(await unread(), expected === verified ? verified(w, other.hash) : unavailable(w), `${over_} over the limit`);
   }
   w.rows = undefined; w.node.created = [w.sent];
-  assert.deepEqual(await unread(() => editClaim(w, ({ feeCeilingOs, ...claim }) => claim)), unavailable(w), 'a claim without a limit');
+  assert.deepEqual(await unread(() => editClaim(w, (claim) => { const copy = { ...claim }; delete copy.feeCeilingOs; return copy; })), unavailable(w), 'a claim without a limit');
   assert.deepEqual(await unread(), verified(w));
 });
 

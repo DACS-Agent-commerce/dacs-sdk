@@ -59,7 +59,7 @@ export function fetchAsHost({ authority = LISTING_AUTHORITY, ca } = {}) {
     const url = new URL(input);
     const secure = url.protocol === 'https:';
     const tls = secure ? { ca, servername: authority.split(':')[0] } : {};
-    const request = (secure ? httpsRequest : httpRequest)(url, { method: init.method ?? 'GET', headers: { host: authority, ...init.headers }, signal: init.signal, ...tls }, (res) => {
+    const request = (secure ? httpsRequest : httpRequest)(url, { method: init.method ?? 'GET', headers: { host: authority, ...init.headers }, signal: init.signal, agent: false, ...tls }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, headers: Object.entries(res.headers).map(([name, value]) => [name, headerValue(value)]) })));
