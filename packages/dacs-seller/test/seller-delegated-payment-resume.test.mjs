@@ -501,7 +501,8 @@ test('the command mount rejects invalid resume headers before dispatch', async (
 
 // Sends the explicit resume of a suspended payment and then the next payment command, with the delivery evidence CREATE answered by the
 // operator's approval channel, where an ask that opens stays unanswered: the clock moves on until it ends. Resolves with what each of
-// the two did: `{ status, evidence, asks, attempt }`, its status, the evidence publication it answered, the asks it opened and how its attempt ended.
+// the two did: `{ status, error, evidence, asks, attempt }`, its status, the error it was refused with, the evidence publication it
+// answered, the asks it opened and how its attempt ended.
 async function resumeWithSilentOperator(t, w, { s, body, scope }) {
   let elapsed = 0, poll, opened = 0;
   const channel = await openApprovalChannel({ dataDirectory: privateDirectory(t), signal: new AbortController().signal, clock: { wall: () => elapsed, monotonic: () => elapsed },
@@ -519,22 +520,40 @@ async function resumeWithSilentOperator(t, w, { s, body, scope }) {
   const did = [];
   for (const [requestId, pointed] of [['TEST-resume', scope], ['TEST-payment-next', null]]) {
     const before = opened, answer = await payWith(w, s, pointed, `${requestId}-${s.jobId}`, body);
-    did.push({ status: answer.status, evidence: answer.json.result.answer.delivery?.evidencePublication, asks: opened - before, attempt: wireAttempts(w, s.jobId).at(-1) });
+    did.push({ status: answer.status, error: answer.json.error, evidence: answer.json.result?.answer.delivery?.evidencePublication, asks: opened - before, attempt: wireAttempts(w, s.jobId).at(-1) });
   }
   return did;
+}
+// The unanswered ask outlasted the payment command that opened it, so that command is refused as expired, unsigned.
+const OUTLASTED = { status: 408, error: 'peer_expired', evidence: undefined, asks: 1, attempt: ENDED_WITH_NO_OUTCOME };
+// After the unanswered ask nothing of the delivery evidence was written. Once the operator answers, a fresh payment command writes it
+// once and has the finished delivery.
+async function finishesOnceApproved(w, { s, body }) {
+  const evidence = `dacs4:evidence:${s.jobId}`;
+  assert.equal(w.createsAt(evidence), 0, 'no delivery evidence without the approval');
+  w.native.anchors.controls.approval = async () => {};
+  const answer = await payWith(w, s, null, `TEST-payment-approved-${s.jobId}`, body), { delivery } = answer.json.result?.answer ?? {};
+  assert.deepEqual([answer.status, delivery?.status, delivery?.evidencePublication], [200, 'delivery-ready', undefined], answer.text);
+  await w.verifyPeer(answer.text, answer.peerHeader);
+  assert.equal(w.createsAt(evidence), 1, 'the delivery evidence was written once');
 }
 
 test('an explicit resume sends the withheld CREATE once, and the next payment command asks the operator for the new write', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t, { deliveryEvidenceEnabled: true }), payment = await suspendedPayment(w);
   assert.deepEqual(await resumeWithSilentOperator(t, w, payment),
-    [{ status: 200, evidence: undefined, asks: 0, attempt: ENDED_WITH_NO_OUTCOME }, { status: 200, evidence: 'held-readback-only', asks: 1, attempt: ENDED_WITH_NO_OUTCOME }]);
+    [{ status: 200, error: undefined, evidence: undefined, asks: 0, attempt: ENDED_WITH_NO_OUTCOME }, OUTLASTED]);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
+  await finishesOnceApproved(w, payment);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
 });
 
 test('an explicit resume that finds its CREATE on the node leaves the ask for the new write to the next payment command', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t, { deliveryEvidenceEnabled: true }), payment = await suspendedPayment(w);
   w.native.node.receive(JSON.stringify(await w.wallet.journal().readSignedProjection({ logicalAddress: `dacs4:deliverable:${payment.s.jobId}` })));
-  assert.deepEqual((await resumeWithSilentOperator(t, w, payment)).map(({ asks }) => asks), [0, 1]);
+  const [resumed, next] = await resumeWithSilentOperator(t, w, payment);
+  assert.deepEqual([resumed.asks, next], [0, OUTLASTED]);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0]);
+  await finishesOnceApproved(w, payment);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0]);
 });
 
