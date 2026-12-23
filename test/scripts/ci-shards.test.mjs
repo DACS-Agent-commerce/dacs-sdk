@@ -163,6 +163,19 @@ test("the seller files that take over a minute are planned at their measured tim
   }
 });
 
+test("the client files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "test/completed-public-purchase-guards.test.mjs": 125, "test/completed-public-purchase.test.mjs": 145,
+    "test/composed-purchase-recovery.test.mjs": 169, "test/package-contents.test.mjs": 210,
+    "test/packed-consumer.test.mjs": 175, "test/public-api.test.mjs": 60, "test/purchase-wallet-bridge.test.mjs": 79,
+    "test/seller-session-command-handoff.test.mjs": 238, "test/seller-session-resume.test.mjs": 327,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.client, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.client[file] >= atLeast, `${file} is planned at ${WEIGHTS.client[file]} s`);
+  }
+});
+
 test("checkWeights refuses a seller file that has no recorded weight", () => {
   const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
   assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
