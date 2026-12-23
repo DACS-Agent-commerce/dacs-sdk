@@ -21,7 +21,7 @@ import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { createEffectHistory, nativeWalletLaneKey } from '../wallet/effect-history.mjs';
-import { closeKeyCall } from '../wallet/paid-approval.mjs';
+import { closeKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
