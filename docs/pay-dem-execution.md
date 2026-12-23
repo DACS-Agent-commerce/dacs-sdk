@@ -334,8 +334,9 @@ proves no payment: the observation is `unavailable` with code
 `amount-unreadable`, the `payer` and the `payee`, as it is when either amount is
 missing or malformed. Seller intake then answers `indeterminate` with reason
 `demos-amount-unreadable`, or rejects the transfer when either account is not the
-order's, and a later read of the same transfer is judged on its own. The seller package keeps
-such a payment for its operator; see "Payments to check" in its README.
+order's, and a later read of the same transfer is judged on its own. The seller
+package keeps such a payment for its operator; see "Payments to check" in its
+README.
 
 The default observer does not require `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
