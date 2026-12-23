@@ -1408,3 +1408,50 @@ test('the record that the chat server really saved is accepted for the same Agre
   await p.refusedByRecord('agreement_delivery_unproven', p.retirer(reader(sha256Hex(canonicalize(request)))));
   assert.deepEqual(await p.retire(p.retirer(reader(row.requestHash))), retired);
 });
+
+// Closes the wallet session as the node takes the `at` call of the Agreement CREATE, so the wallet's lease release, which
+// follows the send, is refused `transport_closed`. The close is not awaited: it waits for the request in flight.
+function closeDuring(w, at) {
+  const reads = w.node.intercept;
+  w.node.intercept = async row => {
+    if (row.body?.params[0].extra === at) void w.session.close();
+    return reads?.(row);
+  };
+}
+
+// What the Agreement CREATE came to before the wallet session closed, and the answer the wallet must still give.
+const settledCreates = [
+  ['an accepted broadcast', 'accept', 'broadcastTx', { success: true, code: undefined, broadcasts: 1 }],
+  ['a lost broadcast answer', 'drop', 'broadcastTx', { success: false, code: 'outcome_unknown', broadcasts: 1 }],
+  ['a confirmation the node refused', 'confirm-refuse', 'confirmTx', { success: false, code: 'confirm_rejected', broadcasts: 0 }],
+];
+for (const [label, mode, at, expected] of settledCreates) {
+  test(`a lease release that fails after ${label} of the Agreement CREATE does not replace its answer`, async t => {
+    const { w } = await walletWorld(t);
+    const request = await agreementRequest(w, { complete: true });
+    w.node.mode = mode;
+    closeDuring(w, at);
+    const answer = await w.session.wallet.request(request);
+    assert.deepEqual({ success: answer.success, code: answer.error?.code, broadcasts: w.node.broadcasts.length }, expected);
+    if (expected.broadcasts) assert.equal(answer.data?.hash, w.node.broadcasts[0].hash, 'the answer names the sent CREATE');
+  });
+}
+
+test('a purchase whose wallet closed while its Agreement CREATE was sent stays open, and the next start finds the Agreement', async t => {
+  const { w, walletAgreement } = await walletWorld(t);
+  const input = await agreementInput(w), closing = operationBridge(w, walletAgreement);
+  const purchase = purchaseService(t, { ...walletAgreement, bridgeFor: () => closing.bridge }, input, { allowRefusal: true });
+  closeDuring(w, 'broadcastTx');
+  await purchase.service.submitAgreement(purchase.get());
+  const outcomes = row => purchase.ops.history(row.id).filter(event => event.type === 'protocol_agreement').map(event => event.data.outcome);
+  assert.deepEqual([purchase.get().status, outcomes(purchase.get())], ['agreement_pending', ['indeterminate']], 'the closed wallet is no refusal of the Agreement');
+  // The next start: the wallet and its journal are opened again over the same node, and the purchase store is kept.
+  const next = await w.restart(), restarted = operationBridge(next, agreementConfiguration(next));
+  const again = purchaseService(t, { ...agreementConfiguration(next), bridgeFor: () => restarted.bridge }, input, { share: purchase.share });
+  await again.service.submitAgreement(again.get());
+  const current = again.get();
+  assert.equal(current.status, 'agreement_pending', 'payment stays held');
+  assert.equal(current.state.protocol.agreement.anchorReceipt.transactionRef.value, w.node.broadcasts[0].hash, 'the Agreement that was sent is the one found');
+  assert.ok(again.ops.history(current.id).some(event => event.type === 'protocol_agreement_public_projection_retained'));
+  assert.deepEqual([closing.requests.length, restarted.requests.length, w.node.broadcasts.length], [1, 0, 1], 'the wallet is not asked again and nothing is sent twice');
+});
