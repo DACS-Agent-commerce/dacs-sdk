@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
 import { join } from 'node:path';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementConfiguration, agreementInput, readableNode, reply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
@@ -29,7 +30,7 @@ const { OperationError } = await import('../src/client-errors.mjs');
 const { createDemosSr2Adapter, DemosSr2Error } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { openDurableWalletJournal, walletLane, walletLaneKey, DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
 const { createPurchaseWalletBridge } = await import('@kynesyslabs/dacs-client/purchase/wallet-bridge');
-const { DemosSr2BridgeError, createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+const { createPathOf, DemosSr2BridgeError, createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../src/devnet-demo/commitment-consumer.mjs');
 const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
@@ -285,8 +286,9 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   return { service, ops, share, coordinates, feeReads: () => feeReads, get: () => ops.get(op.accountId, op.id) };
 }
 
-// The purchase row for `input` in a new database, which closes when the test ends.
-function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt = new Date(T0 + 3600000).toISOString()) {
+// The purchase row for `input` in a new database, which closes when the test ends. By default the purchase stays inside
+// its approval window on the wall clock as well as on the T0 service clock.
+function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt = new Date(Math.max(T0, Date.now()) + 3600000).toISOString()) {
   const directory = mkdtempSync(join(tmpdir(), 'purchase-wallet-bridge-'));
   const path = join(directory, 'state.sqlite');
   const { db, ops } = openPurchase(t, path);
@@ -306,7 +308,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, exp
     sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
-    state: { protocol }, expiresAt }).operation;
+    state: { protocol }, expiresAt, jobId: artifact.jobId }).operation;
   seedApproval(db, op, offlineBinding, T0);
   return { db, ops, op, path };
 }
@@ -621,6 +623,41 @@ test('a wallet freed by a refusal is free after a restart', async t => {
   }
 });
 
+test('a claimed CREATE refused before its signature keeps its one claim and frees the wallet, and after a restart it is only read back', async t => {
+  const claimedOnce = () => assert.fail('a refused CREATE is claimed again');
+  for (const refusal of REFUSALS) {
+    const p = await refusingBuyer(t, refusal), { path, code } = refusal, claims = [];
+    const claim = create => { claims.push(create); };
+    const result = await createPathOf(p.bridge().bridge).anchor(p.input, claim, CREATE_LIMIT), freed = await p.plan();
+    assert.deepEqual([...answerOf(result), result.plan.stage, freed.stage, freed.retirement.reason], ['rejected', code, 'denied-unsigned', 'denied-unsigned', 'refused-before-signature'], path);
+    assert.deepEqual([claims.map(({ planId }) => planId), await p.left()], [[freed.planId], NOTHING_LEFT], path);
+    const w = await p.w.restart(), restarted = operationBridge(w, agreementConfiguration(w)), create = createPathOf(restarted.bridge);
+    assert.deepEqual(answerOf(await create.anchor(p.input, claimedOnce, CREATE_LIMIT)), ['rejected', 'authorization-required'], path);
+    assert.deepEqual(answerOf(await create.observe(freed.planId, p.input)), ['rejected', 'authorization-required'], path);
+    assert.deepEqual([restarted.requests, executed(w), await planOf(w, p.input)], [[], [], freed], path + ': nothing is asked for or sent again');
+    const sent = await create.anchor(p.nextInput, claim, NEXT_LIMIT);
+    assert.equal(sent.status, 'native-read-visible', path + ': ' + JSON.stringify(sent));
+    assert.deepEqual([claims.length, executed(w), w.node.broadcasts.length], [2, ['confirmTx', 'broadcastTx'], 1], path + ': only the next CREATE was sent, once');
+  }
+});
+
+test('the claimed CREATE is the request that is approved and sent, with its fee limit, also when only the input carries that limit', async t => {
+  for (const [name, permit, given] of [['with a permit', true, true], ['direct', false, true], ['with a permit, input alone', true, false], ['direct, input alone', false, false]]) {
+    const { w, walletAgreement } = await (permit ? paidWalletWorld(t) : walletWorld(t)), input = await agreementInput(w), host = paidHost(), claims = [];
+    const operation = permit ? paidBridge(w, walletAgreement, host) : operationBridge(w, walletAgreement), create = createPathOf(operation.bridge);
+    if (!given) bindRequestFeeCeiling(input, CREATE_LIMIT);
+    const claim = (claimed) => { claims.push({ claimed, requests: operation.requests.length }); };
+    const result = await (given ? create.anchor(input, claim, CREATE_LIMIT) : create.anchor(input, claim));
+    assert.equal(result.status, 'native-read-visible', name + ': ' + JSON.stringify(result));
+    const [request, ...more] = operation.requests, [{ claimed, requests }, ...again] = claims;
+    assert.deepEqual([more, again, requests], [[], [], 0], name + ': claimed once, before the one request');
+    assert.deepEqual([claimed.feeCeilingOs, requestFeeCeilingOf(request)], [CREATE_LIMIT, CREATE_LIMIT], name);
+    assert.equal(claimed.requestHash, agreementRequestHash(request.params[0]), name);
+    if (permit) assert.deepEqual([host.calls.length, host.calls[0].request === request, host.calls[0].members.feeCeilingOs], [1, true, CREATE_LIMIT], name);
+    else assert.deepEqual(operation.options, [[{ feeCeilingOs: CREATE_LIMIT }]], name);
+  }
+});
+
 test('every other answer of the wallet keeps the handoff issued and starts no retirement', async t => {
   const p = await refusingBuyer(t, REFUSALS[2]), { w } = p, thrown = new Error('TEST-wallet-threw');
   await assert.rejects(p.bridge({ enforcesFeeCeiling: undefined }).bridge.anchor(p.input, CREATE_LIMIT), bridgeCode('paid-write-limit-unsupported'));
@@ -753,7 +790,7 @@ test('a refusal keeps the wallet held while the same session has signed the CREA
     counts.held = recorded.promise;
     sending = inPlainPass(w, () => w.session.wallet.request(request, { paidApproval: permit }), host.ceilingOs());
     while (counts.inSign === 0) await new Promise(setImmediate);
-    setTimeout(recorded.resolve, 200);
+    globalThis.setTimeout(recorded.resolve, 200);
     return refusalAnswer('user_rejected');
   } });
   assert.deepEqual(answerOf(await bridge.anchor(p.input, CREATE_LIMIT)), ['rejected', 'user_rejected']);
@@ -927,14 +964,15 @@ function purchasesFor({ share: { db, ops }, coordinates, service: protocol }) {
     purposes: { APPROVE_PURCHASE: 'TEST' }, now: () => T0 });
 }
 
-// `direct` lets the service build its own bridge; `unpaid` gives it a bridge without the host's part, for a wallet that takes no permits.
-async function endablePurchase(t, world, { jobId, answer = () => null, sending, expired, direct, unpaid, feeCeilingOs } = {}) {
+// `direct` lets the service build its own bridge; `unpaid` gives it a bridge without the host's part, for a wallet that takes no permits;
+// `unlocked` gives it the journal without its locks.
+async function endablePurchase(t, world, { jobId, answer = () => null, sending, expired, direct, unpaid, unlocked, feeCeilingOs } = {}) {
   const { w, walletAgreement } = world, host = paidHost(answer), input = await agreementInput(w, jobId);
   const operation = direct ? newOperation() : unpaid ? operationBridge(w, walletAgreement, sending) : paidBridge(w, walletAgreement, host, sending);
   let bridges = 0;
   const config = direct
     ? { ...walletAgreement, walletFactory: recordingWallet(w, operation), obtainPaidWritePermit: host.obtain }
-    : { ...walletAgreement, bridgeFor: () => { bridges++; return operation.bridge; } };
+    : { ...walletAgreement, ...(unlocked ? { journal: withoutLocks(w.journal) } : {}), bridgeFor: () => { bridges++; return operation.bridge; } };
   const purchase = purchaseService(t, config, input, { allowRefusal: true, expiresAt: new Date(expired ? T0 : 8e12).toISOString(), feeCeilingOs });
   const service = purchasesFor(purchase);
   const { accountId, id: operationId } = purchase.get(), request = { accountId, operationId };
@@ -1031,11 +1069,24 @@ test('a declined Agreement page frees the wallet once the purchase is cancelled,
 });
 
 test('an expired approval frees the wallet only after the expiry is saved', async t => {
-  const p = await declined(t, { expired: true });
-  await p.refused('invalid_state');
+  const p = await killedOpenPage(t, { expired: true });
+  await p.refused('invalid_state', usingJournal(t, p, {}));
   await assert.rejects(p.cancel(), { code: 'invalid_state' });
   assert.equal(p.purchase.get().status, 'expired');
   assert.deepEqual(await p.retire(), retired);
+  await (await secondCapture(t, p))();
+});
+
+test('a no after the approval window has passed saves the expiry, says that nothing was sent and frees the wallet', async t => {
+  const p = await endablePurchase(t, await paidWalletWorld(t), { expired: true });
+  await assert.rejects(p.submit(), { code: 'invalid_state', message: 'the purchase is already expired, and nothing was sent' });
+  assert.equal(p.purchase.get().status, 'expired');
+  assert.deepEqual(droppedIntents(p.purchase, p.purchase.get()), ['handoff-not-issued']);
+  assert.equal((await p.plan()).stage, 'denied-unsigned');
+  assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT);
+  const after = await p.snapshot();
+  assert.deepEqual(await p.retire(), retired);
+  assert.equal(await p.snapshot(), after);
   await (await secondCapture(t, p))();
 });
 
@@ -1064,14 +1115,39 @@ async function cancelOpenPage(t, approve = false) {
   await p.cancel();
   const finish = async () => {
     answer.resolve();
-    await assert.rejects(submission, { code: 'invalid_state' });
+    await assert.rejects(submission, { code: 'invalid_state', message: approve ? 'the purchase was already cancelled when the approval arrived, so nothing was sent' : 'the purchase is already cancelled, and nothing was sent' });
   };
   return { ...p, finish };
 }
 
+// The same page, but its host was killed before an answer, so nothing after the question ran. Retirement runs on the locked journal.
+async function killedOpenPage(t, { expired = false } = {}) {
+  const prompt = openPrompt(), p = await endablePurchase(t, await paidWalletWorld(t), { answer: prompt.obtain, unlocked: true, expired });
+  // Never settles, as in the restart test above.
+  void p.submit();
+  await prompt.asked;
+  if (!expired) await p.cancel();
+  return { ...p, retire: (call = usingJournal(t, p, {})) => p.retire(call) };
+}
+
+test('a purchase cancelled while its approval page was open is freed when the page answers, and a retirement then changes nothing', async t => {
+  for (const approve of [false, true]) {
+    const p = await cancelOpenPage(t, approve), plan = await p.plan();
+    assert.equal(plan.stage, 'prepared');
+    await p.finish();
+    assert.equal(p.purchase.get().status, 'cancelled');
+    assert.equal(p.purchase.get().state.protocol.walletAnchor, null);
+    assert.deepEqual(droppedIntents(p.purchase, p.purchase.get()), ['handoff-not-issued']);
+    assert.deepEqual(await p.plan(), retiredPlan(plan));
+    assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT);
+    const after = await p.snapshot();
+    assert.deepEqual(await p.retire(), retired);
+    assert.equal(await p.snapshot(), after);
+  }
+});
+
 test('a purchase cancelled while its approval page was open is settled and freed by one call', async t => {
-  const p = await cancelOpenPage(t);
-  await p.finish();
+  const p = await killedOpenPage(t);
   assert.ok(p.purchase.get().state.protocol.walletAnchor);
   assert.equal((await p.plan()).stage, 'prepared');
   assert.deepEqual(await p.retire(), retired);
@@ -1087,8 +1163,7 @@ function usingJournal(t, p, overrides) {
 }
 
 test('a stop between the purchase record and the plan write is finished by a repeat', async t => {
-  const p = await cancelOpenPage(t);
-  await p.finish();
+  const p = await killedOpenPage(t);
   const before = await p.snapshot(), { db } = p.purchase.share;
   db.exec("CREATE TRIGGER stop_record BEFORE INSERT ON operation_events BEGIN SELECT RAISE(ABORT, 'record failed'); END");
   await assert.rejects(p.retire(), /record failed/);
@@ -1252,27 +1327,79 @@ function storeProcess(t) {
   };
 }
 
-const openRetirer = (t, p, lockTimeoutMs = 0) => storeProcess(t)(p, { lockTimeoutMs });
+const openRetirer = (t, p, lockTimeoutMs = 0, mode = undefined) => storeProcess(t)(p, { lockTimeoutMs, mode });
 
 test('a retirement and an open approval page in two processes never both win', async t => {
   for (const approve of [false, true]) {
     const p = await cancelOpenPage(t, approve), before = await p.snapshot();
     assert.equal((await p.retire(await openRetirer(t, p))).code, 'journal-busy');
     assert.equal(await p.snapshot(), before);
+    // The purchase closed first, so the page's answer issues nothing, a yes included, and the plan is already retired.
     await p.finish();
-    assert.equal(p.marks().requests, approve ? 1 : 0);
+    assert.equal(p.marks().requests, 0);
     const after = await p.snapshot();
-    const result = await p.retire(await openRetirer(t, p));
-    if (approve) {
-      assert.equal(result.code, 'agreement_handoff_issued');
-      assert.equal(await p.snapshot(), after);
-    } else assert.deepEqual(result, { answer: retired, writes: 1 });
+    assert.deepEqual(await p.retire(await openRetirer(t, p)), { answer: retired, writes: 0 });
+    assert.equal(await p.snapshot(), after);
   }
+  // The page's yes came first: its handoff is issued, and the other process is refused.
+  const issued = await endablePurchase(t, await paidWalletWorld(t), { answer: permit => permit(), sending: { loseAnswer: true } });
+  await issued.submit();
+  assert.equal(issued.marks().requests, 1);
+  await issued.cancel();
+  const kept = await issued.snapshot();
+  assert.equal((await issued.retire(await openRetirer(t, issued))).code, 'agreement_handoff_issued');
+  assert.equal(await issued.snapshot(), kept);
+  // The page never answered: the other process retires the plan.
+  const killed = await killedOpenPage(t);
+  assert.deepEqual(await killed.retire(await openRetirer(t, killed)), { answer: retired, writes: 1 });
   const p = await cancelled(t), before = await p.snapshot(), retire = await openRetirer(t, p);
   await p.w.journal.withWalletLock(laneFor(p, await p.plan()), async () => {
     assert.equal((await p.retire(retire)).code, 'journal-busy');
   });
   assert.equal(await p.snapshot(), before);
+});
+
+test('a yes and a cancel from another process at nearly the same moment: exactly one wins', async t => {
+  // First each order on purpose, then the cancel started up to 30 ms before the yes or up to 30 ms after it.
+  const wins = { yes: 0, cancel: 0 }, gaps = [-30, -20, -12, -8, -5, -3, -2, -1, 0, 0, 1, 2, 3, 5, 8, 12, 20, 30];
+  for (const order of ['cancel first', 'yes first', ...gaps]) {
+    const entered = Promise.withResolvers(), answer = Promise.withResolvers();
+    const p = await endablePurchase(t, await paidWalletWorld(t), {
+      answer: async permit => { entered.resolve(); await answer.promise; return permit(); }, sending: { loseAnswer: true },
+    });
+    const outcome = p.submit().then(() => null, error => error);
+    await Promise.race([entered.promise, outcome.then(() => assert.fail('approval was skipped'))]);
+    const cancel = await openRetirer(t, p, 0, 'cancel');
+    let ended;
+    if (order === 'cancel first') { ended = await cancel(); answer.resolve(); }
+    else if (order === 'yes first') { answer.resolve(); await outcome; ended = await cancel(); }
+    else {
+      if (order > 0) { answer.resolve(); await setTimeout(order); }
+      const running = cancel();
+      if (order <= 0) { await setTimeout(-order); answer.resolve(); }
+      ended = await running;
+    }
+    const error = await outcome, { requests } = p.marks(), plan = await p.plan();
+    assert.equal(ended.answer?.cancelled, true, `${order}: ${ended.code} ${ended.message}`);
+    assert.equal(p.purchase.get().status, 'cancelled');
+    if (requests === 0) {
+      wins.cancel++;
+      assert.deepEqual(sendMarks(p.w, p.counts, p.operation), NOTHING_SENT, String(order));
+      assert.equal(plan.stage, 'denied-unsigned', String(order));
+      assert.deepEqual([error.code, error.message], ['invalid_state', 'the purchase was already cancelled when the approval arrived, so nothing was sent']);
+    } else {
+      wins.yes++;
+      assert.equal(requests, 1, String(order));
+      assert.notEqual(plan.stage, 'denied-unsigned', String(order));
+      assert.doesNotMatch(error?.message ?? '', /nothing was sent/);
+      const kept = await p.snapshot();
+      assert.equal((await p.retire(await openRetirer(t, p))).code, 'agreement_handoff_issued', String(order));
+      assert.equal(await p.snapshot(), kept);
+    }
+    if (order === 'cancel first') assert.deepEqual(wins, { yes: 0, cancel: 1 });
+    if (order === 'yes first') assert.deepEqual(wins, { yes: 1, cancel: 1 });
+  }
+  t.diagnostic(`the yes won ${wins.yes} and the cancel ${wins.cancel} of ${gaps.length + 2}`);
 });
 
 test('retirement inside the purchase lock refuses re-entry without changing the plan', async t => {
@@ -1645,6 +1772,40 @@ test('a purchase whose CREATE was refused before its signature ends with its wal
     await second.submit();
     assert.deepEqual(sendMarks(second.w, second.counts, second.operation), { requests: 1, signed: 1, effects: ['confirmTx', 'broadcastTx'], broadcasts: 1 }, label);
     assert.deepEqual([p.operation.requests.length, await p.plan()], [1, freed], label);
+  }
+});
+
+test('a purchase whose claimed CREATE was refused before its signature never sends it after a restart, says so, and leaves its wallet free', async t => {
+  for (const refusal of REFUSALS) {
+    const world = await refusingWallet(t, refusal), label = refusal.path;
+    const p = await endablePurchase(t, world, { answer: world.answer, unpaid: !refusal.permit, feeCeilingOs: '5000000001' });
+    const told = ({ state: { protocol } }) => {
+      const { reason } = protocol.attempts.at(-1);
+      assert.match(reason, /the Agreement CREATE was refused and nothing was signed/, label);
+      assert.doesNotMatch(reason, /nothing was sent/, label);
+      return [protocol.walletAnchorClaimed, protocol.walletAnchor !== null];
+    };
+    world.refuse();
+    await p.submit();
+    const freed = await p.plan(), { db, path, op } = p.purchase.share;
+    assert.deepEqual([freed.stage, freed.retirement.reason, told(p.purchase.get())], ['denied-unsigned', 'refused-before-signature', [true, true]], label);
+    assert.deepEqual(sendMarks(p.w, p.counts, p.operation), { ...NOTHING_SENT, requests: 1 }, label);
+
+    db.close();
+    const w = await p.w.restart(), walletAgreement = agreementConfiguration(w), operation = operationBridge(w, walletAgreement), share = { ...openPurchase(t, path), op };
+    const purchase = purchaseService(t, { ...walletAgreement, bridgeFor: () => operation.bridge }, p.input, { share, allowRefusal: true });
+    if (purchase.get().status === 'agreement_pending') await purchase.service.submitAgreement(purchase.get());
+    else await assert.rejects(purchase.service.submitAgreement(purchase.get()), { code: 'invalid_state' }, label);
+    assert.deepEqual([purchase.get().status, told(purchase.get())], ['agreement_rejected', [true, true]], label);
+    const claims = purchase.ops.history(op.id).filter(({ type }) => type === 'protocol_wallet_anchor_claimed');
+    assert.deepEqual([claims.map(({ data }) => data.planId), operation.requests, executed(w), await planOf(w, p.input)], [[freed.planId], [], [], freed], label);
+
+    assert.deepEqual(await purchasesFor(purchase).retireUnsentAgreementPlan(p.request), retired, label);
+    assert.deepEqual([await planOf(w, p.input), droppedIntents(purchase, purchase.get())], [freed, ['handoff-never-signed']], label);
+    const second = await endablePurchase(t, { w, walletAgreement }, { jobId: SECOND_JOB, unpaid: true });
+    await second.submit();
+    assert.equal((await second.plan()).stage, 'verified', label);
+    assert.deepEqual([second.operation.requests.length, operation.requests.length, executed(w), w.node.broadcasts.length], [1, 0, ['confirmTx', 'broadcastTx'], 1], label);
   }
 });
 

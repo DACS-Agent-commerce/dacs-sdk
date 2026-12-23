@@ -9,6 +9,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { receiptWorld, osText, EXACT_SUM_OS, PRICE_OS, PAY_FEE_OS, ANCHOR_FEE_OS, NETWORK_FEE_OS } from './helpers/seller-receipt-reservation-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 const { assertWithinFeeCeiling, paymentFeeAllowanceOs } = await import('../src/public-admission.mjs');
+const { registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { paymentFeeCeilingOs, OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
 
 const REFUSED = 'seller_receipt_reservation_insufficient';
@@ -494,13 +495,13 @@ test('the CREATE bridge reserves storage and the quoted payment before signing a
     let reads = 0, signatures = 0, sends = 0;
     const quoted = 7_500_000_000n;
     world.hooks.networkFee = async () => { reads++; return quoted; };
-    world.hooks.bridge = { async anchor(intent, limit) {
+    world.hooks.bridge = registerCreatePath({}, { async anchor(intent, _claim, limit) {
       assert.equal(intent.artifactKind, 'Agreement');
       if (quoted + increase > BigInt(limit)) return { status: 'rejected', code: 'write-fee-cap' };
       signatures++;
       sends++;
       return { status: 'native-read-visible' };
-    } };
+    } });
     const result = await world.commit();
     assert.equal(reads, 1);
     if (increase) {

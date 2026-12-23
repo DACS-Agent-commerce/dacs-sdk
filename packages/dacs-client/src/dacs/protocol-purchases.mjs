@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
-import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
+import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
 import { decideWalletRelease, findIssuedNativeTransfer, observeTransferReadOnly, payerWriteUnread, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
@@ -37,8 +37,9 @@ import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
-import { createDemosSr2WalletBridge, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
-import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { createAgreementCreateClaim, createReadbackDue } from './agreement-create-claim.mjs';
+import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
   boundTermsMismatch,
@@ -2143,6 +2144,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     });
   }
 
+  const withAgreementLock = (id, work) => walletConfig.journal.withWalletLock(agreementLock(id), work);
+
   // Re-read under the same lock as submission. The argument identifies the purchase but cannot prove its state.
   async function retireUnsentAgreementPlan(operation) {
     assertPurchaseActionsAdmitted();
@@ -2153,23 +2156,27 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     if (!available || !walletConfig.journal || walletConfig.network !== sourceCapability.pins.network
       || walletConfig.rpcUrl !== sourceCapability.pins.endpoint) throw unavailable();
-    return walletConfig.journal.withWalletLock(agreementLock(id), async () => {
-      const current = ops.get(accountId, id);
-      if (current?.kind !== 'purchase' || current.accountId !== accountId || current.id !== id) {
-        throw new OperationError('not_found', 'purchase not found for this account');
+    return withAgreementLock(id, () => retireUnsentPlanOf(accountId, id));
+  }
+
+  // The one release of an unsent plan, for the host's call above and for the trigger in agreement-create-claim.mjs.
+  // The caller holds the purchase's Agreement lock.
+  async function retireUnsentPlanOf(accountId, id) {
+    const current = ops.get(accountId, id);
+    if (current?.kind !== 'purchase' || current.accountId !== accountId || current.id !== id) {
+      throw new OperationError('not_found', 'purchase not found for this account');
+    }
+    assertBuyerAccess(current.terms.buyer.wallet, current);
+    if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
+    const proof = unsentAnchorProof(current);
+    try {
+      return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, (requestHash, refused) => recordMissingAnchor(current, proof, requestHash, refused));
+    } catch (cause) {
+      if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
+        throw new OperationError(cause.code, cause.message, undefined, { cause });
       }
-      assertBuyerAccess(current.terms.buyer.wallet, current);
-      if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
-      const proof = unsentAnchorProof(current);
-      try {
-        return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, (requestHash, refused) => recordMissingAnchor(current, proof, requestHash, refused));
-      } catch (cause) {
-        if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
-          throw new OperationError(cause.code, cause.message, undefined, { cause });
-        }
-        throw cause;
-      }
-    });
+      throw cause;
+    }
   }
 
   async function submitAgreement(operation, { agreementSignature, anchorSignature } = {}) {
@@ -2214,6 +2221,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!current.state.protocol.signatures) throw new OperationError('invalid_state', 'sign the Agreement first');
     return continueWalletAgreement(current, createFeeCeilingOs);
   }
+
+  const createClaim = createAgreementCreateClaim({ db, ops, transaction, now, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
+    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
+    preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
+    // The running submission holds its own purchase's Agreement lock already.
+    retire: ({ accountId, id }, currentId) => (id === currentId ? retireUnsentPlanOf(accountId, id) : withAgreementLock(id, () => retireUnsentPlanOf(accountId, id))) });
 
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
@@ -2287,7 +2300,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function continueWalletAgreement(operation, createFeeCeilingOs) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
-    const walletBridgeForOperation = bridgeOf(operation);
+    const walletBridgeForOperation = bridgeOf(operation), createPath = createPathOf(walletBridgeForOperation);
     let current = operation;
     const p = current.state.protocol;
     const writer = buyerClaim(current);
@@ -2303,14 +2316,26 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // `invalid` (bytes or a node answer that did not authenticate, or local input) proves nothing.
     const bridgeError = (error) => ({ disposition: isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
       reason: `wallet anchor: ${error?.code ?? 'unavailable'}: ${String(error?.message ?? error).slice(0, 180)}` });
-    // The bridge proves no wallet handoff was issued, so nothing was signed or sent: drop the retained intent, and the next
-    // submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE that never existed.
-    const dropUnissuedIntent = (error) => {
-      if (!(error instanceof DemosSr2BridgeError && PAID_WRITE_NOT_ISSUED_CODES.includes(error.code))) return;
-      current = save(current, { walletAnchor: null }, { event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: error.code } });
+    // The bridge proves no wallet handoff was issued, so nothing was signed or sent.
+    const provesNotIssued = (error) => error instanceof DemosSr2BridgeError && PAID_WRITE_NOT_ISSUED_CODES.includes(error.code);
+    // After an attempt that failed with `error`. If the purchase closed meanwhile it cannot ask again, so its unused plan is released
+    // here; a release that fails is finished before this wallet's next CREATE, and `error` stands. When nothing was issued, drop the
+    // retained intent: the next submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE
+    // that never existed.
+    const settleFailedAttempt = async (error, notIssued) => {
+      if (createPath) await createClaim.releaseUnusedPlans(writer, operation.id).catch(() => undefined);
+      if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
+    // Set when the purchase had closed by the time the host answered and never claimed its CREATE, so nothing was sent. The caller is told that.
+    let closedUnsent = null;
+    const told = (cause) => (closedUnsent && cause?.code === 'invalid_state'
+      ? new OperationError('invalid_state', closedUnsent.message, { status: closedUnsent.status }, { cause }) : cause);
+    const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
+    // Why a CREATE is not there. Its plan is retired only on the proof that this CREATE was never signed, so the buyer is told that; the
+    // purchase keeps its claim and never asks for this CREATE again.
+    const createReason = (result) => (result.plan?.stage === DENIED_UNSIGNED ? `the Agreement CREATE was refused and nothing was signed (${result.code})` : result.code);
     function nativeResult(result) {
-      if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'native readback is unavailable' };
+      if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: createReason(result) ?? 'native readback is unavailable' };
       return { disposition: 'present', value: { artifact: result.artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: result.receipt.contentHash }, anchorReceipt: result.receipt } };
     }
     const anchorAdapter = {
@@ -2323,32 +2348,39 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const previous = retainedInput();
         if (previous && canonicalize(previous) !== canonicalize(expected)) return { disposition: 'rejected', reason: 'retained CREATE scope differs from the signed Agreement' };
         if (createFeeCeilingOs !== undefined) bindRequestFeeCeiling(expected, createFeeCeilingOs);
-        if (!previous) current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
+        if (!previous) {
+          // Only a bridge that lets the purchase claim its CREATE under the wallet lock may be asked for one.
+          if (!createPath) return { disposition: 'indeterminate', reason: 'this wallet bridge cannot claim the Agreement CREATE; nothing was sent' };
+          try { await createClaim.releaseUnusedPlans(writer, operation.id); } catch (error) { return bridgeError(error); }
+          current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
+        }
         let result;
-        try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected, createFeeCeilingOs); }
+        try { result = previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }, createFeeCeilingOs); }
         catch (error) {
           // In the pinned adapter `wallet-fenced` precedes any new
           // plan/handoff/wallet request, so a fresh intent is discarded for it.
-          // A bridge code that proves no handoff was issued discards any intent.
+          // A bridge code that proves no handoff was issued discards any unclaimed intent.
           // Every other pre-existing intent stays readback-only, including
           // issued/unknown handoffs and wallet rejections.
-          if (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced') {
-            current = save(current, { walletAnchor: null }, { event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: 'wallet-fenced' } });
+          await settleFailedAttempt(error, provesNotIssued(error) || (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced'));
+          // Read after the release, which first saves an approval window that has passed as the expiry.
+          if (error?.code === 'create-not-claimed' || provesNotIssued(error)) {
+            const row = ops.get(current.accountId, current.id), { status } = row, late = error.code === 'create-not-claimed';
+            if (status !== 'agreement_pending' && !createClaim.claimOf(row)) closedUnsent = { status, message: late ? `the purchase was already ${status} when the approval arrived, so nothing was sent` : `the purchase is already ${status}, and nothing was sent` };
           }
-          dropUnissuedIntent(error);
           return bridgeError(error);
         }
         // A fee refusal leaves the purchase pending and cancellable. The issued intent remains readback-only.
-        if (result.code === 'write-fee-cap') return { disposition: 'indeterminate', reason: result.code };
-        return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'wallet CREATE outcome is unknown' };
+        if (result.code === 'write-fee-cap') return { disposition: 'indeterminate', reason: createReason(result) };
+        return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: createReason(result) ?? 'wallet CREATE outcome is unknown' };
       },
       reconcileAgreementAnchor: async (input) => {
         if (!sameInput(input)) return { disposition: 'rejected', reason: 'Agreement reconciliation scope changed' };
         const retained = retainedInput();
         if (!retained) return { disposition: 'absent', reason: 'this operation has not issued a wallet CREATE intent' };
         if (!sameRetainedScope(retained)) return { disposition: 'rejected', reason: 'retained wallet CREATE owner or Agreement scope changed' };
-        try { return nativeResult(await walletBridgeForOperation.resume(retained)); }
-        catch (error) { dropUnissuedIntent(error); return bridgeError(error); }
+        try { return nativeResult(await readRetainedCreate(retained)); }
+        catch (error) { await settleFailedAttempt(error, provesNotIssued(error)); return bridgeError(error); }
       },
       verifyAnchorReceipt: async ({ expectedWriter, ref, receipt }) => {
         const retained = retainedInput();
@@ -2366,7 +2398,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
     if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
-    if (progress.disposition !== 'anchored') return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });
+    if (progress.disposition !== 'anchored') {
+      try { return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched }); }
+      catch (cause) { throw told(cause); }
+    }
     const agreement = plainJson(progress.result.agreement);
     if (boundTermsMismatch(current, agreement)) return note(current, 'agreement', 'rejected', 'native anchored Agreement differs from prepared terms', { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     const anchored = note(current, 'agreement', 'anchored', null, { stage: 'agreement-anchored', agreement: { artifact: agreement, hash: progress.result.agreementHash,
@@ -2784,6 +2819,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       throw error;
     }
+    if (createReadbackDue(operation)) return createClaim.readBackClosed(operation);
     // A sent resume of a withheld delegated payment is read back before a recheck that names no suspension, and the suspension it
     // stands for is written back before anything else runs.
     const holder = { get: () => operation, set: (row) => { operation = row; } };
