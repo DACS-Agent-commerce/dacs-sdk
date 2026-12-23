@@ -41,6 +41,9 @@ const RECORD_DIRECTORY = new URL('../../vectors/testnet-records/', import.meta.u
 const READ_MAX_BYTES = 4 * 1024 * 1024;
 const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 const QUALIFICATION_DEADLINE_MS = 10_000;
+// What an accepted order may still need after its deadline, while the record must stay valid: the longest buyer session (24 h), in
+// which its payment can still be claimed, and two hours for the seller's delivery writes.
+const ORDER_COMPLETION_MARGIN_MS = 26 * 60 * 60 * 1000;
 const RELEASE_OBSERVATION_MAX_AGE_MS = 10_000;
 const EVIDENCE_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 13, maxDepth: 3, maxListEntries: 4 });
 const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 256, maxDepth: 8, maxListEntries: 64 });
@@ -99,6 +102,16 @@ export function createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMa
   };
 }
 
+/**
+ * Resolves when (ms) the 30 days of this package's deployment record end, also once they have. Every other check of the record applies:
+ * rejects as readPackagedDeploymentRecord and verifyDeploymentRecord.
+ */
+export async function packagedDeploymentRecordEnd() {
+  const recordBytes = await readPackagedDeploymentRecord(), recordTime = () => JSON.parse(Buffer.from(recordBytes).toString('utf8')).payload.observedAt;
+  const { observedAt } = await createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: { now: recordTime } })();
+  return observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS;
+}
+
 // A read, then its bounded copy: a failed read is a timeout (signal ended or observer timeout) or unavailable, cause kept.
 async function boundedRead(read, signal, limits, what) {
   let answer;
@@ -109,6 +122,19 @@ async function boundedRead(read, signal, limits, what) {
     throw refusal(signal.aborted || cause?.code === 'tp1_authority_timeout' ? 'node_build_timeout' : 'node_build_unavailable', `the ${what} read did not answer`, cause);
   }
   try { return limits ? boundedResolutionValue(answer, limits) : answer; } catch (cause) { return unverified(`the ${what} is over its read limits or not JSON`, cause); }
+}
+
+/**
+ * Resolves the last time (ms) at which a seller may take a new order whose deadline is `deadlineSecAfterCommit` seconds away, so that
+ * the deployment evidence is still within its 30 days once the order's deadline and ORDER_COMPLETION_MARGIN_MS have passed; 0 when no
+ * order fits. Reads `readDeploymentEvidence({signal})` once, within 10 s. Rejects deployment_unqualified, or the read's deadline error.
+ */
+export async function lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit }) {
+  const evidence = await resolveWithDeadline(({ signal }) => boundedRead(() => readDeploymentEvidence({ signal }), signal, EVIDENCE_LIMITS, 'deployment evidence'),
+    { timeoutMs: QUALIFICATION_DEADLINE_MS });
+  const problem = deploymentEvidenceProblem(evidence);
+  if (problem) unverified(problem);
+  return Math.max(0, evidence.observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS - ORDER_COMPLETION_MARGIN_MS - deadlineSecAfterCommit * 1000);
 }
 
 // The reviewed build the evidence names, for the bound endpoint and chain, with exactly the native write operations, current on `clock`.

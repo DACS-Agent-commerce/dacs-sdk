@@ -154,6 +154,7 @@ export const WEIGHTS = {
     "delivery-context-reconstruction.test.mjs": 1.5,
     "demos-claims.test.mjs": 0.9,
     "demosdk-bare-hash-signature.test.mjs": 1,
+    "deployment-record-orders.test.mjs": 6,
     "deployment-record-verifier.test.mjs": 0.5,
     "devnet-delivery-wallet-refusal.test.mjs": 0.9,
     "devnet-storage-write-recovery.test.mjs": 1.1,

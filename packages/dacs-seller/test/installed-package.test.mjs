@@ -202,7 +202,7 @@ test('a packed kit installed outside the checkout imports its new modules', (t) 
     const { createPublicRoutes } = await import(${routesUrl});
     const wire = await import('@kynesyslabs/dacs/wire');
     const crypto = await import('node:crypto');
-    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'];
+    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off'];
     const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false])));
     const directory = ${JSON.stringify(directory)};
     const state = wireJournalState(directory, () => wire.openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
