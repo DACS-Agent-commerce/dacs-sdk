@@ -437,9 +437,17 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
       }
     });
 
+    it.each(["signing", "checkpoint"] as const)("may end as unpaid at %s while it is only reserved", async (demPreparation) => {
+      const subject = await world(stateOf({ ...reservedRow, demPreparation }));
+      await expect(subject.rule.check(hold, neverBegun("unpaid")))
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-never-begun" });
+      expect([subject.calls, subject.reports]).toEqual([[], []]);
+    });
+
     it.each([
       { name: "whose payment has begun", stored: { ...reservedRow, stage: "effect-pending" as const }, claim: neverBegun("unpaid") },
-      { name: "with a possible checkpoint", stored: { ...reservedRow, demPreparation: "checkpoint" as const }, claim: neverBegun("unpaid") },
+      { name: "whose payment has begun after its checkpoint", stored: { ...reservedRow, stage: "effect-pending" as const, demPreparation: "checkpoint" as const }, claim: neverBegun("unpaid") },
+      { name: "claimed again after its checkpoint", stored: { ...reservedRow, demPreparation: "checkpoint" as const }, claim: neverBegun("retake") },
       { name: "claimed again after signing", stored: { ...reservedRow, demPreparation: "signing" as const }, claim: neverBegun("retake") },
       { name: "that is settled", stored: { ...row(hold, CONFIRMED_HASH), demPreparation: "unsigned" as const }, claim: neverBegun("unpaid") },
       { name: "that ended another way", stored: endedRow(PREPARED_HASH), claim: neverBegun("unpaid") },
@@ -450,7 +458,7 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
       await expect(subject.rule.check(hold, claim)).resolves.toEqual({ accepted: false, reasonCode: HELD });
     });
 
-    const unrecordedRow = { ...reservedRow };
+    const unrecordedRow: Omit<typeof reservedRow, "demPreparation"> & { demPreparation?: "unsigned" } = { ...reservedRow };
     delete unrecordedRow.demPreparation;
     it.each([
       { name: "reserved", stored: unrecordedRow },

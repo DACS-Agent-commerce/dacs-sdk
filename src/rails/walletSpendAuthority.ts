@@ -1885,9 +1885,10 @@ export function createWalletSpendAuthorityV1(
             "wallet spend effect-pending ambiguity requires terminal absence proof",
           );
         }
-        // A second buyer database cannot tell whether the first saved a signature.
-        if (observation.disposition === "not-invoked" && (existing.demPreparation === "checkpoint" ||
-            (existing.demPreparation === "signing" && !endsUnpaid))) {
+        // Once a signature is claimed the hold can only end for good. Its transfer never left the buyer: that
+        // needs beginEffect, which this release refuses from here on. It is never signed for again.
+        if (observation.disposition === "not-invoked" && !endsUnpaid &&
+            (existing.demPreparation === "signing" || existing.demPreparation === "checkpoint")) {
           throw new DacsError("DEM preparation prevents release of this hold");
         }
         const rows = state.reservations.map((row) => {

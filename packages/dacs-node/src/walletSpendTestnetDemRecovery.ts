@@ -88,7 +88,7 @@ function neverBegun(stored: Readonly<WalletSpendStoredReservationV1>): boolean {
  * one hold per transfer, claimed durably in the evidence store. Supply the same evidence store across
  * all instances and policies for a wallet. `not-invoked` is accepted only with the fixed evidence of an
  * unbegun hold and while the stored record shows that no payment has begun and says how far its signing got:
- * no signature claimed, or, for the unpaid end, no checkpoint. Every other claim is refused without a chain
+ * for another try no signature may be claimed, for the unpaid end one may. Every other claim is refused without a chain
  * read, whatever the chain shows: the hold stays until its payment is found.
  * @returns `authenticateRecovery` for the core, and `check`, the same decision with its reason code.
  */
@@ -171,7 +171,7 @@ export function createDacsWalletSpendTestnetDemRecoveryV1(input: Readonly<{
         stop("wallet-spend-dem-hold-missing");
       const end = payDemUnbegunHoldEnd(hold.reservationId, observation.evidenceHash);
       if (observation.disposition === "not-invoked" && neverBegun(stored) && end !== null &&
-          (stored.demPreparation === "unsigned" || (stored.demPreparation === "signing" && end === "unpaid"))) {
+          stored.demPreparation !== undefined && (stored.demPreparation === "unsigned" || end === "unpaid")) {
         return { accepted: true, reasonCode: "wallet-spend-dem-never-begun" };
       }
       if (observation.disposition !== "settled") return stopForOperator(HELD_UNTIL_FOUND, hold.reservationId);

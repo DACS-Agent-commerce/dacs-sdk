@@ -515,10 +515,11 @@ export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
         PREPARED_CHECKPOINT,
       );
       if (observation.disposition === "not-invoked") {
-        // A hold comes before the stored payment, so none may be stored yet. That sending has not begun
+        // A saved transfer is never signed again, so its hold can only end unpaid. That sending has not begun
         // under this hold's number is for the authority's own transaction to check.
-        return checkpoint === undefined && reservation.phase === "pay-dem" &&
-          payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) !== null;
+        const end = reservation.phase === "pay-dem"
+          ? payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) : null;
+        return end === "unpaid" || (end === "retake" && checkpoint === undefined);
       }
       if (observation.disposition !== "settled") return false;
       if (payment === undefined || checkpoint === undefined) return false;
@@ -1132,15 +1133,16 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           return captured;
         }
         const order = holdOrder(payment, wallet, fence.effectId);
-        if (database.loadEffectCheckpoint("payment", fence.effectId, PREPARED_CHECKPOINT) !== undefined) {
-          // The state stays as open as it is before the deadline; only the code says that the deadline has passed.
-          return captured.status === "indeterminate" && payDemDeadlinePassed(database, order.deadline)
-            ? Object.freeze({ ...captured, reasonCode: PAY_DEM_UNCONFIRMED_AFTER_DEADLINE.code })
-            : captured;
-        }
-        // No signed transfer was saved, so this database gave the node nothing.
-        // It is not signed again; at the deadline the wallet says if it is unpaid.
+        const saved = database.loadEffectCheckpoint("payment", fence.effectId, PREPARED_CHECKPOINT) !== undefined;
+        if (saved && captured.status !== "indeterminate") return captured;
+        // The payment is not signed again. The node gets nothing before the wallet records that sending
+        // began, so at the deadline the wallet says if the order is unpaid.
         const end = await holds.endAtDeadline(order);
+        if (saved && end !== "ended") {
+          // The state stays as open as it is before the deadline; only the code says that the deadline has passed.
+          return end === "not-due" ? captured
+            : Object.freeze({ ...captured, reasonCode: PAY_DEM_UNCONFIRMED_AFTER_DEADLINE.code });
+        }
         if (end === "not-held") return captured;
         return end === "ended"
           ? Object.freeze({ status: "operator-action" as const, reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID })

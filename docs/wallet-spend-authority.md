@@ -107,9 +107,11 @@ steps check the same permit. A new hold has a new generation.
 `not-invoked` with evidence from `payDemUnbegunHoldEvidenceHash()`. The
 evidence binds the reservation id and the reason for release. A worker can
 retake a reservation released for `retake` under a new generation until a
-signature is claimed. Release for `unpaid` ends it for good. A live lease,
-a possible checkpoint, a start of sending or a failed read prevents release.
-An authority using the buyer database also checks for a saved checkpoint.
+signature is claimed. Release for `unpaid` ends it for good, also after the
+transfer was signed and saved: the node gets nothing before `beginEffect()`,
+and a released hold cannot begin. A live lease, a start of sending or a failed
+read prevents release. An authority using the buyer database does not release
+for `retake` when a checkpoint is saved.
 
 **The stored hold says how far signing got.** Its `demPreparation` is
 `unsigned` from the write that creates it, then `signing`, then `checkpoint`.
@@ -126,13 +128,29 @@ late worker permission to send.
 
 - A waiting order ends with `pay-dem-deadline-passed-unpaid` once the
   deadline has passed and its wallet confirms release or no hold.
-- If a worker stops after claiming execution but before saving a signed
-  transfer, the buyer keeps checking without signing again. The order can
-  end unpaid once the deadline and lease have passed and the authority
-  confirms release. An unclear answer leaves it open.
-- If the wallet records a possible checkpoint but the buyer cannot finish
-  saving it, the hold can remain unresolved indefinitely. Once sending
-  begins, the SDK requires proof of execution to settle the hold.
+- If a worker stops after claiming execution but before sending began, the
+  buyer keeps checking without signing again, also when the signed transfer
+  was saved. The order can end unpaid once the deadline and lease have passed
+  and the authority confirms release. An unclear answer leaves it open.
+- Once sending begins, the SDK requires proof of execution to settle the
+  hold, also when the worker stopped before the node got the transfer.
+  Nothing releases such a hold by itself. See
+  [When a payment is never found](#when-a-payment-is-never-found).
+
+### When a payment is never found
+
+A hold whose sending began stays until its payment is found, and the SDK has no
+command that ends it. An operator can do this:
+
+1. Keep the buyer's data directory and the authority's data directory. Do not
+   edit the hold, restore an older copy or start a new lineage for this wallet.
+2. Look up the transaction hash the buyer shows, on more than one node if you
+   can. "Not found" and a used account nonce do not prove that the payment can
+   no longer execute.
+3. If the payment is found, run the buyer again: it settles the hold.
+4. If it is not found, use another wallet, with its own key, policy and data
+   directories, for new purchases. Leave the held wallet as it is and look
+   again later. Do not buy the same order again.
 
 ### A payment still unconfirmed after its deadline
 
@@ -348,8 +366,9 @@ the DEM lane. In each case the hold stays.
   payee. That nonce paid for something else, and the wallet key should be
   treated as in use elsewhere.
 - `wallet-spend-dem-held-until-payment-found`: the service was asked to release
-  a DEM hold whose sending began, whose payment may be signed, or without the
-  evidence of a hold that never began. It stays until its payment is found.
+  a DEM hold whose sending began, to let one be taken again whose payment may be
+  signed, or without the evidence of a hold that never began. It stays. Once
+  sending began, only finding its payment ends it.
 - `wallet-spend-dem-transfer-mismatch`: the transfer the buyer named does not
   move the hold's amount from the policy wallet to the hold's payee, or does
   not carry the hold's recorded nonce.

@@ -329,8 +329,8 @@ With the SDK's own rail, the dacs-node buyer takes its wallet hold before it
 stores or signs the payment, and it saves the signed hash and nonce before the
 node gets the transfer. After claiming execution,
 the buyer never signs again. Once the signed deadline has passed, an order
-can end unpaid only if the wallet confirms that sending never began. A
-possible checkpoint keeps the hold. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+can end unpaid only if the wallet confirms that sending never began, also
+when the signed hash was saved. Once sending began the hold stays. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
 
 When a check still cannot confirm the saved transfer after the signed
 deadline, the buyer track stays `indeterminate`. Its reason is

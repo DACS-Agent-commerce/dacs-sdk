@@ -29,6 +29,7 @@ const PAID = { state: "final", outcome: "success" };
 const UNPAID = { state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid" };
 const UNCONFIRMED_AFTER_DEADLINE = { state: "indeterminate", reasonCode: "pay-dem-unconfirmed-after-deadline" };
 const UNSIGNED_OPEN = { state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-checkpoint-missing" };
+const SAVED_OPEN = { state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-pending" };
 const BEHIND_ANOTHER = { state: "pending-retry", reasonCode: "wallet-spend-concurrency-limit" };
 const HOLD_UNCLEAR = { state: "indeterminate", reasonCode: "wallet-spend-reconciliation-required" };
 const NOTHING = { signed: [], sent: [] };
@@ -122,10 +123,11 @@ describe("a DEM payment whose worker stops", { timeout: 60_000 }, () => {
   it.each([
     { step: "before signing" as const, signed: [] },
     { step: "after signing" as const, signed: [CONFIRMED_HASH] },
-  ])("$step is not signed again; it stays open with its hold and ends unpaid at the deadline", async ({ step, signed }) => {
+    { step: "after the prepared checkpoint" as const, signed: [CONFIRMED_HASH], open: SAVED_OPEN },
+  ])("$step is not signed again; it stays open with its hold and ends unpaid at the deadline", async ({ step, signed, open = UNSIGNED_OPEN }) => {
     const { subject, number } = await stoppedAt(step);
     await subject.pass(2);
-    expect(await subject.paymentTrack()).toMatchObject(UNSIGNED_OPEN);
+    expect(await subject.paymentTrack()).toMatchObject(open);
     expect(subject.hold()).toMatchObject({ stage: "reserved", generation: number });
     await expectWalletHeld(subject);
 
@@ -138,17 +140,16 @@ describe("a DEM payment whose worker stops", { timeout: 60_000 }, () => {
   });
 
   it.each([
-    { step: "after the prepared checkpoint" as const, stage: "reserved" },
-    { step: "after sending began" as const, stage: "effect-pending" },
-    { step: "after the broadcast" as const, stage: "effect-pending" },
-  ])("$step keeps its hold past the deadline and settles once when it is found", async ({ step, stage }) => {
+    { step: "after sending began" as const },
+    { step: "after the broadcast" as const },
+  ])("$step keeps its hold past the deadline and settles once when it is found", async ({ step }) => {
     const { subject } = await stoppedAt(step);
     const sent = step === "after the broadcast" ? [CONFIRMED_HASH] : [];
     expect(subject.record.sent).toEqual(sent);
     subject.passDeadline();
     await subject.pass(3);
     expect(await subject.paymentTrack()).toMatchObject(UNCONFIRMED_AFTER_DEADLINE);
-    expect(subject.hold()).toMatchObject({ stage });
+    expect(subject.hold()).toMatchObject({ stage: "effect-pending" });
     await expectWalletHeld(subject);
 
     showExecuted(subject.node);
@@ -174,9 +175,10 @@ describe("a DEM worker that wakes up late", { timeout: 60_000 }, () => {
       expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [] });
       subject.passDeadline();
       await next.pass();
-      expect(subject.hold()?.stage).toBe(step === "after signing" ? "released" : "reserved");
+      expect(subject.hold()).toMatchObject({ stage: "released", evidenceHash: unpaidEvidence(subject) });
       await resume();
       expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [] });
+      expect(subject.hold()).toMatchObject({ stage: "released", evidenceHash: unpaidEvidence(subject) });
     },
   );
 

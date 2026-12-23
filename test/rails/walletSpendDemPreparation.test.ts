@@ -185,6 +185,37 @@ describe("the preparation record of a DEM hold", () => {
     expect(await subject.row()).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
   });
 
+  test("ends for good at checkpoint only while sending has not begun and its lease has ended", async () => {
+    const subject = wallet();
+    const permit = await reserved(subject);
+    await permit.recordDemPreparation?.("signing");
+    await permit.recordDemPreparation?.("checkpoint");
+    await expectUnchanged(subject, () =>
+      expect(subject.authority.reconcile(HOLD, neverBegun("unpaid"))).rejects.toThrow("cannot supersede a live worker"));
+    subject.endLease();
+    await expectUnchanged(subject, () =>
+      expect(subject.authority.reconcile(HOLD, neverBegun("retake"))).rejects.toThrow("prevents release"));
+    await expect(subject.authority.reconcile(HOLD, neverBegun("unpaid"))).resolves.toBe("released");
+    await expectUnchanged(subject, async () => {
+      await expect(permit.beginEffect()).rejects.toThrow("cannot begin an effect");
+      await expect(subject.authority.reserve(HOLD)).resolves.toMatchObject({ status: "released" });
+    });
+    await expect(subject.authority.reserve(hold("other"))).resolves.toMatchObject({ status: "reserved" });
+  });
+
+  test("keeps a hold whose sending began, whatever absence is claimed after its lease", async () => {
+    const subject = wallet();
+    const permit = await reserved(subject);
+    await permit.recordDemPreparation?.("signing");
+    await permit.recordDemPreparation?.("checkpoint");
+    await permit.beginEffect();
+    subject.endLease();
+    for (const end of ["retake", "unpaid"] as const) {
+      await expectUnchanged(subject, () => expect(subject.authority.reconcile(HOLD, neverBegun(end)))
+        .rejects.toThrow("effect-pending ambiguity requires terminal absence proof"));
+    }
+  });
+
   test("stores a hold of another phase without it", async () => {
     const subject = wallet();
     const reservation = hold("first", "pay-x402");
