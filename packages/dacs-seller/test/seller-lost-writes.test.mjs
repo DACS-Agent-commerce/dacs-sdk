@@ -217,6 +217,7 @@ const oldRecord = (profile) => async (session, hash) => {
   }
 };
 
+// The rows record what the seller does today.
 const LOST_LISTINGS = [
   { title: 'the node clearly misses it and takes the resend', sends: 2, landed: true },
   { title: 'the node clearly misses it and loses the resend too', sends: 2 },
@@ -270,6 +271,7 @@ async function saveWithout(world, jobId, fields) {
   await world.reopen();
 }
 
+// The rows record what the seller does today.
 const LOST_PAYMENT_RECORDS = [
   { title: 'the node clearly misses it' },
   { title: 'the new confirmation names a fee, until one names none again', held: namesFee },
@@ -277,7 +279,7 @@ const LOST_PAYMENT_RECORDS = [
   { title: 'an older version saved the order without naming its wallet journal', missing: ['journalVersion', 'walletJournal'], resent: false },
 ];
 for (const { title, held = null, missing = null, resent = true } of LOST_PAYMENT_RECORDS) {
-  const outcome = resent ? 'sent again once, unchanged, and the paid order is delivered' : 'not sent again and the paid order stays held';
+  const outcome = resent ? 'sent again, unchanged, and the paid order is delivered once it lands,' : 'not sent again and the paid order stays held';
   test(`a lost payment record is ${outcome} when ${title}`, { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
     const world = await paymentEvidenceHostWorld(t, { live: null }), { node } = world;
     const [job] = world.jobs, txHash = await job.pay(), address = world.evidenceAddress(job.jobId);
@@ -301,7 +303,7 @@ for (const { title, held = null, missing = null, resent = true } of LOST_PAYMENT
       if (restart) await world.reopen();
       const { body } = await job.claimOnWire(txHash);
       assert.deepEqual([body.status, body.delivery?.status], resent ? ['payment-evidenced', 'delivery-ready'] : ['held', undefined]);
-      assert.deepEqual(recordSends(), resent ? [lost, lost] : [lost], 'only the same signed record, at most once more');
+      assert.deepEqual(recordSends(), resent ? [lost, lost] : [lost], 'only the same signed record');
     }
     assert.equal(world.signedNonces(address).length, 1, 'the seller signed the record once');
     assert.equal(world.deliveries(job.jobId), resent ? 1 : 0, 'one delivery, and only for a recorded payment');

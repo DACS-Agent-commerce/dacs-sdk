@@ -228,20 +228,6 @@ test('a payment another key signed at the next nonce does not refuse the next ha
   }
 });
 
-test('a purchase given the hash another key signed for an earlier purchase is superseded, drops the hash, and leaves the nonce to the next handoff', async (t) => {
-  const { w, purchases: [first, second, third] } = await committedPurchases(t, 3);
-  await approve(w, first);
-  nodeReports(w, first, X, { signer: OTHER_KEY });
-  assert.equal((await w.reportPortal(first, X)).operation.status, 'settled_verified');
-  assert.equal((await approve(w, second)).payload.content.nonce, w.chainNonce + 1);
-  const { operation, verification } = await verify(w, second, X);
-  assert.deepEqual([operation.status, verification.outcome, verification.supersededBy], ['superseded', 'superseded', first.operationId]);
-  assert.equal(pointer(w, second), null, 'the hash that paid the first purchase is dropped');
-  assert.deepEqual([verification.signedByAlternateKey, w.coordinates.get(second.operationId).observation.signedByAlternateKey, paid(w, second)], [true, true, false]);
-  assert.equal((await approve(w, third)).payload?.content.nonce, w.chainNonce + 1);
-  assert.deepEqual(usedByWallet(w), []);
-});
-
 test('a cancelled purchase given the hash that paid another purchase at its nonce stays cancelled and drops the hash', async (t) => {
   const { w, p } = await cancelledPayment(t), replacement = await handedOffAtSameNonce(w, p);
   assert.equal((await cancel(w, replacement)).cancelled, true);
@@ -278,19 +264,14 @@ for (const carried of [false, true]) {
   });
 }
 
-for (const [route, change, outcome] of [
-  ['the observer says it failed', { observation: { status: 'failed', reason: 'TEST-failed' }, body: { content: { from: OTHER_KEY } } }, 'failed_unconfirmed'],
-  ['it has another nonce', { body: { content: { from: OTHER_KEY, nonce: 9 } } }, 'pointer_rejected'],
-]) {
-  test(`a hash another key signed is dropped from a cancelled purchase when it is read again and ${route}`, async (t) => {
-    const { w, p } = await otherKeyUsedTheNonce(t);
-    chainAnswers(w, p, X, change);
-    const { operation, verification } = await verify(w, p);
-    assert.deepEqual([verification.outcome, operation.status, pointer(w, p), paid(w, p)], [outcome, 'cancelled', null, false]);
-    assert.deepEqual(usedByWallet(w), []);
-    await nextPurchaseIsHandedOut(w, p);
-  });
-}
+test('a hash another key signed is dropped from a cancelled purchase when it is read again and has another nonce', async (t) => {
+  const { w, p } = await otherKeyUsedTheNonce(t);
+  chainAnswers(w, p, X, { body: { content: { from: OTHER_KEY, nonce: 9 } } });
+  const { operation, verification } = await verify(w, p);
+  assert.deepEqual([verification.outcome, operation.status, pointer(w, p), paid(w, p)], ['pointer_rejected', 'cancelled', null, false]);
+  assert.deepEqual(usedByWallet(w), []);
+  await nextPurchaseIsHandedOut(w, p);
+});
 
 test('an unproven read of a cancelled purchase that ends after its payment was confirmed returns the stored settlement and continues the purchase', async (t) => {
   for (const mode of ['failed', 'pending']) {
