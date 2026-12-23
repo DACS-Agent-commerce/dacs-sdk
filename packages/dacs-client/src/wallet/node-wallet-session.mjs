@@ -31,7 +31,7 @@ import { assertCurrentAuthorization, isPassContext, passContext, runInPassContex
 import { createReadQueue } from './read-queue.mjs';
 import { createSignerReservations } from './signer-reservation.mjs';
 import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
-import { createPaidApproval } from './paid-approval.mjs';
+import { createPaidApproval, createRequestFeeLimit } from './paid-approval.mjs';
 import { createDevnetAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 
 // A comparison value inside the descriptor only: `_doPost` checks the URL it is given equals the
@@ -419,12 +419,12 @@ const guardedInner = new WeakMap();
 
 // The SDK's crypto, except that a transaction signature made inside `sign` runs through the effect gate, its content check first (and the
 // keystore's approved-content check after it); outside `sign` (RPC authentication) every call passes the host's local admission only.
-function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debit) => debit) {
+function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debit) => debit, keyCallStarts = () => {}) {
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
     if (!scope) { gate.admitLocal(); return inner.sign(algorithm, message); }
     const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message)); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', checkContent }, () => inner.sign(algorithm, message));
+    return gate.pass({ phase: 'sign', checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;
@@ -453,7 +453,7 @@ function routeCryptoThroughAccessor(demos) {
   assertCryptoGuarded(demos);
 }
 
-function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent }) {
+function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts }) {
   const signScope = new AsyncLocalStorage(), guards = new WeakMap();
   return class NodeDemos extends Demos {
     constructor() {
@@ -464,7 +464,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
 
     get crypto() { return guards.get(this) ?? null; }
     // A wrapper handed back (an SDK that hides the field after assigning it reads it through this getter) is unwrapped, so the gate runs once.
-    set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent)); }
+    set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent, keyCallStarts)); }
 
     /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content. */
     sign(transaction, { finalContent, ...sdkOptions } = {}) {
@@ -747,8 +747,9 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const transactionTransport = createDevnetAgreementWalletTransport(transport.profile(NODE_WALLET_RELAY_ORIGIN), { relayOrigin: NODE_WALLET_RELAY_ORIGIN });
     const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
-    const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback) } : {};
-    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent });
+    const requestLimit = createRequestFeeLimit({ EmbeddedWalletError });
+    const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback), keyCallStarts: content => paidApproval.keyCallStarts(content) } : { approvedContent: requestLimit.signedContentCheck };
+    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts });
     session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });
     const mnemonic = decodeMnemonic(keyCopy);
@@ -765,7 +766,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
         if (onRefusal !== null) await onRefusal(cause);
         return answer;
       };
-      return { request: send, ...paidApproval?.viewFor(selected, send), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
+      return { ...(paidApproval ? paidApproval.viewFor(selected, send) : requestLimit.viewFor(send)), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
     }, { passive: PASSIVE_METHODS, purchase: true })({ admission });
     const reservations = seller ? createSignerReservations({ journal, pins: expected, openApproval: requestText => paymentEvidenceApproval.open(requestText),
       settleApproval: (ledgerId, outcome, reason, requestText) => paymentEvidenceApproval.settle({ ledgerId, requestText }, outcome, reason) }) : null;

@@ -16,9 +16,12 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
+import { bindRequestFeeCeiling, requestFeeCeilingOf, signedGasAndFeesOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
+import { createEffectHistory, nativeWalletLaneKey } from '../wallet/effect-history.mjs';
+import { closeKeyCall } from '../wallet/paid-approval.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
@@ -40,14 +43,19 @@ const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, m
  * The `anchor` and `resume` refusal codes that mean no wallet handoff was issued for the plan, so nothing was handed
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
  */
-export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-permit-required', 'handoff-not-issued']);
+export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued']);
+
+// The wallet answers that mean it refused this write before its key was called. Only they start the proof that frees the wallet; every
+// other code, a missing answer and a thrown error leave the handoff issued.
+const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected']);
 
 // The locked CREATE path of each bridge built here, by the bridge object itself. The purchase service takes a first CREATE only
 // through this path, so a bridge that would ignore the purchase's claim is never asked. Not reachable from the package's exports.
 const createPaths = new WeakMap();
 /**
- * Registers `path` as the CREATE path of `bridge` and returns `bridge`. `anchor(input, claim)` calls `claim(create)` under the wallet
- * lock right before it issues, and issues nothing when that throws; `observe(planId, input)` only reads that plan's CREATE back.
+ * Registers `path` as the CREATE path of `bridge` and returns `bridge`. `anchor(input, claim, feeCeilingOs)` calls `claim(create)` under
+ * the wallet lock right before it issues, and issues nothing when that throws; without `feeCeilingOs` the limit bound to `input` counts.
+ * `observe(planId, input)` only reads that plan's CREATE back.
  */
 export const registerCreatePath = (bridge, path) => { createPaths.set(bridge, path); return bridge; };
 /** The CREATE path registered for `bridge`, or undefined. */
@@ -145,11 +153,27 @@ function planLane({ network, journal, sourceCapability }) {
   return { laneKey, adapterJournal, exactPut };
 }
 
-/** Returns the retirement result without opening a wallet. Throws the adapter or journal error on refusal. */
-export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability }, proof, recordNotIssued) {
+// The one place that builds the call a wallet is given, so a release compares the host's record with exactly what was sent.
+const sendRequest = (network, input, kind, handoff) => ({ method: 'sendTransaction', params: [{ kind, profile: DEVNET_AGREEMENT_PROFILE, network, owner: input.writer,
+  artifactKind: input.artifactKind ?? input.artifact.artifactType, jobId: input.artifact.jobId, logicalAddress: input.logicalAddress,
+  contentHash: handoff.contentHash, envelopeHash: handoff.envelopeHash, transaction: handoff.unsignedTransaction }] });
+
+/** Returns the hash a host saves with a create request: `params[0]` of the `sendTransaction` call, not the whole call, which throws TypeError. */
+export function agreementRequestHash(createRequest) {
+  if (!object(createRequest) || Object.hasOwn(createRequest, 'method') || Object.hasOwn(createRequest, 'params')) {
+    throw new TypeError('agreementRequestHash needs the create request, params[0] of the sendTransaction call');
+  }
+  return sha256Hex(canonicalize(createRequest));
+}
+
+/** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan, and whether the refused call itself retired it. */
+export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
   const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
-  return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), recordNotIssued });
+  const requestHash = plan => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
+    { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
+  return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), hostRecord: readAgreementDelivery !== undefined,
+    recordNotIssued: (plan, refused) => recordNotIssued(plan && requestHash(plan), refused) });
 }
 
 /** The Agreement plans of `writer` that are still prepared in the wallet journal. */
@@ -166,10 +190,15 @@ export function preparedAgreementPlans({ rpcUrl, network, journal, sourceCapabil
 // `obtainPaidWritePermit(request, { preparePaidWrite, authorizePaidWrite })` is the
 // host's paid-write callback. Before the handoff is issued, `anchor` hands it the
 // deeply frozen `{ method: 'sendTransaction', params: [createRequest] }` it will send
-// and the two paid-write members of the wallet view; it sends that object once with
+// and the two paid-write members of the wallet view. For a purchase CREATE the
+// members also carry the gas and fee limit as feeCeilingOs. Use it for both
+// the prepared write and the pass. The bridge sends the approved request once with
 // `{ paidApproval: permit }`. A paid-approval view with no callback refuses
 // `paid-write-callback-required`; a callback that throws or returns no object refuses
 // `paid-write-permit-required` (its error is the cause). Both leave the plan prepared.
+// Any other wallet must have `enforcesFeeCeiling: true` to be given a limit. It takes
+// `request(request, { feeCeilingOs })` and refuses before signing when gas and fees are
+// above it. Without that member the bridge refuses `paid-write-limit-unsupported`.
 export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFactory, obtainPaidWritePermit, sourceCapability = null, signer, fetchImpl = globalThis.fetch, now = () => Date.now() }) {
   if (!isDevnetAgreementTransport(sourceCapability)) fail('profile-held','an opaque source Agreement capability is required');
   const profile = DEVNET_AGREEMENT_PROFILE;
@@ -181,13 +210,27 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) fail('invalid', 'an explicit fixture network label is required');
   if (obtainPaidWritePermit !== undefined && typeof obtainPaidWritePermit !== 'function') fail('invalid', 'obtainPaidWritePermit must be a function when it is given');
   const { laneKey, adapterJournal, exactPut } = planLane({ network, journal, sourceCapability });
-  const walletJournal = createWalletLaneView({ journal });
+  // The limited CREATEs the wallet is asked for now, by logical address. A wallet saves its signed CREATE in this journal
+  // before it sends it, so one above its limit is refused here, whatever the wallet says about keeping the limit.
+  const limitedCreates = new Map();
+  const laneView = createWalletLaneView({ journal });
+  const walletJournal = { ...laneView, put: async (lane, record) => {
+    const content = record?.signedTransaction?.content;
+    const limited = limitedCreates.get(content?.data?.[1]?.metadata?.logicalAddress);
+    if (limited) {
+      const fees = signedGasAndFeesOs(content.transaction_fee);
+      limited.refused = fees === null || fees > BigInt(limited.feeCeilingOs);
+      if (limited.refused) fail('write-fee-cap', 'the signed CREATE costs more gas and fees than its limit; it was not saved and must not be sent');
+    }
+    return laneView.put(lane, record);
+  } };
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability, fetchImpl, now });
   const receiptCheck = (receipt, input) => verifyReceiptWithCause(adapter, { receipt, logicalAddress: input.logicalAddress, artifact: input.artifact,
     expectedWriter: input.writer, artifactKind: input.artifactKind, deliveryBinding: input.deliveryBinding });
   const wallet = walletFactory({ anchorJournal: walletJournal });
   if (!wallet || ['request', 'getPublicAccount', 'getWriteProfile'].some((k) => typeof wallet[k] !== 'function')) fail('wallet-required', 'the packaged wallet contract is unavailable');
   const paidApprovalView = typeof wallet.preparePaidWrite === 'function' && typeof wallet.authorizePaidWrite === 'function';
+  const keepsFeeLimit = () => paidApprovalView || wallet.enforcesFeeCeiling === true;
 
   function owner(input) {
     const account = wallet.getPublicAccount();
@@ -267,13 +310,10 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     catch (error) { if (error?.code === 'invalid' || demosSr2LookupCause(error) !== undefined) return { refused: observationError(error) }; throw error; }
   }
 
-  const sendRequest = (input, kind, handoff) => ({ method: 'sendTransaction', params: [{ kind, profile, network, owner: input.writer,
-    artifactKind: input.artifactKind ?? input.artifact.artifactType, jobId: input.artifact.jobId, logicalAddress: input.logicalAddress,
-    contentHash: handoff.contentHash, envelopeHash: handoff.envelopeHash, transaction: handoff.unsignedTransaction }] });
-
-  async function permitFor(request) {
+  async function permitFor(request, feeCeilingOs) {
     let permit;
-    const members = Object.freeze({ preparePaidWrite: wallet.preparePaidWrite, authorizePaidWrite: wallet.authorizePaidWrite });
+    const members = Object.freeze({ preparePaidWrite: wallet.preparePaidWrite, authorizePaidWrite: wallet.authorizePaidWrite,
+      ...(feeCeilingOs === undefined ? {} : { feeCeilingOs }) });
     try { permit = await obtainPaidWritePermit(request, members); } catch (cause) { fail('paid-write-permit-required', 'the host paid-write callback gave no permit', { cause }); }
     if (permit === null || typeof permit !== 'object') fail('paid-write-permit-required', 'the host paid-write callback gave no permit');
     return permit;
@@ -281,24 +321,33 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
 
   // The host approves a read-only preview while the plan is still prepared, so a refusal burns nothing. The handoff is
   // issued only after that, and the previewed object is sent only when the issued handoff yields the same request.
-  async function sendWithPermit(input, kind, target, claim) {
-    const request = deepFreeze(sendRequest(input, kind, await adapter.previewStorageAnchorHandoff(target)));
-    const permit = await permitFor(request);
-    const assertApproved = (handoff) => { if (canonicalize(sendRequest(input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved'); };
-    const handoff = await adapter.takeStorageAnchorHandoff(target, claim && ((candidate) => { assertApproved(candidate); claim(candidate); }));
+  async function sendWithPermit(input, kind, target, feeCeilingOs, claim) {
+    const request = deepFreeze(limitedRequest(input, kind, await adapter.previewStorageAnchorHandoff(target), feeCeilingOs));
+    const permit = await permitFor(request, feeCeilingOs);
+    const assertApproved = (handoff) => { if (canonicalize(sendRequest(network, input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved'); };
+    const handoff = await adapter.takeStorageAnchorHandoff(target, claim && ((candidate) => { assertApproved(candidate); claim(createIdentity(request, candidate)); }));
     assertApproved(handoff);
-    return { handoff, answer: await wallet.request(request, { paidApproval: permit }) };
+    return { handoff, permit, answer: await wallet.request(request, { paidApproval: permit }) };
   }
 
-  // What the caller's claim is told about the exact CREATE that is about to be issued.
-  function createIdentity(input, kind, handoff) {
-    const request = sendRequest(input, kind, handoff), [create] = request.params, { nonce, chainIdentity } = create.transaction.content;
-    return { planId: handoff.planId, nonce, nativeAddress: handoff.nativeAddress, requestHash: sha256Hex(canonicalize(request)),
+  // The request a handoff yields, with the CREATE's gas and fee limit bound to it.
+  function limitedRequest(input, kind, handoff, feeCeilingOs) {
+    const request = sendRequest(network, input, kind, handoff);
+    if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
+    return request;
+  }
+
+  // What the caller's claim is told about the exact CREATE that is about to be issued, with the limit bound to its request.
+  function createIdentity(request, { planId, nativeAddress }) {
+    const [create] = request.params, { nonce, chainIdentity } = create.transaction.content, feeCeilingOs = requestFeeCeilingOf(request);
+    return { planId, nonce, nativeAddress, requestHash: agreementRequestHash(create), ...(feeCeilingOs === undefined ? {} : { feeCeilingOs }),
       scope: { jobId: create.jobId, writer: create.owner, logicalAddress: create.logicalAddress, agreementHash: create.contentHash, envelopeHash: create.envelopeHash, network, chainIdentity } };
   }
 
   // `claim`, given only through the registered CREATE path, is the caller's one-use decision under the wallet lock.
-  async function anchor(raw, claim) {
+  async function anchor(raw, givenCeilingOs, claim) {
+    // A host bridge that passes on only the input still carries the limit bound to it.
+    const feeCeilingOs = givenCeilingOs ?? requestFeeCeilingOf(raw);
     const input = snapshot(raw);
     const kind=kindFor(input);
     const address = owner(input);
@@ -310,14 +359,25 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     }
     const target = { planId: plan.planId, walletAddress: address, network };
     if (!obtainPaidWritePermit && paidApprovalView) fail('paid-write-callback-required', 'this wallet sends a paid write only with the host paid-write callback');
-    const claimIssue = claim && ((candidate) => claim(createIdentity(input, kind, candidate)));
-    let handoff, answer;
-    if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, claimIssue));
-    else {
-      handoff = await adapter.takeStorageAnchorHandoff(target, claimIssue);
-      answer = await wallet.request(sendRequest(input, kind, handoff));
+    if (feeCeilingOs !== undefined && !keepsFeeLimit()) {
+      fail('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; nothing was issued');
     }
+    const limited = { feeCeilingOs, refused: false };
+    if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
+    let handoff, permit, answer;
+    try {
+      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs, claim));
+      else {
+        const requestOf = (issued) => limitedRequest(input, kind, issued, feeCeilingOs);
+        handoff = await adapter.takeStorageAnchorHandoff(target, claim && ((candidate) => claim(createIdentity(requestOf(candidate), candidate))));
+        const request = requestOf(handoff);
+        answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
+      }
+    } catch (error) { if (!limited.refused) throw error; } finally { limitedCreates.delete(input.logicalAddress); }
+    // Refused at the save: the CREATE is signed and the node has seen it, so the handoff stays issued.
+    if (limited.refused) return result('rejected', { plan: handoff ?? plan, code: 'write-fee-cap' });
     if (!answer?.success) {
+      if (input.artifactKind === 'Agreement' && REFUSED_BEFORE_KEY_CODES.includes(answer?.error?.code)) handoff = await retireRefused(input, handoff, permit);
       // An unknown outcome remains unknown even when a fixture may have
       // applied it. An explicit later anchor/resume performs readback only.
       // A shutdown cut (OPERATOR_CLOSING) is no decision: nothing was signed,
@@ -337,18 +397,32 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, address); } catch (error) { return observationError(error, plan); }
   }
 
-  // Only for an explicit wallet denial already recorded by the caller. The
-  // adapter holds this wallet's lane lock (the same key the wallet journal
+  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. The signed bytes are recorded before
+  // the node sees them, in the journal of the source that sends them. Unreadable bytes count as signed; an unreadable history throws.
+  async function signedInHistory(plan, address) {
+    const lane = nativeWalletLaneKey(sourceCapability.pins, address), names = ({ content }) => content.to === plan.nativeAddress
+      || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
+    for (const source of new Set([journal, sourceCapability.journal])) {
+      const signed = (await createEffectHistory({ journal: source }).readLane({ lane })).filter((record) => record.state === 'signed' && record.kind !== 'native');
+      if (signed.some((record) => { try { return names(JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'))); } catch { return true; } })) return true;
+    }
+    return false;
+  }
+
+  // The adapter holds this wallet's lane lock (the same key the wallet journal
   // uses), so the lane is read here without re-entering it: any signed record
-  // naming this plan's address or nonce keeps the handoff fenced.
-  async function retireDenied(raw) {
-    const input = snapshot(raw);
+  // naming this plan's address or nonce keeps the handoff fenced. The key is
+  // closed first, so no permit of `holder`'s session signs behind these reads.
+  // A source that sends nothing itself proves nothing by an empty history.
+  async function retireHandoff(input, holder, refusedInCall) {
     const address = owner(input);
-    return adapter.retireDeniedHandoff({ logicalAddress: input.logicalAddress, writer: input.writer, walletAddress: address,
+    return adapter.retireDeniedHandoff({ logicalAddress: input.logicalAddress, writer: input.writer, walletAddress: address, refusedInCall,
       provesUnsigned: async (plan) => {
+        if (typeof sourceCapability.rpc !== 'function' || (holder !== undefined && !closeKeyCall(holder, plan.nativeAddress))) return false;
         const record = await journal.get(laneKey(address));
-        return !record || (record.approved?.logicalAddress !== plan.logicalAddress && record.nonce !== plan.nonce
-          && record.signedTransaction?.content?.nonce !== plan.nonce);
+        if (record && (record.approved?.logicalAddress === plan.logicalAddress || record.nonce === plan.nonce
+          || record.signedTransaction?.content?.nonce === plan.nonce)) return false;
+        return !await signedInHistory(plan, address);
       } });
   }
 
@@ -360,7 +434,15 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, addressForClaim(input.writer)); } catch (error) { return observationError(error, plan); }
   }
 
-  return registerCreatePath({ wallet, evidenceMode: mode, anchor: (raw) => anchor(raw), resume, retireDenied,
+  // Only for an explicit wallet denial already recorded by the caller.
+  const retireDenied = async (raw) => retireHandoff(snapshot(raw), wallet.authorizePaidWrite, false);
+
+  // Frees the wallet in the call that saw the refusal. Without the whole proof the handoff stays issued, and the refusal is the answer.
+  async function retireRefused(input, handoff, permit) {
+    try { return { ...handoff, ...await retireHandoff(input, permit ?? wallet.authorizePaidWrite, true) }; } catch { return handoff; }
+  }
+
+  return registerCreatePath({ wallet, evidenceMode: mode, keepsFeeLimit, anchor: (raw, feeCeilingOs) => anchor(raw, feeCeilingOs), resume, retireDenied,
     read: (logicalAddress, options) => adapter.read(logicalAddress, options),
-    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor, observe });
+    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor: (raw, claim, feeCeilingOs) => anchor(raw, feeCeilingOs, claim), observe });
 }

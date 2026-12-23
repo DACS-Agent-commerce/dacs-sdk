@@ -108,7 +108,6 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
   const insert = db.prepare(`INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const get = db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?');
-  const bumpHandoff = db.prepare('UPDATE write_coordinates SET handoffs = handoffs + 1 WHERE operation_id = ?');
   const report = db.prepare('UPDATE write_coordinates SET reported_tx_hash = ?, reported_at = ? WHERE operation_id = ? AND (reported_tx_hash IS NULL OR reported_tx_hash = ?)');
   // Never clears an existing verification: a later failed re-read cannot erase settlement evidence.
   const observe = db.prepare('UPDATE write_coordinates SET observation = ?, verified_at = COALESCE(verified_at, ?) WHERE operation_id = ? AND verified_at IS NULL AND reported_tx_hash IS ?');
@@ -178,7 +177,6 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
       return hydrate(get.get(operationId));
     },
     get: (operationId) => hydrate(get.get(operationId)),
-    countHandoff: (operationId) => bumpHandoff.run(operationId),
     // A reported hash is a pointer to check, never proof. Once set it cannot be
     // replaced by a different hash (the UNIQUE column also stops reuse across operations).
     reportHash(operationId, hash) {

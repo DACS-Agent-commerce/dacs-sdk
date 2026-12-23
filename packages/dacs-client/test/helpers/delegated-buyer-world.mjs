@@ -28,6 +28,7 @@ const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtoc
   OperationError, PAID_WRITE_FEE_CEILING_OS } = await import('../../src/index.mjs');
 const { createProtocolPurchases: createInternalProtocolPurchases, createSellerRequestRecords, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
 const { bindHostStop } = await import('../../src/host-stop.mjs');
+const { signedGasAndFeesOs } = await import('../../src/wallet/signed-write-fees.mjs');
 const { createSellerHttpsConnector } = await import('../../src/dacs/seller-https-connector.mjs');
 const { createNativePaymentEvidenceConsumer, createPurchaseChallenges } = await import('../../src/index.mjs');
 const { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -52,7 +53,7 @@ const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
 // What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
-const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress }) => ({ planId, nonce, nativeAddress, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
+const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
   scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash: sha256Hex(canonicalize(wanted.artifact)),
     network: pins.network, chainIdentity: pins.chainIdentity } });
 
@@ -168,18 +169,20 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     if (canonicalize(kept) !== canonicalize(artifact)) throw new Error('TEST the seller keeps another Agreement than the buyer anchors');
   };
   // The buyer's CREATE binds the source as the shipped artifact anchor binds a CREATE.
-  const writeAgreement = async (id, wanted, claim) => {
+  const writeAgreement = async (id, wanted, limitOs, claim) => {
     await takeIn(id, wanted);
     await heldAnchor(wanted);
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
-    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to }));
+    const cost = signedGasAndFeesOs(signed.content.transaction_fee);
+    if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
+    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs }));
     node.apply(signed);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
       transactionHash: signed.hash, hash: wanted.receiptContentHash, authorizedTransaction: signed });
     return { status: 'native-read-visible', artifact: wanted.artifact, receipt: agreementReceipt(node, signed, wanted) };
   };
-  const anchored = async (id, wanted, claim) => {
-    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted, claim));
+  const anchored = async (id, wanted, limitOs, claim) => {
+    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted, limitOs, claim));
     return structuredClone(answers.get(wanted.logicalAddress));
   };
   // The armed hold of the next Agreement write: it waits after the seller's intake and before the node write, until released.
@@ -199,9 +202,10 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     const error = await hold.released;
     if (error !== undefined) throw error;
   };
-  const bridgeFor = (operation) => registerCreatePath({ anchor: (wanted) => anchored(operation.id, wanted), resume: (wanted) => anchored(operation.id, wanted),
+  // The bridge keeps the fee limit it is given: a CREATE that costs more is neither claimed nor applied to the node.
+  const bridgeFor = (operation) => registerCreatePath({ keepsFeeLimit: () => true, anchor: (wanted, limitOs) => anchored(operation.id, wanted, limitOs), resume: (wanted) => anchored(operation.id, wanted),
     verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') },
-  { anchor: (wanted, claim) => anchored(operation.id, wanted, claim),
+  { anchor: (wanted, claim, limitOs) => anchored(operation.id, wanted, limitOs, claim),
     observe: async (_planId, { logicalAddress }) => (answers.has(logicalAddress) ? structuredClone(answers.get(logicalAddress)) : { status: 'indeterminate', code: 'handoff-not-issued' }) });
 
   const reader = source.chainReader();
@@ -301,7 +305,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `requestRecords(id)`: the real request records of purchase `id` over its stored row, which test calls may fill;
  * - `whenWritten(match)`: a promise of the first store write after the call, a transition `{ kind: 'transition', state, event, data }`
  *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
- * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
+ * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it, and `db`, its open connection.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `makeService(options, factory)` builds each protocol service with its normal options, allowing tests to retain the composition.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
@@ -423,9 +427,10 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     if (!anchored.has(logicalAddress)) anchored.set(logicalAddress, receipt);
     return { status: 'native-read-visible', artifact, receipt: anchored.get(logicalAddress) };
   };
-  const agreementWallet = registerCreatePath({ anchor: anchorVisible, resume: anchorVisible,
+  // It pays no fee, so it keeps every fee limit.
+  const agreementWallet = registerCreatePath({ keepsFeeLimit: () => true, anchor: anchorVisible, resume: anchorVisible,
     verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') },
-  { anchor: async (wanted, claim) => { claim(claimedCreate(wanted, source.source.pins, { planId: `TEST-plan-${wanted.jobId}`, nonce: 1, nativeAddress: 'TEST-agreement' })); return anchorVisible(wanted); },
+  { anchor: async (wanted, claim, feeCeilingOs) => { claim(claimedCreate(wanted, source.source.pins, { planId: `TEST-plan-${wanted.jobId}`, nonce: 1, nativeAddress: 'TEST-agreement', feeCeilingOs })); return anchorVisible(wanted); },
     observe: (_planId, wanted) => anchorVisible(wanted) });
   const chain = paidSide?.chain ?? { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
@@ -514,7 +519,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     get service() { return current.service; },
     get protocol() { return current.protocol; },
     get internalProtocol() { return current.internalProtocol; },
-    control, get reader() { return current.reader; },
+    control, get reader() { return current.reader; }, get db() { return current.db; },
     purchase, stored, host, now, address: buyerKey.address, seedProtocol, commandSends,
     // How often the armed binding edit fired, and the number of seller commands sent when it last fired (paid worlds only).
     get bindingEditFired() { return paidSide?.edits.fired; },

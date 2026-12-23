@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import { QUALIFIED_NODE_BUILDS } from "../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { DEPLOYMENT_OBSERVED_AT } from "../../packages/dacs-seller/test/helpers/recorded-testnet-node.mjs";
 import {
   NODE_QUALIFICATION_RECORD_MAX_BYTES, NODE_QUALIFICATION_RECORD_NAME, parseNodeQualificationRecord, readNodeQualificationRecord,
 } from "../../scripts/node-qualification-record.mjs";
@@ -18,6 +19,7 @@ const [BUILD] = QUALIFIED_NODE_BUILDS;
 const DIRECTORY = "/evidence/candidate";
 const RECORD_PATH = `${DIRECTORY}/${NODE_QUALIFICATION_RECORD_NAME}`;
 const EVIDENCE_DIGEST = "d".repeat(64);
+const OBSERVED_AT = DEPLOYMENT_OBSERVED_AT + 60_000;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 // A V1 live record of the reviewed build; `change` edits a fresh copy.
@@ -25,7 +27,7 @@ function liveRecord(change = () => {}) {
   const record = {
     schema: "dacs-node-qualification-record/v1", version: BUILD.reportedVersion, reviewedRebuildSha256: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity,
     liveProof: { kind: "live-node-qualification-observation/v1", authorityClass: "live", commit: BUILD.commit, qualifiedOperations: ["fee", "nonce", "broadcast", "confirmation"],
-      evidenceDigest: EVIDENCE_DIGEST, evidenceObservedAt: 1795759768000, observedAt: 1795759828000 },
+      evidenceDigest: EVIDENCE_DIGEST, evidenceObservedAt: DEPLOYMENT_OBSERVED_AT, observedAt: OBSERVED_AT },
   };
   change(record);
   return record;
@@ -85,7 +87,7 @@ test("an oversized or noncanonical node record is refused before consumption", a
     "members out of order": [Buffer.from(JSON.stringify(liveRecord())), undefined],
     "whitespace between members": [Buffer.from(JSON.stringify(JSON.parse(text), null, 1)), undefined],
     "a trailing newline": [Buffer.from(`${text}\n`), undefined],
-    "a number in another form": [Buffer.from(text.replace("1795759828000", "1.795759828e12")), undefined],
+    "a number in another form": [Buffer.from(text.replace(String(OBSERVED_AT), OBSERVED_AT.toExponential())), undefined],
     "an escaped string character": [Buffer.from(text.replace(BUILD.reportedVersion, `\\u00${BUILD.reportedVersion.charCodeAt(0).toString(16)}${BUILD.reportedVersion.slice(1)}`)), undefined],
   };
   for (const [label, [bytes, causeCode]] of Object.entries(cases)) {

@@ -87,12 +87,14 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
   const context = { network: NETWORK, endpoint: ENDPOINT, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   let journalId, open;
 
-  // The packaged wallet: it signs the exact request, keeps its lane and native records, and hands the CREATE to the node once.
-  const requestWallet = ({ anchorJournal }) => ({ getPublicAccount: () => ({ address: buyer.address }),
+  // The packaged wallet: it signs the exact request, keeps its lane and native records, and hands the CREATE to the node once. It says
+  // that it enforces the fee limit it is given.
+  const requestWallet = ({ anchorJournal }) => ({ enforcesFeeCeiling: true, getPublicAccount: () => ({ address: buyer.address }),
     getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network: NETWORK, transactionKinds: [DEVNET_AGREEMENT_KIND] }),
     request: async ({ params: [approved] }) => {
       world.wallet.requests += 1;
-      const content = { ...structuredClone(approved.transaction.content), gcr_edits: [{}, {}, {}, {}] }, hash = sha256Hex(JSON.stringify(content));
+      const charge = { type: 'balance', operation: 'remove', account: buyer.address, amount: '1000000000' };
+      const content = { ...structuredClone(approved.transaction.content), transaction_fee: { network_fee: '1', rpc_fee: '0', additional_fee: '0', rpc_address: null }, gcr_edits: [charge, charge, {}, {}] }, hash = sha256Hex(JSON.stringify(content));
       const signedTransaction = { hash, content, signature: { type: 'ed25519', data: buyer.signHex(hash) } };
       const record = { stage: 'broadcast-started', hash, nonce: content.nonce, signedTransaction, networkBinding: await open.source.observeBinding() };
       await anchorJournal.put(walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address }), { ...record, approved: structuredClone(approved) });

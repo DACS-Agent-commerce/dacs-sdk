@@ -6,6 +6,8 @@ import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const { createPathOf, DemosSr2BridgeError, registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { approvalWindowElapsed } = await import('../src/host/purchase-ops.mjs');
+const { agreementRequestHash } = await import('../src/index.mjs');
+const { requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 
 const CLAIMED = 'protocol_wallet_anchor_claimed', NOT_ISSUED = 'protocol_wallet_anchor_not_issued', READ_BACK = 'protocol_wallet_anchor_read_back', REFUSED = 'protocol_wallet_anchor_release_refused';
 const spent = (w) => ({ questions: w.host.questions, requests: w.wallet.requests, broadcasts: w.node.broadcasts });
@@ -38,12 +40,23 @@ test('a purchase claims its Agreement CREATE once, after the host said yes and b
   assert.deepEqual(seen.slice(0, 3), [['prepared', undefined], ['asked', undefined], ['handoff-issued', true]]);
   const plan = await w.planOf(id), [claim, ...more] = w.events(id, CLAIMED);
   assert.deepEqual([plan.stage, more], ['verified', []]);
-  assert.deepEqual({ ...claim, requestHash: undefined }, { planId: plan.planId, nonce: plan.nonce, nativeAddress: plan.nativeAddress, logicalAddress: plan.logicalAddress, agreementHash: plan.hash, requestHash: undefined });
+  assert.deepEqual({ ...claim, requestHash: undefined }, { planId: plan.planId, nonce: plan.nonce, nativeAddress: plan.nativeAddress, logicalAddress: plan.logicalAddress, agreementHash: plan.hash, requestHash: undefined, feeCeilingOs: '46999999999' });
   assert.match(claim.requestHash, /^[0-9a-f]{64}$/);
   assert.equal(approved.transaction.content.to, claim.nativeAddress);
   w.reopen();
   await w.submit(id);
   assert.deepEqual([spent(w), w.events(id, CLAIMED).length], [{ questions: 1, requests: 1, broadcasts: 1 }, 1], 'a later submission reads the same CREATE back');
+});
+
+test('a claim records the fee limit of its purchase, also through a bridge that passes on only the input and the claim', async (t) => {
+  const w = agreementCreateWorld(t), id = w.purchase(), asked = [];
+  w.host.answer = (request) => { asked.push(request); return true; };
+  w.bridgeFor = () => { const real = w.packagedBridge(), path = createPathOf(real); return registerCreatePath({ ...real }, { ...path, anchor: (input, claim) => path.anchor(input, claim) }); };
+  await w.submit(id);
+  assert.equal(w.row(id).state.protocol.stage, 'agreement-anchored', JSON.stringify(w.row(id).state.protocol.attempts));
+  const [request] = asked, claims = w.events(id, CLAIMED);
+  assert.deepEqual(claims.map(({ feeCeilingOs, requestHash }) => [feeCeilingOs, requestHash]), [['46999999999', agreementRequestHash(request.params[0])]]);
+  assert.equal(requestFeeCeilingOf(request), '46999999999');
 });
 
 test('a wallet with no host callback claims its CREATE through the bridge the service builds, and a cancel before the handoff issues nothing', async (t) => {

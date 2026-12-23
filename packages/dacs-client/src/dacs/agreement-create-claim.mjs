@@ -33,7 +33,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
   // purchase must still be able to ask: open, inside its approval window and never claimed before. A claim is never taken back:
   // from then on its CREATE is only read back. A throw issues nothing.
-  function claim(operation, { planId, nonce, nativeAddress, requestHash, scope }) {
+  function claim(operation, { planId, nonce, nativeAddress, requestHash, feeCeilingOs, scope }) {
     return transaction(db, () => {
       const row = latest(operation), intent = row.state.protocol.walletAnchor;
       const saved = intent && { jobId: intent.jobId, writer: intent.writer, logicalAddress: intent.logicalAddress, agreementHash: intent.receiptContentHash,
@@ -42,7 +42,8 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
           : !saved || canonicalize(scope) !== canonicalize(saved) ? 'it differs from the saved intent' : null;
       if (refusal) throw new DemosSr2BridgeError('create-not-claimed', `${refusal}; the Agreement CREATE was not issued`);
-      return saveStep(row, { walletAnchorClaimed: true }, CREATE_CLAIMED, { planId, nonce, nativeAddress, logicalAddress: saved.logicalAddress, agreementHash: saved.agreementHash, requestHash });
+      return saveStep(row, { walletAnchorClaimed: true }, CREATE_CLAIMED, { planId, nonce, nativeAddress, logicalAddress: saved.logicalAddress, agreementHash: saved.agreementHash, requestHash,
+        ...(feeCeilingOs === undefined ? {} : { feeCeilingOs }) });
     });
   }
 
