@@ -122,6 +122,11 @@ concurrent effects. It counts against `maximumRetainedReservations`, as every
 reservation does. When that limit is reached the authority refuses the end, and
 the order stays open.
 
+The limit covers every order of the wallet's life, paid or not, because no record
+is removed. A generated agent allows 10,000
+(`DACS_WALLET_MAX_RETAINED_RESERVATIONS`). At the limit a new order stops with
+`wallet-spend-retention-limit`, with nothing held, stored or signed.
+
 **The stored hold says how far signing got.** Its `demPreparation` is
 `unsigned` from the write that creates it, then `signing`, then `checkpoint`.
 A stored DEM hold without that field does not say whether its payment was
@@ -137,6 +142,9 @@ buyer asks the service for the preparation step before it takes a hold. If the
 service does not have that step, the purchase stops with
 `wallet-spend-authority-update-required`, with nothing held, stored or signed.
 Update the service, then start a new purchase.
+A service that has the step but does not store the `unpaid` end takes payments in
+time, but no order can end unpaid until it is updated: each stays open, and one
+that stopped after signing keeps its hold.
 
 **The deadline comes from the signed Agreement.** The buyer uses SQLite time
 in milliseconds. It remembers a passed deadline in its database even if the
