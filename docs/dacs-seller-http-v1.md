@@ -85,6 +85,12 @@ route (`findDacsSellerHttpRoute`).
 The four session routes (`DACS_SELLER_SESSION_PATHS`) take a JSON body of at
 most 64 KiB. The seller's session handlers authenticate them, not the wire.
 
+A `payments` answer `indeterminate` with reason `demos-amount-unreadable` says that
+the node shows the reported transfer as included without an amount the seller can
+read. It says neither paid, rejected nor failed. The operator finds the transfer
+in `dacs-seller status`; a person must check it on the chain and settle it with
+the buyer.
+
 ### Context challenge
 
 `POST /dacs/v1/agreements/context/challenge` asks the seller for a session

@@ -66,10 +66,12 @@ export function currentAuthorizationFor({ held, revision }) {
 /**
  * Builds `{ runCreate }` over the host's kit boundary (`effectBoundary`, from createEffectBoundary), the finalized wallet
  * `session`, the host's `stopped()` check, the session pass's `feeCeilingOs` and the port's wall `clock`.
- * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume, suspensionOf, addsNoRow }, work)`, where `approvalRef`
- * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
+ * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume, suspensionOf, resumesAfterStop, resumesUnsigned, addsNoRow }, work)`,
+ * where `approvalRef` is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
  * (`resume`, an explicit resume's `{ operationId, requestHash | retainedHash, acknowledged }`, goes to jobPassContext; `suspensionOf`, other operation ids
- * whose suspension also refuses this pass, goes to the boundary's op; `addsNoRow` true says the pass writes no wallet journal row):
+ * whose suspension also refuses this pass, `resumesAfterStop`, true for a paid order's CREATE that a stop does not suspend, and `resumesUnsigned`, true for
+ * one that no record shows as signed, whose suspension before a signature its next pass clears, go to the boundary's op; `addsNoRow` true says the pass
+ * writes no wallet journal row):
  * 0. unless `addsNoRow`, takes the room of the pass from the session's `journalRoom` (when it has one) until the pass ends, and
  *    rejects `seller_wallet_journal_full`, before anything is signed, when the wallet journals have none for it;
  * 1. runs the boundary's `withFence` for a 'seller-create' operation stamped with the binding's pin version (a paid write
@@ -128,9 +130,9 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
   }
 
   async function runCreate(input, work) {
-    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null, resume = null, suspensionOf, addsNoRow = false } = input;
+    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null, resume = null, suspensionOf, resumesAfterStop = false, resumesUnsigned = false, addsNoRow = false } = input;
     if (resume !== null && resume?.operationId !== operationId) throw new TypeError('an explicit resume names another operation than this pass');
-    const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion, suspensionOf };
+    const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion, suspensionOf, resumesAfterStop, resumesUnsigned };
     const giveBack = addsNoRow ? undefined : session.journalRoom?.takePass({ operationId, suspensionOf });
     try { return await effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization, resume) }); }
     finally { giveBack?.(); }

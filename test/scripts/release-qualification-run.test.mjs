@@ -1727,6 +1727,26 @@ test("the default seller launcher starts the installed seller command with its s
   }
 });
 
+test("a seller that exits during a readback which then reads both fees still leaves a passing run and a reaped seller group", async t => {
+  const s = await sellerRun(t, "ready");
+  s.configure({ scenario: "fee-null", readback: "exit-seller", totals: ["1", "2"], listener: s.listener });
+  await s.run();
+  assert.equal(s.read(installKind).status, "passed");
+  assert.equal(s.read(runKind).status, "passed");
+  assert.deepEqual(s.read(runKind).evidence.slice(2), paidEvidence);
+  assert.ok(!existsSync(join(s.runDirectory, paidKind + ".json")));
+  assert.equal(s.starts.length, 2);
+  assert.equal(s.opened.length, 1);
+  for (const start of s.starts) {
+    assert.deepEqual(start.args, s.starts[0].args);
+    assert.deepEqual(start.settings.stdio.slice(3), [s.fd, "pipe"]);
+  }
+  assert.deepEqual(s.closed, ["channel", s.fd]);
+  assert.equal(s.disposed.length, 1);
+  assert.ok(!existsSync(s.disposed[0]));
+  s.checkSeller();
+});
+
 test("the default config import uses the real checkout export and its directory-binding guard", async t => {
   for (const mismatch of [false, true]) {
     const s = await sellerRun(t, "ready", true);

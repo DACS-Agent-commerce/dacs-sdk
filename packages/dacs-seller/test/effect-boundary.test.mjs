@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { createEffectBoundary } from '../src/dacs/effect-boundary.mjs';
 import { DEFAULT_HISTORY_IO } from '../src/dacs/effect-history.mjs';
+import { MAX_SUSPENSION_RECORDS, suspensionState } from '../src/dacs/operation-suspension.mjs';
 import { FEE_CEILING_OS, NEVER, SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended, stillPending } from './helpers/effect-boundary-fixture.mjs';
 
 const DEADLINE_MS = 10000;
@@ -330,6 +331,121 @@ test('a stop check that rejects, stalls or answers a non-boolean counts as stopp
   await w.clock.advance(DEADLINE_MS - 6000);
   await outcome;
   assert.deepEqual([await states(history), w.counts.transport], [['signed', 'dispatch-started', 'dispatch-withheld'], 0]);
+});
+
+test('a stop or a failed stop check refuses the pass of an operation that resumes after a stop and is not recorded; for any other operation it is', async (t) => {
+  // The second stop check of a pass is EB5r's, whose timeout is never recorded: other work may have spent its window.
+  for (const [name, hook, code, recordedAtEb5r] of [
+    ['throws', () => { throw failure('stop_source_down'); }, 'stop_check_failed', true],
+    ['answers a string', () => 'false', 'stop_check_invalid', true],
+    ['never settles', () => NEVER, 'stop_check_timeout', false],
+    ['answers true', () => true, 'seller_stopped', true],
+  ]) for (const [check, step, recorded] of [[1, 'EB2', true], [2, 'EB5r', recordedAtEb5r]]) for (const resumesAfterStop of [true, false]) {
+    const w = await ebWorld(t), label = `${name} at ${step}, resumesAfterStop ${resumesAfterStop}`;
+    w.control.stopHook = (n) => (n === check ? hook() : false);
+    const outcome = assert.rejects(w.build().boundary.pass(w.op({ resumesAfterStop }), w.sign(), w.send()), { code }, label);
+    await flush();
+    if (code === 'stop_check_timeout') await w.clock.advance(DEADLINE_MS);
+    await outcome;
+    assert.deepEqual([w.counts.signer, w.counts.transport], [0, 0], label);
+    assert.deepEqual((await suspensionState(w.dataDirectory)).map(({ cause, boundary }) => [cause, boundary]), recorded && !resumesAfterStop ? [[code, step]] : [], label);
+  }
+});
+
+test('the guard switched off is recorded for an operation that resumes after a stop, also when a stop wraps it', async (t) => {
+  for (const resumesAfterStop of [true, false]) {
+    const w = await ebWorld(t), wrapped = Object.assign(failure('seller_stopped'), { cause: failure('kit_operation_guard_off') });
+    await assert.rejects(w.build().boundary.withFence(w.op({ resumesAfterStop }), async () => { throw wrapped; }), wrapped);
+    assert.deepEqual((await suspensionState(w.dataDirectory)).map(({ state, cause }) => [state, cause]), [['suspended', 'seller_stopped']], `resumesAfterStop ${resumesAfterStop}`);
+  }
+});
+
+// A pass asks the stop check three times before its signer runs (EB2, the refresh, EB5r) and twice after it (EB7, EB8f).
+const stopAtCheck = (w, check) => { w.control.stopHook = (n) => n === check; };
+const refusedByStop = (w, boundary, op) => assert.rejects(boundary.pass(op, w.sign(), w.send()), { code: 'seller_stopped' });
+
+test('a stop before the signature of an operation that resumes unsigned is recorded with the mark, and its next pass clears it and runs', async (t) => {
+  for (const [check, step] of [[1, 'EB2'], [2, 'EB5r'], [3, 'EB5r']]) {
+    const w = await ebWorld(t), { boundary, suspensions } = w.build(), op = w.op({ resumesUnsigned: true });
+    stopAtCheck(w, check);
+    await refusedByStop(w, boundary, op);
+    const { boundary: stoppedAt, unsigned } = await suspensions.latest('op-1');
+    assert.deepEqual([stoppedAt, unsigned, w.counts.signer], [step, true, 0], `check ${check}`);
+    await boundary.pass(op, w.sign(), w.send());
+    const { state, of, unsigned: clearedBy } = await suspensions.latest('op-1');
+    assert.deepEqual([state, of, clearedBy, w.counts.signer, w.counts.transport], ['resumed', 1, true, 1, 1], `check ${check}`);
+  }
+});
+
+test('a pass whose stop was recorded with the mark runs no signer afterwards, also when the stop is over', async (t) => {
+  const w = await ebWorld(t), { boundary, suspensions } = w.build();
+  await boundary.withFence(w.op({ resumesUnsigned: true }), async (held) => {
+    stopAtCheck(w, w.control.stops + 1);
+    await refusedByStop(w, boundary, held);
+    assert.equal((await suspensions.latest('op-1')).unsigned, true);
+    await assert.rejects(boundary.pass(held, w.sign(), w.send()), { code: 'seller_stopped', cause: 'operation_suspended' });
+  });
+  assert.deepEqual([w.counts.signer, w.counts.transport], [0, 0]);
+});
+
+test('a stop after the signature of an operation that resumes unsigned is recorded without the mark, and its next pass stays refused', async (t) => {
+  for (const check of [4, 5]) {
+    const w = await ebWorld(t), { boundary, suspensions } = w.build(), op = w.op({ resumesUnsigned: true });
+    stopAtCheck(w, check);
+    await refusedByStop(w, boundary, op);
+    assert.equal(Object.hasOwn(await suspensions.latest('op-1'), 'unsigned'), false, `check ${check}`);
+    await refusedByStop(w, boundary, op);
+    assert.deepEqual([(await suspensions.latest('op-1')).state, w.counts.signer, w.counts.transport], ['suspended', 1, 0], `check ${check}`);
+  }
+});
+
+test('an operation that does not resume unsigned records no mark and clears no suspension that has one', async (t) => {
+  const w = await ebWorld(t), { boundary, suspensions } = w.build();
+  stopAtCheck(w, 1);
+  await refusedByStop(w, boundary, w.op());
+  assert.equal(Object.hasOwn(await suspensions.latest('op-1'), 'unsigned'), false);
+  const marked = w.op({ operationId: 'op-2', lane: 'lane-2' });
+  stopAtCheck(w, w.control.stops + 1);
+  await refusedByStop(w, boundary, { ...marked, resumesUnsigned: true });
+  await refusedByStop(w, boundary, marked);
+  // Nor does an operation that resumes unsigned clear another one's.
+  await refusedByStop(w, boundary, w.op({ operationId: 'op-3', lane: 'lane-3', resumesUnsigned: true, suspensionOf: ['op-2'] }));
+  const { state, unsigned } = await suspensions.latest('op-2');
+  assert.deepEqual([state, unsigned, w.counts.signer], ['suspended', true, 0]);
+});
+
+test('a lane at its record limit stays suspended, also for an operation that resumes unsigned', async (t) => {
+  const w = await ebWorld(t), { boundary, suspensions } = w.build(), stop = { operationId: 'op-1', cause: 'seller_stopped', boundary: 'EB2', unsigned: true };
+  for (let records = 0; records < MAX_SUSPENSION_RECORDS; records += 2) { await suspensions.suspend(stop); await resumeSuspended(suspensions, 'op-1'); }
+  assert.equal((await suspensions.latest('op-1')).seq, MAX_SUSPENSION_RECORDS);
+  await refusedByStop(w, boundary, w.op({ resumesUnsigned: true }));
+  assert.equal(w.counts.signer, 0);
+});
+
+test('the guard switched off is recorded without the mark, also when a stop wraps it', async (t) => {
+  for (const wrap of [false, true]) {
+    const w = await ebWorld(t), { boundary, suspensions } = w.build(), guardOff = failure('kit_operation_guard_off');
+    const refusal = wrap ? Object.assign(failure('seller_stopped'), { cause: guardOff }) : guardOff;
+    await assert.rejects(boundary.withFence(w.op({ resumesUnsigned: true }), async () => { throw refusal; }), refusal);
+    const { state, unsigned } = await suspensions.latest('op-1');
+    assert.deepEqual([state, unsigned], ['suspended', undefined], `wrapped in a stop: ${wrap}`);
+  }
+});
+
+test('two stops that wait for one record keep the mark only when both carry it', async (t) => {
+  for (const both of [true, false]) {
+    const disk = { fails: true }, suspensionIo = { ...DEFAULT_HISTORY_IO, publish: (...args) => (disk.fails ? Promise.reject(failure('EIO')) : DEFAULT_HISTORY_IO.publish(...args)) };
+    const w = await ebWorld(t, { suspensionIo }), { boundary, suspensions } = w.build(), op = w.op({ resumesUnsigned: true });
+    w.control.stopped = true;
+    await refusedByStop(w, boundary, op);
+    await refusedByStop(w, boundary, w.op({ resumesUnsigned: both }));
+    assert.equal(await suspensions.latest('op-1'), null, 'both stops still wait to be recorded');
+    w.control.stopped = false;
+    disk.fails = false;
+    if (both) await boundary.pass(op, w.sign(), w.send());
+    else await refusedByStop(w, boundary, op);
+    assert.deepEqual([(await suspensions.latest('op-1')).state, w.counts.signer], both ? ['resumed', 1] : ['suspended', 0], `both carry the mark: ${both}`);
+  }
 });
 
 test('fence ownership: a late acquisition is released, nested work reuses the capability, and a foreign capability or a non-owner release is refused', async (t) => {

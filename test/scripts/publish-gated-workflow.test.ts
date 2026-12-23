@@ -22,7 +22,7 @@ const workflowsDirectory = join(repoRoot, ".github/workflows");
 const gatedPath = join(workflowsDirectory, "publish-prerelease-gated.yml");
 const POLICY_PACKAGES = (JSON.parse(readFileSync(join(repoRoot, "scripts/release-policy.json"), "utf8")) as
   { packages: { name: string; directory: string }[] }).packages;
-const VERSION = "0.1.0-alpha.1";
+const VERSION = "0.1.0-alpha.2";
 
 type Step = {
   name?: string; run?: string; if?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string>;
@@ -127,7 +127,7 @@ describe("the gated publish workflow", () => {
 
   it("the gated workflow's admission step refuses when any one of the five has another version or publish policy", () => {
     const mutations: Record<string, (manifest: Record<string, unknown>) => Record<string, unknown>> = {
-      "another version": (manifest) => ({ ...manifest, version: "0.1.0-alpha.2" }),
+      "another version": (manifest) => ({ ...manifest, version: "0.1.0-alpha.3" }),
       "no publish policy": ({ publishConfig: _removed, ...manifest }) => manifest,
       "no provenance": (manifest) => ({ ...manifest, publishConfig: { access: "public" } }),
     };

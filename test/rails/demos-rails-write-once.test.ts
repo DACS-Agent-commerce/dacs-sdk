@@ -175,6 +175,7 @@ describe("Demos payment rails send a transfer once", () => {
     const rail = await createPayDemRail({
       rpc: node.url,
       secret: SECRET,
+      journalPreparedTransfer: async () => undefined,
       inclusionTimeoutMs: 1_000,
       inclusionPollIntervalMs: 20,
       statusRequestTimeoutMs: 200,

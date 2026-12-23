@@ -405,9 +405,8 @@ test('the README host API example block, extracted and run unchanged from the pa
   assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
   const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
+  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: 'https://seller.example.invalid', buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
     oldForm: { startReached: true, refusal: 'host_capability_factory_required', factoryRuns: 0, touchedLock: false } });
-  assert.equal(typeof readme.publicOrigin, 'string');
 });
 
 // The packed host test, run once in the prepared consumer outside the repository and shared by the tests that read it: first

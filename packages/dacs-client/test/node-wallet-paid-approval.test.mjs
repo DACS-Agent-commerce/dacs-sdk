@@ -68,12 +68,12 @@ async function assertUntouched(w, before, { admittedCalls = 0, readsAllowed = fa
 const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
 const wire = (postFork, os, dem) => (postFork ? os : dem);
 
-function nativeVector(postFork) {
-  const amount = wire(postFork, '2500000000', 2);
+function nativeVector() {
+  const amount = '2500000000';
   return { type: 'native', from: SENDER, to: PAYEE, amount, data: ['native', { nativeOperation: 'send', args: [PAYEE, amount] }], nonce: 1, timestamp: T0, reference_block: 1,
-    transaction_fee: { network_fee: wire(postFork, '1000000000', 1), rpc_fee: wire(postFork, '0', 0), additional_fee: wire(postFork, '0', 0), rpc_address: null },
+    transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null },
     from_ed25519_address: SENDER,
-    gcr_edits: [edit('balance', 'remove', SENDER, amount), edit('balance', 'add', PAYEE, amount), edit('balance', 'remove', SENDER, wire(postFork, '1000000000', 1)), edit('nonce', 'add', SENDER, 1)] };
+    gcr_edits: [edit('balance', 'remove', SENDER, amount), edit('balance', 'add', PAYEE, amount), edit('balance', 'remove', SENDER, '1000000000'), edit('nonce', 'add', SENDER, 1)] };
 }
 
 function createVector(request, postFork) {
@@ -111,23 +111,42 @@ const isDeeplyFrozen = value => value === null || typeof value !== 'object' || (
 
 test('native and CREATE previews freeze every finalized Demos signed-content field from independent reference vectors', async t => {
   for (const postFork of [true, false]) {
-    const w = await previewWorld(t);
-    if (!postFork) preFork(w.node);
-    const nativeRequest = postFork ? w.request() : demRequest();
-    const native = await w.session.preparePaidWrite(nativeRequest, FEE);
-    assert.deepEqual(native.signedContent, nativeVector(postFork), `native, post-fork ${postFork}`);
+    const w = await previewWorld(t), parity = [];
+    if (postFork) {
+      const nativeRequest = w.request(), native = await w.session.preparePaidWrite(nativeRequest, FEE);
+      assert.deepEqual(native.signedContent, nativeVector(), 'native, post-fork true');
+      assert.ok(isDeeplyFrozen(native.signedContent));
+      parity.push([() => nativeRequest, native]);
+    } else preFork(w.node);
     const createRequest = await agreementRequest(w);
     const create = await w.session.preparePaidWrite(createRequest, FEE);
     assert.deepEqual(create.signedContent, createVector(createRequest, postFork), `CREATE, post-fork ${postFork}`);
-    assert.ok(isDeeplyFrozen(native.signedContent) && isDeeplyFrozen(create.signedContent));
+    assert.ok(isDeeplyFrozen(create.signedContent));
+    parity.push([world => agreementRequest(world), create]);
     // An additional parity check: the content Demos signed for the same requests in a non-keystore composition.
-    for (const [request, preview] of [[() => nativeRequest, native], [world => agreementRequest(world), create]]) {
+    for (const [request, preview] of parity) {
       const other = await finalizedWorld(t, { node: postFork ? scriptedNode() : preFork(scriptedNode()) });
       await other.build();
       assert.equal((await other.session.wallet.request(await request(other))).success, true);
       assert.equal(canonicalize(other.node.broadcasts[0].content), canonicalize(preview.signedContent), `Demos parity, post-fork ${postFork}`);
     }
   }
+});
+
+test('a native send that names a whole-DEM number is refused before approval, signature and record, in a preview and sent directly', async t => {
+  const asked = [], approve = async callback => { asked.push(callback); return true; };
+  const keystore = await previewWorld(t, { approve }), plain = await finalizedWorld(t, { node: preFork(scriptedNode()), input: { approve } });
+  preFork(keystore.node);
+  plain.counts = await buildCountingSigns(t, plain);
+  for (const w of [keystore, plain]) {
+    const before = await snapshot(w);
+    if (w === keystore) await assert.rejects(w.session.preparePaidWrite(demRequest(), FEE), hasCode('transfer_unreadable'));
+    const answer = await w.session.wallet.request(demRequest());
+    assert.deepEqual([answer.success, answer.error.code], [false, 'transfer_unreadable']);
+    assert.match(answer.error.message, /not supported.*nothing was signed or sent/);
+    await assertUntouched(w, before, { admittedCalls: w === keystore ? 2 : 1 });
+  }
+  assert.deepEqual(asked, []);
 });
 
 test('native and CREATE previews match independent complete approval-content vectors before authorization exists', async t => {

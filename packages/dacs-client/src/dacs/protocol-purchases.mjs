@@ -162,7 +162,7 @@ function assertBeginConsistent({ scope, challengeScope }) {
     throw new OperationError('invalid_state', 'the saved begin request is not consistent; nothing was sent');
   }
 }
-// Purchase statuses after which a job's Agreement context is never read again.
+// Purchase statuses in which an unsent Agreement plan can be retired.
 const RETIRABLE_STATUSES = new Set(['cancelled', 'expired', 'agreement_rejected']);
 const ANCHOR_INTENT = 'protocol_wallet_anchor_intent';
 const ANCHOR_NOT_ISSUED = 'protocol_wallet_anchor_not_issued';
@@ -171,6 +171,7 @@ const agreementLock = id => `plugin/agreement/${id}`;
 const DELIVERY_RECORD_NAMES = ['complete', 'delivery', 'operationId'];
 const DELIVERY_NAMES = ['requestHash', 'state'];
 
+// Ended purchase statuses, after which a job's Agreement context is never read again.
 const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
 // Ended purchases whose sent payment can still land.
 const PAYMENT_CAN_LAND_STATUSES = new Set(['superseded', 'payment_failed']);
