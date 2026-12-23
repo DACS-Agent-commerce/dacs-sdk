@@ -205,7 +205,7 @@ async function makeAdapter(options?: {
       .reverse()
       .find(([, item]) => item.payload.storageAddress === address);
     if (!entry) throw notFound();
-    const [txRef, { payload }] = entry;
+    const [, { payload }] = entry;
     return {
       success: true,
       storageAddress: address,
@@ -1732,7 +1732,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   });
 
   it("refuses an immutable create signed with a different nonce", async () => {
-    const { adapter, raw, wallet } = await makeAdapter();
+    const { adapter, raw } = await makeAdapter();
     raw.storagePrograms.sign.mockResolvedValue({
       hash: "tx-wrong-immutable-nonce",
       content: { nonce: 2 },

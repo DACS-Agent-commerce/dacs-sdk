@@ -117,7 +117,7 @@ test('a payment that differs in any signed field stays unverified', async (t) =>
     await staysUnverified(world, name);
   }
   for (const member of Object.keys(content)) {
-    const { [member]: _left, ...rest } = content;
+    const rest = Object.fromEntries(Object.entries(content).filter(([key]) => key !== member));
     world.reads.getTxByHash = { ...served, content: rest };
     await staysUnverified(world, `without ${member}`);
   }
@@ -262,7 +262,7 @@ test('a purchase keeps a landed payment that cannot be verified as sent and unre
 });
 
 test('a purchase keeps its payment as sent, and records no used number, when the answer is for another transaction or block, names no payer account or changes the signed transfer', async (t) => {
-  const signed = signedPayment(), { content } = recorded.reads.getTxByHash, { from_ed25519_address: _account, ...noAccount } = content, [method, call] = content.data;
+  const signed = signedPayment(), { content } = recorded.reads.getTxByHash, noAccount = Object.fromEntries(Object.entries(content).filter(([key]) => key !== 'from_ed25519_address')), [method, call] = content.data;
   for (const [name, change] of Object.entries({
     'another transaction': { hash: otherPayment.hash }, 'another block': { blockNumber: recorded.reads.getTxByHash.blockNumber + 1 },
     'no payer account': { content: noAccount }, 'an unreadable payer account': { content: { ...content, from_ed25519_address: 'TEST' } },
