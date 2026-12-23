@@ -2680,6 +2680,46 @@ describe("DemosAdapter storage write failed row verification", () => {
     }
   });
 
+  it.each([
+    ["failed", { state: "failed", blockNumber: 42 }, "canonical-failed"],
+    ["confirmed", { state: "included", blockNumber: 42 }, "canonical-confirmed"],
+  ])("keeps a sent write open on a bare failed status until a later recheck finds its %s row, without a new write", async (rowStatus, laterStatus, stage) => {
+    const { adapter, raw, wallet } = await makeAdapter();
+    const rowOf = raw.getTxByHash.getMockImplementation()!;
+    raw.nodeCall.mockResolvedValue({ state: "failed", blockNumber: 42 });
+    raw.getTxByHash.mockResolvedValue(NO_ROW_YET);
+    const attempt = async (name: string) => asAnchorError(
+      await adapter
+        .anchorAndWait(name, { value: name }, { completion: "included", timeoutMs: 1_000, pollMs: 1 })
+        .catch((caught: unknown) => caught),
+    );
+
+    const first = await attempt("sent-once");
+    expect(first.code).toBe("demos-write-unresolved");
+    expect(first.receipt.state).not.toBe("failed");
+    const txRef = first.receipt.txRef;
+    expect(txRef).toMatch(/^tx-\d+-1$/);
+
+    // While the row is missing, the wallet's next write asks about the first one again and signs nothing.
+    const next = await attempt("next-write");
+    expect(next.code).toBe("demos-write-unresolved");
+    expect(next.receipt.state).not.toBe("failed");
+    expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+
+    raw.nodeCall.mockResolvedValue(laterStatus);
+    raw.getTxByHash.mockImplementation(async (hash: string) => ({ ...(await rowOf(hash)), status: rowStatus }));
+    const lease = await writeJournal.acquire({ chainIdentity: "test-chain", wallet: wallet.toLowerCase() });
+    try {
+      expect(lease.snapshot.records).toMatchObject([{ txRef, stage: "broadcast-intent" }]);
+      await adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1, requireNonceVisibility: false });
+      expect(lease.snapshot.records).toMatchObject([{ txRef, stage }]);
+    } finally {
+      await lease.release();
+    }
+    expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+  });
+
   it("ends a kept broadcast-intent write as canonical-failed on a matching failed row", async () => {
     const { adapter, raw, lease, txRef, matchingRow } = await keptBroadcastIntent();
     try {
