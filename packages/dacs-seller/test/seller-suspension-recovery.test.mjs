@@ -395,3 +395,34 @@ test('retained pay-dem evidence consults its sign and send suspension ids; deliv
     assert.deepEqual([c.phases.includes('recovery'), c.runCreates, c.resent, c.recoveryRow], [false, 0, [], null], `${label}: refused before the caller's check, any pass or send`);
   }
 });
+
+test('a later unsent recovery try does not move an issued recovery row back to unsent', async (t) => {
+  // Trigger 1: transport answers { resent: false } after an earlier try already recorded stage 'issued'.
+  const p = await pendingCreate(t, () => false);
+  let reply = { disposition: 'pending', reason: 'sent_again' };
+  const baseRecover = p.w.source.recoverStorageWrite;
+  p.w.source.recoverStorageWrite = async (input) => { await baseRecover(input); return reply; };
+  await p.read();
+  assert.deepEqual([p.recoveryRow()?.stage, p.recoveryRow()?.reason], ['issued', 'sent_again']);
+  p.tries.due();
+  reply = { disposition: 'pending', resent: false, reason: 'write_not_clearly_unknown' };
+  await p.read();
+  assert.deepEqual([p.recoveryRow()?.stage, p.recoveryRow()?.reason], ['issued', 'write_not_clearly_unknown'], 'stage stays issued after a later unsent try');
+
+  // Trigger 2: for a paid order's CREATE, a stop before the resend announcement on a later try keeps stage 'issued'.
+  const host = await recoveryHost(t), listeners = new Set();
+  let shouldKill = false;
+  const transport = async ({ signedTransaction: { hash } }) => {
+    if (shouldKill) { host.createKill(); return { disposition: 'pending', reason: 'not_sent_again' }; }
+    for (const listener of listeners) listener({ hash });
+    return { disposition: 'pending', reason: 'sent_again' };
+  };
+  const onResend = (listener) => { listeners.add(listener); return () => listeners.delete(listener); };
+  const paid = await priorSourceCase(t, host, deliveryEvidence, { transport, onResend });
+  assert.deepEqual([paid.recoveryRow?.stage, paid.recoveryRow?.reason], ['issued', 'sent_again']);
+  paid.tries.due();
+  shouldKill = true;
+  const after = await paid.again();
+  host.removeKill();
+  assert.deepEqual([after.recoveryRow?.stage, after.recoveryRow?.reason], ['issued', 'not_sent_again'], 'paid-order stopped-unsent try does not revert issued to unsent');
+});

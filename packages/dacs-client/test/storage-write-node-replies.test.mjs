@@ -164,27 +164,28 @@ test('storageWriteAbsent accepts a current 404 unknown status only when checkedT
   }
 });
 
-test('recovery resends once on a current 404 status at R+2, refuses below R+2 and on near misses, and finds a write once after two current misses', async (t) => {
+test('recovery resends once per gap on a current 404 status at R+2 and refuses below R+2 and on near misses', async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
+  c.elapsedMs = GAP;
   c.answer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 1)
     : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
-  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, 'below R+2 sends nothing');
 
   for (const [label, badStatus] of statusNearMisses) {
     c.answer = (message) => (message === 'getTransactionStatus' ? badStatus
       : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
-    assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, label);
+    assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'), label);
     assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, label);
   }
 
   c.answer = (message, call) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 2)
     : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 })
     : message === 'broadcastTx' ? mempoolReply(call.data.response.data.transaction.hash) : undefined);
-  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'resends exact bytes once at R+2');
-  await c.world.recover(tx);
-  assert.equal(c.calls.broadcastTx, 2, 'never resends a second time');
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'));
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'resend_not_due'));
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'one resend in this gap');
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(tx)], 'the same signed bytes');
 });
 
 test('a storage write that appears after two current 404 misses is read back pending twice and then included once without resending', async (t) => {
@@ -235,4 +236,28 @@ test('a storage write that appears after two current 404 misses is read back pen
   assert.equal(included.disposition, 'included');
   assert.equal(included.receipt.hash, tx.hash);
   assert.equal(broadcasts, 1);
+});
+
+test('an unclear reply to a resend does not overwrite the saved submission or stage', async (t) => {
+  const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
+  const [beforeLane, beforeIntent] = await rows(c, tx);
+  assert.deepEqual([beforeLane.stage, beforeLane.storageWriteSubmission, beforeLane.storageWriteSubmissionProfile],
+    ['broadcast-accepted', 'accepted', beforeIntent.storageWriteSubmissionProfile]);
+  const unclearReplies = [
+    ['an unbound mempool reply', () => unboundMempoolReplies(tx.hash)[0][1]],
+    ['a non-validator refusal', () => notValidatorReply()],
+    ['an unrecognized 200 body', () => ({ result: 200, response: { message: 'TEST-unclear' }, require_reply: false, extra: null })],
+  ];
+  let gap = GAP;
+  for (const [label, reply] of unclearReplies) {
+    c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 })
+      : message === 'broadcastTx' ? reply() : undefined);
+    c.elapsedMs += gap;
+    gap *= 2;
+    assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'), label);
+    for (const row of await rows(c, tx)) {
+      assert.deepEqual([row.stage, row.storageWriteSubmission, row.storageWriteSubmissionProfile],
+        ['broadcast-accepted', 'accepted', beforeIntent.storageWriteSubmissionProfile], `${label}: saved submission stays accepted`);
+    }
+  }
 });

@@ -3,11 +3,15 @@
 // that takes a write and forgets it; the clock is the test's. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ARTIFACT_SEPARATORS, contentHash, logicalToStorageProgramName, paymentEvidenceAddress, signComponentArtifact } from '@kynesyslabs/dacs';
+import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
+import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 
@@ -243,5 +247,75 @@ test('recoverStorageWrite uses one clock reading for its due decision and keeps 
     assert.equal(await reasonOf(world, tx), 'not_sent_again', String(bad));
     assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, String(bad));
     assert.deepEqual(await rowsOf(journal, world, tx), before, `${String(bad)}: nothing is saved`);
+  }
+});
+
+async function makePaymentEvidenceCreate(world, jobId, nonce) {
+  const logicalAddress = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
+  const artifact = await signComponentArtifact({
+    evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success', observedAt: NOW,
+    paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 }],
+    paymentAmount: { amount: '2.5', currency: 'DEM' },
+    settlementFinality: { model: 'bft-final', finalityObservedAt: NOW },
+  }, ARTIFACT_SEPARATORS.SettlementEvidence, {
+    algorithm: 'ed25519', signer: world.wallet.claim, sign: (bytes) => world.wallet.signBytes(bytes),
+  });
+  const programName = logicalToStorageProgramName(logicalAddress);
+  const storageAddress = deriveStorageAddress(world.wallet.address, programName, 1, '');
+  const profile = world.capability.profile('https://wallet.test');
+  const tx = buildStorageProgramCreatePayload({ from: world.wallet.address, storageAddress, programName, logicalAddress, signedListing: artifact, nonce, timestamp: NOW });
+  tx.content.network = profile.transportBinding.network;
+  tx.content.chainIdentity = profile.transportBinding.chainIdentity;
+  Object.assign(tx.content.data[1].metadata, {
+    artifactKind: 'SettlementEvidence',
+    contentHash: contentHash(artifact),
+    networkBinding: structuredClone(profile.transportBinding),
+  });
+  tx.hash = createHash('sha256').update(JSON.stringify(tx.content)).digest('hex');
+  tx.signature = { type: 'ed25519', data: world.wallet.signHex(tx.hash) };
+  return tx;
+}
+
+test('recoverStorageWrite requires an accepted submission and current submission profile before resending payment evidence', async (t) => {
+  const refusedCases = [
+    ['unknown submission', { storageWriteSubmission: 'unknown', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE }],
+    ['refused-not-validator submission', { storageWriteSubmission: 'refused-not-validator', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE }],
+    ['missing submission', { storageWriteSubmission: undefined, storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE }],
+    ['older submission profile', { storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: 'hash-or-validator-relay/v2' }],
+    ['missing submission profile', { storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: undefined }],
+  ];
+  for (const [label, changes] of refusedCases) {
+    const c = await boundedCreateWorld(t), tx = await makePaymentEvidenceCreate(c.world, JOB_IDS[0], 1);
+    await c.world.retain(tx, 'broadcast-accepted', { signed: true, tries: null });
+    for (const key of [intentKey(tx), c.world.laneKey]) {
+      const updated = { ...await c.journal.get(key) };
+      for (const [field, value] of Object.entries(changes)) {
+        if (value === undefined) delete updated[field];
+        else updated[field] = value;
+      }
+      await c.journal.put(key, updated);
+    }
+    assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, label);
+    assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 }, `${label}: nothing is confirmed or resent`);
+  }
+  // Control: with accepted submission and the current submission profile, payment evidence is resent once.
+  const control = await boundedCreateWorld(t), tx = await makePaymentEvidenceCreate(control.world, JOB_IDS[0], 1);
+  await control.world.retain(tx, 'broadcast-accepted', { signed: true, tries: null });
+  assert.deepEqual(await control.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  assert.deepEqual(control.calls, { confirmTx: 1, broadcastTx: 1 }, 'control resends once');
+  assert.deepEqual(await control.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  assert.deepEqual(control.calls, { confirmTx: 1, broadcastTx: 1 }, 'payment evidence is resent at most once');
+});
+
+test('a write at stage failed is never resent and with kept tries answers pending', async (t) => {
+  for (const [label, extra] of [['withheld at last check', { failure: { withheld: true } }], ['proven failed', { failure: { blockNumber: 42, nonceFence: 0 } }]]) {
+    const c = await boundedCreateWorld(t), tx = await c.world.makeCreate(JOB_IDS[0], 1);
+    await c.world.retain(tx, 'failed', { signed: true, tries: { count: 0, lastAt: 0 } });
+    for (const key of [intentKey(tx), c.world.laneKey]) await c.journal.put(key, { ...await c.journal.get(key), ...extra });
+    const rows = await rowsOf(c.journal, c.world, tx);
+    c.elapsedMs = 60 * DAY;
+    assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'not_sent_again' }, label);
+    assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 }, label);
+    assert.deepEqual(await rowsOf(c.journal, c.world, tx), rows, `${label}: nothing is changed`);
   }
 });
