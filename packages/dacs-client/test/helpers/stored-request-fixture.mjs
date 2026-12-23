@@ -40,15 +40,15 @@ export function reader(s, protocol = s.p.service) {
  * `records(holder, transaction, hostStop, readbackReplay)` and `client({ readbackReplay: true })` make the request records of a
  * readback replay, which may send a held route's stored bytes again. `listingValidity`, when given, is the signed Listing's window,
  * and `effectClock` the effect boundary's clock. `delegated` gives the purchase the transport's delegated resolver and the saved
- * session capability, wallet-signed delegation and begin scope a delegated command needs.
+ * session capability, wallet-signed delegation and begin scope a delegated command needs. `walletJournal` is a paid purchase's wallet journal.
  */
-export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, listingValidity, effectClock, delegated = false } = {}) {
+export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, listingValidity, effectClock, delegated = false, walletJournal } = {}) {
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, ...(listingValidity ? { validity: listingValidity } : {}) });
   const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt, effectClock });
   const delegatedPatch = delegated ? { sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
     sessionDelegation: w.delegation, sessionBegin: { scope: { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin: w.pin,
       contextScopeHash: 'c'.repeat(64), agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } } } : {};
-  const p = await purchase(t, w, { status, paid, configureTerms, signedListing: paid ? made.listing : undefined,
+  const p = await purchase(t, w, { status, paid, configureTerms, walletJournal, signedListing: paid ? made.listing : undefined,
     ...(delegated ? { delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }) } : {}),
     protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true }, ...delegatedPatch } });
   const bytes = value => Buffer.from(canonicalize(value));

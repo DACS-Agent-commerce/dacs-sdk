@@ -195,7 +195,7 @@ for (const { label, change, cause } of ADMISSION_REFUSALS) {
     setPurchaseAdmission('testnet-tp1');
     holdAfter(t);
     const world = await compositionWorld(t);
-    const { operation, token } = world.seed({ status: 'approved', key: 'TEST-handoff', protocolTerms: world.nativeTerms, currentListing: true });
+    const { operation, token } = world.seed({ status: 'approved', key: 'TEST-handoff', protocolTerms: world.nativeTerms, state: world.createdState, currentListing: true });
     const before = world.rows();
     // The service call reads the authority first, then the payment lane, then the commitment recheck inside that lane.
     refuseAfterReads(world, 3, change);
@@ -268,7 +268,7 @@ test('a protocol refusal that is not an admission refusal is still recorded: com
   const recorded = world.ops.history(challenge.operation.id).find((event) => event.type === 'commitment_recheck_refused');
   assert.ok(recorded, 'the refusal is recorded');
   assert.notEqual(recorded.data.reason, 'profile_not_admitted');
-  const handoff = world.seed({ status: 'approved', key: 'TEST-guard-handoff', protocolTerms: world.nativeTerms, currentListing: true });
+  const handoff = world.seed({ status: 'approved', key: 'TEST-guard-handoff', protocolTerms: world.nativeTerms, state: world.createdState, currentListing: true });
   const result = await world.service.prepareHandoff({ operationId: handoff.operation.id, token: handoff.token });
   assert.equal(result.payload, null);
   assert.ok(result.refused && result.refused !== 'profile_not_admitted');

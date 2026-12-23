@@ -19,9 +19,9 @@ function abortHonouring(signal, work) {
 
 // One TEST source over a fake node. onFetch(message, signal, data) may hold a
 // request or return a Response to answer it; onFence() may hold the fence.
-// payer, payee and amount set the retained transfer and its wallet lane.
-export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = 'included', journal: durableJournal, payer = PAYER, payee = PAYEE, amount = '1000000000' } = {}) {
-  const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
+// payer, payee and amount set the retained transfer and its wallet lane; pinVersion is the pin label of the source.
+export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = 'included', journal: durableJournal, payer = PAYER, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin' } = {}) {
+  const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion,endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
   const context = { network: expected.network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), writes = [], calls = [], lockKeys = [], locks = new Map(), fences = { acquired: 0, released: 0 };
   const memory = { get: async key => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),

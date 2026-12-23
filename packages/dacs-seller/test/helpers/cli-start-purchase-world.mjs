@@ -11,7 +11,6 @@
 // - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
 // - The Listing-revocation answer (cli-start-factory-stand-ins.mjs): the scripted node cannot prove a marker absent.
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, chmodSync, watch } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, ed25519Sign,
@@ -20,6 +19,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD
 import { ENDPOINT, FIXTURE_MNEMONIC, T0, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
+import { listeningOnFreePort } from './cli-start-hooks.mjs';
 
 const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
 const { buyer } = await import('./protocol-fixture.mjs');
@@ -75,19 +75,10 @@ async function newDataDirectory(t, change) {
   const dataDirectory = join(parent, 'seller');
   await runInit({ dataDirectory, identity: fixtureIdentity, stdout: sink() });
   const initial = completeConfig(dataDirectory);
-  const config = change({ ...initial, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS },
-    listener: { ...initial.listener, port: await freePort() } });
+  const config = change({ ...initial, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } });
   writeConfig(dataDirectory, config);
   return { dataDirectory, config };
 }
-
-/** A loopback port that was free a moment ago: seller.json takes no port 0. */
-export const freePort = () => new Promise((resolve, reject) => {
-  const server = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => resolve(port));
-  });
-});
 
 const signHash = (signer, tx) => {
   tx.hash = sha256Hex(JSON.stringify(tx.content));
@@ -188,8 +179,9 @@ function transferReads(node) {
 // (`{ payload, header, text }`) for a host to be sent; `pay(jobId, { txHash })` includes one transfer for the job (or names the
 // transfer `txHash`, one already included) and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
 // ... }`, the others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
+// `moveTo(host)` sends the later requests of the same jobs to `host`, a restart of the seller on a port of its own.
 export async function buyerDriver(world, started, { clock = () => T0 + world.wall.offsetMs } = {}) {
-  const { host, walletSession } = started, jobs = new Map();
+  const { walletSession } = started, host = { url: started.host.url, listingPin: started.host.listingPin }, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
   const evidence = new Map();
@@ -249,7 +241,7 @@ export async function buyerDriver(world, started, { clock = () => T0 + world.wal
     job.txHash = txHash ?? world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
     return send(PATHS.payments, job, { jobId, txHash: job.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
   }
-  return { admit, agree, commit, signCommit, pay, newJobId };
+  return { admit, agree, commit, signCommit, pay, newJobId, moveTo: ({ url }) => { host.url = url; } };
 }
 
 // The operator at the approval files: each new pending ask's summary is shown once to `world.manual.answer`, projected to the
@@ -289,7 +281,8 @@ function answerAsks(world) {
  * - `onSigned(tx)` observes each signed transaction when supplied.
  * - `start({ beforeBuild, afterFactory, delegatedSessions })` starts a host over the data directory with the real factory at T0,
  *   the revocation stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called and awaited on the
- *   factory's result before the host takes it. `delegatedSessions`, when given, is the host's session option, so the host serves
+ *   factory's result before the host takes it. The host listens on a free port of its own choosing, not on seller.json's
+ *   (listeningOnFreePort). `delegatedSessions`, when given, is the host's session option, so the host serves
  *   the session routes and refuses direct purchase requests.
  *   It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close(), abortJob(jobId) }`:
  *   the host, the factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding,
@@ -332,7 +325,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
-      return result;
+      return listeningOnFreePort(result);
     }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); },
     ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
