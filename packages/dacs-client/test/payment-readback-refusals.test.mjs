@@ -152,16 +152,17 @@ test('a wrong hash can be corrected until the chain shows that it took the payme
   }
 });
 
-const inEveryAnswer = 1, inTheLastAnswer = 2;
-for (const [name, change, outcome, answers] of [
-  ['the status "included"', (tx) => { tx.status = 'included'; }, 'transaction_unconfirmed', [inEveryAnswer, inTheLastAnswer]],
-  ['the status "finalized"', (tx) => { tx.status = 'finalized'; }, 'transaction_unconfirmed', [inEveryAnswer, inTheLastAnswer]],
-  ['no hash', (tx) => { delete tx.hash; }, 'transaction_unconfirmed', [inEveryAnswer, inTheLastAnswer]],
-  ['an invalid hash', (tx) => { tx.hash = 'TEST-not-a-hash'; }, 'transaction_unconfirmed', [inEveryAnswer, inTheLastAnswer]],
-  ['a null block number', (tx) => { tx.blockNumber = null; }, 'invalid_observation', [inTheLastAnswer]],
+// A node that names no readable hash in any answer has said nothing. When only its last answer lacks the hash, the payment is unconfirmed.
+for (const [name, change, inEveryAnswer, inItsLastAnswer] of [
+  ['the status "included"', (tx) => { tx.status = 'included'; }, 'transaction_unconfirmed', 'transaction_unconfirmed'],
+  ['the status "finalized"', (tx) => { tx.status = 'finalized'; }, 'transaction_unconfirmed', 'transaction_unconfirmed'],
+  ['no hash', (tx) => { delete tx.hash; }, 'chain_unavailable', 'transaction_unconfirmed'],
+  ['an invalid hash', (tx) => { tx.hash = 'TEST-not-a-hash'; }, 'chain_unavailable', 'transaction_unconfirmed'],
+  ['a null block number', (tx) => { tx.blockNumber = null; }, null, 'invalid_observation'],
 ]) {
-  for (const from of answers) {
-    test(`a payment the node returns with ${name} in ${from === inEveryAnswer ? 'every' : 'its last'} answer is not paid and leaves its transaction number unused`, async (t) => {
+  for (const [from, answer, outcome] of [[1, 'every', inEveryAnswer], [2, 'its last', inItsLastAnswer]]) {
+    if (!outcome) continue;
+    test(`a payment the node returns with ${name} in ${answer} answer is not paid and leaves its transaction number unused`, async (t) => {
       const { w, p } = await handedOff(t);
       nodeHolds(w, p, A, change, from);
       const { verification } = await verify(w, p, A);
