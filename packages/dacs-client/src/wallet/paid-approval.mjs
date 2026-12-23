@@ -20,6 +20,20 @@ const REFUSALS = Object.freeze({
   paid_approval_mismatch: 'the paid write differs from the content approved for this wallet view; nothing was signed or sent',
 });
 
+// Per permit and per view's `authorizePaidWrite`: the CREATE addresses its session has called the key for, and those it closed.
+const keyCalls = new WeakMap();
+/**
+ * closeKeyCall(holder, address) closes the key for the CREATE at `address` in the session that made `holder`, a permit or a view's
+ * `authorizePaidWrite`: no permit of that session, used or not, signs it afterwards. Returns false and closes nothing for any other
+ * holder, and when the key was already called for that address.
+ */
+export function closeKeyCall(holder, address) {
+  const calls = keyCalls.get(holder);
+  if (!calls || calls.called.has(address)) return false;
+  calls.closed.add(address);
+  return true;
+}
+
 const fail = (code, message) => { throw new OperationError(code, message); };
 const refuseJson = () => fail('invalid_params', 'a paid write is bounded plain JSON: no undefined, symbol, function, accessor, hole, cycle, non-plain container or non-NFC string');
 
@@ -111,12 +125,14 @@ const refusalEnvelope = error => ({ success: false, data: null, error: { code: e
  * throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used | paid_approval_required for a `sendTransaction` with no entered request).
  * `signedContentCheck(content, debit)` runs synchronously before the inner transaction signature: it returns `debit` plus the approved pass ceiling as
  * `requiredCeilingOs` when `content` is exactly the prepared Demos content and the callback consumed this request's permit, and throws
- * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, or (paid_approval_required) outside an entered request.
+ * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, (paid_approval_used) for a CREATE `closeKeyCall` closed, or
+ * (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, projectPaidWrite, EmbeddedWalletError }) {
   // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
   // A record moves prepared → authorized → inFlight → consumed, and never back; `permits` maps each minted permit to its record.
   const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
+  const calls = { called: new Set(), closed: new Set() };
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
@@ -152,6 +168,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
+    keyCalls.set(permit, calls);
     return permit;
   }
   // The checks before the provider is entered. A refusal here leaves the permit authorized for its own unchanged request.
@@ -179,9 +196,11 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   return Object.freeze({
     viewFor(anchorJournal, send) {
       const viewToken = Object.freeze({});
+      const authorizePaidWrite = (prepared, approvedContent) => authorize(viewToken, prepared, approvedContent);
+      keyCalls.set(authorizePaidWrite, calls);
       return {
         preparePaidWrite: (request, options) => prepare(viewToken, anchorJournal, request, options),
-        authorizePaidWrite: (prepared, approvedContent) => authorize(viewToken, prepared, approvedContent),
+        authorizePaidWrite,
         request: (request, ...options) => enter(viewToken, send, request, options),
       };
     },
@@ -199,6 +218,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     signedContentCheck(content, debit) {
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
+      if (calls.closed.has(content.to)) throw refusePaid('paid_approval_used');
       if (record.state !== 'consumed') throw refusePaid('paid_approval_mismatch', new Error('the approval callback did not consume this request\'s permit'));
       let signedCanonical;
       try { signedCanonical = strictPaidJson(content); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
@@ -211,6 +231,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
+    keyCallStarts(content) { calls.called.add(content.to); },
   });
 }
 

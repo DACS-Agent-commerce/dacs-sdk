@@ -2120,7 +2120,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
-  function recordMissingAnchor(current, proof, requestHash) {
+  // `refused` is true for a handoff that the refused call itself retired: the wallet's proof stands, and no host record is read.
+  function recordMissingAnchor(current, proof, requestHash, refused) {
     if (proof.recorded && requestHash === undefined) return;
     transaction(db, () => {
       const latest = ops.get(current.accountId, current.id);
@@ -2131,7 +2132,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       if (requestHash !== undefined) assertRequestUnfetched(latest, requestHash);
       if (!recorded) save(latest, { walletAnchor: null }, {
-        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
+        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: refused ? 'handoff-never-signed' : requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
       });
     });
   }
@@ -2155,7 +2156,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
       const proof = unsentAnchorProof(current);
       try {
-        return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, requestHash => recordMissingAnchor(current, proof, requestHash));
+        return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, (requestHash, refused) => recordMissingAnchor(current, proof, requestHash, refused));
       } catch (cause) {
         if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
           throw new OperationError(cause.code, cause.message, undefined, { cause });

@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { api, ok, world, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
+import { agreementInput, readableNode } from './helpers/agreement-bridge-world.mjs';
 import { createAuthorityFixture } from './fixtures/tp1-authority-reader.mjs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 const { JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
@@ -103,6 +104,21 @@ test('a keyless purchase source has exactly the members the purchase flow reads 
   for (const isOther of [isDevnetSettlementTransport, isDevnetDeliveryTransport, isDevnetDemoTransport]) assert.equal(isOther(source), false);
   assert.equal(source.journal, w.journal(), 'the passed journal reference');
   for (const name of ['rpc', 'walletBinding', 'recoverStorageWrite', 'reserveRpcAuth', 'actionsAdmitted', 'profile', 'withWalletNonceLock']) assert.equal(source[name], undefined, name);
+});
+
+test('a wallet refusal seen through a keyless purchase source keeps the handoff issued, and seen through the keyed one it does not', async t => {
+  for (const [keyless, stage] of [[true, 'handoff-issued'], [false, 'denied-unsigned']]) {
+    const { w, open } = await sourceWorld(t), input = await agreementInput(w), source = keyless ? await open() : w.session.transport;
+    readableNode(w.node, source.pins.chainIdentity);
+    const bridge = createDemosSr2WalletBridge({ rpcUrl: source.pins.endpoint, network: source.pins.network, journal: w.journal(), sourceCapability: source, fetchImpl: w.node.fetch,
+      walletFactory: () => ({ ...w.session.wallet, request: async () => ({ success: false, error: { code: 'user_rejected' } }) }) });
+    const { status, code } = await bridge.anchor(input);
+    assert.deepEqual([status, code], ['rejected', 'user_rejected']);
+    const plans = (await w.journal().entries()).filter(([key]) => key.startsWith('sr2/adapter/')).map(([, plan]) => plan.stage);
+    assert.deepEqual(plans, [stage]);
+    // Such a source sends nothing itself, so its empty history says nothing about another sender.
+    if (keyless) await assert.rejects(bridge.retireDenied(input), isCode('authorization-required'));
+  }
 });
 
 test("the purchase flow's readers accept a keyless purchase source and read every member as the keyed source answers it", async t => {
