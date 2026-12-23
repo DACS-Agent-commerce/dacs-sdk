@@ -26,7 +26,7 @@ const fail=(code,message,cause)=>{throw Object.assign(new Error(message,{cause})
 const PENDING_RECEIPT_STATES=new Set(['accepted','included']);
 // A busy or full store changed nothing, so the write that met it may be repeated.
 const RETRYABLE_STORE_CODES=new Set(['journal-busy','journal-capacity']);
-const RETRYABLE_ANCHOR_CODES=new Set(['indeterminate',...RETRYABLE_STORE_CODES]);
+const RETRYABLE_ANCHOR_CODES=new Set(['indeterminate','seller_wallet_journal_full',...RETRYABLE_STORE_CODES]);
 // A wallet refuses with this code only before it produced any signature.
 const DEFINITIVE_REFUSAL_CODES=new Set(['user_rejected']);
 const STORE_WRITE_ATTEMPTS=3;
@@ -1302,7 +1302,7 @@ const WRITER_CAUSES=Object.freeze({
   busy:'a seller journal is busy or its lock is held; this write was not started',
   failed:'the write failed',
 });
-const THROWN_CAUSES=Object.freeze({conflict:'conflict','binding-changed':'binding-changed',indeterminate:'indeterminate',invalid:'invalid',buyer_access_closed:'closed','not-pending':'not-pending','not-authorized':'not-pending','journal-capacity':'capacity','journal-busy':'busy'});
+const THROWN_CAUSES=Object.freeze({conflict:'conflict','binding-changed':'binding-changed',indeterminate:'indeterminate',invalid:'invalid',buyer_access_closed:'closed','not-pending':'not-pending','not-authorized':'not-pending','journal-capacity':'capacity',seller_wallet_journal_full:'capacity','journal-busy':'busy'});
 const writerCode=(error,out)=>out
   ? out.status==='rejected'?(/^user_rejected:/.test(out.reason ?? '')?'denied':'rejected'):out.status==='indeterminate'?'indeterminate':'failed'
   : Object.hasOwn(THROWN_CAUSES,error?.code ?? '')?THROWN_CAUSES[error.code]:'failed';

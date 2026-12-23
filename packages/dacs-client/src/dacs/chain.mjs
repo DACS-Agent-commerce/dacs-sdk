@@ -116,6 +116,9 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
+/** The `code` of the refusal to start a purchase while the node asks for an additional fee. */
+export const ADDITIONAL_FEE_UNSUPPORTED = 'additional_fee_unsupported';
+
 // The byte limit of a node call answer, and the defaults of the identity and storage-program reads.
 const NODE_CALL_MAX_BYTES = 4 * 1024 * 1024;
 const STORAGE_PROGRAM_MAX_BYTES = 256 * 1024;
@@ -285,14 +288,17 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // One native action's buyer cost in OS: the SDK's 1 DEM gas plus the node's
   // networkFee, rpcFee and additionalFee (whole DEM; additionalFee is 0 when
   // the node omits it). Live Node2 (2026-10-08) answers
-  // {networkFee:1, rpcFee:1, additionalFee:0, ...}.
-  async function getTransactionFees() {
+  // {networkFee:1, rpcFee:1, additionalFee:0, ...}. The buyer wallet pays no
+  // additional fee, so a purchase start asks to refuse one. Every other read
+  // includes it, so a cancel or readback goes on.
+  async function getTransactionFees({ refuseAdditionalFee = false } = {}) {
     const response = await nodeCall('getNetworkParameters', {});
     const whole = (key) => Number.isSafeInteger(response[key]) && response[key] >= 0;
     if (!isRecord(response) || !['networkFee', 'rpcFee'].every(whole) || (Object.hasOwn(response, 'additionalFee') && !whole('additionalFee'))) {
       throw new OutboundError('invalid', 'network fees must be exact non-negative whole DEM amounts');
     }
     const additionalFee = Object.hasOwn(response, 'additionalFee') ? response.additionalFee : 0;
+    if (refuseAdditionalFee && additionalFee !== 0) throw new OutboundError('invalid', 'the node asks for an additional fee', { code: ADDITIONAL_FEE_UNSUPPORTED });
     return (1n + BigInt(response.networkFee) + BigInt(response.rpcFee) + BigInt(additionalFee)) * OS_PER_DEM;
   }
 

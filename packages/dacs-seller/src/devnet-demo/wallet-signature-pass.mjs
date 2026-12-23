@@ -8,7 +8,7 @@ const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
 
 function passOf({ runCreate, operationId, lane, operationClass, currentAuthorization }) {
   if (!isSellerCreatePass(runCreate)) throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
-  return { runCreate, input: { operationId, lane, operationClass, currentAuthorization } };
+  return { runCreate, input: { operationId, lane, operationClass, currentAuthorization, addsNoRow: true } };
 }
 
 function encodeSignature(value) {

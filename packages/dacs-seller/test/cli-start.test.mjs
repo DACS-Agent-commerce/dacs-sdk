@@ -8,9 +8,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -80,6 +81,17 @@ function rewriteConfig(world, change) {
 
 // seller.json with every operator field set and no enrollment attestation key.
 const withoutEnrollmentPin = (config) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'enrollmentAttestationKey'));
+
+// A loopback port another server holds until the test ends, as when another process took it after seller.json named it.
+async function takenPort(t) {
+  const server = createServer().listen({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+// A seller.json change that names `port` for the listener.
+const listeningAt = (port) => (config) => ({ ...config, listener: { ...config.listener, port } });
 
 /** Runs `dacs-seller start` through main in this process over `world`: `{ status, stdout, stderr }`. */
 async function dispatchStart(t, world, { identity = fixtureIdentity } = {}) {
@@ -191,6 +203,8 @@ test('start refuses an unsupported runtime before any file opens', async (t) => 
 test('every startup failure logs only the closed diagnostic projection', async (t) => {
   const world = await purchaseWorld(t);
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE), reserved = join(world.dataDirectory, 'seller-wallet.sqlite');
+  const notPem = join(world.dataDirectory, '..', 'TEST-not-a-certificate.pem');
+  writeFileSync(notPem, 'TEST\n');
   const failures = [
     ['incomplete seller.json', () => rewriteConfig(world, withoutEnrollmentPin), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
     ['another data directory', () => rewriteConfig(world, (config) => ({ ...config, dataDirectory: `${config.dataDirectory}-other`, keyPath: join(`${config.dataDirectory}-other`, SELLER_KEY_FILE) })),
@@ -201,6 +215,8 @@ test('every startup failure logs only the closed diagnostic projection', async (
       { code: 'deployment_unqualified', detail: 'node_build_unverified' }],
     ['missing key', () => renameSync(keyFile, `${keyFile}.moved`), { code: 'seller_key_unavailable' }],
     ['wallet journal that no port opens', () => writeFileSync(reserved, ''), { code: 'seller_capability_unavailable', capability: 'walletSession' }],
+    ['certificate and key that are no pair', () => rewriteConfig(world, (config) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port: config.listener.port, certificatePath: notPem, privateKeyPath: notPem } })),
+      { code: 'listener_invalid' }],
   ];
   const restore = () => {
     writeConfig(world.dataDirectory, world.config);
@@ -222,6 +238,20 @@ test('every startup failure logs only the closed diagnostic projection', async (
     assert.ok(!stderr.includes(FIXTURE_MNEMONIC.split(' ')[0]) && !stderr.includes('PRIVATE KEY'), `${label}: no key material`);
     assert.deepEqual(listenerCounts(), counts, `${label}: start's signal handlers were removed`);
   }
+});
+
+test('a start on a port in use exits 1 with listener_unavailable and address-in-use, signs and sends nothing and releases the lock; a start on a free port then serves', async (t) => {
+  const world = await purchaseWorld(t, { config: listeningAt(await takenPort(t)) });
+  const effects = () => ({ signatures: world.signatures.length, broadcasts: world.node.broadcasts.length }), before = effects();
+  startEvidence.keepConfiguredPort = true;
+  let refused;
+  try { refused = await dispatchStart(t, world); } finally { startEvidence.keepConfiguredPort = false; }
+  assert.deepEqual(refused, { status: 1, stdout: '', stderr: '{"code":"listener_unavailable","reason":"address-in-use"}\n' });
+  assert.deepEqual(effects(), before, 'nothing was signed or sent');
+  assert.equal(existsSync(lockPath(world)), false, 'the state lock is released');
+  const run = await runStartOver(t, world);
+  assert.equal(await routeStatus(run.host, '/ready'), 200, 'the refused start left nothing that stops the next one');
+  assert.deepEqual(await run.stop(), { error: null });
 });
 
 test('a seller.json naming another data directory is refused before the lock is taken', async (t) => {
@@ -400,6 +430,16 @@ test('start composes the host from seller.json with every required capability an
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
   assert.equal(existsSync(lockPath(world)), false, 'the stop released the lock');
+});
+
+test('two sellers started side by side each listen on a port of their own after another server took the port their seller.json names (through the bin)', CHILD_TEST, async (t) => {
+  const taken = await takenPort(t), options = { config: listeningAt(taken) };
+  const worlds = [await startChildWorld(t, options), await startChildWorld(t, options)];
+  const children = worlds.map((world) => runStartChild(world)), hosts = await Promise.all(children.map((child) => child.host()));
+  const ports = hosts.map((host) => Number(new URL(host.url).port));
+  assert.equal(new Set([taken, ...ports]).size, 3, `three ports: ${taken} is held by another server, the sellers listen on ${ports.join(' and ')}`);
+  for (const child of children) child.signal('SIGTERM');
+  assert.deepEqual(await Promise.all(children.map((child) => child.exited)), [EXITED_CLEANLY, EXITED_CLEANLY]);
 });
 
 test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
@@ -698,7 +738,7 @@ async function settlementCollision(t, { changes = [] } = {}) {
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
 
   const next = runStartChild(world, { kit });
-  await next.host();
+  jobs.moveTo(await next.host());
   assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
   const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
   assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');
