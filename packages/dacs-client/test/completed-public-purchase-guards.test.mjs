@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 
 const { driveCompletedPublicPurchase: drive, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 
 // Each row owns a listening seller and the discovery connector until its cleanup runs.
 async function guardRow(t, name, check) {
@@ -67,7 +68,7 @@ test("the start check refuses a protocol with no Agreement context capability be
   assert.equal(w.operation(), null);
 });
 
-test("the caller's fee ceiling reaches the paid send unchanged and a fee above it refuses with no send", async t => {
+test("a fee above the host ceiling refuses with no payment send", async t => {
   const w = await openWorld(t);
   const inputs = w.replace('approve', request => {
     w.fee(BigInt(PAID_WRITE_FEE_CEILING_OS) + 1n);
@@ -96,15 +97,19 @@ test("a declined answer from the authorizer sends nothing and the driver never a
   assert.ok(!w.events.calls.includes('nativePaymentLane'));
 });
 
-test("a permit is asked for the exact request, spent on that send only, and a second use is refused with no second send", async t => {
+test("the driver gives the authorizer the payment's own fee limit", async t => {
   await guardRow(t, 'one permit for one request', async w => {
     const calls = [];
-    await drive({ ...w.inputs, authorizePaidSend: (...args) => {
+    let limit;
+    const inputs = w.change('approve', (protocol, operation, handoff) => { limit = handoff.paymentFeeCeilingOs; });
+    await drive({ ...inputs, authorizePaidSend: (...args) => {
       calls.push(args);
       return w.inputs.authorizePaidSend(...args);
     } });
     const { request, permit } = w.events.permits.at(-1);
-    assert.deepEqual(calls, [[request]]);
+    assert.ok(BigInt(limit) > 0n && BigInt(limit) < BigInt(PAID_WRITE_FEE_CEILING_OS));
+    assert.deepEqual(calls, [[request, { feeCeilingOs: limit }]]);
+    assert.equal(requestFeeCeilingOf(request), limit, 'the wallet can check the limit on the request itself');
     assert.equal(w.events.permits.length, 2);
     assert.ok(Object.isFrozen(request.params[0]));
     assert.equal(request, w.events.payment);
@@ -210,4 +215,31 @@ test("a repeat after each retained stage resumes at the next stage and repeats n
     assert.equal(w.events.signatures.length, 5, point);
     assert.equal(w.counts().payments, 1);
   });
+});
+
+test("a payment handoff without a usable fee limit sends nothing and never asks the authorizer", async t => {
+  for (const limit of [undefined, null, '0', '-1', '1.5', 18000000000]) await guardRow(t, String(limit), async w => {
+    const inputs = w.change('approve', (protocol, operation, handoff) => { handoff.paymentFeeCeilingOs = limit; });
+    let asked = 0;
+    await assert.rejects(drive({ ...inputs, authorizePaidSend: () => { asked += 1; return {}; } }), { code: 'paid_send_not_authorized' });
+    assert.deepEqual([asked, w.events.attempts, w.counts().payments], [0, 0, 0]);
+    assert.ok(!w.events.calls.includes('nativePaymentLane'));
+  });
+});
+
+test("a lost payment answer never authorizes another payment after restart", async t => {
+  const w = await openWorld(t);
+  const wallet = { ...w.inputs.wallet, async request(request, options) {
+    const answer = await w.inputs.wallet.request(request, options);
+    if (request.method === 'sendTransaction') throw new Error('answer lost');
+    return answer;
+  } };
+  const lost = { ...w.inputs, wallet };
+  await drive(lost).catch((error) => assert.equal(error.code, 'payment_unresolved'));
+  assert.equal(w.counts().payments, 1);
+  await w.reopen();
+  const recovered = await drive(w.inputs);
+  assert.ok(w.node.applied.has(recovered.transcript.paymentTxHash));
+  assert.equal(w.events.attempts, 1);
+  assert.equal(w.events.permits.length, 2);
 });

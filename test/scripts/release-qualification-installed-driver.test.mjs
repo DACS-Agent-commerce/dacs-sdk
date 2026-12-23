@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, assertFeeCeiling, checked, event, launchDriver, refusal,
-  restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
+import { HIGHEST_FEE_DEM, assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, assertFeeCeiling, checked, event, launchDriver,
+  refusal, restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
@@ -123,6 +123,14 @@ async function setup(t, options = {}) {
 }
 
 const completed = (result, total) => assertCompletedPurchase(result, results.get(result), total);
+/** Runs a buyer that must fail. A wrong exit code names the changed setting and how the child ended. */
+const failedRun = async (w, setting) => {
+  const answer = await w.run(), rows = w.trace();
+  assert.equal(answer.exitCode, 1, JSON.stringify({ setting, exitCode: answer.exitCode, lines: answer.lines, stderr: answer.stderr.slice(-1500),
+    checkpoint: w.checkpoint(), calls: rows.map(row => row.name), refused: rows.filter(row => row.name === "refused"),
+    signals: rows.filter(row => row.name === "signal"), exit: rows.find(row => row.name === "exit") ?? null }));
+  return answer;
+};
 
 caseTest("the public verifier holds the payment rail before any operation or signature", async t => {
   const w = await setup(t, { held: true });
@@ -206,17 +214,66 @@ caseTest("the purchase runner requires the verified Listing and all nine argumen
   }
 });
 
-for (const fee of [18, 19]) caseTest("both purchase factories apply the fee ceiling at " + fee + " DEM", async t => {
+for (const fee of [HIGHEST_FEE_DEM, HIGHEST_FEE_DEM + 1]) caseTest("the fee ceiling covers the whole purchase at a fee of " + fee + " DEM per write", async t => {
   const w = await setup(t, { trace: true });
   await assertFeeCeiling(w, fee);
-  if (fee === 19) {
+  if (fee > HIGHEST_FEE_DEM) {
     assert.deepEqual(w.checkpoint(), noWrites);
     assert.equal(w.asked().filter(paid).length, 0);
   }
 });
 
-caseTest("both paid writes reach the fee ceiling with numeric fee evidence", async t => {
-  await assertFeeCeiling(await setup(t, { trace: true, feeForm: "numbers" }), 18);
+caseTest("both paid writes pass at the highest fee with numeric fee evidence", async t => {
+  await assertFeeCeiling(await setup(t, { trace: true, feeForm: "numbers" }), HIGHEST_FEE_DEM);
+});
+
+caseTest("a purchase does not start while the node asks for an additional fee", async t => {
+  const w = await setup(t);
+  // Without the additional fee this quote is within the ceiling.
+  w.node.fees = { networkFee: 1, rpcFee: 1, additionalFee: 1 };
+  refusal(await w.run(), "additional_fee_unsupported");
+  assert.deepEqual(w.node.feeQuotes.purchase, w.node.fees);
+  assert.deepEqual(w.checkpoint(), noWrites);
+  assert.equal(w.asked().filter(paid).length, 0);
+});
+
+caseTest("the Agreement CREATE is approved and sent with the limit the purchase gave it", async t => {
+  const w = await setup(t);
+  await w.run();
+  const [create] = w.asked().filter(paid);
+  // The 18 DEM ceiling less the storage reserve of 3 DEM and the payment's fee of 3 DEM.
+  assert.equal(create?.content.feeCeilingOs, "12000000000");
+  assert.equal(w.checkpoint().agreements, 1);
+  assert.equal((await (await setup(t)).direct("agreement:approve")).code, "sent");
+});
+
+caseTest("the payment is approved and sent with the limit the purchase gave it", async t => {
+  const w = await setup(t);
+  await completed(await w.run());
+  const [, payment] = w.asked().filter(paid);
+  // The 18 DEM ceiling less the signed CREATE's cost: a fee of 3 DEM and 1 DEM of storage.
+  assert.equal(payment.content.feeCeilingOs, "14000000000");
+  assert.equal((await (await setup(t)).direct("payment:approve")).code, "sent");
+});
+
+caseTest("a permit is sent with its own limit while another permit has a different one", async t => {
+  for (const site of ["payment", "agreement"]) {
+    for (const mode of ["two-views", "two-writes"]) {
+      const result = await (await setup(t)).direct(site + ":" + mode);
+      assert.equal(result.code, "sent", site + ":" + mode);
+      assert.equal(result.questions, 2);
+      assert.equal(result.signatures, 1);
+      assert.equal(result.broadcasts, 1);
+    }
+  }
+});
+
+caseTest("a paid write without a usable limit is refused before the wallet is asked", async t => {
+  for (const site of ["payment", "agreement"]) {
+    const result = await (await setup(t)).direct(site + ":no-limit");
+    assert.equal(result.code, "refused");
+    for (const name of ["questions", "signatures", "confirms", "broadcasts"]) assert.equal(result[name], 0, name);
+  }
 });
 
 caseTest("declining the paid write leaves both readers and the wallet unable to send", async t => {
@@ -309,7 +366,7 @@ caseTest("the factories share one verifier and use separate public and settlemen
     const original = protocolOptions.join(", ");
     const keys = key === "buyerAddress" ? [...protocolOptions, key] : protocolOptions.filter(name => name !== key);
     const copy = await setup(t, { trace: true, edits: [["createBuyerProtocolInputs({ " + original, "createBuyerProtocolInputs({ " + keys.join(", ")]] });
-    assert.equal((await copy.run()).exitCode, 1);
+    await failedRun(copy, key);
     assert.deepEqual(event(copy, "createBuyerProtocolInputs").keys, keys);
   }
   for (const [from, to] of [
@@ -321,13 +378,12 @@ caseTest("the factories share one verifier and use separate public and settlemen
     ["nativeDemDelivery }", "nativeDemDelivery: { ...nativeDemDelivery } }"],
   ]) {
     const copy = await setup(t, { trace: true, edits: [[from, to]] });
-    assert.equal((await copy.run()).exitCode, 1, from);
+    await failedRun(copy, from);
     assert.equal(copy.checkpoint().agreements, 0);
   }
   for (const replacement of [" }", ", nativeDemDelivery: null }"]) {
     const copy = await setup(t, { trace: true, edits: [[", nativeDemDelivery }", replacement]] });
-    const answer = await copy.run();
-    assert.equal(answer.exitCode, 1);
+    const answer = await failedRun(copy, replacement);
     assert.equal(copy.checkpoint().payments, 1);
     assert.ok(!answer.lines.some(line => line.outcome));
   }
@@ -633,6 +689,13 @@ caseTest("the delegated seller route never calls the refusing endpoint resolver"
   assert.deepEqual(bad.checkpoint(), noWrites);
 });
 
+caseTest("a failed buyer keeps its exit code when a library sets it to 0 afterwards", async t => {
+  const line = "const GAS_FEE_OS = 1_000_000_000n;";
+  const late = line + '\nprocess.once("beforeExit", () => { process.exitCode = 0; });';
+  const copy = await setup(t, { trace: true, control: "omit-authority", edits: [[line, late]] });
+  refusal(await copy.run(), "driver_input_missing");
+});
+
 caseTest("one stop flag preserves the first operation id and stops cleanly before preparation", async t => {
   const w = await setup(t, { trace: true });
   await stoppedAfterPayment(w);
@@ -654,6 +717,38 @@ caseTest("one stop flag preserves the first operation id and stops cleanly befor
       refusal(answer, "operation_id_changed");
       assert.equal(duplicate.checkpoint().agreements, 0);
     } else await completed(answer);
+  }
+});
+
+caseTest("an error before a stop keeps its failure code when the stop arrives during cleanup", async t => {
+  const omitted = ["createBuyerProtocolInputs({ hostInputs, ", "createBuyerProtocolInputs({ "];
+  // A signal listener does not keep the process alive, so a timer holds it until the signal arrives.
+  const stop = 'await new Promise(done => { const held = setInterval(() => {}, 1000); ' +
+    'process.once("SIGTERM", () => setImmediate(() => { clearInterval(held); done(); })); process.kill(process.pid, "SIGTERM"); }); ';
+  const cleanup = "await close().catch(() => {});", inputs = "const inputs = await createBuyerProtocolInputs(";
+  const failed = await setup(t, { edits: [omitted, [cleanup, stop + cleanup]] });
+  refusal(await failed.run(), "host_inputs_invalid");
+  assert.deepEqual(failed.checkpoint(), noWrites);
+  const stopped = await setup(t, { edits: [omitted, [inputs, stop + inputs]] });
+  const answer = await stopped.run();
+  assert.equal(answer.exitCode, 0, answer.stderr);
+  assert.deepEqual(answer.lines, [{ event: "stopped", operationId: null }]);
+  assert.deepEqual(stopped.checkpoint(), noWrites);
+});
+
+caseTest("the seller session refuses a purchase whose approval is missing or belongs to another purchase", async t => {
+  const reader = "return Object.freeze({ endpoint, approval:";
+  for (const [edit, code] of [
+    [["purchaseId: operation.id", 'purchaseId: "pur_anotherpurchase_"'], "approval_missing"],
+    [["accountId: accounts.accountId,\n        purchaseId", 'accountId: "another",\n        purchaseId'], "approval_missing"],
+    [[reader, "return Object.freeze({ endpoint, withoutApproval:"], "seller_agent_unavailable"],
+  ]) {
+    const w = await setup(t, { trace: true, edits: [edit] });
+    refusal(await w.run(), code);
+    assert.ok(w.trace().some(row => row.name === "delegated"), code);
+    assert.deepEqual(w.checkpoint(), noWrites);
+    assert.equal(w.asked().filter(paid).length, 0);
+    assert.ok(!w.node.routes.some(route => route.origin === w.input.sellerOrigin && route.path === "/dacs/v1/sessions/commands"));
   }
 });
 

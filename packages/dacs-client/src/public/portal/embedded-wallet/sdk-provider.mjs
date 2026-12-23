@@ -3,7 +3,7 @@
 // actual host/live checks.
 //
 // Contract (docs/EMBEDDED-WALLET-SDK.md):
-//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.34 `Demos` class (the
+//  - DemosCtor is the upstream @kynesyslabs/demosdk 4.0.35 `Demos` class (the
 //    browser build is ./demos-runtime.mjs). Its local wallet primitives are
 //    used for every session: newMnemonic, connectWallet(…, {algorithm:"ed25519"}),
 //    getAddress, signMessage, disconnect. Creating, importing and signing
@@ -877,12 +877,12 @@ function sourceBindingMatches(binding, transport) {
     && (!declared || (binding.chainIdentity === declared.chainIdentity && binding.bindingId === declared.bindingId));
 }
 
-// demosdk 4.0.34 serializerGate: an amount on the signed wire, a decimal OS string after the denomination fork and a whole-DEM number before
+// demosdk 4.0.35 serializerGate: an amount on the signed wire, a decimal OS string after the denomination fork and a whole-DEM number before
 // it (a number passes unchanged).
 const signedWireAmount = (value, postFork) => (postFork ? wireToOs(value).toString() : typeof value === 'number' ? value : Number(wireToOs(value) / OS_PER_DEM));
 const withHexPrefix = (value) => (value.startsWith('0x') ? value : `0x${value}`);
 
-// demosdk 4.0.34 Demos.sign's finalized content of `tx` signed by `address`: the sender fields, the GCR edits (the operation's own, then the
+// demosdk 4.0.35 Demos.sign's finalized content of `tx` signed by `address`: the sender fields, the GCR edits (the operation's own, then the
 // 1 DEM gas debit and the nonce increment, each carrying the transaction's own hash field), the node's fees with no additional fee, and the
 // denomination's wire amounts. `operationEdits(sender, edit)` returns the operation's own edits.
 function signedContentOf(tx, address, fee, postFork, operationEdits) {
@@ -936,7 +936,7 @@ async function createProjection({ transaction, address, binding, fee, chainNonce
  * whether its denomination fork is active, the wallet's next nonce on the chain, and the wallet's transport descriptor and relay origin. A CREATE is
  * planned by the transport's anchor planner, which checks its envelope, signed-scope and derived-address hashes and its relay origin.
  * `scopedPaidWrite` is the keystore buyer's paid write: it requires a positive safe-integer timestamp, adds `nonceSource` and `observedNonce` to the
- * callback content, and projects `signedContent` (demosdk 4.0.34's finalized `transaction.content`); otherwise `signedContent` is null, since Demos
+ * callback content, and projects `signedContent` (demosdk 4.0.35's finalized `transaction.content`); otherwise `signedContent` is null, since Demos
  * stamps a missing time when it signs. Rejects with EmbeddedWalletError(not_configured | invalid_params | wrong_wallet | unsupported | stale_plan |
  * network_binding_unavailable | network_binding_required).
  */

@@ -142,14 +142,14 @@ async function paidStep(work) {
 /**
  * createPaidApprovedWalletFactory({ approval, session, owner, binding, ceilingOs, now }) returns a synchronous
  * `({ anchorJournal } = {}) => wallet` factory over a keystore wallet session. `approval` is the return of
- * createTerminalApproval, `owner` the session's transport owner, `binding` its TP-1 binding, `ceilingOs` the fee ceiling
- * of every paid pass (a positive decimal OS amount) and `now` the epoch clock the session was opened with.
+ * createTerminalApproval, `owner` the session's transport owner, `binding` its TP-1 binding, `ceilingOs` the default ceiling
+ * for a paid pass (a positive decimal OS amount) and `now` the epoch clock the session was opened with.
  *
- * The wallet's `request(request, { agreedAmountOs })` takes every `sendTransaction` on the paid path. A native transfer
+ * The wallet's `request(request, { agreedAmountOs, feeCeilingOs })` takes every `sendTransaction` on the paid path. A native transfer
  * must sign exactly `agreedAmountOs` (a decimal OS string), or it resolves the `paid_amount_mismatch` envelope; other
- * content is not amount-checked. The path selects one session view, previews the complete content at `ceilingOs`, shows
- * its canonical bytes with approval.promptExact, authorizes that exact content into a one-use permit on the same view,
- * and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
+ * content is not amount-checked. The path selects one session view, previews at `feeCeilingOs`, or at `ceilingOs`
+ * when no `feeCeilingOs` member is passed, shows its canonical bytes with approval.promptExact, authorizes that exact
+ * content into a one-use permit on the same view, and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
  * outcome. The pass refreshes the TP-1 binding, stops on approval.stopped and has a deadline `now() + 10_000`.
  *
  * Each refusal resolves `{ success: false, data: null, error: { code, message } }`: paid_approval_unavailable when an
@@ -170,13 +170,13 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     signal.throwIfAborted();
   }
 
-  async function sendInPass(view, request, permit) {
+  async function sendInPass(view, request, permit, feeCeilingOs) {
     const fenced = await paidStep(() => owner.acquireConnectionFence());
     if (fenced.refused) return fenced.refused;
     const fence = fenced.value;
     try {
       const pass = await paidStep(() => session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
-        finalStop: approval.stopped, synchronousChecks: [], feeCeilingOs: ceilingOs, context: passContext() }));
+        finalStop: approval.stopped, synchronousChecks: [], feeCeilingOs, context: passContext() }));
       if (pass.refused) return pass.refused;
       return await session.runInEffectPass(pass.value, () => view.request(request, { paidApproval: permit }));
     } finally {
@@ -184,33 +184,37 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     }
   }
 
-  async function paidRequest(request, anchorJournal, agreedAmountOs) {
+  async function paidRequest(request, anchorJournal, options) {
+    // A limit that was passed on is never replaced by the run's own ceiling.
+    const limited = options !== undefined && Object.hasOwn(options, 'feeCeilingOs');
+    const feeCeilingOs = limited ? options.feeCeilingOs : ceilingOs;
+    if (limited && (!isDecimalOs(feeCeilingOs) || feeCeilingOs === '0')) return refusedEnvelope();
     const epoch = usable ? now() : undefined;
     if (!Number.isSafeInteger(epoch) || epoch <= 0) return refusedEnvelope();
     // The binding is checked locally, so an invalid input refuses before a view; the pass's refresh reads authority fresh.
     let currentLocal;
     try { currentLocal = owner.currentLocal(); } catch { return refusedEnvelope(); }
     if (!isOwnBinding(binding, session.binding, currentLocal)) return refusedEnvelope();
-    const amountRefused = amountRefusal(request, agreedAmountOs);
+    const amountRefused = amountRefusal(request, options?.agreedAmountOs);
     if (amountRefused) return amountRefused;
     const view = session.walletFactory({ anchorJournal });
-    const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs: ceilingOs }));
+    const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs }));
     if (preview.refused) return preview.refused;
     const { content, prepared } = preview.value;
     if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
     const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
     if (authorized.refused) return authorized.refused;
-    return sendInPass(view, request, authorized.value);
+    return sendInPass(view, request, authorized.value, feeCeilingOs);
   }
 
   return ({ anchorJournal } = {}) => {
     let passiveView;
     const viewOnce = () => { passiveView ??= session.walletFactory({ anchorJournal }); return passiveView; };
     const request = async (call, options) => {
-      if (call?.method === 'sendTransaction') return paidRequest(call, anchorJournal, options?.agreedAmountOs);
+      if (call?.method === 'sendTransaction') return paidRequest(call, anchorJournal, options);
       return FORWARDED_REQUESTS.has(call?.method) ? viewOnce().request(call) : refusedEnvelope();
     };
     const passive = Object.fromEntries(PASSIVE_VIEW_METHODS.map((name) => [name, (...args) => viewOnce()[name](...args)]));
-    return Object.freeze({ request, ...passive });
+    return Object.freeze({ request, enforcesFeeCeiling: true, ...passive });
   };
 }

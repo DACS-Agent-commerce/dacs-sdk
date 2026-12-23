@@ -13,7 +13,7 @@ const DIAGNOSTIC_CODES = new Set([
   'party_vet_writer_failed', 'party_vet_store_failed',
   'seller_policy_ledger_unreadable', 'seller_policy_sign_authorization_failed',
   'conflict', 'binding-changed', 'indeterminate', 'invalid', 'buyer_access_closed',
-  'not-pending', 'not-authorized', 'journal-capacity', 'journal-busy',
+  'not-pending', 'not-authorized', 'journal-capacity', 'journal-busy', 'seller_wallet_journal_full',
   'seller_vet_receipt_invalid', 'seller_presentation_indeterminate',
   'data_directory_unsafe', 'data_directory_parent_missing', 'seller_identity_unavailable',
   // The refusals of the effect pass a Vet signature runs in, which a failed Vet step keeps.
@@ -27,7 +27,7 @@ const DIAGNOSTIC_CODES = new Set([
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
   'listing_publication_held', 'listing_terms_differ_from_attempt', 'listing_pin_capacity', 'listing_evidence_unavailable', 'listing_evidence_invalid',
-  'deployment_unqualified',
+  'listing_too_large', 'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
@@ -38,6 +38,8 @@ const DIAGNOSTIC_CODES = new Set([
   'approval_terminal_closed',
   // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
+  // A listener the host refuses, such as a certificate and key that are no pair (host.mjs), and an address it cannot listen on (host-listen.mjs).
+  'listener_invalid', 'listener_unavailable',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
   // A backup's refused output, a failure before its manifest was published, and one after (cli/backup.mjs).
@@ -70,13 +72,16 @@ const CONTEXT_VALUES = Object.freeze({
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
   capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
     'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
-  // The step a backup failed at, its bounded cause, and why its output was refused.
+  // The step a backup failed at, its bounded cause, and why its output was refused or the host could not listen.
   step: ['mkdir', 'copy', 'sqlite-backup', 'sqlite-close', 'chmod', 'file-sync', 'hash', 'dir-sync', 'manifest', 'rename', 'output-sync',
     'parent-sync', 'lock-release', 'response'],
   cause: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO', 'filesystem-error', 'sqlite-readonly-rollback', 'sqlite-error',
     'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
-  reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent'],
+  reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent',
+    'address-in-use', 'not-permitted', 'address-not-available', 'other'],
 });
+// Context reported as a positive integer: a ledger line, and the sizes a Listing refused listing_too_large has and may have.
+const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes'];
 
 /**
  * Returns a bounded public diagnostic: an allowlisted code and validated
@@ -94,8 +99,10 @@ export function sellerDiagnostic(code, context) {
     const value = valueOf(name);
     if (typeof value === 'string' && values.includes(value)) diagnostic[name] = value;
   }
-  const ledgerLine = valueOf('ledgerLine');
-  if (Number.isSafeInteger(ledgerLine) && ledgerLine > 0) diagnostic.ledgerLine = ledgerLine;
+  for (const name of POSITIVE_INTEGERS) {
+    const value = valueOf(name);
+    if (Number.isSafeInteger(value) && value > 0) diagnostic[name] = value;
+  }
   // The approval ids an ambiguous approval names: at most one directory's worth, each a v4 uuid, or none at all.
   const ids = valueOf('approvalIds');
   if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];

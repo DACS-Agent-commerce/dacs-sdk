@@ -19,7 +19,7 @@ const REVIEWED_LINES = {
   '4.0.16': { 'GCRGeneration.js': [173, 246, 249, 250], 'demosclass.js': [719, 1547] },
   '4.0.17': { 'GCRGeneration.js': [178, 302, 305, 306], 'demosclass.js': [738, 1767, 1773] },
   '4.0.18': { 'GCRGeneration.js': [178, 302, 305, 306], 'demosclass.js': [738, 1775, 1781] },
-  '4.0.34': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [907, 2393, 2399, 2460, 2461, 2462] },
+  '4.0.35': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [907, 2393, 2399, 2460, 2461, 2462] },
   '4.0.23': { 'GCRGeneration.js': [254, 378, 381, 382], 'demosclass.js': [788, 2054, 2060] },
 };
 
@@ -188,7 +188,7 @@ test('a failed fork read, a fee fallback and a gas-edit error during signing wri
     assert.equal(quiet.stderr, '', scenario);
   }
   const forkFailure = child(t, SIGNING_CHILD, {}, ['quiet', 'fork-failure']).result;
-  // demosdk 4.0.34 websdk/demosclass.js:2438-2442 refuses an unavailable fork before signing.
+  // demosdk 4.0.35 websdk/demosclass.js:2438-2442 refuses an unavailable fork before signing.
   assert.ok(forkFailure.networkInfoPosts >= 1);
   assert.equal(forkFailure.signatures, 0);
   assert.deepEqual(forkFailure.hashes, []);
@@ -233,7 +233,7 @@ test("each target's source digest and listed statements match a reviewed entry, 
     const changed = original.flatMap((line, index) => (line === output[index] ? [] : [index + 1]));
     assert.deepEqual(changed, lines, `${name} changes only the reviewed lines`);
     for (const line of changed) {
-      if (installedVersion === '4.0.34' && name === 'demosclass.js' && line >= 2460 && line <= 2462) {
+      if (installedVersion === '4.0.35' && name === 'demosclass.js' && line >= 2460 && line <= 2462) {
         const warning = [
           'console.warn(`[demos] signing for the chain the node reports (${describeNonceReply(reportedChainId)}): ` +',
           '"no expectedChainId was pinned at connect, so the node decides which chain this signature is valid on. " +',

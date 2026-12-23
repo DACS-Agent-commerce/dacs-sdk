@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import { QUALIFIED_NODE_BUILDS } from "../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { DEPLOYMENT_OBSERVED_AT } from "../../packages/dacs-seller/test/helpers/recorded-testnet-node.mjs";
 import {
   NODE_QUALIFICATION_RECORD_MAX_BYTES, NODE_QUALIFICATION_RECORD_NAME, parseNodeQualificationRecord, readNodeQualificationRecord,
 } from "../../scripts/node-qualification-record.mjs";
@@ -18,6 +19,7 @@ const [BUILD] = QUALIFIED_NODE_BUILDS;
 const DIRECTORY = "/evidence/candidate";
 const RECORD_PATH = `${DIRECTORY}/${NODE_QUALIFICATION_RECORD_NAME}`;
 const EVIDENCE_DIGEST = "d".repeat(64);
+const OBSERVED_AT = DEPLOYMENT_OBSERVED_AT + 60_000;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 // A V1 live record of the reviewed build; `change` edits a fresh copy.
@@ -25,7 +27,7 @@ function liveRecord(change = () => {}) {
   const record = {
     schema: "dacs-node-qualification-record/v1", version: BUILD.reportedVersion, reviewedRebuildSha256: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity,
     liveProof: { kind: "live-node-qualification-observation/v1", authorityClass: "live", commit: BUILD.commit, qualifiedOperations: ["fee", "nonce", "broadcast", "confirmation"],
-      evidenceDigest: EVIDENCE_DIGEST, evidenceObservedAt: 1795759768000, observedAt: 1795759828000 },
+      evidenceDigest: EVIDENCE_DIGEST, evidenceObservedAt: DEPLOYMENT_OBSERVED_AT, observedAt: OBSERVED_AT },
   };
   change(record);
   return record;
@@ -85,7 +87,7 @@ test("an oversized or noncanonical node record is refused before consumption", a
     "members out of order": [Buffer.from(JSON.stringify(liveRecord())), undefined],
     "whitespace between members": [Buffer.from(JSON.stringify(JSON.parse(text), null, 1)), undefined],
     "a trailing newline": [Buffer.from(`${text}\n`), undefined],
-    "a number in another form": [Buffer.from(text.replace("1795759828000", "1.795759828e12")), undefined],
+    "a number in another form": [Buffer.from(text.replace(String(OBSERVED_AT), OBSERVED_AT.toExponential())), undefined],
     "an escaped string character": [Buffer.from(text.replace(BUILD.reportedVersion, `\\u00${BUILD.reportedVersion.charCodeAt(0).toString(16)}${BUILD.reportedVersion.slice(1)}`)), undefined],
   };
   for (const [label, [bytes, causeCode]] of Object.entries(cases)) {
@@ -126,6 +128,48 @@ test("a symlink at the node record leaf and a changed leaf during read are refus
   symlinkSync(join(directory, "target.json"), join(directory, NODE_QUALIFICATION_RECORD_NAME));
   const realLink = await readNodeQualificationRecord(join(directory, NODE_QUALIFICATION_RECORD_NAME)).catch((error) => error);
   assert.equal(realLink.code, "node_record_invalid");
+});
+
+// The model's file operations with each opened handle changed by `change`.
+function withHandles(model, change) {
+  return { lstat: (path) => model.fs.lstat(path), open: async (path, flags) => change(await model.fs.open(path, flags)) };
+}
+
+test("a node record handle that returns its bytes in small chunks is read to the end", async () => {
+  let reads = 0;
+  const chunked = (handle) => ({
+    stat: () => handle.stat(), close: () => handle.close(),
+    read: (buffer, offset, length, position) => { reads += 1; return handle.read(buffer, offset, Math.min(length, 7), position); },
+  });
+  const admitted = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(LIVE_BYTES), chunked) });
+  assert.deepEqual([admitted.record, admitted.bytes, admitted.sha256], [liveRecord(), LIVE_BYTES, sha256(LIVE_BYTES)], "the unchanged record is admitted");
+  assert.ok(reads > 1, "the bytes arrived over more than one read");
+
+  const oversized = Buffer.concat([LIVE_BYTES, Buffer.alloc(NODE_QUALIFICATION_RECORD_MAX_BYTES + 1 - LIVE_BYTES.length, 0x20)]);
+  const tooLarge = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(oversized), chunked) }).catch((error) => error);
+  assert.deepEqual([tooLarge.code, tooLarge.cause?.code], ["node_record_invalid", "BYTE-LIMIT-EXCEEDED"], "4097 bytes read in chunks");
+
+  const replaced = modelWith(LIVE_BYTES);
+  const pause = replaced.pauseAfterRead(RECORD_PATH);
+  pause.reached.then(() => { replaced.replaceLeaf(RECORD_PATH, LIVE_BYTES); pause.resume(); });
+  const changed = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(replaced, chunked) }).catch((error) => error);
+  assert.deepEqual([changed.code, changed.message], ["node_record_invalid", `${RECORD_PATH} changed while it was read`], "a replaced leaf");
+});
+
+test("a node record handle that fails to close is refused without hiding an earlier refusal", async () => {
+  const closeFailure = Object.assign(new Error("TEST close failed"), { code: "EIO" });
+  const failingClose = (handle) => ({
+    stat: () => handle.stat(), read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
+    close: async () => { await handle.close(); throw closeFailure; },
+  });
+  const unclosed = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(LIVE_BYTES), failingClose) }).catch((error) => error);
+  assert.equal(unclosed.name, "QualificationEvidenceError");
+  assert.deepEqual([unclosed.code, unclosed.cause], ["node_record_unavailable", closeFailure], "a valid record whose handle fails to close");
+
+  const extraKey = canonicalBytes(liveRecord((record) => { record.note = "TEST"; }));
+  const refused = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(extraKey), failingClose) }).catch((error) => error);
+  assert.equal(refused.name, "QualificationEvidenceError");
+  assert.deepEqual([refused.code, refused.cause], ["node_record_invalid", undefined], "the earlier refusal is kept");
 });
 
 // The manifest producer's use of the reader: it reads the record once, keeps the evidence digest as `recordSha256` and the

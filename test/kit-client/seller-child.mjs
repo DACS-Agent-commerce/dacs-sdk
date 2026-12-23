@@ -51,15 +51,16 @@ function stripImports(nodeOptions = '') {
   return kept.join(' ');
 }
 
-// A free loopback port for the child's own listener.
-const freePort = () => new Promise((resolve, reject) => {
-  const server = createTcpServer();
-  server.once('error', reject);
-  server.listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => resolve(port));
-  });
-});
+// A free loopback port for the child's own listener. It is below the ports a system gives out by itself (from 32768 on Linux and 49152 on
+// macOS), so no other server or connection is given it before the child listens.
+async function freePort() {
+  for (let port = 20_000 + Math.floor(Math.random() * 10_000); port < 32_768; port += 1) {
+    const server = createTcpServer();
+    const free = await new Promise((resolve) => { server.once('error', () => resolve(false)).listen(port, '127.0.0.1', () => server.close(() => resolve(true))); });
+    if (free) return port;
+  }
+  throw new Error('TEST no free loopback port below 32768');
+}
 
 /**
  * Checks that `world` holds the retained-Listing handoff this part builds on: the same `replayNode` instance (when `expectedNode` is
