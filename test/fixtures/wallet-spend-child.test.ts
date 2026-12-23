@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 
 import { it } from "vitest";
 
+import { payDemUnbegunHoldEvidenceHash } from "../../src/rails/payDemUnbegunHold.js";
 import {
   createWalletSpendAuthorityV1,
   type WalletSpendPolicyV1,
@@ -49,7 +50,7 @@ it.skipIf(process.env.DACS_WALLET_SPEND_CHILD !== "1")(
       store,
       readBalance: async () => "1000",
       authenticateRecovery: async () => true,
-      owner: `child-${reservationId}`,
+      owner: `child-${process.pid}`,
       now: () => 1_000,
     });
     const reservation: WalletSpendReservationV1 = {
@@ -85,11 +86,15 @@ it.skipIf(process.env.DACS_WALLET_SPEND_CHILD !== "1")(
         await wait(5);
       }
     }
+    const save = (outcome: unknown) => writeFile(output, JSON.stringify(outcome), { mode: 0o600 });
+    if (process.env.DACS_WALLET_SPEND_END_UNPAID === "1") {
+      await save({ status: await authority.reconcile(reservation, {
+        disposition: "not-invoked", evidenceHash: payDemUnbegunHoldEvidenceHash(reservationId, "unpaid"),
+      }).catch(() => "refused") });
+      return;
+    }
     const claim = await authority.reserve(reservation);
-    await writeFile(output, JSON.stringify({
-      status: claim.status,
-      ...(claim.status === "denied" ? { reason: claim.reason } : {}),
-    }), { mode: 0o600 });
+    await save({ status: claim.status, ...(claim.status === "denied" ? { reason: claim.reason } : {}) });
   },
   15_000,
 );

@@ -84,6 +84,11 @@ export interface WalletSpendSettlementObservationV1 {
 export interface WalletSpendAbsenceObservationV1 {
   disposition: "not-invoked" | "terminal-absent";
   evidenceHash: string;
+  /**
+   * Only with the evidence that ends a DEM reservation unpaid: its payment had taken a hold. If none is
+   * stored, the wallet's record of it is gone, which proves nothing about the payment.
+   */
+  requiresHold?: true;
 }
 
 export type WalletSpendRecoveryObservationV1 =
@@ -194,7 +199,8 @@ export interface WalletSpendAuthorityDependenciesV1 {
    * A store entry is never released merely because a caller says an effect is
    * absent. For an absence claim, `hold` is the stored hold the claim is
    * checked against; the release applies only while that hold's generation and
-   * expiry are unchanged.
+   * expiry are unchanged. It is undefined for a DEM reservation that is not
+   * stored; that one is ended unpaid only while it is still not stored.
    */
   authenticateRecovery(
     reservation: Readonly<WalletSpendReservationV1>,
@@ -299,13 +305,20 @@ export interface WalletSpendStatusV1 {
 export interface WalletSpendAuthorityV1 {
   readonly policy: Readonly<WalletSpendPolicyV1>;
   readonly policyHash: string;
+  /**
+   * Throws unless the service behind this authority can record how far the signing of a DEM transfer got.
+   * A buyer that relies on that record asks before it takes a hold; nothing is stored. An authority that
+   * runs in the buyer's own process always can, so it leaves this out.
+   */
+  requireDemPreparation?(): Promise<void>;
   reserve(
     reservation: Readonly<WalletSpendReservationV1>,
     options?: Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }>,
   ): Promise<WalletSpendReservationClaimV1>;
   /**
-   * Authenticate and account a retained ambiguous or finalized effect. `not-held` answers only a claim
-   * that a DEM reservation ends unpaid when no hold is stored for it; nothing is changed then.
+   * Authenticate and account a retained ambiguous or finalized effect. A claim that a DEM reservation
+   * ends unpaid is stored also when it never had a hold, so that no hold can be taken for it any more.
+   * `not-held` answers only such a claim with `requiresHold` when no hold is stored; nothing is changed then.
    */
   reconcile(
     reservation: Readonly<WalletSpendReservationV1>,
@@ -688,7 +701,7 @@ function captureObservation(
   const observation = frozenSnapshot(value, "wallet spend recovery observation");
   const allowed = observation.disposition === "settled"
     ? new Set(["disposition", "evidenceHash", "debits"])
-    : new Set(["disposition", "evidenceHash"]);
+    : new Set(["disposition", "evidenceHash", "requiresHold"]);
   if (Object.keys(observation).some((key) => !allowed.has(key))) {
     throw new DacsError("wallet spend recovery observation has an invalid shape");
   }
@@ -733,6 +746,10 @@ function captureObservation(
   if (observation.disposition === "terminal-absent" &&
       unbegunDemHoldEnd(reservation, observation.evidenceHash) !== null) {
     throw new DacsError("wallet spend recovery evidence names a hold that was never begun");
+  }
+  if (observation.requiresHold !== undefined && (observation.requiresHold !== true ||
+      unbegunDemHoldEnd(reservation, observation.evidenceHash) !== "unpaid")) {
+    throw new DacsError("wallet spend recovery observation has an invalid shape");
   }
   return observation;
 }
@@ -961,7 +978,10 @@ function captureState(
       assetPolicy.operatorApprovalThreshold !== undefined &&
       (aggregateDebits(capturedReservation.debits).get(assetPolicy.asset) ?? 0n) >=
         amount(assetPolicy.operatorApprovalThreshold, "operator approval threshold"));
-    if (approvalRequired !== (row.approvalHash !== undefined)) {
+    // An order that ended unpaid without a hold was never approved for one.
+    const endedWithoutHold = row.stage === "released" && row.approvalHash === undefined &&
+      unbegunDemHoldEnd(capturedReservation, row.evidenceHash ?? "") === "unpaid";
+    if (approvalRequired !== (row.approvalHash !== undefined) && !endedWithoutHold) {
       throw new DacsError("wallet spend reservation approval evidence is inconsistent");
     }
     if ((row.stage === "settled" || row.stage === "released") &&
@@ -1842,13 +1862,28 @@ export function createWalletSpendAuthorityV1(
             ? {} : { authorizationValidBefore: row.authorizationValidBefore }),
         } };
       });
-      if (checked === null) return "not-held";
-      if (!await authenticateRecovery(reservation, observation, checked)) {
+      if (checked === null && observation.requiresHold) return "not-held";
+      if (!await authenticateRecovery(reservation, observation, checked ?? undefined)) {
         throw new DacsError("wallet spend recovery authentication failed");
       }
       return update((state, timestamp) => {
         const existing = state.reservations.find(({ reservationId }) =>
           reservationId === reservation.reservationId);
+        if (!existing && checked === null) {
+          if (state.reservations.length >= policy.maximumRetainedReservations) {
+            throw new DacsError("wallet spend state cannot retain another reservation");
+          }
+          const generation = state.generation + 1;
+          const ended: WalletSpendStoredReservationV1 = {
+            reservationId: reservation.reservationId, bindingHash: binding, reservation,
+            stage: "released", generation, demPreparation: "unsigned", evidenceHash: observation.evidenceHash,
+            createdAt: timestamp, updatedAt: timestamp,
+          };
+          return {
+            state: { ...state, generation, reservations: [...state.reservations, ended] },
+            value: "released" as const,
+          };
+        }
         if (!existing || existing.bindingHash !== binding) {
           throw new DacsError("wallet spend absence does not match a reservation");
         }
@@ -1872,7 +1907,7 @@ export function createWalletSpendAuthorityV1(
             value: "released" as const,
           };
         }
-        if (existing.generation !== checked.generation ||
+        if (checked === null || existing.generation !== checked.generation ||
             existing.authorizationValidBefore !== checked.authorizationValidBefore) {
           throw new DacsError("wallet spend absence was checked against another hold");
         }

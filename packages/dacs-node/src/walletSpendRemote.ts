@@ -300,13 +300,14 @@ interface RemotePermitDataV1 {
   reservation: Readonly<WalletSpendReservationV1>;
 }
 
-/** Only a DEM claim to end unpaid can report that no hold exists. */
+/** Only a claim that ends a DEM payment that had taken a hold can report that none is stored. */
 function isReconcileAnswer(
   value: unknown, reservation: unknown, observation: unknown,
 ): value is Awaited<ReturnType<WalletSpendAuthorityV1["reconcile"]>> {
   if (value !== "not-held") return value === "settled" || value === "released" || value === "existing";
   return plainObject(reservation) && reservation.phase === "pay-dem" && typeof reservation.reservationId === "string" &&
     plainObject(observation) && observation.disposition === "not-invoked" && typeof observation.evidenceHash === "string" &&
+    observation.requiresHold === true &&
     payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) === "unpaid";
 }
 
@@ -430,6 +431,38 @@ function remoteStatus(value: unknown): Readonly<WalletSpendStatusV1> {
     }
   }
   return value as unknown as Readonly<WalletSpendStatusV1>;
+}
+
+/** The wallet service is too old for a DEM purchase: it cannot record how far the signing got. */
+export const DACS_WALLET_SPEND_UPDATE_REQUIRED = "wallet-spend-authority-update-required";
+
+/** The answer of a service that has the DEM preparation step to a request for it without a permit. */
+const PREPARATION_PERMIT_REQUIRED = "wallet-spend-authority-preparation-permit-required";
+
+/** Refuses a request for the DEM preparation step without a permit, before anything is loaded or stored. */
+function requirePreparationPermit(request: Readonly<{ operation: RemoteOperation; payload: unknown }>): void {
+  if (request.operation === "dem-signing" && exact(request.payload as Record<string, unknown>, [])) {
+    throw new DacsWalletSpendRemoteError(PREPARATION_PERMIT_REQUIRED);
+  }
+}
+
+/**
+ * Asks the service for the DEM preparation step without a permit. Only a service that has the step answers
+ * that the permit is missing; one that lacks the step refuses the name of the operation. Any other outcome
+ * says nothing about the service's age and is thrown as it is.
+ */
+async function requireDemPreparationStep(
+  send: (operation: RemoteOperation, payload: unknown) => Promise<unknown>,
+): Promise<void> {
+  try {
+    await send("dem-signing", {});
+  } catch (error) {
+    const reasonCode = error instanceof DacsWalletSpendRemoteError ? error.reasonCode : undefined;
+    if (reasonCode === PREPARATION_PERMIT_REQUIRED) return;
+    throw reasonCode === "wallet-spend-authority-request-invalid"
+      ? new DacsWalletSpendRemoteError(DACS_WALLET_SPEND_UPDATE_REQUIRED) : error;
+  }
+  throw new DacsWalletSpendRemoteError("wallet-spend-authority-response-invalid");
 }
 
 /** Funded-agent client. It exposes only the existing narrow authority surface. */
@@ -584,6 +617,7 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
   const authority: WalletSpendAuthorityV1 = {
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);
@@ -804,6 +838,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
   return Object.freeze({
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);
@@ -1169,6 +1204,7 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
         return jsonResponse({ reasonCode: "wallet-spend-authority-route-not-found" }, 404);
       }
       const body = captureRequest(await requestJson(request));
+      requirePreparationPermit(body);
       const requestHash = sha256Hex(canonicalize(body));
       const prior = await input.operations.load({ roleId, operationId: body.operationId });
       if (prior !== undefined && (prior.requestHash !== requestHash ||
@@ -1499,6 +1535,7 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
         return jsonResponse({ reasonCode: "wallet-spend-authority-route-not-found" }, 404);
       }
       const body = captureRequestV2(await requestJson(request));
+      requirePreparationPermit(body);
       const requestHash = sha256Hex(canonicalize(body));
       const prior = await input.operations.load({ roleId, operationId: body.operationId });
       if (prior !== undefined && (prior.requestHash !== requestHash ||

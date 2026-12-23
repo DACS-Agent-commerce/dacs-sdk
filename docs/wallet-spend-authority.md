@@ -84,7 +84,9 @@ worst case. Lease expiry does not release it or authorize another effect.
 `authority.reconcile()` releases it only after the injected rail authenticator
 accepts an exact finalized settlement or authoritative absence proof. For an
 absence it passes the authenticator the stored hold's generation and expiry, and
-the release applies only while both are still the stored ones.
+the release applies only while both are still the stored ones. A DEM order that
+never took a hold has neither, so the authenticator gets no hold; that order can
+only end `unpaid`, and only while it still has no hold.
 
 ## The hold of a DEM payment
 
@@ -113,6 +115,18 @@ and a released hold cannot begin. A live lease, a start of sending or a failed
 read prevents release. An authority using the buyer database does not release
 for `retake` when a checkpoint is saved.
 
+**An order without a hold can end too.** For a DEM order that never took a hold,
+the authority stores the `unpaid` end as a released record, so no worker can
+take a hold for it later. The record holds no money and no place among the
+concurrent effects. It counts against `maximumRetainedReservations`, as every
+reservation does. When that limit is reached the authority refuses the end, and
+the order stays open.
+
+The limit covers every order of the wallet's life, paid or not, because no record
+is removed. A generated agent allows 10,000
+(`DACS_WALLET_MAX_RETAINED_RESERVATIONS`). At the limit a new order stops with
+`wallet-spend-retention-limit`, with nothing held, stored or signed.
+
 **The stored hold says how far signing got.** Its `demPreparation` is
 `unsigned` from the write that creates it, then `signing`, then `checkpoint`.
 A stored DEM hold without that field does not say whether its payment was
@@ -123,6 +137,13 @@ already stored as released is answered as held.
 
 Finish open DEM purchases before you update from a build that did not store the
 field, and update every process that opens the same wallet state together.
+Update a remote wallet service before its buyers. With the SDK's own rail the
+buyer asks the service for the preparation step before it takes a hold. If the
+service does not have that step, the purchase stops with
+`wallet-spend-authority-update-required`, with nothing held, stored or signed.
+Update the service, then start a new purchase.
+If the answer does not say whether the service has the step, the purchase waits
+and asks again, with nothing held, stored or signed.
 
 **The deadline comes from the signed Agreement.** The buyer uses SQLite time
 in milliseconds. It remembers a passed deadline in its database even if the
@@ -130,7 +151,10 @@ clock moves back. A forward jump can end the wait early. It cannot grant a
 late worker permission to send.
 
 - A waiting order ends with `pay-dem-deadline-passed-unpaid` once the
-  deadline has passed and its wallet confirms release or no hold.
+  deadline has passed and its wallet has stored that end, also when the order
+  never took a hold.
+- If a worker stops after storing the payment but before claiming execution,
+  the next worker waits for the lease, takes a new hold and pays.
 - If a worker stops after claiming execution but before sending began, the
   buyer keeps checking without signing again, also when the signed transfer
   was saved. The order can end unpaid once the deadline and lease have passed
@@ -157,11 +181,12 @@ command that ends it. An operator can do this:
 
 ### A payment still unconfirmed after its deadline
 
-When a check of a saved transfer remains indeterminate past the signed
-deadline, the SDK buyer reports `pay-dem-unconfirmed-after-deadline`.
-This includes a transfer the node cannot find and one without a readable
-nonce. The payment stays open and the wallet stays held. A later check
-can still settle the payment on proof of execution.
+When sending began, or the wallet cannot confirm that it never began, and a
+check of the saved transfer remains indeterminate past the signed deadline, the
+SDK buyer reports `pay-dem-unconfirmed-after-deadline`. This includes a
+transfer the node cannot find and one without a readable nonce. The payment
+stays open and the wallet stays held. A later check can still settle the
+payment on proof of execution.
 
 The buyer service's `getOrderStatus(jobId)` includes `unconfirmedPayment`
 with `code`, `txHash` and this `message`:
