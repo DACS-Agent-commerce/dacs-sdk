@@ -433,6 +433,28 @@ function remoteStatus(value: unknown): Readonly<WalletSpendStatusV1> {
   return value as unknown as Readonly<WalletSpendStatusV1>;
 }
 
+/** The wallet service is too old for a DEM purchase: it cannot record how far the signing got. */
+export const DACS_WALLET_SPEND_UPDATE_REQUIRED = "wallet-spend-authority-update-required";
+
+/**
+ * Asks the service for the DEM preparation step without a permit. A service that has the step refuses the
+ * empty request before it stores anything; one that lacks the step refuses the name of the operation. Any
+ * other outcome says nothing about the service's age and is thrown as it is.
+ */
+async function requireDemPreparationStep(
+  send: (operation: RemoteOperation, payload: unknown) => Promise<unknown>,
+): Promise<void> {
+  try {
+    await send("dem-signing", {});
+  } catch (error) {
+    const reasonCode = error instanceof DacsWalletSpendRemoteError ? error.reasonCode : undefined;
+    if (reasonCode === "wallet-spend-authority-request-rejected") return;
+    throw reasonCode === "wallet-spend-authority-request-invalid"
+      ? new DacsWalletSpendRemoteError(DACS_WALLET_SPEND_UPDATE_REQUIRED) : error;
+  }
+  throw new DacsWalletSpendRemoteError("wallet-spend-authority-response-invalid");
+}
+
 /** Funded-agent client. It exposes only the existing narrow authority surface. */
 export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
   policy: Readonly<WalletSpendPolicyV1>;
@@ -585,6 +607,7 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
   const authority: WalletSpendAuthorityV1 = {
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);
@@ -805,6 +828,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
   return Object.freeze({
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);

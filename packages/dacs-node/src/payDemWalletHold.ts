@@ -14,6 +14,7 @@ import {
   type PayDemDeadlineOrderV1,
 } from "./payDemOrderDeadline.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
+import { DacsWalletSpendRemoteError, DACS_WALLET_SPEND_UPDATE_REQUIRED } from "./walletSpendRemote.js";
 
 /** The order's deadline passed, nothing of its payment was sent, and the wallet can hold nothing for it any more. */
 export const PAY_DEM_DEADLINE_PASSED_UNPAID = "pay-dem-deadline-passed-unpaid";
@@ -66,18 +67,20 @@ function requirePermit(
  */
 export function createPayDemWalletHolds(
   database: DacsNodeSqliteDatabase,
-  authority: Readonly<Pick<WalletSpendAuthorityV1, "reserve" | "reconcile">>,
+  authority: Readonly<Pick<WalletSpendAuthorityV1, "reserve" | "reconcile" | "requireDemPreparation">>,
 ) {
   /** Permits on their way from the step that stores the payment to the step that signs it. */
   const carried = new Map<string, WalletSpendPermitV1>();
 
   /**
-   * Takes the hold of an order of which nothing was signed. A hold left by a worker that stopped is ended
-   * as never begun and taken again under a new number; if that is refused, the answer is that hold.
+   * Takes the hold of an order of which nothing was signed, from a wallet that can record how far its signing
+   * gets. A hold left by a worker that stopped is ended as never begun and taken again under a new number; if
+   * that is refused, the answer is that hold.
    */
   async function take(
     reservation: Readonly<WalletSpendReservationV1>,
   ): Promise<WalletSpendReservationClaimV1> {
+    await authority.requireDemPreparation?.();
     const claim = await authority.reserve(reservation);
     if (claim.status !== "held" || claim.stage !== "reserved") return claim;
     try {
@@ -134,7 +137,10 @@ export function createPayDemWalletHolds(
       let claim: WalletSpendReservationClaimV1;
       try {
         claim = await take(order.reservation);
-      } catch {
+      } catch (error) {
+        if (error instanceof DacsWalletSpendRemoteError && error.reasonCode === DACS_WALLET_SPEND_UPDATE_REQUIRED) {
+          throw new DacsLiveEffectInputControlError("operator-action", DACS_WALLET_SPEND_UPDATE_REQUIRED);
+        }
         throw new DacsLiveEffectInputControlError("pending-retry", "wallet-spend-authority-unavailable");
       }
       carried.set(order.reservation.reservationId, requirePermit(claim, order.reservation));

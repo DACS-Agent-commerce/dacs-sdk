@@ -305,6 +305,12 @@ export interface WalletSpendStatusV1 {
 export interface WalletSpendAuthorityV1 {
   readonly policy: Readonly<WalletSpendPolicyV1>;
   readonly policyHash: string;
+  /**
+   * Throws unless the service behind this authority can record how far the signing of a DEM transfer got.
+   * A buyer that relies on that record asks before it takes a hold; nothing is stored. An authority that
+   * runs in the buyer's own process always can, so it leaves this out.
+   */
+  requireDemPreparation?(): Promise<void>;
   reserve(
     reservation: Readonly<WalletSpendReservationV1>,
     options?: Readonly<{ operatorApproval?: string; authorizationWindowSeconds?: number }>,
