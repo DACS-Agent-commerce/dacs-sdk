@@ -238,16 +238,16 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const claim=owner ? `did:demos:agent:${owner.slice(2)}` : null;
   const reader=ports.reader ?? createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),sourceCapability,binding,observeIdentity,ownWriter:claim,now});
   // The same node and connection read without the source's lock and fence, which a CREATE holds until it is in a block.
+  const boundChain=async limits=>{const seen=await passiveSource.observeIdentity(limits);if(seen!==sourceCapability.transportBinding.chainIdentity) throw new Error('the observed chain identity is not the bound one');return seen;};
   const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:TP1_APPROVED_IDENTITY_RECORD,
-    fetchImpl:passiveSource.fetchImpl,observeIdentity:passiveSource.observeIdentity,now});
-  // The passive reader accepts any writer's record on the approved chain. This keeps the two checks the source makes for the seller's
-  // own CREATE: it names this source's exact binding, and the connection and its chain are that binding's from before the read to after it.
+    fetchImpl:passiveSource.fetchImpl,observeIdentity:boundChain,now});
+  // The passive reader accepts any writer's record. As the source does for the seller's own CREATE, this checks that it names the exact binding
+  // and that the connection is that binding's. Before and after the read the chain must be the bound one, else the answer is 'indeterminate'.
   async function passiveVerdict(request,options) {
     const declared=sourceCapability.transportBinding,connection=()=>canonicalize(passiveSource.currentLocal()),before=passiveSource.currentLocal(),held=canonicalize(before);
-    if(before.endpoint!==declared.endpoint||before.transportAuthority!==declared.transportAuthority) return 'invalid';
-    if(canonicalize(request.signedProjection.content.data[1].metadata.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
+    if(before.endpoint!==declared.endpoint||before.transportAuthority!==declared.transportAuthority||canonicalize(request.signedProjection.content.data[1].metadata.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
     const verdict=await passiveReader.verifyReceipt(request,options);
-    return verdict==='valid'&&(await passiveSource.observeIdentity().catch(error=>{options?.onIndeterminate?.(error);})!==declared.chainIdentity||connection()!==held)?'indeterminate':verdict;
+    return verdict==='valid'&&(!await boundChain().catch(error=>{options?.onIndeterminate?.(error);})||connection()!==held)?'indeterminate':verdict;
   }
   const signRpc=Object.hasOwn(ports,'signRpc')?ports.signRpc:storageWriteRpcSigner(signer,claim);
   const sleep=ports.sleep ?? (ms=>new Promise(resolve=>setTimeout(resolve,ms)));

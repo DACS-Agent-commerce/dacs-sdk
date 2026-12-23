@@ -304,7 +304,7 @@ test('the commitment check without the connection gives the same verdict as the 
     ['a transaction the node does not know', 'indeterminate', { reply: answered('getTxByHash', () => jsonResponse(ok(null))) }],
     ['a transaction not confirmed yet', 'indeterminate', { reply: answered('getTxByHash', () => jsonResponse(ok({ ...structuredClone(applied), status: 'pending' }))) }],
     ['a node that does not answer', 'indeterminate', { reply: answered('getTxByHash', () => new Response('{}', { status: 503, headers: { 'content-type': 'application/json' } })) }],
-    ['another chain', null, { reply: (row) => (row.body?.params?.[0]?.message === 'getBlockByNumber' && row.body.params[0].data?.blockNumber === 0
+    ['another chain', 'indeterminate', { reply: (row) => (row.body?.params?.[0]?.message === 'getBlockByNumber' && row.body.params[0].data?.blockNumber === 0
       ? jsonResponse(ok({ number: 0, status: 'confirmed', hash: 'b'.repeat(64), content: {} })) : undefined) }],
   ];
   for (const [label, expected, { anchored = w.anchored, reply = null }] of rows) {
@@ -312,7 +312,7 @@ test('the commitment check without the connection gives the same verdict as the 
     const verdicts = [await w.read(anchored), await fenced(anchored)];
     w.node.reply = null;
     assert.equal(verdicts[0], verdicts[1], `${label}: the same verdict`);
-    if (expected === null) assert.notEqual(verdicts[0], 'valid', label); else assert.equal(verdicts[0], expected, label);
+    assert.equal(verdicts[0], expected, label);
   }
   assert.equal(await w.read(), 'valid', 'and good again');
 });
@@ -345,7 +345,7 @@ test('a chain identity that changes during the commitment check is refused with 
     const verdict = await check();
     w.node.reply = null;
     assert.equal(changed, true, `${label}: the transaction was read before the change`);
-    assert.notEqual(verdict, 'valid', label);
+    if (label === 'without') assert.equal(verdict, 'indeterminate'); else assert.notEqual(verdict, 'valid', label);
     assert.equal(await check(), 'valid', `${label}: and good again`);
   }
 });
