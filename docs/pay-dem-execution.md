@@ -64,6 +64,16 @@ out, `rail.settle` throws an error that names the hash and nonce, nothing is
 broadcast or sent again, and the payment stays unresolved until that hash is
 found. `assertCurrentBeforeBroadcast` runs after the confirmation; a rejection
 there stops the broadcast but does not prove that the transfer will not execute.
+With a maximum set, a signed transfer whose debit cannot be read is refused before
+the save.
+
+Until the node's record shows that transfer as executed or failed, no rail of the
+process signs another transfer for the same payer and node URL. The next `settle`
+looks the transfer up first and, without a clear result, throws a transient error
+that names the hash; nothing is signed. The rail keeps this in memory only. After
+a restart it is not known, so a direct caller must check its own journal before it
+pays from that wallet again. `payDemSettle` with a durable store does this per
+settlement key.
 
 The rail also reads the payer's debit from the confirmation before the
 broadcast, when it can. If the node record later shows a different debit, the

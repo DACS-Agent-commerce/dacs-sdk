@@ -61,6 +61,7 @@ function signedTransfer(to = PAYEE): SignedTransfer {
       amount: AMOUNT_OS,
       nonce: NONCE,
       data: ["native", { nativeOperation: "send", args: [to, AMOUNT_OS] }],
+      gcr_edits: nativeSendEdits({ payer: PAYER, payee: to, amount: AMOUNT_OS, gas: "1000000000" }),
     },
   };
 }
@@ -100,11 +101,15 @@ beforeEach(() => {
   });
 });
 
-const rail = (journalPreparedTransfer?: (transfer: Readonly<PayDemPreparedTransfer>) => Promise<void>) =>
+const rail = (
+  journalPreparedTransfer?: (transfer: Readonly<PayDemPreparedTransfer>) => Promise<void>,
+  rpc = "https://node.test",
+) =>
   createPayDemRail({
-    rpc: "https://node.test",
+    rpc,
     secret: "test-secret",
     maxTotalDebitOs: MAX_TOTAL_DEBIT_OS,
+    transactionRecordTimeoutMs: 500,
     ...(journalPreparedTransfer === undefined ? {} : { journalPreparedTransfer }),
   });
 
@@ -174,6 +179,10 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
   it.each([
     { fault: "a body for another payee", arrange: () => sdk.transfer.mockResolvedValue(signedTransfer(`0x${"ef".repeat(32)}`)), refusal: /do not bind the requested native transfer/ },
     { fault: "a signed debit over the maximum", arrange: () => sdk.transfer.mockResolvedValue(recorded("1000000001")), refusal: /signed transaction exceeds maxTotalDebitOs/ },
+    { fault: "a signed debit it cannot read", arrange: () => sdk.transfer.mockImplementation(async () => {
+      const { gcr_edits: _edits, ...content } = signedTransfer().content;
+      return { hash: TX_HASH, content };
+    }), refusal: /shows no readable debit/ },
     { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /fork state is unavailable/ },
     { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /network read failed/ },
   ])("refuses $fault before the save and before confirm", async ({ arrange, refusal }) => {
@@ -201,6 +210,37 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
     expect(error.message).toMatch(new RegExp(`${TX_HASH} \\(nonce ${NONCE}\\) may have been sent`));
     expect(journal).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each<{ lost: string; arrange: () => unknown; stop?: () => Promise<void> }>([
+    { lost: "the confirmation's answer", arrange: () => sdk.confirm.mockRejectedValueOnce(new Error("connection reset")) },
+    { lost: "the check before the broadcast", arrange: () => undefined, stop: async () => { throw new Error("stopped") } },
+  ])("signs nothing new for the payer after $lost failed, until the node shows the transfer", async ({ lost, arrange, stop }) => {
+    const rpc = `https://node.test/${encodeURIComponent(lost)}`;
+    const journal = vi.fn(async () => undefined);
+    const answer = globalThis.fetch;
+    let silent = false;
+    vi.stubGlobal("fetch", async (...request: Parameters<typeof fetch>) => {
+      if (silent) throw new Error("no answer");
+      return answer(...request);
+    });
+    arrange();
+    await expect((await rail(journal, rpc)).settle({
+      recipient: PAYEE, amount: AMOUNT_OS, ...(stop === undefined ? {} : { assertCurrentBeforeBroadcast: stop }),
+    })).rejects.toThrow();
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+
+    silent = true;
+    // Another rail for the same payer, as after a new `createPayDemRail`.
+    const second = await rail(journal, rpc);
+    await expect(second.settle({ recipient: PAYEE, amount: AMOUNT_OS }))
+      .rejects.toThrow(new RegExp(`earlier transfer ${TX_HASH}.*nothing was signed or broadcast`));
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(journal).toHaveBeenCalledTimes(1);
+
+    silent = false;
+    await expect(second.settle({ recipient: PAYEE, amount: AMOUNT_OS })).resolves.toMatchObject({ ok: true });
+    expect(sdk.transfer).toHaveBeenCalledTimes(2);
   });
 
   it("refuses a payment that nothing saves, before it is signed", async () => {

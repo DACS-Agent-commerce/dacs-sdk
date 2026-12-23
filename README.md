@@ -170,7 +170,7 @@ Every write-capable Demos agent must supply a durable write journal. The
 filesystem implementation coordinates processes on one host and survives
 process termination; multi-host writers need a shared journal backend with the
 same exclusive lease and generation-fencing guarantees. Read-only agents may
-omit it. Each write is saved with its hash, nonce and signed transaction before
+omit it. Each record write is saved with its hash, nonce and signed transaction before
 the confirmation, the first call that hands it to the node. If the node refuses
 the confirmation, does not answer, or the process stops, the saved write holds
 the wallet until its transaction is found; nothing else is signed and nothing is
@@ -572,7 +572,9 @@ hook. `payDemSettle` and `settleFromRail` refuse a rail built without it, before
 any transfer, unless the caller passes `allowUnjournaled: true`. That opt-out
 accepts that a crash after the confirmation or the broadcast leaves no record of
 the transaction. `rail.settle` itself signs nothing unless the rail or the call
-has the hook.
+has the hook. While the result of a payer's last transfer is unknown, the rail
+looks that transfer up and signs nothing new for the payer. It keeps this in
+memory only: after a restart, use your journal.
 A purchase that must finish after a restart needs the journal the hook fills
 (see [the recovery recipe](./docs/pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)).
 Across a process restart, at-most-once settlement requires `payDemSettle` with a

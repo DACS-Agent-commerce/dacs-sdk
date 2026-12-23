@@ -240,6 +240,7 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
         to: payload.storageAddress,
         nonce: options.nonce,
         data: ["storageProgram", payload],
+        transaction_fee: { network_fee: "1", rpc_fee: "0", additional_fee: "0" },
       },
     };
     node.signed.push(write);
@@ -465,6 +466,7 @@ describe.each(WRITES)("$kind record write that the node confirmed", ({ write }) 
     const readNetwork = raw.getNetworkInfo;
     raw.getNetworkInfo = async () => {
       const network = await readNetwork();
+      if (world.node.confirms === 0) return network;
       // The clock passes the write's limit as the last answer before the broadcast arrives.
       vi.spyOn(performance, "now").mockReturnValue(performance.now() + WAIT.timeoutMs);
       return network;
@@ -486,6 +488,10 @@ describe("checks that come before the save", () => {
     { ...entry, fault: "a fee over the ceiling", change: (signed: SignedWrite) => {
       signed.content.transaction_fee = { network_fee: "4", rpc_fee: "0", additional_fee: "0" };
     } },
+    { ...entry, fault: "no fee", change: (signed: SignedWrite) => { delete signed.content.transaction_fee; } },
+    { ...entry, fault: "a fee it cannot read", change: (signed: SignedWrite) => {
+      signed.content.transaction_fee = { network_fee: "1", rpc_fee: "0" };
+    } },
   ]))("$kind write signed with $fault: nothing is saved or handed out", async ({ write, change }) => {
     const world = await openWorld();
     world.node.confirmAnswer = confirmedWithFee("1");
@@ -497,7 +503,7 @@ describe("checks that come before the save", () => {
       change(signed);
       return signed;
     };
-    await expect(write(first.adapter, "record-one")).rejects.toThrow(/nonce|transaction hash|exceeds its ceiling/);
+    await expect(write(first.adapter, "record-one")).rejects.toThrow(/nonce|transaction hash|exceeds its ceiling|no readable fee/);
     expect(world.node).toMatchObject({ confirms: 0, broadcasts: 0 });
     expect(await world.rows()).toEqual([]);
 

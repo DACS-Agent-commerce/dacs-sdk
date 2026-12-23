@@ -1214,8 +1214,8 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Refuse a signed write whose own fee is over a ceiling, while the node has
-   * nothing yet. A fee the signed content does not show is checked after `confirm`.
+   * Refuse a signed write whose own fee is over a ceiling or cannot be read,
+   * while the node has nothing yet.
    */
   private async assertSignedFeeWithinCaps(
     ctx: AnchorContext,
@@ -1226,7 +1226,7 @@ export class DemosAdapter implements SubstrateAdapter {
       .filter((ceiling) => ceiling !== undefined);
     const fee = isRecord(signed) && isRecord(signed.content)
       ? signed.content.transaction_fee : undefined;
-    if (ceilings.length === 0 || fee === undefined) return;
+    if (ceilings.length === 0) return;
     const postFork = demosOsDenominationActivated(await this.waitFor(
       ctx,
       () => this.#requireDemos().getNetworkInfo(),
@@ -1234,7 +1234,14 @@ export class DemosAdapter implements SubstrateAdapter {
     ));
     const feeOs = postFork === undefined
       ? undefined : demosConfirmedTransactionFeeOs(fee, postFork);
-    if (feeOs !== undefined && ceilings.some((ceiling) => feeOs > ceiling)) {
+    if (feeOs === undefined) {
+      throw this.fail(
+        ctx,
+        "prepare-failed",
+        "Demos signed transaction shows no readable fee to check against its ceiling; the node was given nothing",
+      );
+    }
+    if (ceilings.some((ceiling) => feeOs > ceiling)) {
       throw this.fail(
         ctx,
         "prepare-failed",

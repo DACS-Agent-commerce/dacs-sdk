@@ -160,6 +160,8 @@ async function makeAdapter(options?: {
   rpc?: string;
   wallet?: string;
   maximumFeeOs?: bigint;
+  /** The fee each write is signed with; a write under a ceiling must show one. */
+  signedFee?: Record<string, unknown>;
 }) {
   fixtureId += 1;
   const id = fixtureId;
@@ -179,6 +181,9 @@ async function makeAdapter(options?: {
   });
   await adapter.initialize();
   const raw = adapter.raw as any;
+  const signedFee = options?.maximumFeeOs === undefined ? {} : {
+    transaction_fee: options.signedFee ?? { network_fee: "1", rpc_fee: "0", additional_fee: "0" },
+  };
   let signedCount = 0;
   const signedPayloads = new Map<
     string,
@@ -217,7 +222,8 @@ async function makeAdapter(options?: {
       signedCount += 1;
       const hash = `tx-${id}-${signedCount}`;
       signedPayloads.set(hash, { payload, nonce });
-      return signedStorageTransaction(wallet, hash, payload, nonce);
+      const signed = signedStorageTransaction(wallet, hash, payload, nonce);
+      return { ...signed, content: { ...signed.content, ...signedFee } };
     },
   );
   raw.tx.confirm = vi.fn(async (signed: { hash: string }) => ({
@@ -246,6 +252,7 @@ async function makeAdapter(options?: {
               to: signed.payload.storageAddress,
               nonce: signed.nonce,
               data: ["storageProgram", signed.payload],
+              ...signedFee,
             },
           }),
     };
@@ -1505,7 +1512,9 @@ describe("DemosAdapter.anchorAndWait", () => {
   });
 
   it("normalizes legacy confirmed DEM fee numbers before applying an OS ceiling", async () => {
-    const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3_000_000_000n });
+    const { adapter, raw } = await makeAdapter({
+      maximumFeeOs: 3_000_000_000n, signedFee: { network_fee: 1, rpc_fee: 0, additional_fee: 0 },
+    });
     raw.getNetworkInfo = vi.fn(async () => ({
       forks: { osDenomination: { activated: false } },
     }));

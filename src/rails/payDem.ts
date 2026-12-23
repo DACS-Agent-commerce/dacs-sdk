@@ -48,7 +48,9 @@ const unjournaledPayments = new WeakSet<object>();
 
 type RailExecutionRead =
   | Readonly<{ state: "executed"; blockNumber: number; totalDebitOs: bigint }>
-  | Readonly<{ state: "failed" | "unproven"; reason: string }>;
+  | Readonly<{ state: "failed"; reason: string; recorded: boolean }>
+  | Readonly<{ state: "unproven"; reason: string }>;
+type RailTransfer = Parameters<RailExecutionReader>[1];
 type RailExecutionReader = (
   txHash: string,
   transfer: Readonly<{ payer: string; payee: string; amountOs: bigint; nonce: number; postFork: boolean }>,
@@ -67,6 +69,9 @@ const unreadExecutedNonces = new Map<string, number>();
 // node's nonce read, so a second payment started meanwhile could sign the
 // same nonce; it is refused before signing instead.
 const payersInPayment = new Set<string>();
+// The last transfer the node was given per RPC URL and payer, until the node's
+// record shows what became of it. The payer signs nothing new before that.
+const unprovenTransfers = new Map<string, Readonly<{ txHash: string; transfer: RailTransfer }>>();
 
 function nothingSignedRefusal(reason: string, options: { cause?: unknown } = {}): DacsError {
   return new DacsError(
@@ -1857,7 +1862,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
   const observeExecution = (
     txHash: string,
     blockNumber: number,
-    transfer: Parameters<RailExecutionReader>[1],
+    transfer: RailTransfer,
   ) => {
     const recordDeadline = performance.now() + transactionRecordTimeoutMs;
     return observeDemosExecutionByHash(
@@ -1876,15 +1881,38 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       return { state: "unproven", reason: "inclusion was not observed before the timeout" };
     }
     if (terminal.state === "failed") {
-      return { state: "failed", reason: "the status index reports the transaction failed" };
+      return { state: "failed", reason: "the status index reports the transaction failed", recorded: false };
     }
     const execution = await observeExecution(txHash, terminal.blockNumber, transfer);
     if (execution.state === "executed") {
       return { state: "executed", blockNumber: terminal.blockNumber, totalDebitOs: execution.totalDebitOs };
     }
     return execution.state === "failed"
-      ? { state: "failed", reason: "the transaction record reports it failed" }
+      ? { state: "failed", reason: "the transaction record reports it failed", recorded: true }
       : { state: "unproven", reason: execution.reason };
+  };
+
+  // An answer that was lost says nothing about the transfer, so only the node's
+  // own record of it, executed or failed, lets this payer sign again.
+  const settleUnprovenTransfer = async (): Promise<void> => {
+    const earlier = unprovenTransfers.get(unreadNonceKey);
+    if (earlier === undefined) return;
+    let read: RailExecutionRead;
+    try {
+      read = await readExecution(earlier.txHash, earlier.transfer);
+    } catch (error) {
+      throw nothingSignedRefusal(
+        `the result of the earlier transfer ${earlier.txHash} from this payer could not be read`, { cause: error });
+    }
+    if (read.state === "unproven" || (read.state === "failed" && !read.recorded)) {
+      throw nothingSignedRefusal(
+        `the result of the earlier transfer ${earlier.txHash} from this payer is not known: ${read.reason}`);
+    }
+    if (read.state === "executed") {
+      const { nonce } = earlier.transfer;
+      unreadExecutedNonces.set(unreadNonceKey, Math.max(unreadExecutedNonces.get(unreadNonceKey) ?? nonce, nonce));
+    }
+    unprovenTransfers.delete(unreadNonceKey);
   };
 
   const client: DemosNativeClient = {
@@ -1907,6 +1935,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       }
       const effectiveMaxTotalDebitOs = invocationMaxTotalDebitOs ??
         configuredMaxTotalDebitOs;
+      await settleUnprovenTransfer();
       // Demos signs with the node's account nonce read. If that read has not
       // yet reached the last executed nonce, signing now would reuse it.
       const unreadNonce = unreadExecutedNonces.get(unreadNonceKey);
@@ -1984,11 +2013,12 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       // The execution edits are signed with the transfer, so a debit over the
       // ceiling can be refused while the node has nothing yet.
       const signedDebitOs = confirmedEditDebitOs(signed as Record<string, unknown>, transferBinding);
-      if (effectiveMaxTotalDebitOs !== undefined && signedDebitOs !== null &&
-          signedDebitOs > effectiveMaxTotalDebitOs) {
-        throw new DacsError(
-          "pay-dem: signed transaction exceeds maxTotalDebitOs; refusing confirmation and broadcast",
-        );
+      if (effectiveMaxTotalDebitOs !== undefined &&
+          (signedDebitOs === null || signedDebitOs > effectiveMaxTotalDebitOs)) {
+        throw new DacsError(signedDebitOs === null
+          ? "pay-dem: signed transaction shows no readable debit to check against maxTotalDebitOs; " +
+            "refusing confirmation and broadcast"
+          : "pay-dem: signed transaction exceeds maxTotalDebitOs; refusing confirmation and broadcast");
       }
       // Confirmation must return this hash and nonce, so this one identity is
       // authoritative throughout journalling, confirmation, broadcast, finality
@@ -2020,6 +2050,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       await effectFence?.assertCurrent();
       let validity: unknown;
       let confirmedDebitOs: ConfirmedDebit | null;
+      unprovenTransfers.set(unreadNonceKey, Object.freeze({ txHash, transfer: transferBinding }));
       try {
         // Confirmation returns the exact validity envelope consumed by
         // broadcast. Own it without changing its byte-significant wire order.
@@ -2076,6 +2107,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       // transaction and record it failed. Require the transaction record to
       // show this exact prepared transfer executed before reporting success.
       const execution = await observeExecution(txHash, terminal.blockNumber, transferBinding);
+      if (execution.state !== "indeterminate") unprovenTransfers.delete(unreadNonceKey);
       if (execution.state === "failed") {
         return executionAuthority.attest<DemosTransferResult>({
           ok: false,

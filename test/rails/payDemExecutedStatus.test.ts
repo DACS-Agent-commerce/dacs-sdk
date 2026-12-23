@@ -1,4 +1,5 @@
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -115,7 +116,7 @@ async function rail(
   options: Partial<typeof FAST> & Pick<PayDemRailConfig, "journalPreparedTransfer"> = {},
 ) {
   return createPayDemRail({
-    rpc: "https://node.test",
+    rpc: nodeUrl,
     secret: "test-secret",
     ...FAST,
     ...options,
@@ -134,9 +135,14 @@ const NOT_OK = {
 const notEstablished = (reason: string) => ({ ...NOT_OK, message: `pay-dem execution was not established: ${reason}` });
 const NOT_INCLUDED = { ...NOT_OK, message: "pay-dem inclusion was not observed before the hash-first timeout" };
 
+// The rail keeps an unanswered transfer per node and payer, so each test has its own node.
+let nodeUrl = "";
+let nodes = 0;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
+  nodes += 1;
+  nodeUrl = `https://node-${nodes}.test`;
   vi.clearAllMocks();
   vi.stubGlobal("fetch", vi.fn(async (_url, init: RequestInit) => {
     const request = JSON.parse(String(init.body)) as { params: [{ data: { hash: string } }] };
@@ -161,6 +167,7 @@ beforeEach(() => {
         "native",
         { nativeOperation: "send", args: [to, amountOs.toString()] },
       ],
+      gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
   }));
   sdk.confirm.mockImplementation(async (signed: {
@@ -466,7 +473,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
 
   it("ends a lagging record observation at the default 30 second deadline", async () => {
     sdk.getTxByHash.mockResolvedValue(null);
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret" });
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret" });
     let outcome: unknown;
     const pending = payDem.settle({ recipient: RECIPIENT, amount: AMOUNT_OS })
       .then((value) => { outcome = value; });
@@ -516,7 +523,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
   it("settles with the default bounds when each node read takes 30 ms", async () => {
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -540,7 +547,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
   it("bounds a status read by statusRequestTimeoutMs, not the inclusion budget", async () => {
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       inclusionTimeoutMs: 2_000,
       statusRequestTimeoutMs: 10,
@@ -570,7 +577,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
   it("waits the poll interval between status reads", async () => {
     sdk.nodeCall.mockResolvedValue({ state: "pending" });
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       inclusionTimeoutMs: 50,
       inclusionPollIntervalMs: 10,
@@ -591,7 +598,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
       .mockResolvedValue({ state: "included", blockNumber: BLOCK });
     sdk.getTxByHash.mockImplementation(recordReturning(() => undefined));
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
     vi.useFakeTimers();
@@ -711,7 +718,7 @@ describe("SDK record-verifying capability identity", () => {
 
 for (const jump of [-60_000, 60_000]) {
   it(`inclusion polling keeps its original budget after a ${jump} ms wall jump`, async () => {
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", inclusionTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", inclusionTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     sdk.nodeCall.mockResolvedValue({ state: "pending" });
     let outcome: unknown;
@@ -729,7 +736,7 @@ for (const jump of [-60_000, 60_000]) {
 
 for (const jump of [-60_000, 60_000]) {
   it(`execution record request budget ignores a ${jump} ms wall jump`, async () => {
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", transactionRecordTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", transactionRecordTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     sdk.getTxByHash.mockImplementation(recordReturning(record => { record.status = "pending"; }));
     let outcome: unknown;
@@ -758,7 +765,7 @@ for (const jump of [-60_000, 60_000]) {
         resolve(new Response("{}"));
       }, { once: true }));
     }));
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", transactionRecordTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", transactionRecordTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     const pending = payDem.settle({ recipient: RECIPIENT, amount: AMOUNT_OS }).then(value => { outcome = value; });
     await vi.advanceTimersByTimeAsync(1);

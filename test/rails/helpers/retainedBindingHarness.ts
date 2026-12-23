@@ -116,19 +116,18 @@ export function resetRetainedHarness() {
   demosSdk.waitForNonce.mockResolvedValue(undefined);
   demosSdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => {
     signed += 1;
-    return {
-      hash: hashOf(signed),
-      content: {
-        nonce: NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
-        data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
-      },
+    const content = {
+      nonce: NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
+      data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
     };
+    return { hash: hashOf(signed), content: { ...content, gcr_edits: sendEdits(content) } };
   });
-  demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => ({
-    response: { data: { transaction: { hash: input.hash, content: confirmedFee === undefined ? input.content : {
-      ...input.content, transaction_fee: confirmedFee, gcr_edits: sendEdits(input.content),
-    } } } },
-  }));
+  demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => {
+    const { gcr_edits: _signedEdits, ...content } = input.content;
+    return { response: { data: { transaction: { hash: input.hash, content: confirmedFee === undefined ? content : {
+      ...content, transaction_fee: confirmedFee, gcr_edits: sendEdits(content),
+    } } } } };
+  });
   demosSdk.broadcast.mockImplementation(async (validity: {
     response: { data: { transaction: { hash: string; content: Record<string, unknown> } } };
   }) => {
