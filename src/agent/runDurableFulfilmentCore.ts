@@ -29,6 +29,7 @@ import {
   type SellerFulfilmentAuditArtifactsV1,
   type SellerFulfilmentSessionRecord,
 } from "../seller/fulfilmentAuditSource.js";
+import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
 import {
   VetModeMismatchError,
   runFulfilmentCore,
@@ -421,8 +422,13 @@ function isDeliverySubmission(value: unknown): value is SellerDeliverySubmission
 function isDeliveryReconciliation(value: unknown): value is SellerDeliveryReconciliation {
   if (!isRecord(value) || typeof value.status !== "string") return false;
   if (value.status === "complete") {
-    return hasExactKeys(value, ["status", "reconciliationId", "observedAt"]) &&
-      isNonEmpty(value.reconciliationId) && isSafeUint(value.observedAt);
+    return hasExactKeys(value, [
+      "status",
+      "reconciliationId",
+      "observedAt",
+      ...(value.blockNumber === undefined ? [] : ["blockNumber"]),
+    ]) && isNonEmpty(value.reconciliationId) && isSafeUint(value.observedAt) &&
+      (value.blockNumber === undefined || isSafeUint(value.blockNumber));
   }
   if (value.status === "failed") {
     return hasExactKeys(value, [
@@ -4002,8 +4008,8 @@ class DurableCoordinator {
         signedEvidenceHash(value.evidence) !== value.evidenceHash ||
         value.evidence.jobId !== this.#authority.handoff.jobId ||
         value.evidence.phase !== this.#authority.handoff.phase ||
-        !isSafeUint(value.evidence.observedAt) ||
-        value.evidence.observedAt < this.#authority.handoff.candidate.validatedAt) {
+        // `#evidenceTerminalSource` ties this time to the saved, checked one.
+        !isSafeUint(value.evidence.observedAt)) {
       return false;
     }
     if (value.evidence.outcome === "failure") return true;
@@ -4274,7 +4280,8 @@ class DurableCoordinator {
     ]) || data.fulfilmentId !== this.#authority.binding.fulfilmentId ||
         data.authorizationHash !== this.#authority.binding.authorizationHash ||
         data.handoffBindingHash !== this.#authority.binding.handoffBindingHash ||
-        !isNonEmpty(data.reason) || !isSafeUint(data.observedAt)) {
+        !isNonEmpty(data.reason) || !isSafeUint(data.observedAt) ||
+        data.observedAt < this.#authority.handoff.candidate.validatedAt) {
       throw new Error("durable DPA terminal failure contradicts consumed authority");
     }
     return {
@@ -4373,6 +4380,13 @@ class DurableCoordinator {
     checkedAt: number,
   ): boolean {
     if (!this.#authority) return false;
+    if (output.status === "complete" && output.blockNumber !== undefined) {
+      return deliveryBlockIsInOrder(
+        { blockNumber: output.blockNumber, observedAt: output.observedAt },
+        this.#authority.claim.authorization,
+        this.#authority.handoff.auditSource.session,
+      );
+    }
     const minimumDeliveryTime = Math.max(
       this.#authority.claim.authorization.commitment.finalizedAt,
       this.#authority.claim.authorization.evidenceInput.observedAt,
@@ -4934,11 +4948,13 @@ class DurableCoordinator {
     }
 
     // The generic `runFulfilmentCore` validates the same terminal observation after this
-    // callback returns. Commit only observations that are already within a
-    // stronger lower bound: the exact candidate was validated after the
-    // finalized agreement, payment observation and SessionRecord timestamp.
-    // A transient early/future answer therefore remains retryable and cannot
-    // poison this read-only recovery checkpoint.
+    // callback returns. Commit only a delivery whose block is not before the
+    // commitment's and the payment's block. Without a block, commit only
+    // observations that are already within a stronger lower bound: the exact
+    // candidate was validated after the finalized agreement, payment
+    // observation and SessionRecord timestamp. A transient early/future answer
+    // therefore remains retryable and cannot poison this read-only recovery
+    // checkpoint.
     let checkedAt: number;
     try {
       checkedAt = this.applicationNow();
@@ -5668,8 +5684,7 @@ export async function projectDurableSellerAuditPending(
   if (!deliveryStep.kind.startsWith("deliver-") ||
       deliveryStep.kind !== terminal.result.bundleContribution.phaseSummary.kind ||
       deliveryStep.kind !== evidence.phase || evidence.outcome !== "success" ||
-      terminal.handoff.deliveryInvokedAt < source.session.lastUpdatedAt ||
-      terminal.handoff.deliveryInvokedAt > evidence.observedAt) {
+      terminal.handoff.deliveryInvokedAt < source.session.lastUpdatedAt) {
     throw new Error("terminal delivery cannot extend the retained phase history exactly");
   }
   if (source.session.endedAt !== undefined) {
@@ -5700,7 +5715,8 @@ export async function projectDurableSellerAuditPending(
         contextDelta,
       },
     ],
-    lastUpdatedAt: evidence.observedAt,
+    // The delivery's block can carry an earlier time than the seller's check. The session never goes back.
+    lastUpdatedAt: Math.max(terminal.handoff.deliveryInvokedAt, evidence.observedAt),
   };
   if (!isSellerFulfilmentSessionRecord(session) ||
       session.state !== "audit-pending" ||

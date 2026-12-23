@@ -468,7 +468,7 @@ async function admitContinuation(request: WireRequestPayload, c: RequestCheck, l
   if (!isCommittedRoute(request.path)) return;
   if (c.commitment === null) fail("peer_agreement_uncommitted", 409);
   if (c.commitment === undefined) fail("seller_commitment_required", 500);
-  await commitmentReceiptTime(c.commitment, c.agreement, c.signedListing, c.readCommitmentReceipt, { binding: c.binding, seller: request.seller, listingPin, now: c.now,
+  await commitmentReceiptTime(c.commitment, c.agreement, c.signedListing, c.readCommitmentReceipt, { binding: c.binding, seller: request.seller, listingPin,
     request: { jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer } });
 }
 

@@ -144,6 +144,7 @@ export const WEIGHTS = {
     "delegated-session-routes.test.mjs": 5.9,
     "deliverable-restart-resend.test.mjs": 0.6,
     "deliverable-wallet-journal.test.mjs": 2,
+    "delivery-block-order.test.mjs": 55,
     "delivery-capabilities.test.mjs": 1.4,
     "delivery-context-bounds.test.mjs": 1.1,
     "delivery-context-capabilities.test.mjs": 0.6,
