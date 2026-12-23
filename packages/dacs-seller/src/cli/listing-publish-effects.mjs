@@ -6,13 +6,16 @@
 // reason, which records none, so a rerun in a fresh process continues from the stored stages.
 import { join } from 'node:path';
 import { WireError } from '@kynesyslabs/dacs/wire';
+import { isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim, decodeSignature } from '../dacs/demos-claims.mjs';
 import { openSellerStages } from '../dacs/host-stages.mjs';
 import { attachIdentityPresentation, listingSigningMessage, verifyComponent } from '../dacs/listing.mjs';
 import { createDevnetDemoListingPublisher } from '../devnet-demo/listing.mjs';
 import { SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval } from '../devnet-demo/operator-approval.mjs';
+import { recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
 import { createSellerWalletSession } from '../devnet-demo/seller-wallet-session.mjs';
 import { stopRequested } from '../devnet-demo/stop-request.mjs';
+import { findHeldWrite } from '../devnet-demo/wallet-lane-hold.mjs';
 import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
 import { HOST_CLOSED } from '../host-effect-gate.mjs';
 import { createStopCheck, killState } from '../kill-switch.mjs';
@@ -129,7 +132,9 @@ async function closeInOrder(steps) {
  * clock of the wallet, the approval and the stages. The Listing takes no room of the wallet journals that an open order of the
  * stopped seller keeps. `openKey`, `isStopped` and `policyApproval` replace the key opener, the KILL check and the policy approval
  * slot. Resolves `{ publisher, signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history,
- * { signedHeldListingCreate }), close() }` (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held right after its signature); `close()` stops
+ * { signedHeldListingCreate }), sendAgainIfDue(logicalAddress), keptForSend(hash), heldWrite(), close() }` (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held
+ * right after its signature; `sendAgainIfDue` is the wallet's own read of its kept CREATE, which signs nothing; `keptForSend` says whether the wallet's journal
+ * holds the CREATE `hash` as a send: the wallet saves it there before the bytes leave, so one it does not hold was not sent; `heldWrite` reports whether any retained write in the transport or artifact journal still holds the wallet); `close()` stops
  * the approval, closes the stages and the port, then the key, each once. Rejects listing_input_invalid for a `now` that is not a
  * function, listing_evidence_invalid for a rail record that does not verify and seller_not_ready for a store whose open orders
  * cannot be read (doctor's readiness check says why), all before anything opens; otherwise the first opening step's error, after
@@ -177,6 +182,10 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
       readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
       dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
         currentAuthorization: publicationRunning, signedHeldListingCreate }),
+      sendAgainIfDue: (logicalAddress) => port.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'Listing' }, { resend: true, authorizeResend: publicationRunning }),
+      keptForSend: async (hash) => (await session.transport.journal.entries()).some(([key, row]) => !key.startsWith('eb/') && row?.hash === hash),
+      heldWrite: async () => findHeldWrite({ sourceRows: await session.transport.journal.entries(), artifactRows: await session.artifactJournal.entries(),
+        isNativeWalletLaneKey, recoveryKeyOf }),
       close: () => closeInOrder([() => opened.exact.stop(), () => opened.stages.close(), () => opened.key.close()]),
     });
   } catch (error) {

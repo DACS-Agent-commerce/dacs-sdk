@@ -1,34 +1,50 @@
-// The read-time resend of a retained CREATE: the one place an accepted CREATE is sent again, as its exact stored bytes, at
-// most once, in a kit pass under its own recovery id that also consults the operations the signed CREATE belongs to.
+// The read-time resend of a retained CREATE: the one place the seller sends one again, as its exact stored bytes, in a kit pass
+// under its own recovery id that also consults the operations the signed CREATE belongs to. The wallet's transport alone decides,
+// under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 
-/** The recovery row of a resend the transport reported as never dispatched: its one resend is still unused. */
-export const UNSENT_RECOVERY_STAGE = 'unsent';
+/** The recovery row's reason for a write whose used account number does not free the wallet: its kind, or a row without its tries. */
+export const RELEASE_NOT_ALLOWED = 'release_not_allowed';
+/** The reason to show for a write that names no tries: RELEASE_NOT_ALLOWED once its `recovery` row says so, else `otherwise`. */
+export const untriedReason = (recovery, otherwise) => (recovery?.reason === RELEASE_NOT_ALLOWED ? RELEASE_NOT_ALLOWED : otherwise);
 // The codes a stop gives inside runCreate: the kit boundary and the pass (seller_stopped), the client boundary (writes_stopped).
 const STOP_REFUSALS = new Set(['seller_stopped', 'writes_stopped']);
 // The kinds of CREATE only a paid order has.
 const PAID_ORDER_KINDS = new Set(['Deliverable', 'SettlementEvidence']);
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 
-/** The anchor journal key and kit operation id of the one resend of the retained CREATE `hash`. Never throws. */
+/** The anchor journal key and kit operation id of the resends of the retained CREATE `hash`. Never throws. */
 export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
+/** The kit operation id of the CREATE that replaces the released CREATE `hash`: one operation signs once, so one replacement. */
+export const replacementIdOf = (hash) => `demo/replacement/${hash}`;
+/** The operation of the publication `key`'s CREATE, by its row's `supersedes`; a replacement also consults the publication's own. */
+export const operationOf = (key, supersedes) => (supersedes ? { operationId: replacementIdOf(supersedes.hash), suspensionOf: [key] } : { operationId: key });
+
+/** The hash of the CREATE that `operationId` signed for `owner` on the network of `pins`, from the wallet's dispatch history in `journal`; null when that history holds none.
+ * A history that cannot be read or checked fails indeterminate: it is unknown whether the operation signed, so nothing may be signed. */
+export async function signedHashOf(journal, { pins, owner, operationId }) {
+  try {
+    const signed = (await createEffectHistoryReader(journal).readOperation({ lane: nativeWalletLaneKey(pins, owner), operationId })).find(({ state }) => state === 'signed');
+    return signed ? JSON.parse(Buffer.from(signed.bytes, 'base64').toString()).hash : null;
+  } catch (cause) { throw Object.assign(new Error('it is unknown whether this replacement was signed: the dispatch history cannot be read; nothing was signed', { cause }), { code: 'indeterminate' }); }
+}
 
 /**
  * The read-time resend over the artifact anchor's own parts: `journal`, `sourceCapability`, `runCreate` (createSellerCreatePass's,
- * with its `recordStoppedBeforePass`), `stopped`, `qualify`, `signRpc`, `claim`, `keyFor`, `projectionAuthentic` and `lane`.
- * Returns `{ resendIfEligible(hash, projection, observed, { resend, refused, authorizeResend, currentAuthorization }) }`. It
- * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending (or
- * absent for a CREATE the node `refused`), there is an RPC signer and `projection` is a storage CREATE. A stop, checked first,
- * or the guard switched off then also resolves false, after queuing the suspension of the recovery id (its record may still be
- * pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
+ * with its `recordStoppedBeforePass`), `stopped`, `qualify`, `signRpc`, `claim`, `keyFor`, `projectionAuthentic`, `lane` and `now`.
+ * Returns `{ waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) }`. The latter
+ * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending, there is an
+ * RPC signer and `projection` is a storage CREATE, and unless the next time the readback names for a try has come (`tries.nextAt`;
+ * null: never). A stop, or the guard switched off, then also resolves false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
  * order's CREATE, which a read after the stop resends). Otherwise it runs the resend step and resolves true, so the caller reads back again; the
  * step rejects `indeterminate` for a CREATE that does not authenticate for `hash` or belongs to no operation it can consult,
  * `invalid` for a recovery row of other bytes, and with the caller's check's or runCreate's own error.
  */
-export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane }) {
+export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane, now }) {
   // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension, except a
   // graceful close (a stop check that throws with the host-closed reason) or the stop of a paid order's CREATE, which record nothing.
   // True when stopped.
@@ -71,45 +87,47 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   // qualification preflight and right before the intent is recorded, so authority that closed during that check sends and records
   // nothing. The host's stop is read again after it, with no await before runCreate. The pass's current-authorization check
   // (publish's own, or for a read the caller's resend check) is asked synchronously before each RPC-authentication signature and
-  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused. A stop refusal from
-  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the intent
-  // is recorded leaves no record and the one resend unused; a stop that appears after it keeps the row, so the one resend counts as
-  // used, except for a paid order's CREATE while the transport had not yet announced its resend: it announces one after it has
-  // durably reserved it and before the first byte. A transport that cannot announce counts as having sent.
+  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the row as it was. A stop refusal from
+  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. The row keeps the reason of the
+  // last try.
   async function recoverExactRetainedCreate({ hash, signedTransaction, authorizeResend, currentAuthorization }) {
     const recoveryKey = recoveryKeyOf(hash);
     await journal.withWalletLock(recoveryKey, async () => {
       const prior = await journal.get(recoveryKey), projectionHash = sha256Hex(canonicalize(signedTransaction));
-      if (prior) {
-        if (prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
-        // An interrupted or uncertain resend never authorizes another; one the transport said it never dispatched left its slot unused.
-        if (prior.stage !== UNSENT_RECOVERY_STAGE) return;
-      }
+      if (prior && prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
       const suspensionOf = operationsOf(hash, signedTransaction), resumesAfterStop = ofPaidOrder(hash, signedTransaction);
+      // A replacement was signed under its own operation, so a suspension of that one refuses its resend too.
+      const { supersedes } = await journal.get(suspensionOf[0]) ?? {};
+      if (supersedes && supersedes.hash !== hash) suspensionOf.push(replacementIdOf(supersedes.hash));
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
       if (stoppedBeforeRecovery(hash, signedTransaction)) return;
-      let answer, announced = typeof sourceCapability.onStorageWriteResend !== 'function';
-      const stopListening = announced ? () => {} : sourceCapability.onStorageWriteResend((notice) => { if (notice.hash === hash) announced = true; });
+      let answer;
       try {
         answer = await runCreate({ operationId: recoveryKey, lane, operationClass: 'job-create', currentAuthorization, suspensionOf, resumesAfterStop }, async ({ guardedSigner }) => {
-          await journal.put(recoveryKey, { stage: 'intent', projectionHash });
+          await journal.put(recoveryKey, { ...prior, stage: 'intent', projectionHash });
           return sourceCapability.recoverStorageWrite({ signedTransaction, signRpc: guardedSigner(signRpc) });
         });
       } catch (error) {
         if (STOP_REFUSALS.has(error?.code)) return;
         throw error;
-      } finally {
-        stopListening();
       }
-      const stoppedUnsent = resumesAfterStop && !announced && readStopPredicate(stopped).stopped;
-      await journal.put(recoveryKey, { stage: answer?.resent === false || stoppedUnsent ? UNSENT_RECOVERY_STAGE : 'issued', projectionHash });
+      await journal.put(recoveryKey, { stage: 'issued', projectionHash, ...(answer?.reason ? { reason: answer.reason } : {}) });
     });
   }
 
   return Object.freeze({
-    async resendIfEligible(hash, projection, observed, { resend, refused, authorizeResend, currentAuthorization }) {
-      if (!(resend && (observed.disposition === 'pending' || (refused && observed.disposition === 'absent')) && signRpc && projection?.content?.type === 'storageProgram')) return false;
+    // What a refusal says of the write `hash` it waits for: the hash and, when its readback names its tries, when the same bytes may
+    // go out again and why the last try left it pending. A write without a count was saved before the tries were kept.
+    async waitsFor(hash, { tries }) {
+      if (!tries) return `; write ${hash}`;
+      const recovery = await journal.get(recoveryKeyOf(hash)), reason = tries.count === null ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
+      return `; write ${hash}; ${tries.nextAt === null ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
+    },
+    async resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) {
+      if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;
+      // An early read opens no pass, so it records and costs nothing.
+      if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;
       if (!kitOperationAdmitted()) {
         runCreate.recordStoppedBeforePass({ operationId: recoveryKeyOf(hash), cause: 'kit_operation_guard_off' });

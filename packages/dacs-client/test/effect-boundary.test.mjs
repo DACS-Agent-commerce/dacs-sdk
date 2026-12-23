@@ -527,6 +527,25 @@ test('CREATE and wire replay require their composition policy while a possible n
   }
 });
 
+test('a repeat opens only a recovery stage of a CREATE', async t => {
+  for (const kind of ['create', 'native', 'wire']) {
+    const w = await boundaryWorld(t), artifact = await w.sign({ ...w.op, kind });
+    await w.send(artifact);
+    await w.send(artifact, { explicit: true, stage: 'recovery-dispatch' });
+    let sent = w.sent.length;
+    assert.equal(sent, 2, 'the first recovery send needs no repeat');
+    for (const stage of ['dispatch', 'confirm', 'recovery-confirm', 'recovery-dispatch']) {
+      for (const repeat of [undefined, false, 'yes', true]) {
+        const pass = () => w.send(artifact, { explicit: true, stage, repeat });
+        if (repeat === true && kind === 'create' && stage.startsWith('recovery-')) { await pass(); sent += 1; }
+        else await assert.rejects(pass(), code('eb_readback_required'), `${kind} ${stage} ${repeat}`);
+        assert.equal(w.sent.length, sent, `${kind} ${stage} ${repeat}`);
+      }
+    }
+    for (const bytes of w.sent) assert.deepEqual(bytes, signedBytes);
+  }
+});
+
 // A held artifact: its first pass saw a stop right after dispatch-started and withheld the bytes.
 async function heldArtifact(t) {
   const w = await boundaryWorld(t), artifact = await w.sign();
