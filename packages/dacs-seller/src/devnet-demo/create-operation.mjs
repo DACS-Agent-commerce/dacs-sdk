@@ -5,12 +5,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 const operations = new AsyncLocalStorage();
+const askLimits = new AsyncLocalStorage();
 const AHEAD_ASK_WINDOW = () => Infinity;
 
 // Runs `work()` with `operation` as the current one. Its view runs the checks in the async context of this call, so a job's
 // check sees its own job scope also when the channel polls later, and a job scope that has ended stays ended.
 function enter(operation, work) {
-  const { operationId, operationClass, currentAuthorization, approvalRef = null, askWindowMs = AHEAD_ASK_WINDOW, signals = [], authorize = null } = operation;
+  const { operationId, operationClass, currentAuthorization, approvalRef = null, askWindowMs = askLimits.getStore() ?? AHEAD_ASK_WINDOW, signals = [], authorize = null } = operation;
   const ended = new AbortController(), inCallerContext = AsyncLocalStorage.snapshot();
   const current = () => currentAuthorization() === true && (authorize === null || authorize() === true) && (approvalRef === null || approvalRef.revision() !== null);
   const isOpen = () => {
@@ -22,10 +23,17 @@ function enter(operation, work) {
 }
 
 /**
- * Runs `work()` as an ask made ahead of a create pass for `{ operationId, operationClass, currentAuthorization }`: no approval
- * hold yet and no pass window. Returns what `work()` returns.
+ * Runs `work()` with `askWindowMs()`, the milliseconds an ask may still stay open, as the limit of every ask made ahead of a pass in
+ * it that names no window of its own. A create pass keeps its own window. Returns what `work()` returns.
  */
-export const runAheadOperation = ({ operationId, operationClass, currentAuthorization }, work) => enter({ operationId, operationClass, currentAuthorization }, work);
+export const runWithAskLimit = (askWindowMs, work) => askLimits.run(askWindowMs, work);
+
+/**
+ * Runs `work()` as an ask made ahead of a create pass for `{ operationId, operationClass, currentAuthorization, askWindowMs }`: no
+ * approval hold yet and no pass window. Its ask may stay open for `askWindowMs()` when given, else for the window runWithAskLimit set
+ * around it, else without a limit of its own. Returns what `work()` returns.
+ */
+export const runAheadOperation = ({ operationId, operationClass, currentAuthorization, askWindowMs }, work) => enter({ operationId, operationClass, currentAuthorization, askWindowMs }, work);
 
 /**
  * Runs `work()` in the current operation's scope extended with `signal` (an ask ends when it aborts) and `authorize`, an optional
@@ -49,6 +57,6 @@ export const runCreateOperation = ({ operationId, operationClass, currentAuthori
  * Returns the current operation's frozen view `{ operationId, operationClass, isOpen(), askWindowMs(), endAsk(detail) }`, or null
  * outside every operation. `isOpen()` is true only while no end signal has aborted, `endAsk` has not run, the current
  * authorization (and any signing check) answers exactly true and any approval hold's revision is not null; a throw is false.
- * `askWindowMs()` is Infinity ahead of a pass. `endAsk(detail)` closes the view, once.
+ * `askWindowMs()` is the window its ask was given (runAheadOperation, runCreateOperation). `endAsk(detail)` closes the view, once.
  */
 export const currentCreateOperation = () => operations.getStore()?.view ?? null;
