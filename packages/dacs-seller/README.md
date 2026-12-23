@@ -902,7 +902,10 @@ must send the public `Host`, or it is answered 421.
   first runs its `protocolRecheck`. The guard switched off suspends these steps like any other. A graceful host close records nothing, and neither
   does a pass that simply ran out of time. A stop seen while another pass is still running is recorded when that pass ends.
   A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
-  returns readback only; the record may still be pending when that read answers.
+  returns readback only; the record may still be pending when that read answers. For a paid order's payment evidence, Deliverable
+  or delivery evidence only the guard switched off is recorded (`demo/recovery/<hash>`): KILL or a failed stop check delays that
+  resend, and a later claim sends the same bytes once. A stop that comes after the resend's own RPC authentication uses up that one
+  resend, and the CREATE is then only read back.
   Removing KILL, restarting or switching the guard back on resumes nothing that is suspended: a suspended operation stays suspended, a withheld
   CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
   Only an explicit resume clears a suspension, at most once, and only for a CREATE that was signed and never sent:

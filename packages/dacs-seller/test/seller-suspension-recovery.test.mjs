@@ -282,13 +282,19 @@ const badlySigned = async (transaction) => ({ ...await signSdkCreate(transaction
 /**
  * One prior-source case over `host`: an isolated anchor whose source lane holds only the anchor's own CREATE with `edit` applied
  * (signed by `sign`, kept under `rowHash` or its own hash), the ids `suspend({ hash, publicationKey })` names stopped through real
- * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may.
+ * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may. `stop(count)`
+ * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite. `again()` publishes once more and resolves the new counts.
  */
-async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null } = {}) {
+async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null, stop = () => {}, transport = null } = {}) {
   const p = await retainedOver(t, host);
   p.w.source.settlementPublication = { railId: PAYMENT_RAIL, phaseIndex: PAYMENT_PHASE };
+  if (transport !== null) p.w.source.recoverStorageWrite = transport;
   const phases = [];
-  p.w.controls.qualify = async ({ phase }) => { phases.push(phase); return 'TEST-connection-generation'; };
+  p.w.controls.qualify = async ({ phase }) => {
+    phases.push(phase);
+    if (phase === 'recovery') stop(phases.filter((entry) => entry === 'recovery').length);
+    return 'TEST-connection-generation';
+  };
   const transaction = structuredClone((await p.w.journal.get(p.publicationKey)).transaction);
   edit(transaction.content.data[1]);
   const signedTransaction = await sign(transaction), hash = rowHash ?? signedTransaction.hash;
@@ -296,8 +302,42 @@ async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signS
   await p.w.sourceJournal.put('source/prior', { stage: 'signed', hash, signedTransaction });
   for (const id of suspend({ hash, publicationKey: p.publicationKey })) await host.stop(id);
   await host.restart();
-  const error = await p.w.publish(p.w.open(), OTHER_JOB).then(() => null, (refusal) => refusal);
-  return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller };
+  const again = async () => {
+    const error = await p.w.publish(p.w.open(), OTHER_JOB).then(() => null, (refusal) => refusal);
+    return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller, again };
+  };
+  return again();
+}
+
+for (const [title, edit] of [['payment evidence', payDem], ['delivery evidence', deliveryEvidence]]) {
+  test(`KILL seen right before the recovery pass of a paid order's ${title} is not recorded, and once KILL is removed the one resend is made`, async (t) => {
+    const host = await recoveryHost(t);
+    const stopped = await priorSourceCase(t, host, edit, { stop: (count) => { if (count === 1) host.createKill(); } });
+    assert.deepEqual([stopped.phases.at(-1), stopped.runCreates, stopped.resent, stopped.recoveryRow], ['recovery', 0, [], null], 'the pass was not started');
+    host.removeKill();
+    await host.restart();
+    assert.deepEqual(await suspensionRows(host.directory), []);
+    const later = await stopped.again();
+    assert.deepEqual([later.resent, later.recoveryRow?.stage], [[later.hash], 'issued']);
+  });
+}
+
+for (const [when, authentication, stage] of [['before', 1, 'unsent'], ['after', 2, 'issued']]) {
+  test(`KILL ${when} the resend of a paid order's CREATE is authenticated suspends nothing and leaves its recovery row ${stage}`, async (t) => {
+    const host = await recoveryHost(t);
+    // As the client's transport: one RPC authentication for the confirmation, one for the resend, and a refusal answers pending.
+    const transport = async ({ signRpc }) => {
+      try {
+        for (let made = 1; made <= 2; made += 1) {
+          await signRpc('TEST-authentication');
+          if (made === authentication) host.createKill();
+        }
+      } catch { /* answered as pending */ }
+      return { disposition: 'pending' };
+    };
+    const stopped = await priorSourceCase(t, host, deliveryEvidence, { transport });
+    assert.deepEqual([stopped.runCreates, stopped.recoveryRow?.stage, await suspensionRows(host.directory)], [1, stage, []]);
+  });
 }
 
 test('retained pay-dem evidence consults its sign and send suspension ids; delivery evidence consults its publication id', async (t) => {
