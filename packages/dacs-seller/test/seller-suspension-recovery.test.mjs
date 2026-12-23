@@ -283,12 +283,13 @@ const badlySigned = async (transaction) => ({ ...await signSdkCreate(transaction
  * One prior-source case over `host`: an isolated anchor whose source lane holds only the anchor's own CREATE with `edit` applied
  * (signed by `sign`, kept under `rowHash` or its own hash), the ids `suspend({ hash, publicationKey })` names stopped through real
  * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may. `stop(count)`
- * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite. `again()` publishes once more and resolves the new counts.
+ * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite and `onResend` its onStorageWriteResend. `again()` publishes once more and resolves the new counts.
  */
-async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null, stop = () => {}, transport = null } = {}) {
+async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null, stop = () => {}, transport = null, onResend } = {}) {
   const p = await retainedOver(t, host);
   p.w.source.settlementPublication = { railId: PAYMENT_RAIL, phaseIndex: PAYMENT_PHASE };
   if (transport !== null) p.w.source.recoverStorageWrite = transport;
+  if (onResend) p.w.source.onStorageWriteResend = onResend;
   const phases = [];
   p.w.controls.qualify = async ({ phase }) => {
     phases.push(phase);
@@ -322,21 +323,36 @@ for (const [title, edit] of [['payment evidence', payDem], ['delivery evidence',
   });
 }
 
-for (const [when, authentication, stage] of [['before', 1, 'unsent'], ['after', 2, 'issued']]) {
-  test(`KILL ${when} the resend of a paid order's CREATE is authenticated suspends nothing and leaves its recovery row ${stage}`, async (t) => {
-    const host = await recoveryHost(t);
-    // As the client's transport: one RPC authentication for the confirmation, one for the resend, and a refusal answers pending.
-    const transport = async ({ signRpc }) => {
+for (const [when, killAt, announces, stage, sentAfter] of [
+  ['after the confirmation is authenticated', 'confirmation', true, 'unsent', 1],
+  ['after the resend is authenticated and before the transport reserves it', 'resend', true, 'unsent', 1],
+  ['after the transport reserved the resend', 'reserved', true, 'issued', 0],
+  ['after the resend is authenticated by a transport that announces no resend', 'resend', false, 'issued', 0],
+]) {
+  test(`KILL ${when} suspends nothing, leaves a paid order's recovery row ${stage}, and a later claim sends the CREATE ${sentAfter === 1 ? 'once' : 'no more'}`, async (t) => {
+    const host = await recoveryHost(t), listeners = new Set(), sent = [];
+    let killed = false;
+    const killOnce = (at) => { if (at === killAt && !killed) { killed = true; host.createKill(); } };
+    // As the client's transport: it authenticates the confirmation and the resend, checks the stop, reserves the one resend, announces
+    // it and transmits. A refusal answers pending.
+    const transport = async ({ signedTransaction: { hash }, signRpc }) => {
       try {
-        for (let made = 1; made <= 2; made += 1) {
-          await signRpc('TEST-authentication');
-          if (made === authentication) host.createKill();
-        }
+        for (const step of ['confirmation', 'resend']) { await signRpc('TEST-authentication'); killOnce(step); }
+        if (host.isStopped()) return { disposition: 'pending' };
+        for (const listener of listeners) listener({ hash: 'TEST-another-hash' });
+        for (const listener of listeners) listener({ hash });
+        killOnce('reserved');
+        if (!host.isStopped()) sent.push(hash);
       } catch { /* answered as pending */ }
       return { disposition: 'pending' };
     };
-    const stopped = await priorSourceCase(t, host, deliveryEvidence, { transport });
-    assert.deepEqual([stopped.runCreates, stopped.recoveryRow?.stage, await suspensionRows(host.directory)], [1, stage, []]);
+    const onResend = announces ? (listener) => { listeners.add(listener); return () => listeners.delete(listener); } : undefined;
+    const stopped = await priorSourceCase(t, host, deliveryEvidence, { transport, onResend });
+    assert.deepEqual([stopped.runCreates, stopped.recoveryRow?.stage, sent, await suspensionRows(host.directory)], [1, stage, [], []]);
+    host.removeKill();
+    await host.restart();
+    for (let claim = 0; claim < 2; claim += 1) await stopped.again();
+    assert.deepEqual([sent, (await stopped.again()).recoveryRow?.stage, listeners.size], [sentAfter === 1 ? [stopped.hash] : [], 'issued', 0]);
   });
 }
 

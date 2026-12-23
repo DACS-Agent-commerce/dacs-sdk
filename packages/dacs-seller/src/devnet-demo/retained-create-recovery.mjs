@@ -11,8 +11,6 @@ export const UNSENT_RECOVERY_STAGE = 'unsent';
 const STOP_REFUSALS = new Set(['seller_stopped', 'writes_stopped']);
 // The kinds of CREATE only a paid order has.
 const PAID_ORDER_KINDS = new Set(['Deliverable', 'SettlementEvidence']);
-// recoverStorageWrite signs one RPC authentication for the confirmation and one for the resend, so with fewer nothing was resent.
-const RESEND_AUTHENTICATIONS = 2;
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 
 /** The anchor journal key and kit operation id of the one resend of the retained CREATE `hash`. Never throws. */
@@ -76,7 +74,8 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused. A stop refusal from
   // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the intent
   // is recorded leaves no record and the one resend unused; a stop that appears after it keeps the row, so the one resend counts as
-  // used, except for a paid order's CREATE while the transport had not yet authenticated the resend itself.
+  // used, except for a paid order's CREATE while the transport had not yet announced its resend: it announces one after it has
+  // durably reserved it and before the first byte. A transport that cannot announce counts as having sent.
   async function recoverExactRetainedCreate({ hash, signedTransaction, authorizeResend, currentAuthorization }) {
     const recoveryKey = recoveryKeyOf(hash);
     await journal.withWalletLock(recoveryKey, async () => {
@@ -90,18 +89,20 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
       if (stoppedBeforeRecovery(hash, signedTransaction)) return;
-      let answer, authentications = 0;
-      const authenticate = (message) => { authentications += 1; return signRpc(message); };
+      let answer, announced = typeof sourceCapability.onStorageWriteResend !== 'function';
+      const stopListening = announced ? () => {} : sourceCapability.onStorageWriteResend((notice) => { if (notice.hash === hash) announced = true; });
       try {
         answer = await runCreate({ operationId: recoveryKey, lane, operationClass: 'job-create', currentAuthorization, suspensionOf, resumesAfterStop }, async ({ guardedSigner }) => {
           await journal.put(recoveryKey, { stage: 'intent', projectionHash });
-          return sourceCapability.recoverStorageWrite({ signedTransaction, signRpc: guardedSigner(authenticate) });
+          return sourceCapability.recoverStorageWrite({ signedTransaction, signRpc: guardedSigner(signRpc) });
         });
       } catch (error) {
         if (STOP_REFUSALS.has(error?.code)) return;
         throw error;
+      } finally {
+        stopListening();
       }
-      const stoppedUnsent = resumesAfterStop && authentications < RESEND_AUTHENTICATIONS && readStopPredicate(stopped).stopped;
+      const stoppedUnsent = resumesAfterStop && !announced && readStopPredicate(stopped).stopped;
       await journal.put(recoveryKey, { stage: answer?.resent === false || stoppedUnsent ? UNSENT_RECOVERY_STAGE : 'issued', projectionHash });
     });
   }

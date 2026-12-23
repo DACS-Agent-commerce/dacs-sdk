@@ -558,7 +558,9 @@ none of the 16 attempts below. An operator's answer is waited for in the same
 way. An ask of a payment claim ends about 3.5 minutes after the claim began; an
 order's first claim does not ask. The claim answers `held`, and a later claim
 asks again. While other paid orders wait, the order that has waited longest asks
-first; it keeps its place while its buyer claims at least every 5 minutes. A
+first; it keeps its place while its buyer claims at least every 5 minutes. The
+order of waiting is not stored: after a restart the orders line up again as
+their buyers claim. A
 write approved near the end of its ask still signs, sends and waits for its
 inclusion, by default for up to 120 s; that can outlast the claim's lease and
 spend one attempt. A payment that kept nothing (`indeterminate` before the
@@ -946,8 +948,8 @@ must send the public `Host`, or it is answered 421.
   A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
   returns readback only; the record may still be pending when that read answers. For a paid order's payment evidence, Deliverable
   or delivery evidence only the guard switched off is recorded (`demo/recovery/<hash>`): KILL or a failed stop check delays that
-  resend, and a later claim sends the same bytes once. A stop that comes after the resend's own RPC authentication uses up that one
-  resend, and the CREATE is then only read back.
+  resend, and a later claim sends the same bytes once. A stop that comes after the transport has durably reserved the
+  resend, right before it transmits, uses up that one resend, and the CREATE is then only read back.
   Removing KILL, restarting or switching the guard back on resumes nothing by itself: a suspended operation stays suspended until an
   explicit resume, or the one claim named below, clears it, a withheld CREATE included. Passive readback stays available; an
   Agreement co-signature read or replay that observed a stop stays refused.
