@@ -513,7 +513,8 @@ test('a session lease released or a port closed during the pass, an approval hol
     [w, 'a K1 revision that moved', () => { state.k1 = 2; }, 'context_admission_closed'],
     [w, 'a currentAuthorizationFor revision that changed', () => { state.revision = 'TEST-revision-2'; }, 'job_revision_changed'],
     [w, 'a currentAuthorizationFor revision that expired', () => { state.revision = null; }, 'job_revision_expired'],
-    [closing, 'a port closed', () => closing.world.port.close().catch(() => {}), 'transport_closed'],
+    // The close locks the wallet, which refuses the CREATE; the lease release that then fails `transport_closed` does not replace that refusal.
+    [closing, 'a port closed', () => closing.world.port.close().catch(() => {}), 'locked'],
   ];
   for (const [world, label, change, code] of cases) {
     Object.assign(state, { approval: 1, k1: 1, revision: 'TEST-revision-1', change });
