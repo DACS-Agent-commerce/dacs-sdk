@@ -41,6 +41,7 @@ const { attachIdentityPresentation, attachListingSignature, buildListingDraft, b
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
 const { SELLER_STATE_SIGNING_DOMAIN } = await import('../../src/dacs/seller-durable-state.mjs');
+const { contestSettlement } = await import('./settlement-contest.mjs');
 
 /** The receipt fee ceilings the host world's seller declares: the protocol fixture's frozen `RECEIPT_FEE_CEILINGS`. */
 export const HOST_RECEIPT_FEE_CEILINGS = RECEIPT_FEE_CEILINGS;
@@ -573,6 +574,8 @@ function withSessionHook(capabilities, hook) {
  *   every job's commitment; resolves `{ txHash, settlementId, includedAt }`. Its reads are logged `pay:`;
  * - `settlementRow(settlementId)`: the verified `seller_settlements` row, `{ job, claims: [{ jobId, phaseIndex, hasClaimBody }],
  *   contested }`, or null; one read-only connection per call;
+ * - `contestSettlement(jobId)`: contests the settlement the job holds with another payment phase of its own (`settlement-contest.mjs`),
+ *   on its own connection, so also while the job's CREATE is held;
  * - `reservationCount(jobId)`: how many requests of that job the host's reservation accounting charged (its `kit_reservations`
  *   rows); one read-only connection per call;
  * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
@@ -708,6 +711,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     secondJob: () => driver.secondJob(),
     stopHost: () => host.close(), startAnother, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
     get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
+    contestSettlement: (jobId) => contestSettlement({ path: sellerStatePath(dataDirectory), sign: integrityRoleOf(effectRole).sign }, jobId),
     replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
     replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner: integrityRoleOf(effectRole) }, jobId, lane),
     replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId), withdrawBuyer: (withdrawn = true) => { buyerWithdrawn = withdrawn; } };

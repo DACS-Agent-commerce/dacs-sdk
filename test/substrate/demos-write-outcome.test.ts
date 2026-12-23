@@ -20,6 +20,11 @@ const RECONCILE_MS = 1_000;
 
 interface RecordedWrite { hash: string; nonce: number; amountOs: string }
 interface RecordedRead { getTransactionStatus: unknown; getTxByHash: unknown }
+interface ScriptedRead {
+  getTransactionStatus: unknown;
+  getTxByHash?: unknown;
+  getTxByHashError?: Error;
+}
 interface PendingRecording {
   sender: string;
   write: RecordedWrite;
@@ -69,7 +74,7 @@ const SENDER = pending.sender;
 
 interface NodeScript {
   /** Status and row answers, one pair per poll; the last pair repeats. */
-  reads: RecordedRead[];
+  reads: ScriptedRead[];
   /** `nodeCall("getAddressNonce")` answers in order; the last repeats. */
   nonces?: unknown[];
   lastBlock?: unknown;
@@ -132,7 +137,9 @@ async function scriptedAdapter(script: NodeScript) {
   });
   vi.spyOn(adapter.raw, "getTxByHash").mockImplementation(async () => {
     reads.push("getTxByHash");
-    return answerAt(script.reads, rowReads++)?.getTxByHash;
+    const step = answerAt(script.reads, rowReads++);
+    if (step?.getTxByHashError !== undefined) throw step.getTxByHashError;
+    return step?.getTxByHash;
   });
   vi.spyOn(adapter.raw, "getBlockByNumber").mockResolvedValue(script.block);
   vi.spyOn(adapter.raw, "getAddressNonce").mockResolvedValue(script.accountNonce ?? 0);
@@ -207,6 +214,24 @@ async function sdkTransportFailure(): Promise<unknown> {
     },
   });
   return adapter.raw.nodeCall("getTransactionStatus", { hash: pending.write.hash });
+}
+
+/** The error demosdk's `getTxByHash()` throws when its HTTP post throws. */
+async function sdkRowTransportError(): Promise<Error> {
+  const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN });
+  await adapter.initialize();
+  Object.assign(adapter.raw, {
+    _doPost: async () => {
+      throw new Error("socket hang up");
+    },
+  });
+  try {
+    await adapter.raw.getTxByHash(pending.write.hash);
+  } catch (error) {
+    if (error instanceof Error) return error;
+    throw new Error(`expected getTxByHash to throw an Error, got ${String(error)}`);
+  }
+  throw new Error("expected getTxByHash to throw on a transport failure");
 }
 
 function expectUnresolved(error: unknown, write: RecordedWrite): AnchorWaitError {
@@ -698,6 +723,82 @@ describe("Demos write outcome from recorded testnet answers", () => {
     const error = expectUnresolved(await reconcile(adapter, lease), write);
     expect(error.message).toContain(`last account nonce read ${rounds.B36.getAddressNonce}`);
     expect(error.message).toContain(`last block ${rounds.B36.getLastBlockNumber}`);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("status transport failures beside a throwing getTxByHash until the deadline end demos-write-unresolved", async () => {
+    const { write, rounds } = pending;
+    const { adapter, reads, broadcast } = await scriptedAdapter({
+      reads: [{
+        getTransactionStatus: await sdkTransportFailure(),
+        getTxByHashError: await sdkRowTransportError(),
+      }],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain(`last account nonce read ${rounds.B36.getAddressNonce}`);
+    expect(error.message).toContain(`last block ${rounds.B36.getLastBlockNumber}`);
+    const failures = Number(/only transport failures: (\d+)/.exec(error.message)?.[1]);
+    expect(failures).toBeGreaterThan(1);
+    expect(failures).toBe(reads.filter((read) => read === "getAddressNonce").length);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("a throwing getTxByHash beside an included status records a row read error and keeps the wallet blocked", async () => {
+    const { write, rounds } = pending;
+    const { adapter, reads, broadcast } = await scriptedAdapter({
+      reads: [{
+        getTransactionStatus: rounds.C.getTransactionStatus,
+        getTxByHashError: await sdkRowTransportError(),
+      }],
+      block: blockListing(74_920, write.hash),
+      accountNonce: rounds.C.getAddressNonce,
+      deadlineDuringStatusRead: 2,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = await reconcile(adapter, lease);
+    expect(error).toBeInstanceOf(AnchorWaitError);
+    if (!(error instanceof AnchorWaitError)) return;
+    expect(error.code).toBe("timeout");
+    expect(error.receipt.state).toBe("included");
+    expect(error.receipt.blockNumber).toBe(74_920);
+    expect(error.receipt.lastObservedState).toBe("included-execution-read-error");
+    expect(reads.filter((read) => read === "getTxByHash")).toHaveLength(2);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("a throwing getTxByHash on the unknown-write recheck keeps polling until the row reads confirmed", async () => {
+    const { write, rounds } = pending;
+    const { adapter, reads, broadcast } = await scriptedAdapter({
+      reads: [
+        pending.neverSeen.B1,
+        {
+          getTransactionStatus: pending.neverSeen.B1.getTransactionStatus,
+          getTxByHashError: await sdkRowTransportError(),
+        },
+        rounds.C,
+      ],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+      block: blockListing(74_920, write.hash),
+      accountNonce: rounds.C.getAddressNonce,
+    });
+    const lease = await journalledTransfer(write);
+
+    expect(await reconcile(adapter, lease)).toBeUndefined();
+
+    expect(stages(lease)).toEqual(["canonical-confirmed"]);
+    expect(reads.filter((read) => read === "getAddressNonce")).toHaveLength(1);
+    expect(reads.filter((read) => read === "getTxByHash")).toHaveLength(3);
     expect(broadcast).not.toHaveBeenCalled();
     await lease.release();
   });

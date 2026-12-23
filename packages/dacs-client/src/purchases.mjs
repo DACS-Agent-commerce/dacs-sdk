@@ -37,6 +37,7 @@ import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
+import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError, requestHashOf } from './client-errors.mjs';
 import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
@@ -296,7 +297,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot proves its payment can never land only where the bound network counts one
-  // nonce for every key of the account; set only once P40 has shown that there. Cancel and verify_deal's mismatch both rely on it.
+  // nonce for every key of the account; set it only when that holds there. Cancel, verify_deal's mismatch and alternate-key supersession, and verifyDealPassive's unused verdict all rely on it.
   const slotProofEnabled = config.nonceSlotProof === 'account';
   // Only pre-payment open states (ACTIONABLE) hold an unpaid slot; any other
   // status, including one added later, frees it. payment_mismatch frees the
@@ -1284,16 +1285,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return operation;
   }
 
-  // True when the body's amount, and a native send's own amount argument when it carries one, are the observed OS amount. The node
-  // projects content.amount as OS text or an OS number; a native argument is OS text or a whole-DEM number.
+  // True when the body names the observed OS amount: a native send by its own amount with content.amount (readNativeSendAmount), and a
+  // body that carries no send arguments by content.amount alone, as OS text or an OS number.
   function slotBodyAmountAgrees(content, amountOs) {
     const projected = content?.amount;
-    if (projected !== amountOs && !(Number.isSafeInteger(projected) && String(projected) === amountOs)) return false;
-    const args = content.type === 'native' && Array.isArray(content.data) && content.data[0] === 'native' ? content.data[1]?.args : undefined;
-    if (args === undefined) return true;
+    const args = content?.type === 'native' && Array.isArray(content.data) && content.data[0] === 'native' ? content.data[1]?.args : undefined;
+    if (args === undefined) return projected === amountOs || (Number.isSafeInteger(projected) && String(projected) === amountOs);
     if (!Array.isArray(args) || args.length !== 2) return false;
-    const argument = args[1];
-    return argument === amountOs || (Number.isSafeInteger(argument) && argument > 0 && (BigInt(argument) * 1_000_000_000n).toString() === amountOs);
+    const amount = readNativeSendAmount(projected, args[1]);
+    return amount.status === 'readable' && amount.amountOs === amountOs;
   }
 
   // The included transfer `hash`, read passively, when its canonical body is the wallet's confirmed transaction at `nonce`, in
@@ -1859,8 +1859,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // yet read back. Once its nonce is used, the source's readback of the write
   // that used it decides: one with this payment's settlement terms is
   // verified like a reported hash (it may settle it); any other ends it
-  // cancelled, as this transfer can never be sent; one not read back yet
-  // leaves it payment_handoff. A nonce used outside the source leaves it
+  // cancelled, as this transfer can never be sent; one not read back yet, or
+  // with terms that cannot be read, leaves it payment_handoff. A nonce used outside the source leaves it
   // readback-only. null when the source does not refuse this transfer.
   async function refusedHandoff(operation, coords, nonce) {
     const used = nonce !== coords.nonceFence;
@@ -1876,8 +1876,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return { operation: ended, cancelled: ended.status === 'cancelled' };
     }
     if (by === 'pending') {
-      ops.record(operation.id, 'cancel_deferred', { reason: 'another retained write by this wallet is not read back yet', nonce });
-      return { operation, cancelled: false, message: `Not cancelled yet: the operator's source refused this payment's transfer, so it was not sent, but another write by this wallet is not read back yet. ${operation.id} stays open; call cancel_wallet_handoff again shortly.` };
+      ops.record(operation.id, 'cancel_deferred', { reason: 'another retained write by this wallet is not read back yet, or its terms cannot be read', nonce });
+      return { operation, cancelled: false, message: `Not cancelled yet: the operator's source refused this payment's transfer, so it was not sent, but another write by this wallet is not read back yet, or its terms cannot be read. ${operation.id} stays open; call cancel_wallet_handoff again shortly.` };
     }
     return { operation: move(operation, 'payment_uncertain', { reason: 'cancel refused: the buyer nonce was used outside the operator source; readback only', nonce }), cancelled: false };
   }
@@ -1992,7 +1992,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // What took the slot is read as settlement reads it: observeTransfer decodes type, payer, payee, amount,
       // inclusion and failure; the canonical body's nonce is read with nodeProjectedNonce. Its status must read confirmed, as settlement
       // requires: inclusion can hold a failed execution, which proves nothing about the payload. The body must also be the slot's own
-      // transaction: its hash, payer and nonce must agree with the slot and the observation. Anything else leaves it open.
+      // transaction: its hash, block, payer (from_ed25519_address) and nonce must agree with the slot and the observation. Anything else leaves it open.
       let taken = null, unreadable = 'it is not an included transfer from this wallet at this nonce';
       try {
         const slotHash = canonicalHash(slot.hash);

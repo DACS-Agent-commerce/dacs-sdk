@@ -327,7 +327,7 @@ export function wireAuthenticator(wire, agent) {
         return Object.freeze({ disposition: 'cached', ...effect.outcome });
       }
       const receipt = wire.completion.capture({ effect, key: requestNonceKey(request) });
-      const reservation = Object.freeze({ disposition: effect.state === 'new' ? 'perform' : 'uncertain', effectKey: effect.operationId });
+      const reservation = Object.freeze({ disposition: effect.state === 'new' ? 'perform' : 'uncertain', effectKey: effect.operationId, leaseUntil: effect.leaseUntil });
       reservations.set(reservation, { effect, request, receipt });
       return reservation;
     },

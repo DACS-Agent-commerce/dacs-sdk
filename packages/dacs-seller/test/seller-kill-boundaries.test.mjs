@@ -1552,7 +1552,7 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   const control = await killableListingWorld(t);
   assert.equal((await control.publish()).value?.status, 'present', 'an operation never suspended is published');
 
-  // ensureEvidence's pass through the payment-evidence pass: the stop its final check sees suspends the evidence's signature id.
+  // ensureEvidence's pass through the payment-evidence pass, a paid order's own step: the stop its final check sees suspends nothing.
   const signatures = await spyTransactionSignatures(t.mock);
   const world = await sellerWalletWorld(t), input = evidenceInput(world), evidenceKill = join(world.directory, 'KILL');
   const signal = new AbortController().signal, authorize = () => true;
@@ -1561,17 +1561,14 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   writeFileSync(evidenceKill, '');
   await assert.rejects(firstRun.pass.signCreate(input, { signal, approval, authorize }), { code: 'seller_stopped' });
   rmSync(evidenceKill);
-  const [evidence] = await suspensionState(world.directory);
-  assert.deepEqual([evidence.operationId.startsWith('payment-evidence-sign-'), evidence.state, evidence.acknowledged], [true, 'suspended', true]);
+  assert.deepEqual(await suspensionState(world.directory), []);
+  assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
   // A new boundary and pass over the same directory, as after a restart; then a later continuation.
   const restarted = journalOverPass(world, { stopped: createStopCheck(world.directory) });
   for (const leg of ['after the restart', 'a later continuation']) {
-    const { error } = await settled(evidenceAt(restarted.journal, input));
-    const causes = [];
-    for (let link = error; link !== null && typeof link === 'object'; link = link.cause) causes.push(link.code, typeof link.cause === 'string' ? link.cause : null);
-    assert.ok(causes.includes('operation_suspended'), `${leg}: refused by the consult, got ${causes}`);
+    assert.equal((await settled(evidenceAt(restarted.journal, input))).error, undefined, leg);
+    assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 1, confirmTx: 1, broadcastTx: 1 }, `${leg}: signed and sent once`);
   }
-  assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
   await world.wallet.close();
 
   // Startup recovery: the read-time resend of a retained CREATE, under its recovery id. The anchor's two stop checks before the pass read

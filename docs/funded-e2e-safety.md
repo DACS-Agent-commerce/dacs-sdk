@@ -66,11 +66,11 @@ wallets and a new run id. Marker outcomes are write-once only through this
 helper, remain owner-editable files, and are diagnostics rather than settlement
 or DACS proof.
 
-For direct, non-funded use of the low-level rail, `createPayDemRail`'s
-`journalPreparedTransfer` hook is optional. Omitting it does not make an
-individual call retry; the rail still submits once and observes inclusion by its
-precomputed canonical hash. It does mean the low-level rail has no durable
-hash/nonce recovery record after process loss. Cross-process at-most-once use
+For direct, non-funded use of the low-level rail, pass the
+`journalPreparedTransfer` hook to `createPayDemRail` or to the `settle` call;
+without one `settle` signs nothing. The rail calls it before the confirmation,
+the first call that gives the node the signed transfer, so the hash and nonce
+survive process loss from then on. Cross-process at-most-once use
 must wrap it with `payDemSettle` and supply a durable `SettlementIdempotencyStore`.
 The bridge refuses construction without a supplied settlement store, and
 refuses a rail built without the hook unless the caller passes

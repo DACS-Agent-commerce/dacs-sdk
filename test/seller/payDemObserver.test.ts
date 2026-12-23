@@ -5,6 +5,8 @@ import {
   observePayDemTransferCore,
   type PayDemObservationClient,
 } from "../../src/seller/index.js";
+import { readNativeSendAmount, type NativeSendAmount } from "../../src/seller/payDemObserverReadOnly.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const HASH = "ab".repeat(32);
 const PAYER = "11".repeat(32);
@@ -62,6 +64,56 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+const readable = (amountOs: string): NativeSendAmount => ({ status: "readable", amountOs });
+const UNREADABLE: NativeSendAmount = { status: "unreadable" };
+const INCONSISTENT: NativeSendAmount = { status: "inconsistent" };
+// Above Number.MAX_SAFE_INTEGER, where a number does not name one exact amount.
+const LARGE = "9007199254740993";
+
+// The amount in the send, content.amount beside it, and what the two say together.
+const AMOUNTS: Array<{ name: string; send: unknown; projected: unknown; expected: NativeSendAmount }> = [
+  { name: "text and the same text", send: "2398", projected: "2398", expected: readable("2398") },
+  { name: "text and the same number of OS", send: "2398", projected: 2398, expected: readable("2398") },
+  { name: "text and the whole number of DEM it names", send: "2000000000", projected: 2, expected: readable("2000000000") },
+  { name: "large text and the same text", send: LARGE, projected: LARGE, expected: readable(LARGE) },
+  { name: "large text and the whole number of DEM it names", send: "9007200000000000", projected: 9_007_200, expected: readable("9007200000000000") },
+  { name: "text and a number that is neither", send: "2000000000", projected: 3, expected: INCONSISTENT },
+  { name: "text and other text", send: "2398", projected: "2399", expected: INCONSISTENT },
+  { name: "text and a whole number of DEM written as text", send: "2000000000", projected: "2", expected: INCONSISTENT },
+  { name: "zero text and zero text", send: "0", projected: "0", expected: INCONSISTENT },
+  { name: "zero text and zero", send: "0", projected: 0, expected: INCONSISTENT },
+  { name: "text and zero", send: "2398", projected: 0, expected: INCONSISTENT },
+  { name: "a number and the same number", send: 2, projected: 2, expected: UNREADABLE },
+  { name: "a number and another number", send: 2, projected: 3, expected: UNREADABLE },
+  { name: "a number and the text of the same OS", send: 2398, projected: "2398", expected: UNREADABLE },
+  { name: "a number and the text of the same DEM", send: 2, projected: "2000000000", expected: UNREADABLE },
+  { name: "zero and zero", send: 0, projected: 0, expected: UNREADABLE },
+  { name: "null in the send", send: null, projected: "2398", expected: UNREADABLE },
+  { name: "null beside the send", send: "2398", projected: null, expected: UNREADABLE },
+  { name: "a negative amount in the send", send: "-2398", projected: "2398", expected: UNREADABLE },
+  { name: "a negative number beside the send", send: "2398", projected: -2398, expected: UNREADABLE },
+  { name: "a fraction in the send", send: "2.5", projected: "2.5", expected: UNREADABLE },
+  { name: "a fraction beside the send", send: "2500000000", projected: 2.5, expected: UNREADABLE },
+  { name: "a leading zero in the send", send: "02398", projected: "2398", expected: UNREADABLE },
+  { name: "a leading zero beside the send", send: "2398", projected: "02398", expected: UNREADABLE },
+  { name: "empty text in the send", send: "", projected: "", expected: UNREADABLE },
+];
+
+describe("readNativeSendAmount", () => {
+  it.each(AMOUNTS)("reads $name as $expected.status", ({ send, projected, expected }) => {
+    expect(readNativeSendAmount(projected, send)).toEqual(expected);
+  });
+
+  it("reads a missing amount on either side as unreadable", () => {
+    expect(readNativeSendAmount(undefined, "2398")).toEqual(UNREADABLE);
+    expect(readNativeSendAmount("2398", undefined)).toEqual(UNREADABLE);
+  });
+
+  it("reads a number too large to be exact beside the send as unreadable", () => {
+    expect(readNativeSendAmount(2 ** 53, "9007199254740992")).toEqual(UNREADABLE);
+  });
+});
+
 describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   it("returns post-fork OS facts from one mutually-consistent confirmed block", async () => {
     await expect(
@@ -77,13 +129,63 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     });
   });
 
-  it("converts the legacy pre-fork numeric DEM wire shape to OS", async () => {
+  // A number in the send does not say whether it counts DEM or OS, so it proves no payment, also when content.amount is the same number.
+  it("leaves a transfer unknown when the send and content.amount give the same number, as the number names no unit", async () => {
     const fixture = includedFixture(2);
     await expect(
       observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({
-      status: "included",
-      amountOs: "2000000000",
+    ).resolves.toEqual({
+      status: "unavailable",
+      reason: "the node gives no readable amount for the transfer",
+      code: "amount-unreadable",
+      payer: PAYER,
+      payee: PAYEE,
+    });
+  });
+
+  it.each(AMOUNTS)("observes a send of $send with content.amount $projected as $expected.status", async ({ projected, send, expected }) => {
+    const fixture = includedFixture();
+    const content = fixture.transaction.content as Record<string, unknown>;
+    content.amount = projected;
+    content.data = ["native", { nativeOperation: "send", args: [`0x${PAYEE}`, send] }];
+    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    if (expected.status === "readable") {
+      expect(observation).toMatchObject({ status: "included", amountOs: expected.amountOs, blockNumber: BLOCK_NUMBER });
+    } else if (expected.status === "inconsistent") {
+      expect(observation).toEqual({
+        status: "invalid",
+        reason: "native transfer amounts are inconsistent",
+        blockNumber: BLOCK_NUMBER,
+      });
+    } else {
+      expect(observation).toEqual({
+        status: "unavailable",
+        reason: "the node gives no readable amount for the transfer",
+        code: "amount-unreadable",
+        payer: PAYER,
+        payee: PAYEE,
+      });
+    }
+  });
+
+  it("names the accounts of a send that states no amount at all", async () => {
+    const fixture = includedFixture();
+    (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args: [`0x${PAYEE}`] }];
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "unavailable",
+      reason: "the node gives no readable amount for the transfer",
+      code: "amount-unreadable",
+      payer: PAYER,
+      payee: PAYEE,
+    });
+  });
+
+  it.each([[[]], [[`0x${PAYEE}`, "2398", "1"]]])("gives a send with the arguments %j no amount code", async (args) => {
+    const fixture = includedFixture();
+    (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args }];
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "unavailable",
+      reason: "the node gives no readable native operation for the transfer",
     });
   });
 
@@ -207,6 +309,23 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     },
   );
 
+  it.each([
+    { record: "an executed record", status: "confirmed", gas: "102", totalDebitOs: "2500" },
+    { record: "an executed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
+    { record: "a record not marked confirmed", status: "included", gas: "102", totalDebitOs: undefined },
+  ])("reports the payer's total debit from $record as $totalDebitOs", async ({ status, gas, totalDebitOs }) => {
+    const fixture = includedFixture();
+    fixture.transaction.status = status;
+    const edits = nativeSendEdits({ payer: `0x${PAYER}`, payee: PAYEE, amount: "2398", gas: gas ?? "0" });
+    Object.assign(fixture.transaction.content, {
+      gcr_edits: gas === null ? edits.filter((edit) => edit.operation !== "remove") : edits,
+    });
+
+    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    expect(observation.status).toBe("included");
+    expect((observation as { totalDebitOs?: string }).totalDebitOs).toBe(totalDebitOs);
+  });
+
   it("rejects an included status whose transaction record failed", async () => {
     const fixture = includedFixture();
     fixture.transaction.status = "failed";
@@ -218,8 +337,8 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       });
   });
 
-  it("rejects a projected numeric amount that does not exactly match the post-fork OS payload", async () => {
-    const fixture = includedFixture(1);
+  it("rejects a projected numeric amount that names the send's amount neither in OS nor in DEM", async () => {
+    const fixture = includedFixture(3);
     fixture.transaction.content.data[1] = {
       nativeOperation: "send",
       args: [`0x${PAYEE}`, "1000000000"],

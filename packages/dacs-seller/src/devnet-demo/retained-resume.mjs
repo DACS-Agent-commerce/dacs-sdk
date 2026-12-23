@@ -141,8 +141,9 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
 
 // The new approval of the recorded request, asked with no lock held, as an ahead ask of the resumed operation. Resolves its
 // hold; an ask that ended undecided refuses approval_ask_expired or operation_closed, and any other answer approval_required.
+// The ask ends with the caller's authorization. In a payment claim it waits for no turn: only this order can send these bytes.
 async function approveRecordedAhead(anchor, { scope, recorded }, currentAuthorization) {
-  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization },
+  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization, askWindowMs: () => Infinity },
     () => anchor.approveRecorded(recorded, { preReleased: true }));
   if (approval) return approval;
   const ended = answer?.error?.code === OPERATOR_CLOSING ? ASK_ENDINGS[answer.error.detail] : undefined;
