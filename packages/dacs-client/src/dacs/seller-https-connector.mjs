@@ -24,6 +24,8 @@ const ALLOWED_REQUEST_HEADERS = new Set(['accept', 'content-type', 'x-dacs-selle
 // The header a delegated buyer's payment command carries to name the withheld seller CREATE it resumes: sent on the session
 // commands path only, at most the seller's header limit long.
 const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
+// The header that makes a payment command a read-only lookup: the value `1`, on the session commands path only.
+const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 // Before `transmit` nothing has been written, so a failure there proves nothing was sent.
 const PHASES_BEFORE_TRANSMIT = new Set(['resolve', 'admit', 'connect', 'tls', 'prepare']);
 const DEFAULT_DEPENDENCIES = Object.freeze({ resolveHost: resolveDacsPublicHostV1, request: https.request });
@@ -98,9 +100,9 @@ class Attempt {
   }
 }
 
-// The scope header is admitted only on the commands path and only within the seller's header limit.
-const headerAllowed = (key, value, path) => (key === EXPLICIT_RESUME_SCOPE_HEADER
-  ? path === DACS_SELLER_SESSION_PATHS.commands && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength : ALLOWED_REQUEST_HEADERS.has(key));
+// The scope and lookup headers are admitted only on the commands path: the scope within the seller's header limit, the lookup as `1`.
+const COMMAND_HEADERS = Object.freeze({ [EXPLICIT_RESUME_SCOPE_HEADER]: (value) => value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength, [REPLAY_ONLY_HEADER]: (value) => value === '1' });
+const headerAllowed = (key, value, path) => (Object.hasOwn(COMMAND_HEADERS, key) ? path === DACS_SELLER_SESSION_PATHS.commands && COMMAND_HEADERS[key](value) : ALLOWED_REQUEST_HEADERS.has(key));
 
 function requestHeaders(headers, path) {
   if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) throw invalidRequest('request headers must be an object');

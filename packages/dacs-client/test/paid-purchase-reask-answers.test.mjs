@@ -1,0 +1,174 @@
+// Which signed answers to a payment command leave a paid order open, and how often its buyer asks again. The front replaces an answer of
+// the real paid host and signs it with the seller's own key, so every changed answer authenticates.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
+const { REASK_GAP_MS, reaskHeldBack, refusedWithoutResult, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+
+const { bundleRequest: BUNDLE, commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
+/** The most seller session requests one purchase keeps. */
+const MOST_REQUESTS = 1024;
+/** Every status and code the seller signs on the payment route that gives the request no result. */
+const NO_RESULT = [[503, 'operation_uncertain'], [503, 'seller_source_unavailable'], [503, 'seller_effect_pending'], [503, 'seller_stopped'], [503, 'seller_not_ready'],
+  [503, 'peer_reconciliation_conflict'], [503, 'peer_store_capacity'], [503, 'peer_job_capacity'], [503, 'peer_context_capacity'], [503, 'peer_clock_invalid'],
+  [503, 'settlement_profile_unavailable'], [500, 'outgoing_body_rejected'], [500, 'tp1_purchase_profile_mismatch'], [500, 'tp1_authority_timeout'], [500, 'wire_input_invalid'],
+  [500, 'eb_history_unavailable'], [408, 'peer_expired']];
+
+const refusing = (b, status, error, more = {}) => resignedAnswer(b, () => ({ error, message: `TEST ${error}`, ...more }), status);
+const sends = (b) => b.commandSends(PAYMENTS).length;
+const lastReason = (b, p) => protocolOf(b, p).attempts.at(-1).reason;
+/** Asserts that the row still says paid and open, in words that never call the payment failed. */
+function assertPaidAndOpen(b, p, label) {
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage, protocolOf(b, p).delivery ?? null], ['settled_verified', 'payment-observed', null], label);
+  assert.match(lastReason(b, p), /^paid, delivery not confirmed yet; do not pay again/, label);
+}
+/** An approved purchase whose payment is reported while the seller's answer to its first claim is changed by `change`. */
+async function answeredFirstClaim(b, change) {
+  const p = await approvedPaidPurchase(b);
+  b.changeNext(PAYMENTS, change);
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(sends(b), 1, 'the first claim was sent');
+  return p;
+}
+
+test('a signed 5xx or an expired request of a commitment or payment gives no result, and every other refusal is final', () => {
+  const asked = (route, status, error, cause) => refusedWithoutResult(route, { status, error, message: 'TEST', ...(cause ? { cause } : {}) });
+  for (const [status, error] of NO_RESULT) assert.deepEqual([asked(PAYMENTS, status, error), asked(COMMITMENTS, status, error), asked(BUNDLE, status, error)], [true, true, false], error);
+  assert.equal(asked(PAYMENTS, 503, 'a code this client does not know'), true);
+  for (const [status, error] of [[408, 'peer_delegation_expired'], [409, 'payment_already_recorded'], [403, 'buyer_access_closed'], [429, 'rate_limited'], [404, 'peer_unknown_job']]) {
+    assert.equal(asked(PAYMENTS, status, error), false, error);
+  }
+  assert.equal(asked(PAYMENTS, 503, 'seller_stopped', 'explicit_resume_required'), false, 'a withheld payment waits for the buyer');
+  assert.equal(refusedWithoutResult(PAYMENTS, undefined), false, 'an answer that refuses nothing');
+});
+
+test('the gap counts from the latest send of any ask while the latest answer gave no result, and an unusable time holds nothing back', () => {
+  const NOW = 1_000_000, refused = { route: PAYMENTS, stage: 'answered', refusal: { status: 503, error: 'operation_uncertain', message: 'TEST' } }, lost = { route: PAYMENTS, stage: 'pending', reaskOf: 'first' };
+  const heldBack = (entries, sentAt) => reaskHeldBack({ delegatedCommandHandoffs: { ...entries, other: refused },
+    sellerRequests: Object.fromEntries(Object.entries({ ...sentAt, other: NOW }).map(([requestId, at]) => [sessionRequestKey(requestId), { sentAt: at }])) }, 'first', NOW);
+  assert.equal(heldBack({ first: refused }, { first: NOW - REASK_GAP_MS + 1 }), refused);
+  assert.equal(heldBack({ first: refused }, { first: NOW - REASK_GAP_MS }), null, 'the gap has passed');
+  assert.equal(heldBack({ first: refused, second: lost }, { first: 0, second: NOW - 1 }), refused, 'a lost ask counts as a send');
+  assert.equal(heldBack({ first: { ...lost, reaskOf: undefined }, second: lost }, { first: 0, second: NOW - 1 }), null, 'no answer without a result');
+  const [earlier, running, later] = [{ ...refused, revision: 1 }, { route: PAYMENTS, stage: 'answered', reaskOf: 'first', revision: 2 }, { ...refused, reaskOf: 'first', revision: 3 }];
+  assert.equal(heldBack({ first: earlier, second: running }, { first: 0, second: NOW - 1 }), null, 'the latest answer is no refusal');
+  assert.equal(heldBack({ first: earlier, second: running, third: later }, { first: 0, second: 0, third: NOW - 1 }), later, 'the latest answer gave no result again');
+  assert.equal(heldBack({ first: refused }, { first: NOW + 1 }), null, 'the clock was set back');
+  assert.equal(heldBack({ first: refused }, { first: undefined }), null, 'no time was saved');
+});
+
+test('a paid order stays open through every signed answer without a result, is asked again once per gap, and is delivered once', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0])), signatures = b.signatures();
+  const elsewhere = b.secondService().service, request = { operationId: p.id, token: p.token };
+  for (const [index, [status, error]] of NO_RESULT.entries()) {
+    const label = `${status} ${error}`, [requestId, { refusal }] = entriesOn(b, p).at(-1);
+    assert.deepEqual([sends(b), refusal.status, refusal.error], [index + 1, status, error], label);
+    assertPaidAndOpen(b, p, label);
+    // The seller's writes during the first claim moved the clock past its gap; every later answer comes at the time of its send.
+    const due = protocolOf(b, p).sellerRequests[sessionRequestKey(requestId)].sentAt + REASK_GAP_MS;
+    if (index > 0) {
+      await p.call('protocolRecheck');
+      b.advanceBoth(due - 1 - b.now());
+      if (index === 1) {
+        b.restart();
+        await elsewhere.protocolRecheck(request);
+      }
+      await p.call('protocolRecheck');
+      assert.equal(sends(b), index + 1, `${label}: nothing is sent inside the gap`);
+      assertPaidAndOpen(b, p, label);
+    }
+    const next = NO_RESULT[index + 1];
+    if (next) b.changeNext(PAYMENTS, refusing(b, ...next));
+    b.advanceBoth(Math.max(0, due - b.now()));
+    await p.call('protocolRecheck');
+  }
+  assertReceiptHeld(b, p);
+  const [[firstId, first], ...later] = entriesOn(b, p), payload = canonicalize(savedCommandBody(first).body.payload);
+  assert.equal(later.length, NO_RESULT.length, 'one new command per answer without a result');
+  for (const [, entry] of later) assert.deepEqual([entry.reaskOf, canonicalize(savedCommandBody(entry).body.payload)], [firstId, payload], 'it names the first command and carries its payload');
+  assert.equal(new Set(b.commandSends(PAYMENTS).map(({ requestId }) => requestId)).size, NO_RESULT.length + 1, 'every ask had its own command ID');
+  assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
+});
+
+test('a paid order that got no result and then the answer that its payment runs is asked again after the short pause, in the same call', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  b.changeNext(PAYMENTS, resignedAnswer(b, () => ({ status: 'held', reason: 'payment_in_progress' })));
+  b.advanceBoth(REASK_GAP_MS);
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 3, 'the refused claim, the ask that met the running payment and the next one');
+  assertReceiptHeld(b, p);
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+});
+
+test('a definite refusal, a signed rejection and a withheld payment are not asked again', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true });
+  const FINAL = [['409 payment_already_recorded', refusing(b, 409, 'payment_already_recorded')], ['408 peer_delegation_expired', refusing(b, 408, 'peer_delegation_expired')],
+    ['200 rejected', resignedAnswer(b, () => ({ status: 'rejected', reason: 'TEST rejected' }))],
+    ['503 with the cause explicit_resume_required', refusing(b, 503, 'seller_stopped', { cause: 'explicit_resume_required' })]];
+  const p = await answeredFirstClaim(b, FINAL[0][1]);
+  for (const [index, [label, change]] of FINAL.entries()) {
+    if (index > 0) {
+      // The same paid order with no payment command yet, so that this answer is the first one it gets.
+      const protocol = protocolOf(b, p), paid = entriesOn(b, p).map(([requestId]) => requestId);
+      const without = (map, keys) => Object.fromEntries(Object.entries(map).filter(([key]) => !keys.includes(key)));
+      b.seedProtocol(p.id, { delegatedCommandHandoffs: without(protocol.delegatedCommandHandoffs, paid), sellerRequests: without(protocol.sellerRequests, paid.map(sessionRequestKey)) });
+      b.changeNext(PAYMENTS, change);
+      await p.call('protocolRecheck');
+    }
+    const [[, entry]] = entriesOn(b, p), saved = canonicalize(entry);
+    assert.deepEqual([sends(b), entry.stage], [index + 1, 'answered'], `${label}: the answer is saved`);
+    for (const restart of [false, true]) {
+      if (restart) b.restart();
+      b.advanceBoth(REASK_GAP_MS);
+      await p.call('protocolRecheck');
+    }
+    assert.deepEqual([sends(b), entriesOn(b, p).map(([, kept]) => canonicalize(kept))], [index + 1, [saved]], `${label}: it stays the only answer`);
+  }
+  assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required', 'the withheld payment waits for the buyer\'s own act');
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+});
+
+test('a paid order whose saved commands are full sends nothing, stays open and still takes the answer to a command in flight', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, 503, 'operation_uncertain'));
+  const [[, sample]] = b.records(p.id), { sellerRequests } = protocolOf(b, p);
+  const added = Array.from({ length: MOST_REQUESTS - b.records(p.id).length }, (_, index) => sessionRequestKey(`TEST-filler-${index}`));
+  b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, ...Object.fromEntries(added.map((key) => [key, sample])) } });
+  for (const restart of [false, true]) {
+    if (restart) b.restart();
+    b.advanceBoth(REASK_GAP_MS);
+    await p.call('protocolRecheck');
+    assert.deepEqual([sends(b), b.records(p.id).length, entriesOn(b, p).length], [1, MOST_REQUESTS, 1], 'nothing is saved or sent');
+    assertPaidAndOpen(b, p, 'the total is full');
+  }
+  // One command fits again; the total is full while it is in flight, and its answer is taken.
+  const kept = { ...protocolOf(b, p).sellerRequests };
+  delete kept[added.at(-1)];
+  b.seedProtocol(p.id, { sellerRequests: kept });
+  const held = b.holdNext(PAYMENTS), asking = p.call('protocolRecheck');
+  await held.reached;
+  assert.equal(b.records(p.id).length, MOST_REQUESTS);
+  held.release();
+  await asking;
+  assertReceiptHeld(b, p);
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), protocolOf(b, p).stage], [2, 'delivered'], 'the receipt is read back with nothing sent');
+});
+
+test('a paid order saved with such an answer before the times of its sends were kept is asked again at the next check', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, 503, 'operation_uncertain'));
+  const [[firstId, first]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), stored = { ...sellerRequests[sessionRequestKey(firstId)] };
+  delete stored.sentAt;
+  b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [sessionRequestKey(firstId)]: stored } });
+  b.restart();
+  await p.call('protocolRecheck');
+  const [, [, second]] = entriesOn(b, p);
+  assert.deepEqual([sends(b), second.reaskOf, canonicalize(savedCommandBody(second).body.payload)], [2, firstId, canonicalize(savedCommandBody(first).body.payload)]);
+  assertReceiptHeld(b, p);
+});

@@ -63,12 +63,14 @@ import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs'
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from '../../src/dacs/seller-context-continuation.mjs';
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute } from '../../src/dacs/seller-context-route.mjs';
+import { createRefusalDiagnostics } from '../../src/seller-diagnostics.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
 import { createHostReadiness } from '../../src/readiness.mjs';
 import { wireJournalState } from '../../src/journal-directory-state.mjs';
 import { createPublicRoutes } from '../../src/public-routes.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
+import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
@@ -185,6 +187,7 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-http.mjs#createSellerAgentClient', () => createSellerAgentClient({ url: 'http://127.0.0.1:1', commitOnSignature: true })],
     ['src/dacs/seller-http.mjs#createSellerHttpHandler', (w) => w.context.handler],
+    ['src/dacs/seller-payment-dispatch.mjs#createPaymentDispatch', () => createPaymentDispatch({ agent: {}, now: () => 0, trackWork: (start) => start(), runRoute: async () => {}, send: async () => {}, uncertain: {} })],
     ['src/dacs/seller-http.mjs#createCompletedOutcomeReader', (w) => createCompletedOutcomeReader({ journal: w.context.wire.journal, seller: seller.claim })],
     ['src/dacs/seller-http.mjs#createOrdinaryCompletionPort', (w) => createOrdinaryCompletionPort({ journal: w.context.wire.journal, store: w.context.store, capacity: w.context.capacity })],
     ['src/dacs/answer-signers.mjs#createAnswerSigners', () => createAnswerSigners({ roles: { ...signer, readOnlyAnswerSigner: readOnlyRoleOf(signer) }, effectBoundary: testEffectBoundary().effectBoundary,
@@ -195,6 +198,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#createWireSellerContextRoute', (w) => w.context.route],
     ['src/dacs/seller-context-route.mjs#createSellerContextRoute', (w) => createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true })],
     ['src/dacs/seller-context-route.mjs#createSellerContextRecords', (w) => createSellerContextRecords({ listing: w.context.listing, admission: () => null, contextOutcome: () => null })],
+    ['src/seller-diagnostics.mjs#createRefusalDiagnostics', () => createRefusalDiagnostics(new Set(), () => 0)],
     ['src/kill-switch.mjs#createStopCheck', () => createStopCheck('/TEST-missing-data-directory')],
     ['src/readiness.mjs#createHostReadiness', () => createHostReadiness(Object.fromEntries(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending',
       'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],

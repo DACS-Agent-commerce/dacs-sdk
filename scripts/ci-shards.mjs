@@ -32,7 +32,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 7, client: 4, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 8, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -276,6 +276,7 @@ export const WEIGHTS = {
     "seller-approval-before-pass.test.mjs": 5.7,
     "seller-approval-job-caller.test.mjs": 8.3,
     "seller-bootstrap-authority.test.mjs": 3.8,
+    "seller-bundle-reask.test.mjs": 2,
     "seller-client-deadline.test.mjs": 0.5,
     "seller-commitment-pointer.test.mjs": 13.1,
     "seller-commitment-resume.test.mjs": 240,
@@ -310,7 +311,10 @@ export const WEIGHTS = {
     "seller-payment-evidence-final-checks.test.mjs": 101,
     "seller-payment-evidence-host.test.mjs": 76.9,
     "seller-payment-evidence-live-selection.test.mjs": 3.5,
+    "seller-payment-dispatch.test.mjs": 0.5,
+    "seller-payment-expiry.test.mjs": 48,
     "seller-payment-observation-callback.test.mjs": 13.1,
+    "seller-payment-pending.test.mjs": 16,
     "seller-payment-resume.test.mjs": 4,
     "seller-payment-retry.test.mjs": 13.6,
     "seller-payments-to-check.test.mjs": 20,
@@ -738,6 +742,7 @@ export const TEST_WEIGHTS = {
     "with delivery evidence enabled, withhold a real Deliverable and SettlementEvidence, contest the settlement in both orders before and after registration and after restart: settlement_collision on credit read, operation_uncertain to the buyer, zero broadcasts and no new evidence or delivery": 145.3,
     "another job's claim of the transfer of a job with a withheld Deliverable or SettlementEvidence is refused before and after a restart, keeps the withheld answer, and the resume delivers the first job": 90.9,
     "for Deliverable and SettlementEvidence, a stale or replaced fulfilment-fence owner or generation before the hook, an expired fence there, and an expiry at the final check refuse before registration or send nothing after it; an unchanged re-hold control broadcasts once": 309.2,
+    "a delivery evidence whose payments request expires inside its explicit resume is still sent once, and a new request reads the stored result": 33,
     "a payments resume killed between the durable claim and the registration leaves the proof consumed: replay registers nothing; a new explicit invocation with a fresh proof resumes the still-eligible Deliverable": 42.4,
     "with default host settings, a payments request carrying a fresh proof for a job whose only unsent evidence CREATE is the payment-evidence leg registers nothing with the reopen, leaves the proof unconsumed and answers as the same request without the header": 33.5,
     "a first payments request carrying a proof for a job that holds no withheld CREATE delivers as the same request without the header, with the proof unused": 53.6,
@@ -972,14 +977,14 @@ export const TEST_WEIGHTS = {
     "disabling publication holds absent prior work without a new CREATE and enabling resumes it once": 9.3,
     "a native delivery read whose signed projection conflicts with its receipt is held": 7.8,
     "a report nested past the storage CREATE depth is held before the permit is spent and recovers with corrected bytes": 8.5,
-    "payment recovery refuses delegation expiry during agent entry": 8.9,
-    "payment recovery refuses request expiry during agent entry": 8.9,
-    "payment recovery refuses delegation expiry during agent restore": 8.9,
-    "payment recovery refuses request expiry during agent restore": 8.8,
-    "payment recovery refuses delegation expiry during agent publish": 8.8,
-    "payment recovery refuses request expiry during agent publish": 8.7,
-    "payment recovery refuses delegation expiry during agent approval": 9.3,
-    "payment recovery refuses request expiry during agent approval": 9.2,
+    "payment recovery held during agent entry sends nothing after its delegation expired and its lease ended": 8.9,
+    "payment recovery held during agent entry finishes once after its request expired": 8.9,
+    "payment recovery held during agent restore sends nothing after its delegation expired and its lease ended": 8.9,
+    "payment recovery held during agent restore finishes once after its request expired": 8.8,
+    "payment recovery held during agent publish sends nothing after its delegation expired and its lease ended": 8.8,
+    "payment recovery held during agent publish finishes once after its request expired": 8.7,
+    "payment recovery held during agent approval sends nothing after its delegation expired and its lease ended": 9.3,
+    "payment recovery held during agent approval finishes once after its request expired": 9.2,
     "wire-payment-retained-work-before-finish": 26.3,
     "a default host frees the units of a purchase whose proposal the seller refused an hour after its admission, retaining no Agreement, and keeps them before": 1.4,
     "a default host frees the units of a purchase that stopped after its proposal once the Agreement deadline has passed": 3.1,
