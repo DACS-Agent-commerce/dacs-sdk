@@ -703,6 +703,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // The reads above can take a while: an approval that ended meanwhile is not asked for.
     operation = portalOperation(operationId, token);
     if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    assertPurchaseOpen();
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: approvalBinding(operation) });
   }
 
@@ -826,6 +827,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // A concurrent handoff may have saved first; its coordinates win.
       const existing = coordinates.get(operation.id);
       if (existing) return existing;
+      // The host may have stopped during the reads above.
+      assertPurchaseOpen();
       // The row this transaction writes, not the snapshot checked above, must still carry a usable receipt.
       protocol.assertSellerReceiptReservation(ops.get(operation.accountId, operation.id), networkFeeOs);
       assertNoUnresolved(t.buyer.wallet, operation.id);

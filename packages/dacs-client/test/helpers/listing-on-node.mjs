@@ -31,6 +31,6 @@ export function listingOnNode(seller, now, { listingId = 'TEST-listing' } = {}) 
   const stored = (change = {}) => () => Response.json({ success: true, data: listing, owner: seller.address, programName: listingId, ...change });
   const chain = createDemosChainReader({ rpcUrl: 'https://rpc.example.test', network: 'testnet',
     fetchImpl: async () => { node.reads += 1; return (node.answers.shift() ?? node.answer ?? stored())(); } });
-  return { node, stored, contentHash: contentHash(listing), changedListing: fixtureListing(seller, { listingId, now, title: 'TEST changed' }),
+  return { node, stored, listing, contentHash: contentHash(listing), changedListing: fixtureListing(seller, { listingId, now, title: 'TEST changed' }),
     verify: createListingVerifier({ directory, chain, now: () => node.now }).verify };
 }

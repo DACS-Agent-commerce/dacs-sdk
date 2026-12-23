@@ -33,6 +33,9 @@ const UNANSWERED = {
   'the node answers not found': ({ node }) => { node.answer = NOT_FOUND; },
   'the node is down': ({ node }) => { node.answer = DOWN; },
   'the node answers without the stored data': ({ node }) => { node.answer = () => Response.json({ success: true }); },
+  'the node answers with empty data': ({ node, stored }) => { node.answer = stored({ data: {} }); },
+  'the node answers with a part of the listing': ({ node, stored, listing }) => { node.answer = stored({ data: { ...listing, offering: {} } }); },
+  'the node answers with an unsigned listing': ({ node, stored, listing }) => { node.answer = stored({ data: { ...listing, signature: undefined } }); },
   'the node names no owner': ({ node, stored }) => { node.answer = stored({ owner: undefined }); },
   'the node names an unreadable owner': ({ node, stored }) => { node.answer = stored({ owner: 'TEST-unreadable' }); },
   'the directory does not list it': ({ node }) => { node.listed = false; },
@@ -85,6 +88,36 @@ for (const [when, answer] of [['is asked again', () => NOT_FOUND()], ['is read f
     late.unpaid();
   });
 }
+
+// The last reads before the approval is asked for and before the payment is handed out.
+test('a host that stops while the seller commitment is read again asks for no approval and hands nothing out', async (t) => {
+  const reader = standIns.commitmentReader, { readCommitment } = reader;
+  t.after(() => { reader.readCommitment = readCommitment; });
+  const stopping = (p) => async (...request) => { const answer = await readCommitment(...request); p.w.stop = true; return answer; };
+  const early = await listedPurchase(t);
+  reader.readCommitment = stopping(early);
+  assert.equal(await code(early.ask()), 'writes_stopped');
+  assert.equal(early.status(), 'awaiting_approval');
+  reader.readCommitment = readCommitment;
+  const late = await listedPurchase(t), challenge = await late.ask();
+  reader.readCommitment = stopping(late);
+  assert.equal(await code(late.approve(challenge)), 'writes_stopped');
+  assert.equal(late.status(), 'approved');
+  late.unpaid();
+});
+
+test('a host that stops while the wallet journal is read last hands nothing out', async (t) => {
+  const p = await listedPurchase(t), challenge = await p.ask(), { getAddressNonce } = p.w.chain, { journal } = p.w.native, { get } = journal;
+  let reads = 0;
+  p.w.chain.getAddressNonce = async (address) => {
+    journal.get = async (key) => { const entry = await get.call(journal, key); reads += 1; p.w.stop = true; return entry; };
+    return getAddressNonce(address);
+  };
+  assert.equal(await code(p.approve(challenge)), 'writes_stopped');
+  assert.ok(reads > 0);
+  assert.equal(p.status(), 'approved');
+  p.unpaid();
+});
 
 test('an approval window that ends while the listing is read asks for no approval', async (t) => {
   const p = await listedPurchase(t);
