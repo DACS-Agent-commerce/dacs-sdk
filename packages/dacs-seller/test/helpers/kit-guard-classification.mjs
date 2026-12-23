@@ -179,7 +179,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/deliverable.mjs': { effect: {  }, pure: ['createDevnetPurchasedReportProducer', 'isDevnetPurchasedReport'] },
   // Node qualification reads the host's deployment evidence, the packaged signed record and the node; it signs and sends nothing.
   'src/devnet-demo/deployment-qualification.mjs': { effect: {  }, pure: ['assertQualifiedDeployment', 'assertReleaseQualification', 'createVerifiedDeploymentEvidenceReader',
-    'lastNewOrderAt', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
+    'lastNewOrderAt', 'packagedDeploymentRecordEnd', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
