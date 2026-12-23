@@ -38,12 +38,13 @@ const read = (w, purchase, txHash) => w.service.verifyDeal({ accountId: w.accoun
 const usesOf = (w, purchase) => w.db.prepare('SELECT from_address, network, nonce, tx_hash FROM wallet_nonce_consumptions WHERE operation_id = ?').all(purchase.operationId).map((row) => ({ ...row }));
 
 // The node holds `hash` as `purchase`'s confirmed transfer, signed by the other key, with members replaced.
-function lands(w, purchase, hash, { signer = OTHER_KEY, observation = {}, content = {} } = {}) {
+function lands(w, purchase, hash, { signer = OTHER_KEY, observation = {}, body = {}, content = {} } = {}) {
   const coords = saved(w, purchase);
   w.node.answer(hash, { observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7, ...observation },
-    body: { hash, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), from: signer, ...content } } });
+    body: { hash, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), from: signer, ...content }, ...body } });
 }
 const MISMATCH = { observation: { amountOs: '7' } };
+const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a native transfer' } };
 
 test('another transfer signed by the other key on a cancelled purchase during a handoff: the handoff is still issued', async (t) => {
   const { w, next, earlier } = await openWorld(t);
@@ -70,6 +71,19 @@ for (const [branch, [{ owned, ...options }, answer, outcome]] of Object.entries(
   });
 }
 
+for (const [label, change] of Object.entries({ 'the chain is unavailable': { observation: { status: 'unavailable' } }, 'the transaction body is pending': { body: { status: 'pending' } },
+  'the transaction body failed': { body: { status: 'failed' } } })) {
+  test(`a number the other key used stays recorded with its signer, and not as the wallet's, when ${label} on the next read`, async (t) => {
+    const { w, earlier } = await openWorld(t);
+    lands(w, earlier, H1, NOT_A_PAYMENT);
+    assert.equal((await read(w, earlier, H1)).verification.slotConsumed, true);
+    lands(w, earlier, H1, change);
+    await read(w, earlier);
+    const { observation, reportedTxHash } = saved(w, earlier);
+    assert.deepEqual([reportedTxHash, observation.slotConsumed, observation.signedByAlternateKey, usesOf(w, earlier)], [H1, true, true, []]);
+  });
+}
+
 test('a payment the other key signed for one purchase leaves the next purchase open, and that one is still paid by its own payment', async (t) => {
   const { w, next, earlier: open } = await openWorld(t, { cancelled: false }), paid = reserve(w, next, 'TEST-paid');
   lands(w, paid, H1);
@@ -88,7 +102,7 @@ for (const [route, change, outcome, kept] of [
 ]) {
   test(`a cancelled purchase whose hash the other key signed is read again and ${route}`, async (t) => {
     const { w, next, earlier } = await openWorld(t);
-    lands(w, earlier, H1, { observation: { status: 'invalid', reason: 'TEST not a native transfer' } });
+    lands(w, earlier, H1, NOT_A_PAYMENT);
     assert.equal((await read(w, earlier, H1)).verification.outcome, 'invalid_observation');
     lands(w, earlier, H1, change);
     const { operation, verification } = await read(w, earlier);
