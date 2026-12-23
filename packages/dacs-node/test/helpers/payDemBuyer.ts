@@ -34,6 +34,7 @@ import { DacsPayDemDeadlinePassedError } from "../../src/payDemOrderDeadline.js"
 import {
   createDacsPayDemBuyerPaymentTrackV1,
   type DacsPayDemBuyerPaymentAuthorityV1,
+  loadDacsPayDemUnconfirmedPaymentV1,
   type DacsPayDemBuyerPaymentTrackOptionsV1,
 } from "../../src/payDemPayment.js";
 import { markDacsSdkPreparedPayDemRailV1 } from "../../src/payDemRailCapabilities.js";
@@ -387,6 +388,12 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
       start,
       startUntil: (step: Step, jobId = JOB_ID) => until(step, () => start(jobId)),
       paymentTrack: async (jobId = JOB_ID) => (await coordinator.getOrderStatus(jobId))?.tracks.payment,
+      /** What the buyer is shown about an order's payment while it stays unconfirmed after the deadline. */
+      async unconfirmedPayment(jobId = JOB_ID) {
+        const status = await coordinator.getOrderStatus(jobId);
+        if (status === null) throw new Error("expected an order that was started");
+        return loadDacsPayDemUnconfirmedPaymentV1(database, status);
+      },
       database: (): DacsNodeSqliteDatabase => database,
       storedPayment: (jobId = JOB_ID) => database.loadEffectInput("payment", payment(jobId).fence.idempotencyKey),
       /** Stores the payment of a started order as it is, optionally claimed by a worker that then stopped. */

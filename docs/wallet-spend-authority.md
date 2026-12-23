@@ -126,6 +126,23 @@ late worker permission to send.
   saving it, the hold can remain unresolved indefinitely. Once sending
   begins, the SDK requires proof of execution to settle the hold.
 
+### A payment still unconfirmed after its deadline
+
+When a check of a saved transfer remains indeterminate past the signed
+deadline, the SDK buyer reports `pay-dem-unconfirmed-after-deadline`.
+This includes a transfer the node cannot find and one without a readable
+nonce. The payment stays open and the wallet stays held. A later check
+can still settle the payment on proof of execution.
+
+The buyer service's `getOrderStatus(jobId)` includes `unconfirmedPayment`
+with `code`, `txHash` and this `message`:
+
+> Your payment was sent but can't be confirmed yet. Don't pay again. Your wallet stays locked. Check again with this transaction hash.
+
+A host using the coordinator directly can read the same fields with
+`loadDacsPayDemUnconfirmedPaymentV1(database, orderStatus)`. The hash
+comes from the saved checkpoint. Checking again sends no payment.
+
 ## Durable stores
 
 `createFsWalletSpendStateStoreV1()` is a host-local reference/manual store. It
@@ -339,6 +356,8 @@ again in any of them, and no other purchase should start from this wallet:
   broadcast. The hold stays and the buyer looks for the transfer.
 - `pay-dem-prepared-transfer-pending`: the node does not show the transfer as
   executed. The hold stays and the buyer keeps looking for the transfer.
+  After the deadline the SDK buyer reports `pay-dem-unconfirmed-after-deadline`
+  for this open payment.
 - `pay-dem-prepared-transfer-invalid`: the node shows the transfer as failed or
   with other facts. The hold stays and the purchase stops for an operator.
 - `pay-dem-absence-not-accepted`: the host's own `reconcile` answered that there

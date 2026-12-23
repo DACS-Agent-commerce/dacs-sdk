@@ -2,6 +2,7 @@ import { types as nodeTypes } from "node:util";
 
 import {
   combineWalletSpendEffectFenceV1,
+  PAY_DEM_UNCONFIRMED_AFTER_DEADLINE,
   payDemUnbegunHoldEnd,
   settlementKey,
   type PayDemPreparedTransfer,
@@ -48,6 +49,7 @@ import {
   type PayDemHoldOrderV1,
 } from "./payDemWalletHold.js";
 import { requireFreeDemWallet } from "./payDemWalletWait.js";
+import type { DacsLiveCommerceOrderStatusV1 } from "./multirailCoordinator.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -719,7 +721,7 @@ function walletClaimControl(
 }
 
 function buyerPaymentEffectId(
-  order: Readonly<FixedPricePayDemOrderRecord>,
+  order: Readonly<Pick<FixedPricePayDemOrderRecord, "localBindingHash" | "sdkJobs">>,
 ): string {
   return sha256Hex(canonicalize({
     localBindingHash: order.localBindingHash,
@@ -727,6 +729,25 @@ function buyerPaymentEffectId(
     track: "payment",
     roleLocalJob: order.sdkJobs.payment,
   }));
+}
+
+/** Read guidance for an open buyer payment. A missing or inconsistent payment record throws. */
+export function loadDacsPayDemUnconfirmedPaymentV1(
+  database: Readonly<DacsNodeSqliteDatabase>,
+  order: Readonly<DacsLiveCommerceOrderStatusV1>,
+) {
+  const track = order.tracks.payment;
+  if (order.role !== "buyer" || order.protocol.phase !== "pay-dem" || track?.state !== "indeterminate" ||
+      track.reasonCode !== PAY_DEM_UNCONFIRMED_AFTER_DEADLINE.code) return undefined;
+  const effectId = buyerPaymentEffectId(order);
+  const payment = capturePaymentInput(database.loadEffectInput("payment", effectId));
+  if (payment.jobId !== order.jobId || payment.orderBindingHash !== order.bindingHash ||
+      payment.orderLocalBindingHash !== order.localBindingHash) {
+    throw new DacsPayDemBuyerPaymentError("pay-dem-buyer-payment-order-mismatch");
+  }
+  const checkpoint = database.loadEffectCheckpoint("payment", effectId, PREPARED_CHECKPOINT);
+  const { txHash } = capturePrepared(checkpoint?.value, payment);
+  return Object.freeze({ ...PAY_DEM_UNCONFIRMED_AFTER_DEADLINE, txHash });
 }
 
 /** Read the exact completed native payment and its retained authority. */
@@ -1107,13 +1128,19 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           return captured;
         }
         if (holds === undefined ||
-            (captured.status === "operator-action" && captured.reasonCode !== CHECKPOINT_MISSING) ||
-            database.loadEffectCheckpoint("payment", fence.effectId, PREPARED_CHECKPOINT) !== undefined) {
+            (captured.status === "operator-action" && captured.reasonCode !== CHECKPOINT_MISSING)) {
           return captured;
+        }
+        const order = holdOrder(payment, wallet, fence.effectId);
+        if (database.loadEffectCheckpoint("payment", fence.effectId, PREPARED_CHECKPOINT) !== undefined) {
+          // The state stays as open as it is before the deadline; only the code says that the deadline has passed.
+          return captured.status === "indeterminate" && payDemDeadlinePassed(database, order.deadline)
+            ? Object.freeze({ ...captured, reasonCode: PAY_DEM_UNCONFIRMED_AFTER_DEADLINE.code })
+            : captured;
         }
         // No signed transfer was saved, so this database gave the node nothing.
         // It is not signed again; at the deadline the wallet says if it is unpaid.
-        const end = await holds.endAtDeadline(holdOrder(payment, wallet, fence.effectId));
+        const end = await holds.endAtDeadline(order);
         if (end === "not-held") return captured;
         return end === "ended"
           ? Object.freeze({ status: "operator-action" as const, reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID })

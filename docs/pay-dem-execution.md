@@ -329,6 +329,12 @@ the buyer never signs again. Once the signed deadline has passed, an order
 can end unpaid only if the wallet confirms that sending never began. A
 possible checkpoint keeps the hold. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
 
+When a check still cannot confirm the saved transfer after the signed
+deadline, the buyer track stays `indeterminate`. Its reason is
+`pay-dem-unconfirmed-after-deadline`. The service shows the saved hash,
+and the buyer can check the same transfer again. An executed transfer
+can settle on a later check. No second signature or broadcast is needed.
+
 The default observer does not require `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
 mempool admission re-deriving the edits from the body and refusing a mismatch

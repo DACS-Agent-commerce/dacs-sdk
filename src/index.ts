@@ -1431,6 +1431,7 @@ export {
   type D402PaymentRequirement,
   type D402SettlementResult,
   createPayDemRail,
+  PAY_DEM_UNCONFIRMED_AFTER_DEADLINE,
   PayDemIncludedNonceVisibilityError,
   payDemConfirmedNonceSlot,
   payDemConfirmedTotalDebitOs,

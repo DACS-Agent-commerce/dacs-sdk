@@ -5,6 +5,7 @@ import {
   createWalletSpendAuthorityV1,
 } from "@kynesyslabs/dacs";
 
+import { createDacsFixedPricePayDemBuyerReconciliationV1 } from "../src/fixedPricePayDemBuyerPayment.js";
 import { DacsLiveEffectInputControlError } from "../src/liveEffects.js";
 import {
   BETWEEN_PASSES_MS,
@@ -215,6 +216,134 @@ describe("a DEM payment that was handed to the node", { timeout: 60_000 }, () =>
       .toMatchObject({ state: "indeterminate", reasonCode: "pay-dem-absence-not-accepted" });
     expect(wallet.reconcile).not.toHaveBeenCalled();
     expect((await wallet.inspect()).activeEffects).toBe(1);
+  });
+});
+
+/** What the payment's track says after the deadline, and what the buyer is shown with it. */
+const AFTER_DEADLINE = { state: "indeterminate", reasonCode: "pay-dem-unconfirmed-after-deadline" };
+const SHOWN = {
+  code: "pay-dem-unconfirmed-after-deadline",
+  message: "Your payment was sent but can't be confirmed yet. Don't pay again. Your wallet stays locked. " +
+    "Check again with this transaction hash.",
+  txHash: CONFIRMED_HASH,
+};
+
+/** The payment is still open and locked, and the buyer is shown its hash with the text for after the deadline. */
+async function expectShownAfterDeadline(subject: Buyer): Promise<void> {
+  await expectLocked(subject, AFTER_DEADLINE);
+  expect(await subject.unconfirmedPayment()).toEqual(SHOWN);
+}
+
+/** The found payment settled the order, and nothing is shown about it any more. */
+async function expectSettledAfterDeadline(subject: Buyer): Promise<void> {
+  expect(await subject.paymentTrack()).toMatchObject({ state: "final", outcome: "success" });
+  expect(await subject.unconfirmedPayment()).toBeUndefined();
+  await expectSettledOnce(subject);
+}
+
+describe("a DEM payment that is unconfirmed after the order's deadline", { timeout: 60_000 }, () => {
+  it.each(UNKNOWN)("has its own code, text and hash only after the deadline while it is %s", async (_name, change) => {
+    const subject = await buyer();
+    await subject.start();
+    change(subject.node);
+    await subject.pass(2);
+    await expectLocked(subject, PENDING);
+    expect(await subject.unconfirmedPayment()).toBeUndefined();
+    subject.passDeadline();
+    await subject.pass(3);
+    await expectShownAfterDeadline(subject);
+  });
+
+  it("has the same code after the deadline while the node does not answer", async () => {
+    const subject = await buyer({
+      reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(() => Promise.reject(new Error("no answer"))),
+    });
+    await subject.start();
+    await subject.pass();
+    await expectLocked(subject, { state: "indeterminate", reasonCode: "pay-dem-chain-observation-unavailable" });
+    subject.passDeadline();
+    await subject.pass(2);
+    await expectShownAfterDeadline(subject);
+  });
+
+  it.each(UNKNOWN)("is settled once by a proof that arrives after it was shown as unconfirmed, %s", async (
+    _name, change,
+  ) => {
+    const subject = await buyer();
+    await subject.start();
+    change(subject.node);
+    subject.passDeadline();
+    await subject.pass(2);
+    await expectShownAfterDeadline(subject);
+    showExecuted(subject.node);
+    await subject.pass(2);
+    await expectSettledAfterDeadline(subject);
+  });
+
+  it.each(UNKNOWN)("keeps its code over a restart, %s", async (_name, change) => {
+    const subject = await buyer();
+    await subject.start();
+    change(subject.node);
+    subject.passDeadline();
+    await subject.restartBuyer();
+    await subject.pass(2);
+    await expectShownAfterDeadline(subject);
+    await subject.restartBuyer();
+    expect(await subject.unconfirmedPayment()).toEqual(SHOWN);
+    await subject.pass();
+    await expectShownAfterDeadline(subject);
+    showExecuted(subject.node);
+    await subject.restartBuyer();
+    await subject.pass(2);
+    await expectSettledAfterDeadline(subject);
+  });
+
+  it.each(UNKNOWN)("keeps its code when the clock is set back to before the deadline, %s", async (_name, change) => {
+    const subject = await buyer();
+    await subject.start();
+    change(subject.node);
+    subject.passDeadline();
+    await subject.pass();
+    subject.turnClockBack();
+    await subject.pass(2);
+    await expectShownAfterDeadline(subject);
+    await subject.restartBuyer();
+    await subject.pass();
+    await expectShownAfterDeadline(subject);
+    showExecuted(subject.node);
+    await subject.pass(2);
+    await expectSettledAfterDeadline(subject);
+  });
+
+  it.each(RECORDED_FAILED)("still stops for an operator when it is %s", async (_name, change) => {
+    const subject = await buyer();
+    await subject.start();
+    change(subject.node);
+    subject.passDeadline();
+    await subject.pass(2);
+    await expectLocked(subject, STOPPED);
+    expect(await subject.unconfirmedPayment()).toBeUndefined();
+  });
+
+  it("keeps the code of a host's own rail", async () => {
+    const subject = await buyer({ preparedRail: false });
+    await subject.start();
+    subject.passDeadline();
+    await subject.pass(2);
+    await expectLocked(subject, PENDING);
+    expect(await subject.unconfirmedPayment()).toBeUndefined();
+  });
+
+  it("keeps the time at which the host's own reconcile wants to be asked again", async () => {
+    let retryAt = 0;
+    const subject = await buyer({ reconcile: () => {
+      retryAt = Date.now() + 40 * BETWEEN_PASSES_MS;
+      return Promise.resolve({ status: "indeterminate", reasonCode: "host-node-busy", retryAt });
+    } });
+    await subject.start();
+    subject.passDeadline();
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject({ ...AFTER_DEADLINE, nextAttemptAt: retryAt });
   });
 });
 

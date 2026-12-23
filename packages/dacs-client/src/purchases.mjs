@@ -48,6 +48,7 @@ import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from
 import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
+import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
@@ -554,6 +555,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
     return neverPaid ? HANDOFF_NOT_ISSUED_HELP : purchaseNext(operation, chainMode);
   };
+  const guidanceFor = (operation, coords) => {
+    const payment = !diagnostic() && unconfirmedPayment(operation, coords, now);
+    return payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords?.observation?.chainMode) };
+  };
   const protocolFor = operation => (diagnostic() ? diagnosticProtocolView : protocolView)(operation,
     { now, enabled: config.deliveryDeadlineWatch === 'on' });
 
@@ -592,7 +597,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       approval: approval ? { signer: approval.signer_address, approvedAt: approval.approved_at, termsHash: approval.terms_hash } : null,
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
       approvalUrl: !diagnostic() && linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null,
-      next: nextFor(operation, coords?.observation?.chainMode),
+      ...guidanceFor(operation, coords),
       ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
       history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
     };
@@ -661,7 +666,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             commitmentOnChain: false,
           }
         : null,
-      next: nextFor(operation, observation?.chainMode),
+      ...guidanceFor(operation, coords),
       actionable: !diagnostic() && linkable(operation),
       ...(operation.terms.protocol ? { protocol: protocolFor(operation) } : {}),
     };
@@ -1401,11 +1406,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const stored = coordinates.get(operation.id)?.observation;
       const reconciled = usesNativeAgreementPayment(operation) && stored?.nativeNonceResolved === true && stored.txHash === observation.txHash;
       const consumed = observation.slotConsumed !== true && stored?.slotConsumed === true && stored.txHash === observation.txHash && !stored.mismatches?.length;
+      // Remember the deadline in the same transaction as the pointer check and observation.
+      const prior = stored?.txHash === observation.txHash && stored.paymentDeadlinePassed === true;
+      const payment = unconfirmedPayment(operation, {
+        reportedTxHash: observation.txHash, observation: { ...observation, paymentDeadlinePassed: prior },
+      }, now);
       recordObservation(operation.id, {
         ...observation,
+        ...(prior || payment ? { paymentDeadlinePassed: true } : {}),
         ...(reconciled ? { nativeNonceResolved: true } : {}),
         ...(consumed ? { slotConsumed: true, slotBlockNumber: stored.slotBlockNumber, slotConsumedCarried: true, signedByAlternateKey: stored.signedByAlternateKey } : {}),
       }, false);
+      if (payment) observation.unconfirmedPayment = payment;
     };
     const coords = coordinates.get(operation.id);
     // A recorded settlement is kept: return the stored evidence; never re-observe it away.

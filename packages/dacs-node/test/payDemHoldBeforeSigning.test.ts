@@ -27,7 +27,7 @@ import {
 
 const PAID = { state: "final", outcome: "success" };
 const UNPAID = { state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid" };
-const PENDING = { state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-pending" };
+const UNCONFIRMED_AFTER_DEADLINE = { state: "indeterminate", reasonCode: "pay-dem-unconfirmed-after-deadline" };
 const UNSIGNED_OPEN = { state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-checkpoint-missing" };
 const BEHIND_ANOTHER = { state: "pending-retry", reasonCode: "wallet-spend-concurrency-limit" };
 const HOLD_UNCLEAR = { state: "indeterminate", reasonCode: "wallet-spend-reconciliation-required" };
@@ -147,7 +147,7 @@ describe("a DEM payment whose worker stops", { timeout: 60_000 }, () => {
     expect(subject.record.sent).toEqual(sent);
     subject.passDeadline();
     await subject.pass(3);
-    expect(await subject.paymentTrack()).toMatchObject(PENDING);
+    expect(await subject.paymentTrack()).toMatchObject(UNCONFIRMED_AFTER_DEADLINE);
     expect(subject.hold()).toMatchObject({ stage });
     await expectWalletHeld(subject);
 
