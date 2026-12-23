@@ -301,6 +301,7 @@ export const WEIGHTS = {
     "seller-payment-observation-callback.test.mjs": 13.1,
     "seller-payment-resume.test.mjs": 4,
     "seller-payment-retry.test.mjs": 13.6,
+    "seller-payments-to-check.test.mjs": 20,
     "seller-policy-delivery-evidence.test.mjs": 0.5,
     "seller-publish-caller-checks.test.mjs": 190,
     "seller-publish-checks.test.mjs": 8.1,

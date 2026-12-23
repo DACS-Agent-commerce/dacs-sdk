@@ -523,10 +523,16 @@ transfer whose execution failed: [L2 in the TP-1 declaration](docs/testnet-profi
 currently covers the buyer rail only, and a composition review must separately
 qualify the seller observer before delivery.
 
-The native-send payload disambiguates the denomination fork:
-post-fork string amounts are OS (including an exactly matching numeric
-`content.amount` projection), while legacy numeric payload amounts are DEM and
-are converted at `1 DEM = 1,000,000,000 OS`. The payer is the transaction's
+The amount in the native send itself decides, and only canonical decimal text is
+readable there: it is that many OS. `content.amount` must name the same amount,
+as OS text, as an OS number or as a whole number of DEM
+(`1 DEM = 1,000,000,000 OS`); two readable amounts that do not agree make the
+observation `invalid`. A number in the send does not say its unit, so it proves
+no payment: the observation is `unavailable` with code `amount-unreadable` and
+the transfer's `payer` and `payee`, as it is for a missing or malformed amount.
+Payment intake then answers `indeterminate` with reason
+`demos-amount-unreadable`, or rejects the transfer when either account is not
+the order's. The payer is the transaction's
 ed25519 owner address (the account whose nonce and balance are mutated), not an
 alternate active signing key in `content.from`. It trusts the configured Demos
 RPC's confirmed-block view; applications requiring an independent
@@ -1125,7 +1131,7 @@ used without pulling in `demosdk`:
 | `@kynesyslabs/dacs/artifacts` | no | spine artifact types + validators |
 | `@kynesyslabs/dacs/identity` | no | CCI parsing + canonical Demos agent ClaimReference helpers |
 | `@kynesyslabs/dacs/listing/read-only` | no | signed Listing validation and Ed25519 verification, with no signing helpers |
-| `@kynesyslabs/dacs/seller/pay-dem-observer` | no | the read-only pay-dem transfer observer alone |
+| `@kynesyslabs/dacs/seller/pay-dem-observer` | no | the read-only pay-dem transfer observer and `readNativeSendAmount`, the rule it reads an amount by |
 
 The commerce coordinator is an explicit production x402 profile, not a generic
 `pay-*` dispatcher. It binds the supported Standard revision plus the verified

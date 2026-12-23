@@ -39,4 +39,5 @@ export const START_SOURCE_STORE_INVENTORY = Object.freeze([
   row('seller/sdk-agreements/{sessions,hashes,settlements}/<safe-id>.json', 'plain', 'optional', 'SDK fenced store'),
   row('seller/sdk-fulfilment/{sessions,hashes,settlements}/<safe-id>.json', 'plain', 'optional', 'SDK fenced store'),
   row('seller/sdk-receipts/{seller-receipts.json,seller-receipts.initialized}', 'plain', 'optional', 'SDK receipt store'),
+  row('seller/payments-to-check/<key>.json', 'plain', 'optional', 'seller payment intake'),
 ]);

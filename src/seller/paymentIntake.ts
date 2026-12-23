@@ -246,7 +246,15 @@ export type DestinationBindingResolution =
   | { disposition: "error"; reason: string; tier: 2 };
 
 export type DemosTransferObservation =
-  | { status: "pending" | "not-found" | "unavailable"; reason?: string }
+  | { status: "pending" | "not-found" | "unavailable"; reason?: string; code?: undefined }
+  | {
+      status: "unavailable";
+      reason?: string;
+      /** The node shows the included transfer and its two accounts, but not its amount in a readable form, so a person has to check it. */
+      code: "amount-unreadable";
+      payer: string;
+      payee: string;
+    }
   | { status: "failed"; reason?: string }
   | {
       status: "invalid";
@@ -1375,8 +1383,13 @@ function isDemosTransferObservationValue(
       value.status === "unavailable" || value.status === "failed" ||
       value.status === "invalid") {
     const placed = value.status === "invalid" && value.blockNumber !== undefined;
-    return hasOnlyKeys(value, ["status", "reason", ...(placed ? ["blockNumber"] : [])]) &&
+    const coded = value.status === "unavailable" && value.code !== undefined;
+    return hasOnlyKeys(value, [
+      "status", "reason", ...(placed ? ["blockNumber"] : []), ...(coded ? ["code", "payer", "payee"] : []),
+    ]) &&
       (!placed || isSafeUint(value.blockNumber)) &&
+      (!coded || (value.code === "amount-unreadable" &&
+        typeof value.payer === "string" && typeof value.payee === "string")) &&
       (value.reason === undefined || typeof value.reason === "string");
   }
   return value.status === "included" &&
@@ -2579,6 +2592,13 @@ export async function verifySellerPaymentIntake(
     if (observed.status !== "included") {
       if (observed.status === "failed") return reject("demos-transfer-failed");
       if (observed.status === "invalid") return reject("demos-transfer-invalid");
+      if (observed.status === "unavailable" && observed.code !== undefined) {
+        // Another account's transfer is not this order's payment, whatever its amount.
+        return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
+            normalizeDemosNativeAddress(observed.payee) === payeeAddress
+          ? indeterminate(`demos-${observed.code}`)
+          : reject("demos-transfer-party-or-identity-mismatch");
+      }
       return indeterminate(`demos-${observed.status}`);
     }
     const observedPayer = normalizeDemosNativeAddress(observed.payer);
