@@ -18,14 +18,15 @@ export const QUALIFIED_NODE_BUILDS = deepFreeze([
   // The approved testnet's node, commit e6af8f4 as deployed with local edits (dirty, accepted only for that chain). The digest
   // is of our own rebuild of that commit with its wstcp stage pinned to rust:1.99.1-slim@sha256:e6cd1d294a300601eaaa4a294b337e5f0826f427fb2d481e9f76e69e7981e244,
   // because the commit's unpinned stage no longer builds; nothing claims the deployed binary matches this digest.
-  { chainIdentity: 'd59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc', reportedVersion: '0.9.9 RC', commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9',
+  // `reportedVersion` is the `nodeVersion.version` of the node's `getNetworkInfo` answer; its `/version` page names another version.
+  { chainIdentity: 'd59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc', reportedVersion: '0.9.8', commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9',
     artifactSha256: 'c75d2b327254e70152de16747760c78415199e47a1e440e16a3ed2f27f8ae5fb', dirty: true, qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'],
     evidenceMaxAgeMs: 2_592_000_000 },
 ]);
 
 // The packaged record's SHA-256 and the deployer's raw Ed25519 key; both change only in a reviewed release. The key is a
 // testnet-only test key and proves nothing about mainnet: while it is the pin, every build and record must be the approved testnet's.
-export const PINNED_DEPLOYMENT_SHA256 = 'c504b401230874fc1918d5257b7850b1cd8859b5dcb879a30eaaed2d9446c1c0';
+export const PINNED_DEPLOYMENT_SHA256 = '2e7de649d88b0a3586a0bd73052f34fa2e18c8882d6d56b3a2fee07fb1825dbd';
 export const PINNED_DEPLOYER_PUBLIC_KEY = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
 const PINNED_DEPLOYER_KEY_TESTNET_ONLY = true;
 const APPROVED_TESTNET_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;

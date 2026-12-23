@@ -82,7 +82,7 @@ export function armRunDeadline({ clock, latch }) {
 export function assertFeeCeiling(value) {
   if (typeof value !== 'string' || !POSITIVE_OS.test(value)) throw refusal(TypeError, 'fee_ceiling_invalid', 'the fee ceiling must be a positive decimal OS amount');
   if (BigInt(value) > BigInt(PAID_WRITE_FEE_CEILING_OS)) {
-    throw refusal(RangeError, 'fee_ceiling_above_limit', `the fee ceiling is above the per-write limit of ${PAID_WRITE_FEE_CEILING_OS} OS`);
+    throw refusal(RangeError, 'fee_ceiling_above_limit', `the fee ceiling is above the limit of ${PAID_WRITE_FEE_CEILING_OS} OS`);
   }
   return value;
 }

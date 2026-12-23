@@ -9,24 +9,24 @@ import { join } from 'node:path';
 import { jsonResponse, scriptedNode } from './kit-wallet-session.mjs';
 import { installNoNetworkTrap } from './no-network-trap.mjs';
 import { completeConfig, sellerDataDirectory, writeConfig } from './listing-publish-world.mjs';
+import { DEPLOYMENT_OBSERVED_AT, recordedNetworkInfo } from './recorded-testnet-node.mjs';
 
 /** The balance the default node answers: exactly the default per-write ceiling, in OS. */
 export const CEILING_OS = '50000000000';
-/** The reviewed node version the packaged deployment record names. */
-export const REVIEWED_VERSION = '0.9.9 RC';
 /** The endpoint the packaged deployment record names, served here by the scripted node only. */
 export const RECORD_ENDPOINT = 'https://demosnode.discus.sh/';
 /** An instant one hour after the packaged deployment record's observation, inside its 30-day bound. */
-export const RECORD_NOW_MS = 1795759768000 + 3_600_000;
+export const RECORD_NOW_MS = DEPLOYMENT_OBSERVED_AT + 3_600_000;
 
 /** A node answer with `response`, in the node's own envelope. */
 export const nodeAnswer = (response) => jsonResponse(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));
 
 /**
  * A scripted TP-1 node for the doctor: identity reads from scriptedNode, `getAddressInfo` from `balance(call)` and `getNetworkInfo`
- * from `version`. `faults[message]` (a function of the call) answers instead when set. `calls` lists every message sent.
+ * as recorded from the testnet node, with `version` in place of its own when given. `faults[message]` (a function of the call)
+ * answers instead when set. `calls` lists every message sent.
  */
-export function doctorNode({ balance = () => ({ balance: CEILING_OS }), version = REVIEWED_VERSION, faults = {} } = {}) {
+export function doctorNode({ balance = () => ({ balance: CEILING_OS }), version, faults = {} } = {}) {
   const node = scriptedNode();
   node.intercept = async ({ call, init }) => {
     if (faults[call.message]) return faults[call.message]({ call, init });
@@ -34,7 +34,7 @@ export function doctorNode({ balance = () => ({ balance: CEILING_OS }), version 
       const answer = await balance(call);
       return answer instanceof Response ? answer : nodeAnswer(answer);
     }
-    if (call.message === 'getNetworkInfo') return nodeAnswer({ nodeVersion: { name: 'TEST-node', version, commit: 'c'.repeat(40), dirty: true } });
+    if (call.message === 'getNetworkInfo') return nodeAnswer(recordedNetworkInfo(version));
     return undefined;
   };
   return node;
