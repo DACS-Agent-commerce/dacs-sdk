@@ -275,18 +275,18 @@ test('for Deliverable and delivery SettlementEvidence, while the CREATE is withh
   }
 });
 
-// A second job claims the transfer a withheld Deliverable's or evidence's job shares with it, before the resume request, in each order
-// against a restart: claimed and then restarted, and restarted and then claimed. The first job's credit is contested either way.
-async function claimBeforeResume(t) {
+// The settlement of a withheld Deliverable's or evidence's job is contested before the resume request, in each order against a restart:
+// contested and then restarted, and restarted and then contested. The job's credit is contested either way.
+async function contestBeforeResume(t) {
   let jobs = 0;
   for (const [index, lane] of LANES.entries()) {
-    for (const order of ['claimed then restarted', 'restarted then claimed']) {
+    for (const order of ['contested then restarted', 'restarted then contested']) {
       const r = await resumeHostWorld(t);
-      const jobId = resumeJob(145 + 4 * index + jobs), secondJob = resumeJob(150 + 4 * index + jobs++);
+      const jobId = resumeJob(145 + 4 * index + jobs++);
       const address = lane.address(jobId);
-      await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
+      await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
       const before = r.effects();
-      if (order === 'claimed then restarted') { await r.payment(secondJob); await r.restart(); } else { await r.restart(); await r.payment(secondJob); }
+      if (order === 'contested then restarted') { r.world.contestSettlement(jobId); await r.restart(); } else { await r.restart(); r.world.contestSettlement(jobId); }
       r.clock.advance(PAST_LEASE_MS);
       const signatures = signatureCount(r);
       const answer = await r.payment(jobId, { resume: true, address });
@@ -297,6 +297,26 @@ async function claimBeforeResume(t) {
       assert.equal(signatureCount(r), signatures, `${lane.name} ${order}: nothing was signed`);
       assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
     }
+  }
+}
+
+// Another job claims the transfer of a withheld Deliverable's or evidence's job before and after a restart: it is refused, the withheld
+// answer stays as it was, and the explicit resume sends the retained CREATE once and delivers.
+async function claimByAnotherBeforeResume(t) {
+  for (const [index, lane] of LANES.entries()) {
+    const r = await resumeHostWorld(t);
+    const jobId = resumeJob(150 + 2 * index), secondJob = resumeJob(151 + 2 * index), address = lane.address(jobId);
+    const retained = await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
+    for (const restart of [false, true]) {
+      if (restart) await r.restart();
+      const refused = await r.payment(secondJob);
+      assert.deepEqual([refused.status, refused.body.status, refused.body.reason, refused.body.otherJobId], [200, 'rejected', 'payment_belongs_to_another_order', jobId], `${lane.name}: ${JSON.stringify(refused.body)}`);
+      r.clock.advance(PAST_LEASE_MS);
+      await assertWithheld(r, jobId, await r.payment(jobId), address);
+    }
+    r.clock.advance(PAST_LEASE_MS);
+    await assertResumed(r, jobId, lane, { address, retained });
+    for (const other of LANES) assert.deepEqual(r.broadcasts(secondJob, other.address(secondJob)), [], `${lane.name}: the other job gets no ${other.name}`);
   }
 }
 
@@ -320,31 +340,30 @@ async function leaseEndsInsideResume(t) {
   }
 }
 
-// A second job's claim on the shared transfer, made at the first node request after the reopen's dispatch started or while the
+// A contest of the settlement, made at the first node request after the reopen's dispatch started or while the
 // reopen's final authority read is pending: the explicit resume answers 503 operation_uncertain with zero broadcasts and no new
 // signature, evidence or delivery.
-async function claimInsideResume(t) {
+async function contestInsideResume(t) {
   const observed = [];
   for (const [index, lane] of LANES.entries()) {
     for (const [at, point] of REOPEN_POINTS.entries()) {
       const r = await resumeHostWorld(t);
-      const jobId = resumeJob(170 + 2 * index + at), secondJob = resumeJob(175 + 2 * index + at), address = lane.address(jobId);
-      await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
+      const jobId = resumeJob(170 + 2 * index + at), address = lane.address(jobId);
+      await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
       r.clock.advance(PAST_LEASE_MS);
       const before = r.effects(), signatures = signatureCount(r);
-      // The second job's payments request claims the transfer the first job's Deliverable or evidence is bound to.
-      const claim = await atReopen(r, jobId, address, point, () => r.payment(secondJob));
+      const contest = await atReopen(r, jobId, address, point, () => r.world.contestSettlement(jobId));
       const answer = await r.payment(jobId, { resume: true, address });
-      claim.remove();
-      observed.push({ lane: lane.name, point, claimed: claim.fired(), answer: [answer.status, answer.body.error, answer.buyerClass], proofUsed: r.ledgerHas(answer.proof),
+      contest.remove();
+      observed.push({ lane: lane.name, point, contested: contest.fired(), answer: [answer.status, answer.body.error, answer.buyerClass], proofUsed: r.ledgerHas(answer.proof),
         broadcasts: r.effects().broadcastTx - before.broadcastTx, signatures: signatureCount(r) - signatures, eligibility: await r.eligibility(jobId, address) });
     }
   }
-  // The claim lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
+  // The contest lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
   // contested and refuses before the broadcast. At the final authority read that check runs as the broadcast's RPC header is signed,
   // after the transport marked the send started, so the CREATE then reads back only.
   const eligibility = { reopen: 'never-transmitted', authority: 'earlier-possible' };
-  assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, claimed: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
+  assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, contested: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
     broadcasts: 0, signatures: 0, eligibility: eligibility[point] }))));
 }
 
@@ -417,9 +436,13 @@ async function leaseEndsAtAuthorityRead(t) {
 // A row of the required list runs its scenarios in order; one run of a payments world takes seconds, so the row's own limit is longer.
 const SCENARIOS_TEST = { timeout: 1_200_000 };
 
-test('with delivery evidence enabled, withhold a real Deliverable and SettlementEvidence, introduce a second admissible claim for the settlement in both orders before and after registration and after restart: settlement_collision on credit read, operation_uncertain to the buyer, zero broadcasts and no new evidence or delivery', SCENARIOS_TEST, async (t) => {
-  await claimBeforeResume(t);
-  await claimInsideResume(t);
+test('with delivery evidence enabled, withhold a real Deliverable and SettlementEvidence, contest the settlement in both orders before and after registration and after restart: settlement_collision on credit read, operation_uncertain to the buyer, zero broadcasts and no new evidence or delivery', SCENARIOS_TEST, async (t) => {
+  await contestBeforeResume(t);
+  await contestInsideResume(t);
+});
+
+test('another job\'s claim of the transfer of a job with a withheld Deliverable or SettlementEvidence is refused before and after a restart, keeps the withheld answer, and the resume delivers the first job', SCENARIOS_TEST, async (t) => {
+  await claimByAnotherBeforeResume(t);
 });
 
 test('for Deliverable and SettlementEvidence, a stale or replaced fulfilment-fence owner or generation before the hook, an expired fence there, and an expiry at the final check refuse before registration or send nothing after it; an unchanged re-hold control broadcasts once', SCENARIOS_TEST, async (t) => {

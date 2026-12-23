@@ -16,6 +16,7 @@ import { EVIDENCE_SIGNATURE, OTHER_TX, PAYMENT_TX, WORK_SAVE_SIGNATURE, fixtureP
 import { DELEGATION_MS, T0, nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { killAndReopen } from './helpers/payment-restart-process.mjs';
 import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
+import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
 
 // The deadline of one bounded source read, and the bound on a test that waits for a product step to reach a hook.
 const SOURCE_READ_TIMEOUT_MS = 10000;
@@ -321,9 +322,9 @@ test('a payment whose settlement credit is withdrawn just before its evidence is
   const w = await fixturePaymentWorld(t);
   await cutAtEvidenceSignature(w);
   const signedAtCut = w.evidenceSignatures();
-  // Another job claims the same transfer: the settlement is contested and this job loses its credit.
+  // Another payment phase of the job claims the same transfer: the settlement is contested and the job loses its credit.
   const { settlementId } = w.work().intake;
-  await w.f.store.withJob(w.otherJobId, () => w.f.store.bindSettlement(settlementId, w.otherJobId, { jobId: w.otherJobId, phaseIndex: 2 }));
+  await w.f.store.withJob(w.jobId, () => w.f.store.bindSettlement(settlementId, w.jobId, { jobId: w.jobId, phaseIndex: 3 }));
   w.lapse();
   const withheld = await w.pay();
   assert.deepEqual([withheld.status, withheld.body.error], [503, 'operation_uncertain']);
@@ -443,11 +444,10 @@ for (const restart of [false, true]) for (const [label, answer] of [
 }
 
 test('a native payment whose settlement credit is withdrawn before the wallet signs signs and sends nothing', async (t) => {
-  const w = await nativePaymentWorld(t), p = await w.purchase(), other = await w.purchase(), txHash = p.pay();
+  const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();
   await cutBeforeWalletSignature(w, p, txHash);
   const signedAtCut = w.counts.evidenceSignatures;
-  // Another job takes the transfer's settlement, so this job loses its credit.
-  await w.withdrawCredit(p, other.jobId);
+  await w.withdrawCredit(p);
   const withheld = await p.claim(txHash);
   assert.notEqual(withheld.status, 'payment-evidenced');
   assert.equal(nativeStateOf(w, p), 'pending');
@@ -889,9 +889,9 @@ function pausableResponseSigner() {
   return { signer, stop };
 }
 
-test('a settlement collision during response signing withholds the completed answer', { timeout: TEST_TIMEOUT_MS }, async (t) => {
-  for (const replay of [false, true]) {
-    const w = await fixturePaymentWorld(t), label = replay ? 'replay of a completed payment' : 'first completion';
+test('a settlement contested during response signing withholds the completed answer, and another job\'s claim then does not', { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  for (const contested of [false, true]) for (const replay of [false, true]) {
+    const w = await fixturePaymentWorld(t), label = `${replay ? 'replay of a completed payment' : 'first completion'}, contested ${contested}`;
     const { signer, stop } = pausableResponseSigner();
     // The wire's answer passes run over a boundary whose stop check counts its calls: each answer's pass checks it before the fence.
     // `reachStopCheck` resolves when the next answer's pass makes that check, so the wait is on the product step, not a turn count.
@@ -920,9 +920,17 @@ test('a settlement collision during response signing withholds the completed ans
       const competingAnswer = w.pay({ id: w.otherJobId });
       await nextCheck;
       assert.equal(stopChecks.count, checked + 1, `${label}: the competing answer's pass waits for the fence while the answer is being signed`);
+      if (contested) contestSettlement({ path: join(w.f.dir, 'seller-state.sqlite'), sign: seller.signBytes }, w.jobId);
       signing.release();
       const competing = await competingAnswer;
-      assert.deepEqual([competing.status, competing.body.status, competing.body.reason], [200, 'indeterminate', 'settlement-collision'], `${label}: the competing job is told of the collision`);
+      assert.deepEqual([competing.status, competing.body], [200, refusedForAnotherOrder(w.jobId)], `${label}: the competing job is refused`);
+      assert.deepEqual([w.evidenceCreates(w.otherJobId), w.deliverableWrites(w.otherJobId), w.deliveryEvidenceWrites(w.otherJobId)], [0, 0, 0], `${label}: the competing job gets no evidence or delivery`);
+      if (!contested) {
+        const answered = await answering;
+        assert.deepEqual([answered.status, answered.body.status], [200, 'delivered'], `${label}: the first job is answered: ${answered.text}`);
+        assert.equal(stateOf(w), 'completed', label);
+        return;
+      }
       const withheld = await answering;
       assert.deepEqual([withheld.status, withheld.body.error], [503, 'operation_uncertain'], `${label}: the completed answer is withheld: ${withheld.text}`);
       assert.equal(withheld.signed, true, `${label}: the refusal is signed`);
@@ -931,10 +939,9 @@ test('a settlement collision during response signing withholds the completed ans
         assert.equal(stateOf(w), 'pending', `${label}: the attempt stays open`);
         assert.deepEqual(paymentCompletions(w), [], `${label}: no outcome is recorded`);
       }
-      assert.deepEqual([w.evidenceCreates(w.otherJobId), w.deliverableWrites(w.otherJobId), w.deliveryEvidenceWrites(w.otherJobId)], [0, 0, 0], `${label}: the competing job gets no evidence or delivery`);
       assert.throws(() => w.agent.assertSettlementCredit(w.jobId), { code: 'settlement_collision' }, `${label}: the first job lost its credit`);
     });
-    assert.deepEqual([w.evidenceCreates(), w.deliverableWrites(), w.deliveryEvidenceWrites()], [1, 1, 1], `${label}: the effects done before the collision are kept and nothing is added`);
+    assert.deepEqual([w.evidenceCreates(), w.deliverableWrites(), w.deliveryEvidenceWrites()], [1, 1, 1], `${label}: the first job was delivered once`);
   }
 });
 

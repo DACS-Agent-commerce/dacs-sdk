@@ -608,11 +608,9 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),
-    /** Another job takes the transfer's settlement, so this job loses its settlement credit. */
-    withdrawCredit: (p, otherJobId) => inDurableState((state) => state.withJob(p.jobId, (session) => {
-      const { settlementId } = session.nativeEvidenceWork.intake;
-      return state.withJob(otherJobId, () => state.bindSettlement(settlementId, otherJobId, { jobId: otherJobId, phaseIndex: 2 }));
-    })),
+    /** Another payment phase of the job claims the transfer's settlement too, so the job loses its settlement credit. */
+    withdrawCredit: (p) => inDurableState((state) => state.withJob(p.jobId, (session) =>
+      state.bindSettlement(session.nativeEvidenceWork.intake.settlementId, p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex + 1 }))),
     receiptsFile,
     wireState: (p) => { const journal = openWireRequestJournal(join(dataDirectory, 'wire-journal'), { leaseMs: JOURNAL_LEASE_MS, clock }); return inspectWireOperation(journal, { seller: sellerKey.claim, jobId: p.jobId, path: PAYMENTS_PATH }); },
     evidenceCreates: (p) => createsAt(core.paymentEvidenceAddress(p.jobId, p.payout.railId, p.payout.phaseIndex)),
