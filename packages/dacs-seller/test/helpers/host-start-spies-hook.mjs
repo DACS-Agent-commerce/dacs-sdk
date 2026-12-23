@@ -22,8 +22,11 @@ const edits = (spyUrl) => [
   ["import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';", `import { acquireSellerStateLock } from '${spyUrl}';`],
   ["import { watchStartupAbort } from './host-startup-abort.mjs';", `import { watchStartupAbort } from '${spyUrl}';`],
   ['lease = phases.own(ownership);', 'lease = phases.own(ownership); spiedRecords.signals.push(lease.signal); spiedRecords.hostLeases.push(lease);'],
-  ['drain: () => Promise.allSettled([...pending].map((entry) => entry.work)),',
-    'drain: () => (spiedFaults.artifactDrain === null ? Promise.allSettled([...pending].map((entry) => entry.work)) : Promise.reject(spiedFaults.artifactDrain)),'],
+  ["import { boundedArtifactReads } from './bounded-artifact-reads.mjs';", `import { boundedArtifactReads as spiedArtifactReads } from './bounded-artifact-reads.mjs';
+function boundedArtifactReads(...args) {
+  const artifact = spiedArtifactReads(...args);
+  return { ...artifact, drain: () => (spiedFaults.artifactDrain === null ? artifact.drain() : Promise.reject(spiedFaults.artifactDrain)) };
+}`],
 ];
 
 /** Serves the spied copy of the host with its edits; every other module loads unchanged. Throws if an edit's text is not found once. */
