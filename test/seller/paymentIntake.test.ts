@@ -1554,15 +1554,95 @@ describe("verifySellerPaymentIntake", () => {
     expect(requestedVersion).toBe(7);
   });
 
-  it("rejects a transaction included before commitment even if finalized later", async () => {
+  it("accepts this order's own payment when its chain's clock is behind the commitment's", async () => {
     const ctx = makeContext("pay-x402");
     if (ctx.x402Observation.status !== "finalized") throw new Error("fixture");
     ctx.x402Observation.includedAt = 500;
     ctx.x402Observation.finalityObservedAt = 5_000;
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "verified", fulfilment: "claim", sessionBinding: "established",
+    });
+  });
+
+  it.each([[400, false], [60_000, false], [60_000, true]] as const)(
+    "reuses a bound claim with inclusion %i ms earlier and earlier depth %s",
+    async (offset, earlyDepth) => {
+      const store = createInMemorySellerReceiptStore();
+      for (const fulfilment of ["claim", "already-claimed"]) {
+        const ctx = makeContext("pay-x402", store);
+        ctx.committed.commitment.committedAt = 61_000;
+        (ctx.agreement.terms as Record<string, unknown>).deadline = 70_000;
+        ctx.listing.validity.notAfter = 80_000;
+        repinListing(ctx);
+        Object.assign(ctx.x402Observation, {
+          includedAt: 61_000 - offset, finalityObservedAt: earlyDepth ? 2_000 : 65_000,
+        });
+        const result = await verifySellerPaymentIntake(ctx.input, ctx.deps);
+        expect(result, result.reason).toMatchObject({
+          disposition: "verified", fulfilment, sessionBinding: "established",
+        });
+      }
+    },
+  );
+
+  it("keeps the inclusion bound without an established session binding", async () => {
+    const ctx = makeContext("pay-x402");
+    if (ctx.x402Observation.status !== "finalized") throw new Error("fixture");
+    ctx.x402Observation.includedAt = 500;
+    ctx.x402Observation.finalityObservedAt = 5_000;
+    ctx.x402Observation.sessionBinding = { kind: "absent" };
 
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
       disposition: "rejected",
       reason: "payment-before-finalized-commitment",
+    });
+  });
+
+  it("keeps the inclusion bound for saved receipts without sessionBinding", () => {
+    const claim = receiptClaim({ settlementId: `evm:84532:${"cd".repeat(32)}:2` });
+    const authorization = {
+      ...claim.authorization,
+      commitment: { ...claim.authorization.commitment, finalizedAt: 1_000 },
+      settlementIdentity: { ...claim.authorization.settlementIdentity, includedAt: 500 },
+    };
+    expect(isValidSellerReceiptClaim({ ...claim, authorization })).toBe(false);
+    expect(isValidSellerReceiptClaim({ ...claim, authorization: {
+      ...authorization, sessionBinding: "established",
+    } })).toBe(true);
+  });
+
+  it.each([
+    ["nonce", { sessionBinding: { kind: "eip3009", nonce: x402Eip3009Nonce("other", PAYMENT_PHASE_INDEX) } },
+      "x402-session-binding-mismatch"],
+    ["amount", { amountBaseUnits: "2499999" }, "payment-amount-mismatch"],
+    ["payer", { payer: PAYEE }, "x402-transfer-party-or-identity-mismatch"],
+    ["payee", { payee: PAYER }, "x402-transfer-party-or-identity-mismatch"],
+    ["asset", { asset: { contract: PAYER, symbol: "USDC", decimals: 6 } }, "x402-asset-mismatch"],
+    ["depth", { confirmations: 2 }, "x402-finality-mismatch"],
+  ] as const)("checks the %s on an earlier x402 inclusion", async (_field, change, reason) => {
+    const ctx = makeContext("pay-x402");
+    Object.assign(ctx.x402Observation, { includedAt: 600 }, change);
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "rejected", fulfilment: "none", reason,
+    });
+  });
+
+  it("reserves an earlier included transfer for one order across restarts", async () => {
+    const prior = receiptClaim({
+      settlementId: `evm:84532:${"cd".repeat(32)}:2`, jobId: "other", observedAt: 600,
+    });
+    const ctx = makeContext("pay-x402", createInMemorySellerReceiptStore([prior]));
+    Object.assign(ctx.x402Observation, { includedAt: 600 });
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "rejected", fulfilment: "none", reason: "settlement-identity-replay",
+    });
+  });
+
+  it("retains the DEM commitment time bound", async () => {
+    const ctx = makeContext("pay-dem");
+    Object.assign(ctx.demosObservation, { includedAt: 600 });
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "rejected", fulfilment: "none", reason: "payment-before-finalized-commitment",
     });
   });
 

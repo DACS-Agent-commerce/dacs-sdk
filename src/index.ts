@@ -1857,3 +1857,5 @@ export {
 } from "./artifacts/index.js";
 
 export { jid1AttestationAddress, jid1PaymentEvidenceAddress, jid1RatingAddress, jid1BundleAddress } from "./canonical/jid1Addressing.js";
+
+export { paymentTimeIsInOrder } from "./agent/deliveryBlockOrder.js";

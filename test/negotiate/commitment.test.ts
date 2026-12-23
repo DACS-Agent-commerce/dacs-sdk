@@ -614,6 +614,26 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
     expect(submits).toBe(0);
   });
 
+  test("requires the same Agreement hash when resuming the same jobId", async () => {
+    const fixture = await agreementFixture();
+    const first = await commitFixedPriceAgreement(commitmentInput(fixture), provider(), verifySignature);
+    const { signature: _signature, ...unsigned } = finalityRecord(first);
+    const other = await signComponentArtifact(
+      { ...unsigned, agreementHash: "a".repeat(64) },
+      FINALITY_COMMITMENT_SEPARATOR,
+      {
+        algorithm: "ed25519",
+        signer: ORCHESTRATOR,
+        sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(ORCHESTRATOR_SEED)),
+      },
+    );
+    let submits = 0;
+    await expect(commitFixedPriceAgreement(
+      commitmentInput(fixture), provider({ present: anchored(other), onSubmit: () => { submits++; } }), verifySignature,
+    )).rejects.toThrow(/binds different .*session content/);
+    expect(submits).toBe(0);
+  });
+
   test("rejects a validly signed resumed record with buyer and seller positions swapped", async () => {
     const fixture = await agreementFixture();
     const first = await commitFixedPriceAgreement(

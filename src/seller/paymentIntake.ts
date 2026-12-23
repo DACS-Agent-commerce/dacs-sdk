@@ -1,3 +1,4 @@
+import { paymentTimeIsInOrder } from "../agent/deliveryBlockOrder.js";
 import { randomBytes } from "node:crypto";
 
 import type {
@@ -1572,8 +1573,7 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
     ) === null) ||
     !isValidPaymentEvidenceInput(evidenceInput) ||
     evidenceInput.jobId !== value.jobId ||
-    evidenceInput.observedAt !== value.observedAt ||
-    evidenceInput.observedAt < authorization.commitment.finalizedAt
+    evidenceInput.observedAt !== value.observedAt
   ) return false;
 
   const identity = authorization.settlementIdentity;
@@ -1593,7 +1593,10 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
         identity.kind !== "evm" || !isSafeUint(identity.chainId) || identity.chainId === 0 ||
         typeof identity.txHash !== "string" || canonicalTxHash(identity.txHash) === null ||
         !isSafeUint(identity.logIndex) || !isSafeUint(identity.includedAt) ||
-        identity.includedAt < authorization.commitment.finalizedAt ||
+        !paymentTimeIsInOrder(identity.kind, authorization.sessionBinding,
+          evidenceInput.observedAt, authorization.commitment.finalizedAt) ||
+        !paymentTimeIsInOrder(identity.kind, authorization.sessionBinding,
+          identity.includedAt, authorization.commitment.finalizedAt) ||
         identity.includedAt > evidenceInput.observedAt ||
         (txRef.kind !== "x402" && txRef.kind !== "x402-event") ||
         txRef.chainId !== identity.chainId ||
@@ -2821,11 +2824,6 @@ export async function verifySellerPaymentIntake(
       observed.finalityObservedAt < observed.includedAt) {
     return reject("x402-finality-mismatch");
   }
-  if (observed.includedAt < committed.commitment.committedAt) {
-    return reject("payment-before-finalized-commitment");
-  }
-  if (observed.finalityObservedAt > agreement.terms.deadline) return reject("payment-after-deadline");
-
   let sessionBinding: SellerSessionBindingGuarantee = "not-established";
   if (!isRecord(observed.sessionBinding) ||
       typeof observed.sessionBinding.kind !== "string") {
@@ -2870,6 +2868,11 @@ export async function verifySellerPaymentIntake(
     default:
       return verifierError("x402-session-binding-unsupported");
   }
+
+  if (!paymentTimeIsInOrder("evm", sessionBinding, observed.includedAt, committed.commitment.committedAt)) {
+    return reject("payment-before-finalized-commitment");
+  }
+  if (observed.finalityObservedAt > agreement.terms.deadline) return reject("payment-after-deadline");
 
   const settlementId = canonicalSellerSettlementId({
     kind: "evm",

@@ -1,5 +1,19 @@
 import { isAnchorReceipt } from "../artifacts/validators.js";
 import { isRecord } from "../internal/isRecord.js";
+import type { SellerSessionBindingGuarantee } from "../seller/paymentIntake.js";
+
+/**
+ * An established order binding orders an EVM payment across chains.
+ * Without it, including on older receipts, time is the only available lower bound.
+ */
+export function paymentTimeIsInOrder(
+  kind: "evm" | "demos",
+  binding: SellerSessionBindingGuarantee | undefined,
+  paymentTime: number,
+  committedAt: number,
+): boolean {
+  return (kind === "evm" && binding === "established") || paymentTime >= committedAt;
+}
 
 /** The chain facts of a verified payment that order its delivery. */
 interface PaidPurchase {
