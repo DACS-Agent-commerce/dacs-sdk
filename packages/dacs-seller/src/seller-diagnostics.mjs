@@ -23,6 +23,8 @@ const DIAGNOSTIC_CODES = new Set([
   'seller_stop_observed',
   // An observed stop whose operation suspension could not be recorded, and an acknowledged resume whose clear was lost (dacs/effect-boundary.mjs).
   'seller_suspension_unrecorded', 'seller_suspension_resume_lost',
+  // An order's record of payments to check that could not be changed (dacs/payments-to-check.mjs).
+  'seller_payment_record_failed',
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',

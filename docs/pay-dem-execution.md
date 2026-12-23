@@ -294,6 +294,17 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
+The default observer reads the amount from the native send itself
+(`content.data[1].args[1]`). Canonical decimal text there is that many OS, and
+`content.amount` must name the same amount, as OS text, as an OS number or as a
+whole number of DEM. Two readable amounts that do not agree make the observation
+`invalid`. A number in the send does not say whether it counts OS or DEM, so it
+proves no payment: the observation is `unavailable` with code
+`amount-unreadable`, as it is when either amount is missing or malformed. Seller
+intake then answers `indeterminate` with reason `demos-amount-unreadable`, and a
+later read of the same transfer is judged on its own. The seller package keeps
+such a payment for its operator; see "Payments to check" in its README.
+
 The default observer does not check `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
 mempool admission re-deriving the edits from the body and refusing a mismatch
@@ -319,7 +330,7 @@ which the seller's deployment check accepts next to 61b8e75:
 | `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
 | A failure of the node's own status lookup is answered `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk hands back only `response`. The Demos adapter's write wait reads exactly that answer as no information for that poll, like a transport failure, so it still reads the row in the same poll and keeps polling to its deadline. Other `error` answers, such as `Missing or invalid 'hash' field` or `Unknown message`, still stop the write as `demos-write-unresolved`. | `src/libs/network/routines/nodecalls/getTransactionStatus.ts` at e6af8f4 |
 | A transaction record's `status` is `confirmed`, `failed` or `pending`. | `src/utilities/constants.ts` (`TRANSACTION_STATUS`) |
-| `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail accepts both. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
+| `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail and the default observer accept both, beside the send's own amount as decimal text. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
 | `getTxByHash` for an unknown hash returns `{result: 400, response: "error"}` at 61b8e75 and `{result: 404, response: null}` at 52e2e569. The bounded record reader refuses either non-200 result as a failed read; the rail polls again. demosdk's `getTxByHash` hands back only `response`, so the Demos adapter's write wait sees `"error"` or `null`. It accepts only `null` as "no row yet": the 52e2e569 answer, and the one node2 gives in `test/substrate/fixtures/demos-node-replies/write-lifecycle/`. Against a build that answers `"error"`, as 61b8e75 did, it stops the write as `demos-write-unresolved` at its first poll, including a write that is still pending; it keeps the journal entry and resends nothing. | node2 read; `src/libs/network/handlers/transactionHandlers.ts` at 52e2e569 |
 | A transaction whose `content.gcr_edits` are absent or empty is applied as a successful no-op, and a successfully applied transaction is recorded `confirmed`. Mempool admission of a received native transaction re-derives its edits from the body and refuses a mismatch; apply repeats that check only for a non-empty edit list. | `src/libs/blockchain/gcr/handleGCR.ts` (`applyTransaction`), `src/libs/consensus/v2/PoRBFT.ts`, `src/libs/blockchain/mempool.ts` (`receive`) at 61b8e75 |
 | In production mode, a node that is not a staked validator answers `broadcastTx` with `{result: 400, response: {message}, extra: {error: "NOT_A_VALIDATOR"}}`. It answers before the transaction reaches its mempool or the transaction topic; there is no relay path. At 61b8e75 such a node relayed the transaction to validators. The storage-write classifier records this answer as `refused-not-validator`: nothing was submitted, nothing is resent, and the seller needs a staked node's RPC. | `src/libs/network/endpointExecution.ts` (`handleExecuteTransaction`), `src/libs/consensus/stakedSet.ts` (`isSelfStaked`) at e6af8f40 |

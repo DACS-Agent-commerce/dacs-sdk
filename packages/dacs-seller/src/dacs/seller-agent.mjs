@@ -52,6 +52,8 @@ import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPa
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport, RAIL_REGISTRY_VERSION, verifyDelivery, verifyPaymentEvidence } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
+import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
+import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
@@ -2211,6 +2213,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     await afterPaymentObservation({ jobId, txHash, observation });
     return observation;
   });
+  // Changes the operator's record of this order's payments to check (payments-to-check.mjs). The record decides nothing, so a change
+  // that fails is reported and leaves the payment's answer as it is. The next ask that runs the payment makes the change again; an
+  // order whose payment is already answered as evidenced runs it no more, so its record then stays until a person removes it.
+  async function updatePaymentsToCheck(jobId, change) {
+    try { await change(join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY)); }
+    catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
+  }
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
     let step = 'commitment-readback', paymentVerified = false;
     try {
@@ -2218,6 +2227,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
+      if (intake.reason === AMOUNT_UNREADABLE) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
       if ([...settlementJobs].some(([id,claims]) => claims.has(jobId) && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: { status: intake.disposition === 'indeterminate' ? 'indeterminate' : 'rejected', reason: intake.reason } };
       paymentVerified = true;
@@ -2291,6 +2301,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (!started.work) return started.answer;
       work = started.work;
     }
+    // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
+    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.

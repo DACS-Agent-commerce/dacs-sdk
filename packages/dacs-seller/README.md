@@ -2022,6 +2022,35 @@ Run it in the foreground: the shell stops a background process that reads the te
 Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
 undecided, with nothing signed, and the next start asks again.
 
+### Payments to check
+
+A buyer can report a transfer that the node shows as included without an amount this seller can
+read: the send gives its amount as a number, which does not say whether it counts OS or DEM, or an
+amount is missing or malformed. The seller answers `indeterminate` with reason
+`demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
+paid, rejected or failed. A later request for the same transfer is judged on a new read.
+
+`dacs-seller status` lists these payments in its last section, oldest first:
+
+```text
+payments-to-check: ok
+  order <job id> tx=<transaction hash> code=demos-amount-unreadable first-seen=<n>s last-seen=<n>s
+```
+
+A listed payment is not proof that this seller was paid. A person must look the transfer up on the
+chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
+records decide nothing: the seller accepts and refuses payments without reading them.
+
+- An order's rows go away only when a payment of that order is verified.
+- Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
+  its first 8 transfers, and its rows then end with `order-limit-reached`.
+- The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
+  the bound of a report, and `unreadable{<cause>}` for a directory or record it cannot read.
+- The records are private files in `<dataDirectory>/seller/payments-to-check/`, one for each order. A
+  record that cannot be saved or removed prints one line `seller-payments: <diagnostic>` to stderr with
+  code `seller_payment_record_failed` and changes no answer. When the removal fails and the payment is
+  answered as evidenced, the row stays; the order needs no settling then.
+
 ### Testnet Listing admission
 
 Before payment the policy holds a job's Vet records and its finality commitment for the
