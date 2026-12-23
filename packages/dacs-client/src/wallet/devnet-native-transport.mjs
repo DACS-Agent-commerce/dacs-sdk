@@ -201,9 +201,10 @@ const settledAmountOs = (projected, argument) => {
   return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
 };
 /**
- * nativeTransferTerms(content) returns a native send's settlement terms `{ payer, nonce, to, amountOs }`, read as settlement
- * reads them (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles on): the payer (from_ed25519_address
- * when present, else from), the nonce (an integer, or its decimal text as a node projects it), the payee (content.to, which
+ * nativeTransferTerms(content) returns a native send's settlement terms `{ payer, nonce, to, amountOs }`. A payload prepared here
+ * names its payer in `from` until `from_ed25519_address` is set. Settlement reads the payer of a transfer on the chain only from
+ * `from_ed25519_address` (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles on) and the other terms as
+ * here: the nonce (an integer, or its decimal text as a node projects it), the payee (content.to, which
  * must equal the send's own payee argument) and the amount in OS (the send's amount argument; a decimal OS string with
  * content.amount the same OS as a string or number, or a whole-DEM number equal to content.amount). Addresses are compared as
  * 0x and lowercase hex. A term settlement cannot read is null; null for anything not native. Package-internal.
@@ -1167,7 +1168,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const tx=await node('getTxByHash',{hash:consumedByHash});
           const c=tx?.content;
           if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
-            || c?.type!=='native' || (c.from_ed25519_address??c.from)!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
+            || c?.type!=='native' || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
           const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
           if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
