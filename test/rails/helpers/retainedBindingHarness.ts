@@ -123,7 +123,8 @@ export function resetRetainedHarness() {
     return { hash: hashOf(signed), content: { ...content, gcr_edits: sendEdits(content) } };
   });
   demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => {
-    const { gcr_edits: _signedEdits, ...content } = input.content;
+    const { gcr_edits: signedEdits, ...content } = input.content;
+    void signedEdits;
     return { response: { data: { transaction: { hash: input.hash, content: confirmedFee === undefined ? content : {
       ...content, transaction_fee: confirmedFee, gcr_edits: sendEdits(content),
     } } } } };

@@ -180,7 +180,8 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
     { fault: "a body for another payee", arrange: () => sdk.transfer.mockResolvedValue(signedTransfer(`0x${"ef".repeat(32)}`)), refusal: /do not bind the requested native transfer/ },
     { fault: "a signed debit over the maximum", arrange: () => sdk.transfer.mockResolvedValue(recorded("1000000001")), refusal: /signed transaction exceeds maxTotalDebitOs/ },
     { fault: "a signed debit it cannot read", arrange: () => sdk.transfer.mockImplementation(async () => {
-      const { gcr_edits: _edits, ...content } = signedTransfer().content;
+      const { gcr_edits: edits, ...content } = signedTransfer().content;
+      void edits;
       return { hash: TX_HASH, content };
     }), refusal: /shows no readable debit/ },
     { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /fork state is unavailable/ },

@@ -39,7 +39,7 @@ function leaseRenewals(t, now) {
   globalThis.clearTimeout = (handle) => { timers.delete(handle); stop(handle); };
   t.after(() => Object.assign(globalThis, { setTimeout: start, clearTimeout: stop }));
   return async () => {
-    for (const [handle, { run, due }] of [...timers].filter(([, timer]) => timer.due <= now())) {
+    for (const [handle, { run }] of [...timers].filter(([, timer]) => timer.due <= now())) {
       clearTimeout(handle);
       const others = timers.size;
       run();

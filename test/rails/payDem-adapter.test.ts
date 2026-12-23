@@ -1505,7 +1505,8 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
   function confirmWith(edits: unknown, fee = { network_fee: DEM.toString(), rpc_fee: DEM.toString(), additional_fee: "0" }) {
     sdk.confirm.mockImplementation(async (input?: { hash: string; content: Record<string, unknown> }) => {
       const signed = input ?? await sdk.transfer(RECIPIENT, AMOUNT);
-      const { gcr_edits: _signedEdits, ...content } = signed.content;
+      const { gcr_edits: signedEdits, ...content } = signed.content;
+      void signedEdits;
       return { response: { data: { transaction: { hash: signed.hash, content: {
         ...content, transaction_fee: fee, ...(edits === undefined ? {} : { gcr_edits: edits }),
       } } } } };

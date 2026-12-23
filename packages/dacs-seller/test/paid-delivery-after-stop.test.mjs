@@ -124,7 +124,7 @@ test('two stops in a row before the first signature of a paid order\'s delivery 
 test('a suspension of a paid order\'s delivery CREATE without its mark, or with an edited one, stays, and nothing is signed', TEST, async (t) => {
   const w = await deliveryWorld(t);
   for (const [kind, addressOf] of KINDS) {
-    for (const [edit, change] of [['no mark', ({ unsigned: _mark, ...record }) => record], ['an edited mark', (record) => ({ ...record, unsigned: 'yes' })]]) {
+    for (const [edit, change] of [['no mark', ({ unsigned, ...record }) => { void unsigned; return record; }], ['an edited mark', (record) => ({ ...record, unsigned: 'yes' })]]) {
       const jobId = w.newJob(), address = addressOf(jobId);
       const operation = await payStopped(w, jobId, address, (at) => w.asked(at, w.kill));
       operation.rewrite(change);
