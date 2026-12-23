@@ -7,6 +7,8 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { testRunCreate } from './helpers/agent-signing.mjs';
+import { lateSellerCreatePass } from '../src/devnet-demo/create-pass.mjs';
 import { commandOf } from './helpers/delegated-command-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, HELD, HOLDS, IN_PROGRESS,
@@ -286,3 +288,66 @@ test('after the session ended another buyer, job, transaction or request is refu
   await w.verifyPeer(repeated.text, repeated.peerHeader);
   assert.deepEqual(lookupState(w), before, 'no lookup signed, sent, reserved or wrote anything');
 });
+
+
+// Use the host's own boundary for the fixture anchor, just as a wallet session does.
+async function fencedWorld(t) {
+  let runCreate;
+  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); },
+    nativeOptions: { runCreate: lateSellerCreatePass(() => runCreate) } });
+  return { ...w, held: w.native.hold('deliverableBlock') };
+}
+
+test('a Deliverable waiting for a block holds the fence while payment commands get signed progress', HELD, async (t) => {
+  const w = await fencedWorld(t), { held } = w;
+  const sent = w.pay('first');
+  try {
+    await Promise.race([held.reached, sent.then((answer) => assert.fail(`no Deliverable pass: ${answer.status} ${refusalOf(answer)}`))]);
+    const start = performance.now();
+    w.advance(PAYMENT_ANSWER_WAIT_MS);
+    const first = await sent;
+    assert.deepEqual({ status: first.status, error: refusalOf(first), signed: first.peerHeader !== null },
+      { status: 200, error: undefined, signed: true });
+    await assertInProgress(w, first);
+    assert.ok(w.native.clock() < first.json.request.expiresAt);
+    const signatures = w.counts.delegatedSignatures;
+    for (let i = 0; i < 5; i++) {
+      const next = await w.pay(`again-${i}`);
+      await assertInProgress(w, next);
+      assert.equal(w.rowOf(`again-${i}`).state, 'completed');
+    }
+    assert.equal(w.counts.delegatedSignatures - signatures, 5);
+    for (const [name, change] of [['transaction', { txHash: '1'.repeat(64) }], ['payer', { payerPayingKey: `did:demos:agent:${'2'.repeat(64)}` }]]) {
+      const other = await w.pay(name, { ...w.body, ...change });
+      assert.deepEqual([other.status, refusalOf(other)], [409, name === 'payer' ? 'peer_payment_mismatch' : 'payment_already_recorded'], name);
+    }
+    assert.deepEqual(attempts(w), [null]);
+    const remaining = 20_100 - (performance.now() - start);
+    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+  } finally { held.release(); }
+  await workEnded(w, 45_000);
+  await assertReceipt(w, await w.pay('finished'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+for (const barrier of ['KILL', 'expired', 'credit']) {
+  test(`an early payment answer still checks ${barrier}`, HELD, async (t) => {
+    const w = await expiryWorld(t), held = w.holdObservation(), sent = w.pay(barrier);
+    await held.reached;
+    const kill = join(w.native.dataDirectory, 'KILL');
+    if (barrier === 'KILL') writeFileSync(kill, '');
+    const restore = barrier === 'credit' ? t.mock.method(w.agent(), 'assertSettlementCredit', () => { throw new Error('TEST credit'); }) : null;
+    try {
+      w.advance(barrier === 'expired' ? PAST_REQUEST_MS : PAYMENT_ANSWER_WAIT_MS);
+      const answer = await sent;
+      if (barrier === 'expired') assertUnsigned(answer, 408, 'peer_expired');
+      if (barrier === 'KILL') assertUnsigned(answer, 503, 'seller_stopped');
+      if (barrier === 'credit') assert.deepEqual([answer.status, refusalOf(answer)], [503, 'operation_uncertain']);
+    } finally {
+      if (barrier === 'KILL') rmSync(kill);
+      restore?.mock.restore();
+      held.release();
+    }
+    await workEnded(w, 45_000);
+  });
+}

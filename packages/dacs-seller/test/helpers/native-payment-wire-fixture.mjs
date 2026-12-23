@@ -178,7 +178,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
-  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature` and `walletBroadcast`.
+  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature` `walletBroadcast` and `deliverableBlock`.
   const holds = new Map();
   const hold = (point) => {
     const held = {};
@@ -283,10 +283,12 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(sellerKey.address), require_reply: false, extra: null });
     anchors.source.binding = async ({ hash }) => ({ disposition: node.hasTransaction(hash) ? 'included' : 'absent' });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
+    if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
       node.apply(signed);
+      if (signed.content.data[1].metadata.artifactKind === 'Deliverable') await holdHere('deliverableBlock');
       await node.committed(signed.hash);
       const { metadata, data } = signed.content.data[1];
       if (metadata.artifactKind === 'FinalityCommitmentRecord') {

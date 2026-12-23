@@ -31,14 +31,14 @@ export const effectsOf = (w, s) => {
 };
 // A paid host world whose payment observation, the wait before the payment evidence is signed, a test may hold. `beforeTransfer(world)`
 // runs after the commitment and before the buyer's transfer.
-export async function expiryWorld(t, { onAgent, beforeTransfer } = {}) {
+export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions } = {}) {
   const sweeps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === SWEEP_INTERVAL_MS) sweeps.push(callback); return setInterval(callback, ms, ...rest); });
   let observing = null;
   // Registered before the world, so a failed test lets the held payment finish before the world closes its host.
   const holds = [];
   t.after(() => { for (const held of holds) held.release(); });
-  const w = await paidDelegatedHostWorld(t, { onAgent, capabilities: (built) => ({ ...built, afterPaymentObservation: async () => {
+  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions, capabilities: (built) => ({ ...built, afterPaymentObservation: async () => {
     const held = observing;
     observing = null;
     held?.reach();

@@ -111,7 +111,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
         return answer;
       } };
     },
-    handlerOptions: (agent, options) => {
+    handlerOptions: (agent, options, boundary) => {
       hostAgent = agent;
       for (const name of BASE_METHODS) {
         const run = agent[name];
@@ -123,7 +123,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
           return replacement(...args);
         };
       }
-      onAgent?.(agent);
+      onAgent?.(agent, boundary);
       const commitOnSignatureRun = agent.commitOnSignature;
       agent.commitOnSignature = (...args) => { counts.signatureCommitments++; return commitOnSignatureRun.apply(agent, args); };
       const { challengeOnWire } = options.context;
