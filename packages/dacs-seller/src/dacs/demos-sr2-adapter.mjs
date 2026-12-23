@@ -406,10 +406,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
     }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
-    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx,
-      content: sourceBoundStorageComparison({ network: expectedNetwork, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
+    // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
+    const served = sourceBoundStorageComparison({ network: expectedNetwork, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected });
+    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx, content: served,
       signedMessage: () => transactionSignatureMessage(domain, txHash, tx.blockNumber) });
-    if (comparison === null) reject('invalid', 'executed transaction names two reference blocks');
+    if (comparison === null) reject('indeterminate', 'executed transaction names two reference blocks');
+    if (signed.content.reference_block !== undefined && !demosTransactionContentMatches(signed.content, comparison, txHash)
+      && demosTransactionContentMatches(signed.content, { ...served, reference_block: signed.content.reference_block }, txHash)) reject('indeterminate', 'the node does not prove the signed reference block');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.
     if (embedded && !demosTransactionContentMatches(signed.content, c, txHash)
@@ -459,7 +462,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const transaction = await nodeCall('getTxByHash', { hash });
     if (!object(transaction)) reject('indeterminate', 'transaction inclusion is not established');
     const signed = rebuildDemosSignedTransaction({ hash, transaction, network: expectedNetwork, chainIdentity: expectedIdentity });
-    if (signed === null) reject('invalid', 'the signed CREATE cannot be rebuilt from the transaction the node returned');
+    // Nothing here tells a changed answer from one that leaves out the signed reference block, so it stays unknown.
+    if (signed === null) reject('indeterminate', 'the signed CREATE cannot be rebuilt from the transaction the node returned');
     if (canonicalize(await nativeRead(nativeAddress)) !== canonicalize(native)) reject('indeterminate', 'the program changed while its history was read');
     return signed;
   }
@@ -528,8 +532,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * Check that `receipt` anchors exactly `artifact` for `expectedWriter`, through
    * the same reauthentication as `recheck`. The artifact's content hash uses
    * its kind's signed scope unless `receiptContentHash` is given. Returns
-   * 'valid', 'invalid', or 'indeterminate' when the chain could not be observed;
-   * never throws.
+   * 'valid', 'invalid', or 'indeterminate' when the chain could not be observed
+   * or its answer does not prove the signed reference block; never throws.
    */
   async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection }) {
     try {

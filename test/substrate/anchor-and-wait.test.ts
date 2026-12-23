@@ -657,8 +657,23 @@ describe("DemosAdapter.anchorAndWait", () => {
       expect(await adapter.verifyDemosWriteEvidence(demosEvidence!), name).toBe(false);
       expect(await adapter.verifyDemosAnchorReceipt(receipt).catch(() => false), name).toBe(false);
     }
-    change = { attrs: { reference_block: 41 } };
-    await expect(write("reference-block-not-proved")).rejects.toThrow(/changed its signed content/);
+    // An answer that just does not prove the block leaves the write unresolved: the wallet signs and sends nothing else until it is
+    // proved. Only an answer that changes another signed member is called changed.
+    const contradicted = ["another timestamp", "another nonce", "another amount", "another fee", "another edit"];
+    const answers = () => unprovedReferenceBlocks(nodeTransactionAnswer(signed, { blockNumber: 42 }), 40) as Record<string, Record<string, unknown>>;
+    const sent = raw.tx.broadcast.mock.calls.length;
+    for (const name of Object.keys(answers())) {
+      // The first name changes only `attrs`; from then on `signed` is the write under test.
+      change = answers()[name]!;
+      const error = asAnchorError(await write("reference-block-not-proved").catch((caught: unknown) => caught));
+      expect(error.code, name).toBe(contradicted.includes(name) ? "inclusion-failed" : "demos-write-unresolved");
+      // From the second write on, the adapter names the unresolved previous write and keeps the reason as the cause.
+      expect((error.cause as Error | undefined)?.message ?? error.message, name).toMatch(contradicted.includes(name) ? /changed its signed content/ : /does not prove the signed reference block/);
+      expect(raw.tx.broadcast.mock.calls.length, name).toBe(sent + 1);
+    }
+    change = {};
+    await expect(write("reference-block-proved-later")).resolves.toMatchObject({ state: "read-visible" });
+    expect(raw.tx.broadcast.mock.calls.length).toBe(sent + 2);
   });
 
   it("refuses a mutable create signed with a different nonce", async () => {

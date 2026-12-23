@@ -139,14 +139,23 @@ test('a Listing CREATE reads back when the node returns its reference block in a
   signAgain(signed);
   delete published.native.createdByTx; delete published.native.interactionTxs;
   published.block.content.ordered_transactions = [signed.hash];
-  const served = nodeTransactionAnswer(signed);
+  const served = nodeTransactionAnswer(signed), adapter = passiveAdapter(scriptedNode(published));
+  published.tx = served;
+  const { receipt } = await read();
+  assert.equal(receipt.transactionRef.value, signed.hash);
+  assert.deepEqual(published.tx, nodeTransactionAnswer(signed), 'the answer is not changed');
+  const verdict = () => adapter.verifyReceipt({ receipt, logicalAddress: published.logicalAddress, artifact: published.listing, expectedWriter: seller.claim, artifactKind: 'Listing', signedProjection: signed });
+  assert.equal(await verdict(), 'valid');
+  // Only an answer that changes another signed member speaks against the CREATE; one that just does not prove the block is unknown.
+  const contradicted = ['another timestamp', 'another nonce', 'another amount', 'another fee', 'another edit'];
   for (const [name, change] of Object.entries(unprovedReferenceBlocks(served, 5))) {
     published.tx = { ...served, ...change };
-    assert.equal((await refusal(read())).code, 'invalid', name);
+    const expected = contradicted.includes(name) ? 'invalid' : 'indeterminate';
+    assert.equal((await refusal(read())).code, expected, name);
+    assert.equal(await verdict(), expected, name);
   }
   published.tx = served;
-  assert.equal((await read()).receipt.transactionRef.value, signed.hash);
-  assert.deepEqual(published.tx, nodeTransactionAnswer(signed), 'the answer is not changed');
+  assert.equal(await verdict(), 'valid', 'the same receipt is valid once the node returns the signed value');
 });
 
 test('a Listing published on the bound chain reads back with its receipt, and the reader opens no journal, wallet or anchor', async (t) => {

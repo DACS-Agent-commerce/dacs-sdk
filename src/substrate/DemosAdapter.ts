@@ -2590,6 +2590,26 @@ export class DemosAdapter implements SubstrateAdapter {
           record.txRef ?? "",
         )
       : ["content"];
+    // An answer in which only the signed reference block is missing or
+    // different does not prove that block and says nothing against the write.
+    if (
+      contentDifferences.length > 0 &&
+      content?.reference_block !== undefined &&
+      isRecord(transaction.content) &&
+      demosTransactionContentDifferencePaths(
+        content,
+        { ...transaction.content, reference_block: content.reference_block },
+        record.txRef ?? "",
+      ).length === 0
+    ) {
+      throw this.unresolvedWrite(
+        ctx,
+        record.txRef ?? "",
+        record.nonce,
+        await this.readLastBlock(ctx),
+        "the node does not prove the signed reference block",
+      );
+    }
     if (
       transaction.content !== undefined &&
       contentDifferences.length > 0

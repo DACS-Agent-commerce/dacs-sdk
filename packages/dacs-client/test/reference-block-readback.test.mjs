@@ -279,6 +279,27 @@ test('a purchase keeps its payment as sent, and records no used number, when the
   }
 });
 
+test('a purchase keeps its payment as sent when an answer that is not proved calls it failed, or places it in no block', async (t) => {
+  const signed = signedPayment(), { content } = recorded.reads.getTxByHash, failed = { status: 'payment_uncertain', hash: signed.hash, verified: false, usedNumber: false };
+  const unproved = { 'no attrs': { attrs: {} }, 'another value in attrs': { attrs: { reference_block: 193148 } }, 'another sender\'s signature': { signature: testSender().sign(signed.hash) },
+    'another nonce': { content: { ...content, nonce: '2' } }, 'another payer': { content: { ...content, from_ed25519_address: content.to } } };
+  for (const state of ['included', 'failed']) {
+    const world = await paidWorld(t, signed), served = { ...world.reads.getTxByHash }, purchase = sentPurchase(t, world, signed);
+    world.reads.getTransactionStatus = { ...world.reads.getTransactionStatus, state };
+    for (const status of ['failed', 'pending', 'TEST']) for (const [name, change] of Object.entries(unproved)) {
+      world.reads.getTxByHash = { ...served, ...change, status };
+      assert.equal(await purchase.verify(), 'chain_unavailable', `${state}, ${status}, ${name}`);
+      assert.deepEqual(purchase.kept(), { ...failed, status: 'broadcast_reported' }, `${state}, ${status}, ${name}`);
+      assert.equal((await world.pending()).hash, signed.hash, `${state}, ${status}, ${name}`);
+    }
+    world.reads.getTxByHash = { ...served, status: 'failed' };
+    assert.equal(await purchase.verify(), 'execution_failed', 'a proved failure is still reported');
+    assert.deepEqual(purchase.kept(), failed);
+    assert.equal((await world.pending()).hash, signed.hash);
+    assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+  }
+});
+
 /** A storage CREATE as a buyer's wallet signs it, and the node's answers for it. */
 async function createdWorld(t) {
   const dir = mkdtempSync(join(tmpdir(), 'reference-block-'));

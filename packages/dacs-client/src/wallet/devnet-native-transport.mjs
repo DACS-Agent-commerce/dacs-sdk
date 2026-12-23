@@ -1091,7 +1091,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const prefix=await readTransactionSignaturePrefix(read,tx.blockNumber);
       return prefix===null?null:prefix+hash;
     } });
-  const nativeExecutionMatches=async(tx,expected,hash)=>executedMatches(await comparedContent(tx,tx.content,expected,hash),expected,hash);
+  const nativeExecutionMatches=async(tx,expected,hash,read=node)=>executedMatches(await comparedContent(tx,tx.content,expected,hash,read),expected,hash);
+  // Whether the node's body of the retained payment `hash` is of its signed bytes, whatever status it has. A read only: nothing is stored.
+  const retainedBodyMatches=(issued,hash,signal)=>sourceRead(signal,async()=>{
+    await makeBinder(false,signal).recover(issued.networkBinding);
+    const read=(message,data)=>node(message,data,{signal}), tx=await read('getTxByHash',{hash});
+    return tx?.hash===hash && nativeExecutionMatches(tx,issued.signedTransaction.content,hash,read);
+  });
   async function storageExecutionMatches(tx,expected,hash,binding){
     const actual=tx.content;
     const retainedBinding=typeof expected?.network==='string'&&expected.network.length>0&&expected.network===pinned.network
@@ -1804,12 +1810,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         async function observeTransfer(hash,purchase=false,options){
           const result=await reader.observeTransfer(hash,options);
           options?.signal?.throwIfAborted();
-          // A purchase also counts a placed answer that is no valid transfer, as a used nonce. For a payment retained here, that
-          // answer must be of the signed bytes too: otherwise the payment stays unread.
+          // A purchase also counts a placed answer that is no valid transfer, as a used nonce, and acts on one that calls the
+          // payment failed. For a payment retained here, such an answer must be of the signed bytes too: otherwise it stays unread.
           const included=result.status==='included';
-          if(included || (purchase && result.status==='invalid' && result.blockNumber!==undefined)){
+          if(included || (purchase && ['invalid','failed'].includes(result.status))){
             const issued=await journal.get(intent(hash));
             if(issued?.signedTransaction?.content?.type==='native'){
+              if(!included && result.blockNumber===undefined){
+                if(!(await retainedBodyMatches(issued,hash,options?.signal)))fail('readback_unverified','the answer about the retained payment is not of its original signed transfer');
+                return result;
+              }
               const observed=await capability.binding({phase:'readback',address:issued.signedTransaction.content.from,hash});
               if(observed.disposition!=='included' && !(purchase && included && observed.disposition==='failed'))fail('readback_unverified','included payment facts do not resolve the retained original signed transfer');
               if(purchase && included)return {...result,sourceDisposition:observed.disposition};

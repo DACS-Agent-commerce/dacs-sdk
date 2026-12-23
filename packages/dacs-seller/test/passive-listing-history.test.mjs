@@ -160,7 +160,7 @@ test('a history row is only a pointer: one naming another transaction, or a tran
   pointed.node.answer = (message) => (message === 'getTxByHash' ? reply(foreign.tx) : undefined);
   assert.deepEqual(await refusal(pointed.read()), { code: 'invalid', message: 'transaction does not bind the logical address, native address and exact readback' });
 
-  const unknown = world(t), rebuilt = { code: 'invalid', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' };
+  const unknown = world(t), rebuilt = { code: 'indeterminate', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' };
   unknown.published.history[0].hash = sha256Hex('TEST unknown transaction');
   assert.deepEqual(await refusal(unknown.read()), rebuilt);
   unknown.published.tx = null;
@@ -184,10 +184,10 @@ test('one changed byte in the Listing, its metadata, the signature or any rebuil
     'the hash in an edit': { content: { ...content, gcr_edits: content.gcr_edits.map((edit) => ({ ...edit, txhash: sha256Hex('TEST edit') })) } } };
   for (const [name, change] of Object.entries(cannotRebuild)) {
     published.tx = { ...tx, ...change };
-    assert.deepEqual(await refusal(read()), { code: 'invalid', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' }, name);
+    assert.deepEqual(await refusal(read()), { code: 'indeterminate', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' }, name);
   }
   published.tx = { ...tx, ...bothValues };
-  assert.deepEqual(await refusal(read()), { code: 'invalid', message: 'executed transaction names two reference blocks' });
+  assert.deepEqual(await refusal(read()), { code: 'indeterminate', message: 'executed transaction names two reference blocks' });
   published.tx = { ...tx, signature: { ...tx.signature, data: `${tx.signature.data.slice(0, -1)}${digit}` } };
   assert.deepEqual(await refusal(read()), { code: 'invalid', message: 'transaction lacks the exact writer authorization' });
   published.tx = { ...tx, signature: signAs(buyer, tx.hash) };
@@ -226,7 +226,7 @@ test('a rebuilt CREATE that is not in its block, or was signed for another netwo
   const signedFor = (alter) => world(t, { published: publishedCreate(signedListing(CONFIG).listing, { alter }) });
   for (const member of [{ network: 'TEST-other-network' }, { chainIdentity: 'd'.repeat(64) }]) {
     const { read } = signedFor((content) => Object.assign(content, member));
-    assert.deepEqual(await refusal(read()), { code: 'invalid', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' }, JSON.stringify(member));
+    assert.deepEqual(await refusal(read()), { code: 'indeterminate', message: 'the signed CREATE cannot be rebuilt from the transaction the node returned' }, JSON.stringify(member));
   }
   for (const member of [{ network: 'TEST-other-network' }, { chainIdentity: 'd'.repeat(64) }, { pinVersion: 'TEST-other-pin' }]) {
     const { read } = signedFor((content) => Object.assign(content.data[1].metadata.networkBinding, member));
