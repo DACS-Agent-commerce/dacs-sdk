@@ -19,6 +19,7 @@ import { hostDelivery } from './helpers/host-delivery.mjs';
 import { ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { resolve } from './helpers/stored-request-flow-loader.mjs';
+import { nodeTransactionAnswer, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // The purchase-admission test hook (installed by the fixtures above) must see every src module, so these load after it.
 registerHooks({ resolve });
@@ -697,6 +698,23 @@ test('a refused Deliverable of a seller keeps its handoff issued until the selle
   assert.deepEqual((await planOf({ journal }, input)).retirement, { reason: 'explicit-wallet-denial-without-signed-record', observedAccountNonce: 0 });
 });
 
+// A program with the name of this buyer's Agreement, by default one of another owner, at another address.
+async function sameName({ w, plan }, changes = {}) {
+  const hash = 'd'.repeat(64), { content } = (await plan()).payload;
+  w.node.applied.set(hash, { hash, content: { ...content, from: '0x' + 'e'.repeat(64), to: 'stor-' + 'f'.repeat(40), ...changes } });
+}
+
+test('a program of the same name that belongs to another owner does not keep the wallet held after a refusal', async t => {
+  for (const refusal of [REFUSALS[0], REFUSALS[2]]) {
+    const p = await refusingBuyer(t, refusal);
+    const { bridge } = p.bridge({ respond: async send => { const answer = await send(); await sameName(p); return answer; } });
+    assert.deepEqual(answerOf(await bridge.anchor(p.input, CREATE_LIMIT)), ['rejected', refusal.code], refusal.path);
+    assert.deepEqual([(await p.plan()).stage, await p.left()], ['denied-unsigned', NOTHING_LEFT], refusal.path);
+    assert.equal((await p.next()).status, 'native-read-visible', refusal.path);
+    assert.deepEqual(await p.left(), ONE_SENT, refusal.path);
+  }
+});
+
 test('a refusal whose retirement the node does not prove keeps the wallet held and is still the answer', async t => {
   const silent = message => ({ w }) => {
     const prior = w.node.intercept;
@@ -707,6 +725,13 @@ test('a refusal whose retirement the node does not prove keeps the wallet held a
     ['the account number is not answered', silent('getAddressNonce')],
     ['the account number has moved', ({ w }) => { w.node.nonce += 1; }],
     ['the program is already there', async ({ w, plan }) => { w.node.applied.set('a'.repeat(64), { hash: 'a'.repeat(64), content: (await plan()).payload.content }); }],
+    ['this owner has a program of that name at another address', p => sameName(p, { from: p.input.writer.replace('did:demos:agent:', '0x') })],
+    ['a program of that name names no exact owner', p => sameName(p, { from: 'TEST-owner' })],
+    ['a program of that name cannot be read', async p => {
+      await sameName(p);
+      const prior = p.w.node.intercept;
+      p.w.node.intercept = row => { if (row.body === null) throw new Error('TEST-node-silent'); return prior(row); };
+    }],
   ];
   for (const [label, fault] of rows) {
     for (const refusal of [REFUSALS[0], REFUSALS[2]]) {
@@ -755,16 +780,54 @@ test('a wallet that answers a refusal although it signed the CREATE keeps it hel
   }
 });
 
+test('a sent CREATE whose answer does not prove its reference block is no refusal: it keeps the wallet held until it is proved', async t => {
+  for (const refused of [false, true]) {
+    const { w, counts, walletAgreement } = await walletWorld(t), input = await agreementInput(w), nextInput = await agreementInput(w, SECOND_JOB);
+    let change = () => ({});
+    const prior = w.node.intercept;
+    w.node.intercept = async row => {
+      const call = row.body?.params?.[0], tx = call?.message === 'getTxByHash' ? w.node.applied.get(call.data.hash) : undefined;
+      return tx ? reply(ok({ ...nodeTransactionAnswer(tx, { blockNumber: 1 }), ...change(tx) })) : prior(row);
+    };
+    const answers = tx => unprovedReferenceBlocks(nodeTransactionAnswer(tx, { blockNumber: 1 }), tx.content.reference_block);
+    change = tx => answers(tx)['no attrs'];
+    // With `refused` the wallet also calls the CREATE it sent a refusal before its signature.
+    const { bridge } = operationBridge(w, walletAgreement, { respond: async send => { const answer = await send(); return refused ? refusalAnswer('user_rejected') : answer; } });
+    const first = await bridge.anchor(input), [tx] = w.node.applied.values();
+    assert.ok(Number.isSafeInteger(tx.content.reference_block), 'the wallet signed a reference block');
+    assert.equal(first.status, refused ? 'rejected' : 'indeterminate', JSON.stringify(first));
+    const own = ownBridge({ w, walletAgreement });
+    for (const name of Object.keys(answers(tx))) {
+      change = sent => answers(sent)[name];
+      assert.equal((await bridge.resume(input)).status, 'indeterminate', name);
+      assert.notEqual((await planOf(w, input)).stage, 'denied-unsigned', name);
+      await assert.rejects(own.retireDenied(input), name);
+      await assert.rejects(operationBridge(w, walletAgreement).bridge.anchor(nextInput), { code: 'wallet-fenced' }, name);
+      assert.deepEqual([counts.inSign, w.node.broadcasts.length], [1, 1], name);
+    }
+    change = () => ({});
+    assert.equal((await bridge.resume(input)).status, 'native-read-visible', 'the same CREATE counts once the node returns the signed value');
+    assert.equal((await operationBridge(w, walletAgreement).bridge.anchor(nextInput)).status, 'native-read-visible');
+    assert.deepEqual([counts.inSign, w.node.broadcasts.length], [2, 2]);
+  }
+});
+
 test('a refusal keeps the wallet held while the history or the permit cannot prove that nothing was signed', async t => {
   const lane = w => nativeWalletLaneKey(w.session.transport.pins, w.session.wallet.getPublicAccount().address);
   const signed = (w, bytes) => createEffectHistory({ journal: w.journal }).append({ lane: lane(w), artifactHash: 'a'.repeat(64), passId: 'TEST-pass', state: 'signed', bytes });
   const bytesOf = content => Buffer.from(JSON.stringify({ content })).toString('base64');
+  // What a wallet that sends without the dispatch history leaves: its record in the wallet's lane, and nothing else.
+  const walletRecord = async ({ w, walletAgreement, plan }, record) => w.journal.put(walletLaneKey(walletLane({ network: walletAgreement.network,
+    chainIdentity: walletAgreement.sourceCapability.pins.chainIdentity, address: (await plan()).owner })), record);
   const rows = [
     ['a history record under a broken key', ({ w }) => w.journal.put('eb/' + encodeURIComponent(lane(w)) + '/TEST', {})],
     ['signed bytes that cannot be read', ({ w }) => signed(w, 'TEST')],
     ['signed bytes for its program', async ({ w, plan }) => signed(w, bytesOf({ to: (await plan()).nativeAddress, nonce: 9 }))],
     ['signed bytes for its Agreement', async ({ w, input }) => signed(w, bytesOf({ to: 'stor-' + '0'.repeat(40), nonce: 9, data: ['storageProgram', { metadata: { logicalAddress: input.logicalAddress } }] }))],
     ['signed bytes at its account number',async ({ w, plan }) => signed(w, bytesOf({ to: 'stor-' + '0'.repeat(40), nonce: (await plan()).nonce }))],
+    ['only a wallet record for its Agreement', async p => walletRecord(p, { approved: { logicalAddress: p.input.logicalAddress } })],
+    ['only a wallet record at its account number', async p => walletRecord(p, { nonce: (await p.plan()).nonce })],
+    ['only a wallet record signed at its account number', async p => walletRecord(p, { signedTransaction: { content: { nonce: (await p.plan()).nonce } } })],
     ['a permit this wallet session did not make', () => {}, { extra: { obtainPaidWritePermit: () => Object.freeze({}) } }],
   ];
   for (const [label, afterRefusal, sending] of rows) {

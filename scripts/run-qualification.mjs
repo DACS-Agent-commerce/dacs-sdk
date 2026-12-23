@@ -12,7 +12,7 @@ import {
 import { assertProductionMode } from "./qualification-mode-guard.mjs";
 // The plugin command loads only Node, the release command and the mode guard here.
 // It loads modules that need built output inside preflight, so usage works before a build.
-import { pluginCommand } from "./qualification-plugin.mjs";
+import { observedPluginCommand } from "./qualification-plugin.mjs";
 import { recordTestRunCommand } from "./qualification-record-test-run.mjs";
 import { twoProcessCommand } from "./qualification-two-process.mjs";
 
@@ -132,7 +132,7 @@ async function produceManifest(options, context) {
  * `run(options, context)` resolves the exit code 0, 1 or 2, or throws a refusal with a string `code`.
  */
 export const QUALIFICATION_COMMANDS = {
-  plugin: pluginCommand,
+  plugin: observedPluginCommand,
   "record-plugin-graph": {
     usage: "record-plugin-graph --evidence <dir> --plugin <http-mcp|stdio> --tree <dir> --provenance <file>",
     options: { required: ["evidence", "plugin", "tree", "provenance"], optional: [], repeatable: [] },

@@ -36,7 +36,8 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
     timestamp: NOW, data: ['native', { nativeOperation: 'send', args: [payee, amount] }] };
   const world = { journal, records, writes, calls, lockKeys, fences, held: () => held,
     statusAnswer: { state, blockNumber: 7 },
-    transaction: { hash: HASH, content, status, blockNumber: 7 },
+    // The node answers the signed amount as a number and the nonce and timestamp as text.
+    transaction: { hash: HASH, content: { ...content, amount: Number(amount), nonce: String(content.nonce), timestamp: String(content.timestamp) }, status, blockNumber: 7 },
     block: { number: 7, status: 'confirmed', hash: 'd'.repeat(64), content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } },
     async seed({ laneOnly = false } = {}) {
       const networkBinding = await world.source.observeBinding();
@@ -62,7 +63,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
       if (message === 'getBlockByNumber') return json(data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY } : world.block);
       if (message === 'getTransactionStatus') return json(world.statusAnswer);
       if (message === 'getTxByHash') return json(world.transaction);
-      if (message === 'getAddressNonce') return json(world.transaction.content.nonce + 1);
+      if (message === 'getAddressNonce') return json(Number(world.transaction.content.nonce) + 1);
       if (message === 'getTransactionHistory') return json([world.transaction]);
       throw new Error(`TEST-unexpected ${message}`);
     }) });

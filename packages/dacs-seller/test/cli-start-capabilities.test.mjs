@@ -146,7 +146,7 @@ test('the live Agreement adapter receives the host\'s observeIdentity callback a
   const { inputs, world, identityReads } = await sessionCapabilityInputs(t, fixture);
   const { agreementAnchor } = await buildSessionCapabilities(inputs);
   const f = fixture.node.serve(world, (content) => { content.data[1].metadata.artifactKind = 'Agreement'; });
-  const answer = await agreementAnchor.readAgreement({ logicalAddress: f.logicalAddress, writer: f.expectedWriter, agreementHash: contentHash(f.artifact) });
+  const answer = await agreementAnchor.readAgreement({ logicalAddress: f.logicalAddress, writer: f.expectedWriter, agreementHash: contentHash(f.artifact), signedProjection: f.signed });
   assert.equal(answer.disposition, 'present', answer.reason);
   assert.ok(identityReads.count >= 1, 'the host\'s observer was asked during the read');
   const refusal = await refusalOf(buildSessionCapabilities({ ...inputs, observeIdentity: undefined }));
@@ -159,7 +159,7 @@ test('over the live adapter and the fixture node a present Agreement reads prese
   const { inputs, world, identityReads } = await sessionCapabilityInputs(t, fixture);
   const { agreementAnchor } = await buildSessionCapabilities(inputs);
   const asAgreement = (content) => { content.data[1].metadata.artifactKind = 'Agreement'; };
-  const read = (f, agreementHash = contentHash(f.artifact)) => agreementAnchor.readAgreement({ logicalAddress: f.logicalAddress, writer: f.expectedWriter, agreementHash });
+  const read = (f, agreementHash = contentHash(f.artifact)) => agreementAnchor.readAgreement({ logicalAddress: f.logicalAddress, writer: f.expectedWriter, agreementHash, signedProjection: f.signed });
   const present = fixture.node.serve(world, asAgreement);
   assert.equal((await read(present)).disposition, 'present');
   assert.ok(fixture.node.servedReads.length > 0 && identityReads.count > 0, 'the node received the native read and the observer was asked');
@@ -169,7 +169,8 @@ test('over the live adapter and the fixture node a present Agreement reads prese
   const missing = fixture.node.serve(world, asAgreement);
   missing.state.rows = [];
   const reads = fixture.node.servedReads.length, observed = identityReads.count;
-  const unproven = await read(missing);
+  // Without a signed CREATE to name its address, the program is looked up in the name index.
+  const unproven = await agreementAnchor.readAgreement({ logicalAddress: missing.logicalAddress, writer: missing.expectedWriter, agreementHash: contentHash(missing.artifact) });
   assert.equal(unproven.disposition, 'indeterminate', unproven.reason);
   assert.ok(fixture.node.servedReads.length > reads && identityReads.count > observed, 'the missing read reached the node after the observer');
 

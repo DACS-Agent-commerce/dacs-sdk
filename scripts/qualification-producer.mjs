@@ -1,6 +1,7 @@
 // The qualification manifest producer: it binds the staged result records to the frozen release evidence (strict
 // provenance, graph receipts, the live node record), validates the manifest with the shared validator and publishes it
-// content-addressed. The shipped entry refuses with `production_proof_required` after validation, before any write.
+// content-addressed. The shipped entry re-checks every signed test run after validation, then refuses with
+// `production_proof_required` before any write.
 import { join } from "node:path";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { readNodeQualificationRecord } from "./node-qualification-record.mjs";
@@ -9,6 +10,7 @@ import {
   admittedArchivesOf, CONSUME_RECEIPT_LOCK_MAX_BYTES, dependencyGraphIdentity, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES,
   QUALIFICATION_MANIFEST_SCHEMA, QualificationManifestError, validateQualificationManifest,
 } from "./qualification-manifest.mjs";
+import { recheckObservedTestRun } from "./qualification-observation.mjs";
 import { readNoFollowEvidence, readResultRecords } from "./qualification-result-records.mjs";
 import { recheckTestRunRecord } from "./qualification-test-run-files.mjs";
 import { packages } from "./release-checks.mjs";
@@ -182,11 +184,17 @@ async function admittedManifest(inputs, fs) {
   return { manifest: validateQualificationManifest(bytes), bytes };
 }
 
-// Re-checks every test-run result of the validated manifest, then publishes its index entries and the manifest.
-async function recheckAndPublish({ manifest, bytes }, { evidenceDirectory }, { fs, invocationId, recheckTestRun }) {
-  for (const { record } of manifest.results) {
-    if (record.testRun !== undefined) await recheckTestRun(record.kind, record, evidenceDirectory, fs);
+// Admits the manifest and re-checks every test-run result of it, all through `fs`. Reads only.
+async function recheckedManifest(inputs, fs, recheckTestRun) {
+  const admitted = await admittedManifest(inputs, fs);
+  for (const { record } of admitted.manifest.results) {
+    if (record.testRun !== undefined) await recheckTestRun(record.kind, record, inputs.evidenceDirectory, fs);
   }
+  return admitted;
+}
+
+// Publishes the index entries of a re-checked manifest and then the manifest.
+async function publishManifest({ manifest, bytes }, { evidenceDirectory }, { fs, invocationId }) {
   const publisher = createEvidencePublisher(fs, invocationId);
   await publisher.ensureDirectories(evidenceDirectory);
   for (const { record, contentSha256 } of manifest.results) await publisher.publishIndexAssociation(evidenceDirectory, record.id, contentSha256);
@@ -205,10 +213,11 @@ async function recheckAndPublish({ manifest, bytes }, { evidenceDirectory }, { f
 
 /** Checks the manifest of `{evidenceDirectory, provenancePath, receiptsDirectory, pluginRevisions, nodeRecordPath}`
  * (identities, every staged result's authority, status, scope, nine graph claims and bindings, the shared validator),
- * writing nothing, then throws `production_proof_required`: no observed-run proof re-checks test-run results yet. */
+ * then every test-run result against its signed observation. Writes nothing. Throws the re-check's `test_run_unobserved`
+ * and `test_run_incomplete`, then always `production_proof_required`: the node record is not admitted for production. */
 export async function produceQualificationManifest(inputs, { fs = nodeEvidenceFs } = {}) {
-  await admittedManifest(inputs, fs);
-  throw refusal("production_proof_required", "no manifest is published until test-run results are re-checked against an observed run");
+  await recheckedManifest(inputs, fs, recheckObservedTestRun);
+  throw refusal("production_proof_required", "no manifest is published until the node record is admitted for production");
 }
 
 /** The producer without its gate, over an injected `fs` (never the process's own): after the same checks it awaits
@@ -218,5 +227,5 @@ export async function produceQualificationManifest(inputs, { fs = nodeEvidenceFs
  * `manifest_content_conflict`, the hook's and publisher's errors. */
 export async function produceQualificationManifestForTests(inputs, { fs, invocationId, recheckTestRun = recheckTestRunRecord } = {}) {
   if (fs === undefined || fs === nodeEvidenceFs) throw refusal("test_entry_requires_injected_fs", "the test entry needs an injected file system");
-  return recheckAndPublish(await admittedManifest(inputs, fs), inputs, { fs, invocationId, recheckTestRun });
+  return publishManifest(await recheckedManifest(inputs, fs, recheckTestRun), inputs, { fs, invocationId });
 }

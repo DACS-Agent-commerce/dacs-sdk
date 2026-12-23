@@ -1,6 +1,6 @@
 /**
- * A DEM payment is saved, held at the wallet and counted against its limits before the node gets its signed
- * bytes. Each test stops the buyer's process at one step, starts a new one and counts signatures,
+ * A DEM payment is held at the wallet and counted against its limits before it is signed, and saved before
+ * the node gets its signed bytes. Each test stops the buyer's process at one step, starts a new one and counts signatures,
  * confirmations and broadcasts. The rail, the adapter, the payment track and the wallet authority are the
  * real ones; the node, its chain and the buyer's stores are in memory and outlive every process.
  */
@@ -24,6 +24,7 @@ import {
   type FixedPricePayDemOrderInput,
   type FixedPricePayDemTrackOperation,
 } from "@kynesyslabs/dacs/commerce";
+import { contentHash } from "@kynesyslabs/dacs/canonical";
 import { demosAgentClaimRef } from "@kynesyslabs/dacs/identity";
 import {
   createInMemoryDemosWriteJournal,
@@ -42,6 +43,7 @@ import {
   type DacsPayDemBuyerPaymentAuthorityV1,
 } from "../src/payDemPayment.js";
 import { createMemoryEffectDatabase } from "./helpers/memoryEffectDatabase.js";
+import { retainAgreement, signedAgreement } from "./helpers/payDemAgreement.js";
 
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
 const OTHER_JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
@@ -58,6 +60,10 @@ const MAX_TOTAL_OS = "2000000000";
 const BLOCK = 42;
 /** Longer than every lease of a stopped process. */
 const RESTART_MS = 10 * 60_000;
+const STARTED_AT = 1_780_000_000_000;
+const HOUR_MS = 60 * 60_000;
+/** The second purchase has more time than the first, so it can still pay when the first has run out. */
+const deadlineOf = (jobId: string): number => STARTED_AT + (jobId === JOB_ID ? 6 : 12) * HOUR_MS;
 const RAIL = {
   registryIndexRef: FIXED_PRICE_PAY_DEM_REGISTRY_INDEX_REF,
   registryIndexHash: "4".repeat(64),
@@ -105,7 +111,7 @@ const paymentAuthority = (jobId: string): DacsPayDemBuyerPaymentAuthorityV1 => (
   payee: PAYEE,
   amountOs: AMOUNT_OS,
   maxTotalDebitOs: MAX_TOTAL_OS,
-  agreementHash: "6".repeat(64),
+  agreementHash: contentHash(signedAgreement(jobId, deadlineOf(jobId))),
   termsHash: "7".repeat(64),
   payoutBindingHash: "8".repeat(64),
 });
@@ -277,7 +283,7 @@ function openWorld() {
   const root = mkdtempSync(join(tmpdir(), "dacs-node-saved-first-"));
   roots.push(root);
   const node = fakeNode();
-  const clock = { now: 1_780_000_000_000 };
+  const clock = { now: STARTED_AT };
   const now = () => clock.now;
   // The rail reads the transaction record over plain HTTP.
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
@@ -411,6 +417,7 @@ async function startBuyer(world: World, stop?: Stop) {
     wallet,
     async pay(jobId: string) {
       putDacsLiveOrderInputV1({ database, order: order(jobId), application: {} });
+      retainAgreement(database, jobId, deadlineOf(jobId));
       await coordinator.startOrder(order(jobId));
       await coordinator.runPending({ limit: 10 });
       return (await coordinator.getOrderStatus(jobId))?.tracks.payment;
@@ -485,7 +492,7 @@ async function expectSettledOnce(world: World) {
 
 describe("a DEM payment whose process stops", () => {
   it.each(STOPS.filter(({ saved }) => !saved))(
-    "$stop: nothing was handed out and the wallet pays another purchase",
+    "$stop: nothing was handed out; the wallet is held until the deadline and then pays another purchase",
     async ({ stop, signed }) => {
       const world = openWorld();
       await payAndStop(world, stop);
@@ -494,11 +501,18 @@ describe("a DEM payment whose process stops", () => {
       world.node.executes = true;
       const buyer = await startBuyer(world);
       await buyer.pass();
-      // Without a saved hash an operator has to look at this purchase; it is not signed again.
+      // Without a saved hash nothing shows what was signed, so it is not signed again.
       expect(await buyer.paymentTrack(JOB_ID)).toMatchObject({
-        state: "operator-action", reasonCode: "pay-dem-prepared-transfer-checkpoint-missing",
+        state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-checkpoint-missing",
       });
-      expect(await buyer.wallet.inspect()).toMatchObject({ activeEffects: 0, retainedReservations: 0 });
+      expect(await buyer.wallet.inspect()).toMatchObject({ activeEffects: 1 });
+
+      world.clock.now = deadlineOf(JOB_ID);
+      await buyer.pass();
+      expect(await buyer.paymentTrack(JOB_ID)).toMatchObject({
+        state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid",
+      });
+      expect(await buyer.wallet.inspect()).toMatchObject({ activeEffects: 0 });
       expect(await buyer.pay(OTHER_JOB_ID)).toMatchObject({ state: "final", outcome: "success" });
       expect(counts(world)).toEqual({ signed: signed + 1, confirms: 1, broadcasts: 1 });
     },
@@ -558,18 +572,18 @@ it("a DEM payment is not signed while a record write of its wallet is unresolved
   world.node.confirmAnswer = confirmed;
   const second = await startBuyer(world);
   expect(await second.pay(JOB_ID)).not.toMatchObject({ state: "final" });
-  expect(await second.wallet.inspect()).toMatchObject({ activeEffects: 0 });
+  expect(await second.wallet.inspect()).toMatchObject({ activeEffects: 1 });
   expect(counts(world)).toEqual({ signed: 1, confirms: 1, broadcasts: 0 });
 });
 
-it("a DEM payment refused by the wallet's limits after signing gives the node nothing and leaves no journal row", async () => {
+it("a DEM payment refused by the wallet's limits is not signed and leaves no journal row", async () => {
   const world = openWorld();
   world.node.executes = true;
   const buyer = await startBuyer(world);
   expect(await reserveAnother(buyer)).toMatchObject({ status: "reserved" });
 
   expect(await buyer.pay(JOB_ID)).toMatchObject({ state: "operator-action", reasonCode: "wallet-spend-rolling-limit" });
-  expect(counts(world)).toEqual({ signed: 1, confirms: 0, broadcasts: 0 });
+  expect(counts(world)).toEqual({ signed: 0, confirms: 0, broadcasts: 0 });
   await buyer.writeRecord("record-one");
-  expect(counts(world)).toEqual({ signed: 2, confirms: 1, broadcasts: 1 });
+  expect(counts(world)).toEqual({ signed: 1, confirms: 1, broadcasts: 1 });
 });

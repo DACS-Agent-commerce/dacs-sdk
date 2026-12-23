@@ -487,16 +487,42 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it("does not read the record when the status index reports failed", async () => {
-    // Current nodes never emit status `failed` (#338), but a status index that
-    // does is never overridden by a confirmed record.
+  it.each<[string, (record: TransactionRecord) => void]>([
+    ["a confirmed record", () => undefined],
+    ["a failed record at another block", (record) => { record.status = "failed"; record.blockNumber = BLOCK + 1; }],
+    ["a failed record for another payee", (record) => { record.status = "failed"; record.content.to = `0x${"ef".repeat(32)}`; }],
+    ["a pending record", (record) => { record.status = "pending"; }],
+  ])("does not let %s override or prove a failed status", async (_case, change) => {
     sdk.nodeCall.mockResolvedValue({ state: "failed", blockNumber: BLOCK });
+    sdk.getTxByHash.mockImplementation(recordReturning(change));
     const payDem = await rail();
 
     await expect(
       settle(payDem),
     ).resolves.toEqual(NOT_OK);
+    expect(sdk.getTxByHash).toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not read the record when a failed status names no block", async () => {
+    sdk.nodeCall.mockResolvedValue({ state: "failed" });
+    const payDem = await rail();
+
+    await expect(settle(payDem)).resolves.toEqual(NOT_OK);
     expect(sdk.getTxByHash).not.toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies a failed status with its bound failed record as permanent", async () => {
+    sdk.nodeCall.mockResolvedValue({ state: "failed", blockNumber: BLOCK });
+    sdk.getTxByHash.mockImplementation(recordReturning((record) => { record.status = "failed"; }));
+    const payDem = await rail();
+
+    await expect(settle(payDem)).resolves.toEqual({
+      ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
+      failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
+        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+    });
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 });

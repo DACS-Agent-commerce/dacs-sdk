@@ -37,7 +37,7 @@ const PUBLIC_ORIGIN = 'https://seller.example.invalid';
 const TEST_TIMEOUT_MS = 600_000;
 const PRIVATE_FILE_MODE = 0o600;
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
-const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'approvals', 'payments-to-check'];
+const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'deployment-record', 'approvals', 'payments-to-check'];
 // Installed commands run with no fixture loader: only PATH and TMPDIR, so no loader import, network trap or extra CA.
 const NO_FIXTURE_LOADER = Object.freeze({ env: Object.freeze({}) });
 
@@ -273,7 +273,7 @@ const LISTING_VALIDITY_MS = 7 * 24 * 3600_000;
 const FUNDING_DEM = 1000;
 // What the installed `listing publish` reads to adopt the held Listing (as cli-https-fixture-node.test.mjs lists them).
 const ADOPTION_READS = ['getChainIdentity', 'getBlockByNumber', 'searchStoragePrograms', 'GET /storage-program/', 'getBlockByNumber', 'searchStoragePrograms',
-  'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
 const SUDOERS_USER = /^[a-z_][a-z0-9_-]*$/;
 const SUDOERS_UNSAFE = /[:"\\\s\x00-\x1f\x7f]/;
 const PLACEHOLDER = /<[a-z-]+>/;

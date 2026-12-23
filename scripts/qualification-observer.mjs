@@ -276,13 +276,13 @@ function environment(host, { cwd, runner }, { home, tmp, marker }, socket) {
     DACS_QUALIFICATION_RESOLUTION_SOCKET: logPath, DACS_QUALIFICATION_RECORDER_FAILURE: actual.DACS_QUALIFICATION_RECORDER_FAILURE };
 }
 
-async function admitLog(host, run, marker, logBytes, suiteFiles) {
+async function admitLog(host, run, marker, logBytes, suiteFiles, preload) {
   try { await absent(host.fs, marker); }
   catch (cause) {
     const reason = "recorder-refused";
     throw refusal("plugin_regression_resolution_log_invalid", reason, "Recorder refused the run", { cause, detail: { reason } });
   }
-  const result = host.pluginDeps.assertResolutionsAdmitted({ logBytes, tree: run.cwd, ...run.plugin, suiteFiles });
+  const result = host.pluginDeps.assertResolutionsAdmitted({ logBytes, tree: run.cwd, ...run.plugin, suiteFiles, preload });
   if (!Number.isSafeInteger(result?.sdkResolutions) || result.sdkResolutions < 1) throw unobserved("resolution-mismatch");
 }
 
@@ -318,7 +318,7 @@ async function observeWith(input, host, fixture) {
     checkExit(result);
     const { stdout: reportBytes, stderr: stderrBytes, exitCode, signal, timedOut, cause } = result;
     const { requiredChecks, passedRequired } = assertCompleteTestRun({ suite, reportBytes, exitCode });
-    if (plugin) await admitLog(host, run, dirs.marker, resolutionBytes, suite.files);
+    if (plugin) await admitLog(host, run, dirs.marker, resolutionBytes, suite.files, env.NODE_OPTIONS.slice("--import=".length));
     const observation = {
       kind, runId, suiteSource, sourceCommit: bindings.sourceCommit, bindingsSha256: sha256Hex(canonicalize(bindings)),
       suiteSha256: sha256Hex(suiteBytes), reportSha256: sha256Hex(reportBytes), stderrSha256: sha256Hex(stderrBytes),

@@ -1580,7 +1580,8 @@ function transactionRecordWithinLimits(root: unknown): boolean {
  * `stabilisation@61b8e75aa8db5e408c49e1c3a89db4d673f45578` (what node2 reports
  * at `GET /version`) and `stabilisation@52e2e569`:
  * - `getTransactionStatus` reports `included` for every stored row, failed ones
- *   included, and never produces `failed` (`src/libs/blockchain/chainTypes.ts`
+ *   included, and never produces `failed`; later nodes answer `failed` with the
+ *   block for a failed row, and both are read here (`src/libs/blockchain/chainTypes.ts`
  *   `TxStatus`, `chainTransactions.ts` `getTransactionStatus`);
  * - the record `status` is `confirmed`, `failed` or `pending`
  *   (`src/utilities/constants.ts` `TRANSACTION_STATUS`);
@@ -1880,10 +1881,11 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     if (terminal.state === "timeout") {
       return { state: "unproven", reason: "inclusion was not observed before the timeout" };
     }
-    if (terminal.state === "failed") {
-      return { state: "failed", reason: "the status index reports the transaction failed", recorded: false };
-    }
+    const unrecorded = { state: "failed", reason: "the status index reports the transaction failed", recorded: false } as const;
+    if (terminal.blockNumber === undefined) return unrecorded;
     const execution = await observeExecution(txHash, terminal.blockNumber, transfer);
+    // A failed status counts as recorded only when the record binds this transfer and says failed too.
+    if (terminal.state === "failed" && execution.state !== "failed") return unrecorded;
     if (execution.state === "executed") {
       return { state: "executed", blockNumber: terminal.blockNumber, totalDebitOs: execution.totalDebitOs };
     }
@@ -2092,21 +2094,17 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           message: "pay-dem inclusion was not observed before the hash-first timeout",
         };
       }
-      if (terminal.state === "failed") {
-        return {
-          ok: false,
-          state: "failed",
-          hash: txHash,
-          ...(terminal.blockNumber === undefined
-            ? {}
-            : { blockNumber: terminal.blockNumber }),
-        };
-      }
+      if (terminal.blockNumber === undefined) return { ok: false, state: "failed", hash: txHash };
 
       // `included` is not execution: the node can include the signed
       // transaction and record it failed. Require the transaction record to
       // show this exact prepared transfer executed before reporting success.
       const execution = await observeExecution(txHash, terminal.blockNumber, transferBinding);
+      // A failed status is never overridden: without a record of this transfer
+      // that says failed too, the payer stays held.
+      if (terminal.state === "failed" && execution.state !== "failed") {
+        return { ok: false, state: "failed", hash: txHash, blockNumber: terminal.blockNumber };
+      }
       if (execution.state !== "indeterminate") unprovenTransfers.delete(unreadNonceKey);
       if (execution.state === "failed") {
         return executionAuthority.attest<DemosTransferResult>({

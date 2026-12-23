@@ -1,11 +1,13 @@
 // `dacs-seller status`: the operator's read-only view of a seller data directory. It shows the operation guard, the KILL file,
-// the recorded suspensions, the state lock's holder, the pending approval asks and the reported payments a person has to check.
+// the recorded suspensions, the state lock's holder, the end of the package's deployment record, the pending approval asks and the
+// reported payments a person has to check.
 // The suspensions come from the suspension store's own report; every other file and directory it reads is bounded before it is
 // parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
+import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
@@ -76,6 +78,14 @@ async function lockSection(dataDirectory, now) {
   return [header('lock', state, [...fields, ['liveness', text(liveness)]])];
 }
 
+// The end of the package's deployment record. Past it the seller writes nothing on chain, so the row says what happens to paid orders.
+async function deploymentRecordSection(now) {
+  const end = await packagedDeploymentRecordEnd(), fields = [['ends', text(new Date(end).toISOString())]];
+  if (now <= end) return [header('deployment-record', 'ok', fields)];
+  return [header('deployment-record', 'ended', fields), "  Paid orders that are not delivered yet are kept and wait for this seller's update."
+    + ' Install the newer release and run start again. Buyers do not pay again.'];
+}
+
 // One ask row; its age is the entry's modification time, read without opening it.
 async function askRow(directory, name, now) {
   let age = 'unknown';
@@ -129,7 +139,7 @@ async function section(name, produce) {
 
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
- * `approvals` and `payments-to-check` sections, each a header `<name>: <state>` and, for a complete list, at most STATUS_ROW_LIMIT rows and an
+ * `deployment-record`, `approvals` and `payments-to-check` sections, each a header `<name>: <state>` and, for a complete list, at most STATUS_ROW_LIMIT rows and an
  * `... and <n> more` count. A source over its bound shows `incomplete{report_limit_exceeded}` and one that cannot be read
  * `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
  * network call and prints nothing from seller.json or the key. Rejects with readBoundSellerConfig's refusals before anything else
@@ -143,6 +153,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('kill', () => killSection(dataDirectory)),
     section('suspensions', () => suspensionsSection(dataDirectory)),
     section('lock', () => lockSection(dataDirectory, now)),
+    section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
     section('payments-to-check', () => paymentsSection(dataDirectory, now)),
   ]);

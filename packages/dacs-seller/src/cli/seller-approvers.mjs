@@ -34,12 +34,11 @@ const terminalAsks = (signal) => ({ approvalHash, request, notice, operation }) 
 // The one diagnostic line a request refused by the same-job fence writes; it names no part of the request.
 const IN_FLIGHT_LINE = 'seller-testnet-admission refused: {"reason":"testnet-admission-in-flight"}\n';
 
-// True when `stage5` is the retained stage-5 record of the confirmed `listing`: the same signed Listing, a complete CREATE
-// reference, and a signed projection for local stages or none for an adopted Listing.
+// True when `stage5` is the retained stage-5 record of the confirmed `listing`: the same signed Listing, a known origin, a complete
+// CREATE reference and a signed projection.
 const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null) === canonicalize(listing)
   && typeof stage5.reference?.nativeAddress === 'string' && typeof stage5.reference.transactionRef?.value === 'string'
-  && (stage5.origin === 'adopted' ? stage5.signedProjection === null
-    : stage5.origin === 'local-stages' && stage5.signedProjection !== null && typeof stage5.signedProjection === 'object');
+  && ['adopted', 'local-stages'].includes(stage5.origin) && stage5.signedProjection !== null && typeof stage5.signedProjection === 'object';
 
 /**
  * Opens the approval channel with `openChannel` (openApprovalChannel by default, called once with `{ dataDirectory, signal }`), builds
@@ -62,8 +61,7 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
  *   its testnet Listing admission (createTestnetListingAdmission) over the finalized session, whose transport binding must be
  *   the one bound, the retained `stage5` record of `listing`, and the admission log `<dataDirectory>/testnet-listing-admissions.jsonl`.
  *   In manual mode it installs nothing. Throws seller_capability_unavailable{approval} before the source binding, for another
- *   session's binding, a stage-5 record of another Listing or without its reference (or with the wrong projection for its
- *   origin), a second bind, or a bind after `stop()`.
+ *   session's binding, a stage-5 record of another Listing or without its reference or signed projection, a second bind, or a bind after `stop()`.
  * - While the admission is bound, `approve` fences each job's two pre-payment kinds (TESTNET_ADMISSION_KINDS): a request that
  *   starts while another of the same job is unsettled resolves `false` at once, writes one `seller-testnet-admission refused`
  *   line to stderr and calls nothing else. Every other answer is the composed approval's own.

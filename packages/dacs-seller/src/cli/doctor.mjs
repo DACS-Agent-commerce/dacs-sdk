@@ -24,7 +24,7 @@ import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBou
   sellerReceiptFeeCeilings } from './config.mjs';
 import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readOpenOrders, readSellerCapacityReport } from './doctor-reports.mjs';
-import { CERT_RENEWAL_MARGIN_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
+import { CERT_RENEWAL_MARGIN_DAYS, RECORD_NOTICE_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
 import { checkRunningSeller } from './doctor-running.mjs';
 
 export { CERT_RENEWAL_MARGIN_DAYS };
@@ -185,7 +185,8 @@ function pinFailureCode(error) {
   return found.find((code) => code !== UNREACHABLE) ?? found[0] ?? MALFORMED;
 }
 
-// Check 8: the packaged signed deployment record, verified, against the build the node serves on the pinned connection.
+// Check 8: the packaged signed deployment record, verified, against the build the node serves on the pinned connection. A pass with
+// at most RECORD_NOTICE_DAYS left of the record says how many.
 async function checkQualification(node, binding) {
   let recordBytes;
   try {
@@ -193,7 +194,9 @@ async function checkQualification(node, binding) {
     const readDeploymentEvidence = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: SYSTEM_CLOCK });
     const { observer, source, currentLocal } = await createQualificationObserverSource({ owner: node.owner, binding, clock: SYSTEM_CLOCK });
     const observation = await readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock: SYSTEM_CLOCK });
-    return observation.authorityClass === 'live' ? passed('node-qualification') : failed('node-qualification', 'node_build_fixture');
+    if (observation.authorityClass !== 'live') return failed('node-qualification', 'node_build_fixture');
+    const { observedAt, maxAgeMs } = observation.evidence, daysLeft = certificateDaysLeft(observedAt + maxAgeMs, observation.observedAt);
+    return daysLeft <= RECORD_NOTICE_DAYS ? passed('node-qualification', 'deployment_record_near_expiry', { daysLeft }) : passed('node-qualification');
   } catch (error) {
     const reason = error instanceof OperationError && error.code === 'deployment_unqualified' && QUALIFICATION_CODES.includes(error.details) ? error.details : 'node_build_unavailable';
     return failed('node-qualification', reason);

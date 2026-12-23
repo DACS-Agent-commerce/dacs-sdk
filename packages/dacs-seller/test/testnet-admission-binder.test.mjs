@@ -29,8 +29,8 @@ function privateDirectory(t) {
 }
 
 const listing = fixtureListing(fixtureSeller, { now: T0 });
-// The retained stage-5 record of `listing`: an adopted one holds no signed projection, a local one holds its projection.
-const stage5Of = (change = {}) => ({ listing, origin: 'adopted', signedProjection: null, reference: { nativeAddress: 'TEST-native-address', transactionRef: { value: 'TEST-tx' } }, ...change });
+// The retained stage-5 record of `listing`, adopted unless changed; one of either origin holds its CREATE's signed projection.
+const stage5Of = (change = {}) => ({ listing, origin: 'adopted', signedProjection: { TEST: 'projection' }, reference: { nativeAddress: 'TEST-native-address', transactionRef: { value: 'TEST-tx' } }, ...change });
 const transportBinding = Object.freeze({ network: 'TEST-network' });
 const sessionOf = (binding = transportBinding) => ({ transport: { transportBinding: binding } });
 
@@ -49,7 +49,6 @@ test('the approvers refuse to bind a testnet admission before the source binding
   const approvers = await approversOf(t);
   refused(approvers, bindInput());
   approvers.bindSourceBinding(transportBinding);
-  const local = { origin: 'local-stages', signedProjection: { TEST: 'projection' } };
   const cells = {
     'another session\'s transport binding': bindInput({ session: sessionOf({ ...transportBinding }) }),
     'no session': bindInput({ session: undefined }),
@@ -57,12 +56,12 @@ test('the approvers refuse to bind a testnet admission before the source binding
     'a stage-5 record of another Listing': bindInput({ stage5: stage5Of({ listing: { ...listing, listingId: 'TEST-other-listing' } }) }),
     'a stage-5 record without its reference': bindInput({ stage5: stage5Of({ reference: undefined }) }),
     'a stage-5 record without its transaction reference': bindInput({ stage5: stage5Of({ reference: { nativeAddress: 'TEST-native-address' } }) }),
-    'an adopted record with a signed projection': bindInput({ stage5: stage5Of({ signedProjection: {} }) }),
+    'an adopted record without a signed projection': bindInput({ stage5: stage5Of({ signedProjection: null }) }),
     'a local record without a signed projection': bindInput({ stage5: stage5Of({ origin: 'local-stages', signedProjection: null }) }),
-    'a record of an unknown origin': bindInput({ stage5: stage5Of({ origin: 'TEST-origin', signedProjection: null }) }),
+    'a record of an unknown origin': bindInput({ stage5: stage5Of({ origin: 'TEST-origin' }) }),
   };
   for (const [label, input] of Object.entries(cells)) assert.throws(() => approvers.bindFinalizedAdmission(input), { code: 'seller_capability_unavailable', capability: 'approval' }, label);
-  assert.doesNotThrow(() => approvers.bindFinalizedAdmission(bindInput({ stage5: stage5Of(local) })), 'the refused binds left the approvers unbound, and a local record with its projection binds');
+  assert.doesNotThrow(() => approvers.bindFinalizedAdmission(bindInput({ stage5: stage5Of({ origin: 'local-stages' }) })), 'the refused binds left the approvers unbound, and a local record with its projection binds');
   refused(approvers, bindInput());
 });
 

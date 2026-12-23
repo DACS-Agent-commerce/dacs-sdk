@@ -139,9 +139,9 @@ function refusalBinding(path, requestBytes) {
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
  * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID. The identity step mints
  * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
- * `commitOnSignature` throws a TypeError.
+ * `commitOnSignature` throws a TypeError. A begin whose order time is past `newOrdersUntil` (default none) is refused `context_generated_at`.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false }) {
+export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
   const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
   const inFlight = new Set();
@@ -189,7 +189,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
       return stageAdmittedRefusal({ path: SESSION_BEGIN_PATH, requestId, requestBytes: rawBody, row, request: sessionRequest(SESSION_BEGIN_PATH, requestId, bodyHash),
         status: 409, code });
     };
-    const problem = scopeTermsProblem(challengeScope, null, { seller, pin, support, now });
+    const problem = scopeTermsProblem(challengeScope, null, { seller, pin, support, now, newOrdersUntil });
     if (problem !== null) return refuseAdmitted(problem);
     assertOpen(signal);
     let claim;

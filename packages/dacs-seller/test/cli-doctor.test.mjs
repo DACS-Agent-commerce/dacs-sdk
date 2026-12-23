@@ -16,6 +16,7 @@ import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, countingSignatures, doctorN
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
 import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 import { privateModule } from './helpers/private-module.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
 
 const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
@@ -278,6 +279,14 @@ test('doctor projects unverified, drift and timeout qualification failures disti
       const world = await doctorWorld(t, patch);
       const run = await doctor(world, { node: doctorNode(answers), nowMs: RECORD_NOW_MS });
       assert.equal(shown(run.check('node-qualification')), expected);
+    });
+  }
+  for (const [name, daysLeft, expected, evidence] of [['eight days before the record ends', 8, 'PASS', undefined],
+    ['seven days before the record ends', 7, 'PASS deployment_record_near_expiry', { daysLeft: 7 }], ['on the record\'s last day', 0, 'PASS deployment_record_near_expiry', { daysLeft: 0 }]]) {
+    await t.test(name, async (t) => {
+      const run = await doctor(await doctorWorld(t, { rpcUrl: RECORD_ENDPOINT }), { nowMs: DEPLOYMENT_OBSERVED_AT + (30 - daysLeft) * 86_400_000 });
+      const check = run.check('node-qualification');
+      assert.deepEqual([shown(check), check.evidence], [expected, evidence]);
     });
   }
   // A copy of the package's source and records whose node_modules links every dependency the checkout resolves (the package's

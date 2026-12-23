@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createInMemoryWalletSpendStateStore,
   createWalletSpendAuthorityV1,
+  payDemUnbegunHoldEvidenceHash,
   type WalletSpendPolicyV1,
   type WalletSpendAuthorityDependenciesV1,
   type WalletSpendReservationV1,
@@ -644,6 +645,25 @@ describe("remote PostgreSQL wallet authority boundary", () => {
       expect(cancellations).toBe(1);
     },
   );
+
+  it("refuses a not-held answer to a settlement", async () => {
+    const local = await serverV2();
+    const remote = await createDacsRemoteWalletSpendAuthorityV2({
+      policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(),
+      authorityId: local.authorityId, epoch: local.epoch,
+      witnessVerificationKey: local.verificationKey, allowInsecureLoopback: true,
+      fetch: async (input, init) => {
+        const response = await local.handler(new Request(input, init));
+        const body = await response.json() as { result: unknown };
+        return Response.json({ ...body, result: "not-held" });
+      },
+    });
+    await local.authority.reserve(reservation());
+    await expect(remote.reconcile(reservation(), {
+      disposition: "settled", evidenceHash: "d".repeat(64),
+      debits: [{ asset: "ASSET", purpose: "service", amount: "25" }],
+    })).rejects.toMatchObject({ reasonCode: "wallet-spend-authority-reconcile-invalid" });
+  });
 
   it("uses V2 current-head proofs for reserve, current, begin, settle, reconcile and inspect", async () => {
     const tokenFilePath = await tokenFile();
@@ -1871,6 +1891,49 @@ it("carries the planned transfer nonce on the permit both ways", async () => {
   // (c) Without the hook the permit has no planned nonce.
   const plainClaim = await (await clientOf(await serverV2(() => 1_000, policy()), [])).reserve(reservation());
   expect(plainClaim.status === "reserved" && plainClaim.permit).not.toHaveProperty("plannedTransferNonce");
+});
+
+it("refuses every step of a DEM hold stored without its preparation, and settles it by its payment", async () => {
+  let now = 1_000;
+  const local = await serverV2(() => now);
+  const remote = await createDacsRemoteWalletSpendAuthorityV2({
+    policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(),
+    authorityId: local.authorityId, epoch: local.epoch,
+    witnessVerificationKey: local.verificationKey, allowInsecureLoopback: true, fetch: handlerFetch(local.handler),
+  });
+  const hold = { ...reservation(), phase: "pay-dem" };
+  const claim = await remote.reserve(hold);
+  if (claim.status !== "reserved") throw new Error("expected reservation");
+  const { store } = local.bindingInput;
+  const lineage = dacsWalletSpendLineageKeyV1(policy().wallet, policy().chainId);
+  const stored = async () => (await store.read?.(lineage))?.reservations[0];
+  expect(await stored()).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
+  await store.transact(lineage, (state) => {
+    if (state === null) throw new Error("expected a stored state");
+    const reservations = structuredClone(state.reservations);
+    for (const row of reservations) delete row.demPreparation;
+    return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
+  });
+  const before = await stored();
+  const refused = { reasonCode: "wallet-spend-authority-request-rejected" };
+
+  await expect(claim.permit.recordDemPreparation?.("signing")).rejects.toMatchObject(refused);
+  await expect(claim.permit.recordDemPreparation?.("checkpoint")).rejects.toMatchObject(refused);
+  await expect(claim.permit.beginEffect()).rejects.toMatchObject(refused);
+  now = 61_001;
+  for (const end of ["retake", "unpaid"] as const) {
+    await expect(remote.reconcile(hold, {
+      disposition: "not-invoked", evidenceHash: payDemUnbegunHoldEvidenceHash(hold.reservationId, end),
+    })).rejects.toMatchObject(refused);
+  }
+  await expect(remote.reserve(hold)).resolves.toMatchObject({ status: "held", stage: "reserved" });
+  expect(before).not.toHaveProperty("demPreparation");
+  expect(await stored()).toEqual(before);
+
+  const debits = [{ asset: "ASSET", purpose: "service" as const, amount: "25" }];
+  await expect(remote.reconcile(hold, { disposition: "settled", evidenceHash: "d".repeat(64), debits }))
+    .resolves.toBe("settled");
+  expect(await stored()).toMatchObject({ stage: "settled", actualDebits: debits });
 });
 
 it("a remote authority without an expiry binder denies a window request and keeps its slot free", async () => {

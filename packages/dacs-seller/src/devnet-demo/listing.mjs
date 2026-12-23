@@ -34,9 +34,11 @@ function sameSignedTransaction(signedTransaction, signedProjection) {
 /**
  * Reads `listing` back at `logicalAddress` through `reader` (a passive Listing reader) and accepts it only as the same signed
  * Listing in its seller's finalized, established CREATE. `expectedReference` (`{ nativeAddress, transactionRef }`) and
- * `signedProjection`, when not null, must match what the chain holds. Returns `{ reference, receipt, signedProjection }`.
+ * `signedProjection`, when not null, must match what the chain holds. Returns `{ reference, receipt, signedProjection }`, with
+ * the signed CREATE that proved the Listing when `signedProjection` was null.
  * Throws OperationError `listing_publication_unconfirmed` with `detail` `listing-invalid`, `read-failed` (the read's error as
- * `cause`), `absent`, `not-final`, `mismatch` or `reference-differs`. It writes nothing and never runs recovery.
+ * `cause`), `reference-block-unproven` (the same, when the node does not prove the signed CREATE's reference block), `absent`,
+ * `not-final`, `mismatch` or `reference-differs`. It writes nothing and never runs recovery.
  */
 export async function authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference, signedProjection }) {
   const writer = listing?.seller?.identity?.presentedBy;
@@ -44,7 +46,7 @@ export async function authenticatedListingReadback({ reader, logicalAddress, lis
   let answer;
   try {
     answer = await reader.readPublishedListing({ logicalAddress, writer, signedProjection: signedProjection ?? undefined, nativeAddress: expectedReference?.nativeAddress });
-  } catch (cause) { throw unconfirmed('read-failed', cause); }
+  } catch (cause) { throw unconfirmed(cause?.observation === 'reference-block-unproven' ? cause.observation : 'read-failed', cause); }
   const receipt = answer?.receipt;
   if (answer?.status !== 'present' || !isAnchorReceipt(receipt)) throw unconfirmed('absent');
   if (receipt.state !== 'finalized' || receipt.observationDisposition !== 'established') throw unconfirmed('not-final');
@@ -53,7 +55,7 @@ export async function authenticatedListingReadback({ reader, logicalAddress, lis
   if (expectedReference !== null && (receipt.nativeAddress !== expectedReference.nativeAddress
       || canonicalize(receipt.transactionRef) !== canonicalize(expectedReference.transactionRef))) throw unconfirmed('reference-differs');
   if (signedProjection !== null && !sameSignedTransaction(answer.demosEvidence?.signedTransaction, signedProjection)) throw unconfirmed('mismatch');
-  return { reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, receipt, signedProjection };
+  return { reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, receipt, signedProjection: signedProjection ?? answer.signedProjection };
 }
 
 /**
