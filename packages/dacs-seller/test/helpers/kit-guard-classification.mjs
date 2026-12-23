@@ -316,7 +316,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/create-operation.mjs#currentCreateOperation': { role: [], effect: {}, pure: ['askWindowMs', 'endAsk', 'isOpen'] },
   // The hold signs and sends nothing: revision() reads it, release() and finish() settle an approval the pass did not use.
   'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['finish', 'release', 'revision'] },
-  'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'], finishAccepted: ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
+  // The handler function also carries finishAccepted, which runs the same payment route and reaches the same guards: reserveCoordinated
+  // and reserveAccounted before anything is stored, then effectBoundary. A function's own members are not listed here, so
+  // seller-open-payments.test.mjs runs it while the guard refuses.
+  'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   // It runs the handler's own payment route over a payment the seller accepted, so it reaches what that route reaches.
   'src/dacs/seller-open-payments.mjs#createOpenPaymentPass': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   // The kept payment commands are only read.

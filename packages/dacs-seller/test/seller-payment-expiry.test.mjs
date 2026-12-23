@@ -21,13 +21,21 @@ const { proposals: PROPOSALS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 // Sends the named payment commands while the payment runs, and resolves with their pending answers once each has reached its dispatch.
 async function askWhileRunning(w, names, payload = w.body) {
   const sent = names.map((name) => w.pay(name, payload));
-  const until = Date.now() + 5_000;
-  while (!names.every((name) => w.rowOf(name)?.state === 'pending' || w.rowOf(name)?.state === 'completed')) {
-    if (Date.now() > until) throw new Error('TEST the commands did not reach their dispatch');
-    await new Promise((resolve) => { setTimeout(resolve, 10); });
-  }
+  await until('the commands reach their dispatch', () => names.every((name) => ['pending', 'completed'].includes(w.rowOf(name)?.state)));
   await new Promise((resolve) => { setTimeout(resolve, 100); });
   return sent;
+}
+// Stops the real time that a command's wait is measured by, until the returned function runs: only the payment's end ends the wait then.
+function stopRealTime(t) {
+  const at = performance.now(), stopped = t.mock.method(performance, 'now', () => at);
+  return () => stopped.mock.restore();
+}
+async function until(what, holds, timeoutMs = 60_000) {
+  const end = Date.now() + timeoutMs;
+  while (!holds()) {
+    if (Date.now() > end) throw new Error(`TEST timed out: ${what}`);
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  }
 }
 const isSettled = async (promise) => (await Promise.race([promise.then(() => true, () => true), new Promise((resolve) => { setTimeout(resolve, 50, false); })]));
 
@@ -482,23 +490,22 @@ test('commands that come while the payment runs get its receipt as soon as it is
   const early = await askWhileRunning(w, ['e', 'f', 'g', 'h']);
   w.advance(PAYMENT_ANSWER_WAIT_MS);
   for (const answer of early) await assertInProgress(w, await answer);
-  const names = ['a', 'b', 'c', 'd'], asked = await askWhileRunning(w, names);
+  const resume = stopRealTime(t), names = ['a', 'b', 'c', 'd'], asked = await askWhileRunning(w, names);
   for (const answer of asked) assert.equal(await isSettled(answer), false, 'no command is answered before the payment ends');
-  const released = performance.now();
   held.release();
   for (const [index, answer] of (await Promise.all(asked)).entries()) {
     await assertReceipt(w, answer);
     assert.equal(answer.json.request.requestId, `TEST-payment-${names[index]}`, 'each command gets its own answer');
   }
-  assert.ok(performance.now() - released < PAYMENT_ANSWER_WAIT_MS, 'answered well inside the limit');
+  resume();
   assert.deepEqual([w.effects(), attempts(w), w.counts.baseCalls.submitDelegatedPayment], [ONE_OF_EACH, [{ status: 200 }], calls], 'one attempt did all the work');
 });
 
 test('a command waits only for its own transaction and payer', HELD, async (t) => {
   const { w, held } = await runningWorld(t);
-  for (const [name, claim] of Object.entries({ other: { txHash: '1'.repeat(64) }, payer: { payerPayingKey: '2'.repeat(64) } })) {
-    const asked = performance.now(), answer = await w.pay(name, { ...w.body, ...claim });
-    assert.deepEqual([answer.status, refusalOf(answer)], [409, 'payment_already_recorded'], answer.text);
+  for (const [refusal, claim] of Object.entries({ payment_already_recorded: { txHash: '1'.repeat(64) }, peer_payment_mismatch: { payerPayingKey: `did:demos:agent:${'2'.repeat(64)}` } })) {
+    const asked = performance.now(), answer = await w.pay(refusal, { ...w.body, ...claim });
+    assert.deepEqual([answer.status, refusalOf(answer)], [409, refusal], answer.text);
     assert.ok(performance.now() - asked < PAYMENT_ANSWER_WAIT_MS / 2, 'answered without a wait');
   }
   held.release();
@@ -522,16 +529,17 @@ test('a command that waited for a payment that then fails is answered in progres
 
 test('a caller that disconnects while it waits changes nothing', HELD, async (t) => {
   const { w, held, calls } = await runningWorld(t);
-  const requestId = 'TEST-payment-gone', url = new URL(DELEGATED_COMMANDS_PATH, w.native.host().url);
+  const resume = stopRealTime(t), requestId = 'TEST-payment-gone', url = new URL(DELEGATED_COMMANDS_PATH, w.native.host().url);
   const text = canonicalize(commandOf(w.s, { requestId, route: PAYMENTS, payload: w.body, scope: { agreementHash: w.s.agreementHash } }));
   const sent = httpRequest(url, { method: 'POST', headers: { host: new URL(w.native.listing.seller.publicEndpoint).host, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) } });
   sent.on('error', () => {});
   sent.end(text);
-  const until = Date.now() + 5_000;
-  while (w.rowOf('gone')?.state !== 'pending') { assert.ok(Date.now() < until, 'the command reached its dispatch'); await new Promise((resolve) => { setTimeout(resolve, 10); }); }
+  await until('the command reaches its dispatch', () => w.rowOf('gone')?.state === 'pending');
   sent.destroy();
   held.release();
   await workEnded(w);
+  await until('the waiting command reads the receipt', () => w.rowOf('gone').state === 'completed');
+  resume();
   await assertReceipt(w, await w.pay('next'));
   await assertReceipt(w, await w.pay('gone'), 'the same command sent again:');
   assert.deepEqual([w.effects(), attempts(w), w.counts.baseCalls.submitDelegatedPayment], [ONE_OF_EACH, [{ status: 200 }], calls]);

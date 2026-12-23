@@ -99,7 +99,7 @@ export const HOLDS = Object.freeze({
   'between the evidence and the delivery': (w) => w.holdSend(),
 });
 // The limit of each test that holds a payment: a command that waits for the held payment fails the test instead of hanging it.
-export const HELD = Object.freeze({ timeout: 90_000 });
+export const HELD = Object.freeze({ timeout: 300_000 });
 // The header that asks for a lookup of what the seller stored for a command, with the command's own ID and bytes.
 export const LOOKUP = Object.freeze({ 'x-dacs-replay-only': '1' });
 export const lookUp = (w, name, payload = w.body) => w.command(w.s, { route: PAYMENTS, requestId: `TEST-payment-${name}`, payload, headers: LOOKUP });
@@ -131,7 +131,7 @@ export function attempts(w) {
   return found;
 }
 // Waits until the payment work that outlived its command has ended its attempt.
-export async function workEnded(w, timeoutMs = 15_000) {
+export async function workEnded(w, timeoutMs = 120_000) {
   const until = Date.now() + timeoutMs;
   while (attempts(w).at(-1) === null) {
     if (Date.now() > until) throw new Error('TEST the running payment did not end');

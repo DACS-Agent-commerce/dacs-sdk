@@ -9,6 +9,7 @@ import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
   PAYMENT_ANSWER_WAIT_MS, POINTS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
 
+const { setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
 const LONG = Object.freeze({ timeout: 600_000 });
 // Longer than the lease the delivery is recorded under.
 const PAST_DELIVERY_LEASE_MS = 60_001;
@@ -273,6 +274,24 @@ test('a KILL file that is there before the sweep keeps the seller from starting'
   try { await sweepsDone(w); } finally { rmSync(kill); }
   assert.deepEqual([w.seen.problems, w.seen.runs, attempts(w)], [[], 0, [null]]);
   assertStillOpen(w);
+});
+
+test('while the kit operation guard refuses, the seller\'s own finish stores, signs and sends nothing', LONG, async (t) => {
+  const w = await stoppedWorld(t);
+  w.advance(PAST_LEASE_MS);
+  const kept = () => [w.effects(), attempts(w), w.counts.evidenceSignatures, w.counts.responseSignatures, w.counts.journalRows, w.agent().durableSessionOf(w.s.jobId)], before = structuredClone(kept());
+  setGuard('off');
+  try {
+    await sweepLooks(w);
+    // A sweep looks again only when the run before it has ended.
+    w.advance(PAST_LEASE_MS);
+    await sweepLooks(w);
+  } finally { setGuard('testnet-tp1'); }
+  assert.deepEqual(w.seen.problems.slice(0, 2), [null, null], 'only the guard is in the way');
+  assert.deepEqual([w.seen.runs, kept()], [0, before]);
+  w.advance(PAST_LEASE_MS);
+  await sweepFinishes(w);
+  assertFinishedOnce(w);
 });
 
 test('a clock set back keeps the payment open until its lease has run out', LONG, async (t) => {
