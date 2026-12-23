@@ -221,13 +221,13 @@ async function build(options = {}) {
     options.registerCloser?.(t);
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'purchase-')));
     t.after(track('directory', () => rmSync(directory, { recursive: true, force: true })));
-    const node = scriptedNode();
+    let advance = 0;
+    const now = () => WORLD_TIME + advance;
+    const node = scriptedNode({ now });
     t.after(track('node', node.close));
     node.expected = { network: TP1_APPROVED_IDENTITY_RECORD.network, endpoint: TEST_CONNECTION.endpoint, transportAuthority: TEST_CONNECTION.transportAuthority,
       pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion, chainIdentity: node.chainIdentity };
     const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
-    let advance = 0;
-    const now = () => WORLD_TIME + advance;
     const observeIdentity = async ({ signal }) => {
       const response = await node.fetch(node.expected.endpoint, { signal, body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber: 0 } }] }) });
       return (await response.json()).response.hash;
