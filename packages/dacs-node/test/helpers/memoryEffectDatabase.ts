@@ -5,6 +5,7 @@ import type {
   DacsNodeSqliteEffectLease,
   DacsNodeSqliteEffectRecord,
   DacsNodeSqliteEffectWrite,
+  DacsNodeSqliteReservation,
 } from "../../src/sqlite.js";
 
 interface StoredEffect {
@@ -21,8 +22,8 @@ type HeldEffect = Readonly<{
 }>;
 
 /**
- * The effects of a live buyer database, kept in memory with the claim rules of the SQLite store: an effect
- * that was claimed once is only reconciled afterwards. It has no other part of the database.
+ * The effects and reserved identities of a live buyer database, kept in memory with the claim rules of the
+ * SQLite store: an effect that was claimed once is only reconciled afterwards. It has no other part of it.
  */
 export function createMemoryEffectDatabase(options: Readonly<{
   authority: string;
@@ -30,6 +31,7 @@ export function createMemoryEffectDatabase(options: Readonly<{
 }>): DacsNodeSqliteDatabase {
   const { authority, now } = options;
   const effects = new Map<string, StoredEffect>();
+  const reservations = new Map<string, DacsNodeSqliteReservation>();
   const find = (kind: string, effectId: string) => effects.get(`${kind}:${effectId}`);
   const held = (input: HeldEffect): StoredEffect | undefined => {
     const effect = find(input.kind, input.effectId);
@@ -53,6 +55,15 @@ export function createMemoryEffectDatabase(options: Readonly<{
       sdkVersion: "test", standardRevision: "test",
     },
     readTime: now,
+    reserveIdentity(input) {
+      const key = `${input.kind}:${input.identity}`;
+      const existing = reservations.get(key);
+      if (existing !== undefined) return { status: "existing", reservation: existing };
+      const reservation = { ...input, createdAt: now() };
+      reservations.set(key, reservation);
+      return { status: "created", reservation };
+    },
+    loadReservation: (kind, identity) => reservations.get(`${kind}:${identity}`),
     putEffectIntent({ kind, effectId, bindingHash, input, idempotencyKey, jobId }) {
       const existing = find(kind, effectId);
       if (existing !== undefined) return { status: "existing", record: existing.record };

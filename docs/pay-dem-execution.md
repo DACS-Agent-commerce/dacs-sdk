@@ -322,6 +322,13 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
+With the SDK's own rail, the dacs-node buyer takes its wallet hold before it
+stores or signs the payment, and it saves the signed hash and nonce before the
+node gets the transfer. After claiming execution,
+the buyer never signs again. Once the signed deadline has passed, an order
+can end unpaid only if the wallet confirms that sending never began. A
+possible checkpoint keeps the hold. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+
 The default observer does not require `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
 mempool admission re-deriving the edits from the body and refusing a mismatch

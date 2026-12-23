@@ -1750,6 +1750,8 @@ value payDemConfirmedNonceSlot
 value payDemConfirmedTotalDebitOs
 value payDemSettle
 value payDemSettleCore
+value payDemUnbegunHoldEnd
+value payDemUnbegunHoldEvidenceHash
 value paymentEvidenceAddress
 value paymentEvidenceAnchorCompletionHash
 value paymentEvidenceAnchorRequestHash

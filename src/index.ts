@@ -1436,6 +1436,8 @@ export {
   payDemConfirmedTotalDebitOs,
   payDemSettle,
   payDemSettleCore,
+  payDemUnbegunHoldEnd,
+  payDemUnbegunHoldEvidenceHash,
   withRecoveredAttempts,
   type PayDemRail,
   type PayDemRailResult,

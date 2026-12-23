@@ -2,6 +2,7 @@ import { types as nodeTypes } from "node:util";
 
 import {
   combineWalletSpendEffectFenceV1,
+  payDemUnbegunHoldEnd,
   settlementKey,
   type PayDemPreparedTransfer,
   type PayDemRail,
@@ -28,6 +29,7 @@ import type {
 
 import {
   createDacsLiveEffectTrackV1,
+  DacsLiveEffectInputControlError,
   type DacsLiveEffectExecutionControlV1,
   type DacsLiveEffectFenceV1,
   type DacsLiveEffectReconciliationV1,
@@ -36,8 +38,15 @@ import {
   loadDacsLiveOrderInputForTrackV1,
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
+import { DacsPayDemDeadlinePassedError, payDemDeadlinePassed } from "./payDemOrderDeadline.js";
 import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
+import {
+  createPayDemWalletHolds,
+  PAY_DEM_DEADLINE_PASSED_UNPAID,
+  WALLET_HOLD_UNRESOLVED,
+  type PayDemHoldOrderV1,
+} from "./payDemWalletHold.js";
 import { requireFreeDemWallet } from "./payDemWalletWait.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
@@ -45,6 +54,7 @@ const HASH_RE = /^[0-9a-f]{64}$/;
 const ADDRESS_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
 const INTEGER_RE = /^[1-9][0-9]*$/;
 const PREPARED_CHECKPOINT = "pay-dem-prepared-transfer";
+const CHECKPOINT_MISSING = "pay-dem-prepared-transfer-checkpoint-missing";
 const WALLET_POLICY_MISMATCH = "pay-dem-wallet-policy-mismatch";
 
 function exactOwnRecoveryData(
@@ -450,8 +460,11 @@ function generatedBuyerPaymentEffectId(
 /**
  * Authenticate generated native-DEM wallet recovery against the saved hash and
  * nonce and the finalized chain facts, including the executed fee debit.
- * Missing checkpoints never authenticate absence because actor-local backups
- * can roll back independently of the wallet authority and the Demos chain.
+ * A hold may end as never begun while no signed transfer is saved and every
+ * record can be read; the authority itself refuses that once sending began.
+ * Missing checkpoints never authenticate the absence of a payment that began,
+ * because actor-local backups can roll back independently of the wallet
+ * authority and the Demos chain.
  */
 export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
   options: Readonly<DacsPayDemWalletSpendRecoveryAuthenticatorOptionsV1>,
@@ -486,13 +499,12 @@ export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
     try {
       const effectId = generatedBuyerPaymentEffectId(reservation);
       const rawPayment = database.loadEffectInput("payment", effectId);
-      if (rawPayment === undefined) return false;
-      const payment = capturePaymentInput(rawPayment);
+      const payment = rawPayment === undefined ? undefined : capturePaymentInput(rawPayment);
       // The stored reservation keeps the spelling it was reserved under; only
       // its canonical identity is checked against the payer.
-      if (canonicalAddress(reservation.wallet) !== payment.payer ||
+      if (payment !== undefined && (canonicalAddress(reservation.wallet) !== payment.payer ||
           canonicalize(walletReservation(payment, reservation.wallet)) !==
-            canonicalize(reservation)) {
+            canonicalize(reservation))) {
         return false;
       }
       const checkpoint = database.loadEffectCheckpoint(
@@ -500,8 +512,14 @@ export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
         effectId,
         PREPARED_CHECKPOINT,
       );
+      if (observation.disposition === "not-invoked") {
+        // A hold comes before the stored payment, so none may be stored yet. That sending has not begun
+        // under this hold's number is for the authority's own transaction to check.
+        return checkpoint === undefined && reservation.phase === "pay-dem" &&
+          payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) !== null;
+      }
       if (observation.disposition !== "settled") return false;
-      if (checkpoint === undefined) return false;
+      if (payment === undefined || checkpoint === undefined) return false;
       const prepared = capturePrepared(checkpoint.value, payment);
       if (prepared.txHash !== observation.evidenceHash) return false;
       const chain = await observeDemosTransfer(prepared.txHash);
@@ -689,7 +707,7 @@ function walletClaimControl(
   claim: Exclude<WalletSpendReservationClaimV1, { status: "reserved" }>,
 ): DacsLiveEffectExecutionControlV1 {
   if (claim.status === "held" || claim.status === "settled") {
-    return control("wallet-spend-reconciliation-required");
+    return control(WALLET_HOLD_UNRESOLVED);
   }
   return Object.freeze({
     effectControlVersion: "1" as const,
@@ -805,10 +823,12 @@ function captureChainReconciliation(
 
 /**
  * Compose native DEM settlement into the buyer coordinator. The SQLite outer
- * effect is the sole execution grant. The rail's `journalPreparedTransfer` call
- * saves the signed hash and nonce, reserves the authorised maximum at the wallet
- * and begins that effect before the node gets the transfer. Every ambiguous
- * restart enters read-only reconciliation.
+ * effect is the sole execution grant. With the SDK's own rail the authorised
+ * maximum is held at the wallet before the payment is stored or signed; a
+ * host's rail takes its hold before it signs. The rail's
+ * `journalPreparedTransfer` call saves the signed hash and nonce and begins the
+ * wallet effect before the node gets the transfer. Every ambiguous restart
+ * enters read-only reconciliation.
  */
 export function createDacsPayDemBuyerPaymentTrackV1(
   options: Readonly<DacsPayDemBuyerPaymentTrackOptionsV1>,
@@ -829,7 +849,24 @@ export function createDacsPayDemBuyerPaymentTrackV1(
   const database = options.database;
   const rail = options.rail;
   const walletSpendAuthority = options.walletSpendAuthority;
-  const deferWalletReservationUntilPrepared = isDacsSdkPreparedPayDemRailV1(rail);
+  // Only the SDK's own rail is known to give the node nothing before its hold
+  // has begun, so only its hold may be ended as never begun.
+  const holds = isDacsSdkPreparedPayDemRailV1(rail)
+    ? createPayDemWalletHolds(database, walletSpendAuthority) : undefined;
+
+  const holdOrder = (
+    payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
+    wallet: string,
+    effectId: string,
+  ): Readonly<PayDemHoldOrderV1> => ({
+    reservation: walletReservation(payment, wallet),
+    deadline: {
+      effectId,
+      bindingHash: payment.orderLocalBindingHash,
+      jobId: payment.jobId,
+      agreementHash: payment.agreementHash,
+    },
+  });
 
   const readChain = async (
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
@@ -865,13 +902,17 @@ export function createDacsPayDemBuyerPaymentTrackV1(
     workerId: options.workerId,
     async buildInput(operation) {
       const retained = loadDacsLiveOrderInputForTrackV1(operation, database);
-      const authority = captureAuthority(
-        await options.resolveAuthority({ operation, retained }),
-        operation,
-        rail,
-      );
-      await requireFreeDemWallet(walletSpendAuthority);
-      return capturePaymentInput({
+      let resolved: unknown;
+      let deadlineSeen = false;
+      try {
+        resolved = await options.resolveAuthority({ operation, retained });
+      } catch (error) {
+        if (holds === undefined || !(error instanceof DacsPayDemDeadlinePassedError)) throw error;
+        resolved = error.authority;
+        deadlineSeen = true;
+      }
+      const authority = captureAuthority(resolved, operation, rail);
+      const payment = capturePaymentInput({
         ...authority,
         paymentInputVersion: "1",
         orderBindingHash: operation.order.bindingHash,
@@ -882,6 +923,17 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           authority.phaseIndex,
         ),
       });
+      if (holds === undefined) {
+        await requireFreeDemWallet(walletSpendAuthority);
+        return payment;
+      }
+      const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+      if (wallet === null) {
+        throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
+      }
+      await holds.holdBeforeStoring(
+        holdOrder(payment, wallet, operation.fence.idempotencyKey), operation.fence, deadlineSeen);
+      return payment;
     },
     adapter: {
       async execute({ input, fence }) {
@@ -898,85 +950,79 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         }
         const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
-        const reservation = walletReservation(payment, wallet);
-        let claim: Extract<WalletSpendReservationClaimV1, { status: "reserved" }> |
-          undefined;
-        let claimFailure: DacsLiveEffectExecutionControlV1 | undefined;
+        const order = holdOrder(payment, wallet, fence.effectId);
+        const { reservation } = order;
+        const end = await holds?.endAtDeadline(order) ?? "not-due";
+        if (end === "kept") return control(WALLET_HOLD_UNRESOLVED);
+        if (end !== "not-due") {
+          // This stored payment was never signed: only its first claim gets here.
+          return Object.freeze({
+            effectControlVersion: "1" as const,
+            status: "operator-action" as const,
+            reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID,
+          });
+        }
+        let permit = holds?.carriedPermit(reservation.reservationId);
+        if (permit === undefined) {
+          let claim: WalletSpendReservationClaimV1;
+          try {
+            claim = await (holds === undefined
+              ? walletSpendAuthority.reserve(reservation) : holds.take(reservation));
+          } catch {
+            return control("pay-dem-wallet-reservation-unavailable");
+          }
+          if (claim.status !== "reserved") return walletClaimControl(claim);
+          permit = claim.permit;
+        }
+        const walletPermit = permit;
         // How far the payment got when it stops. The rail type makes both hooks
         // optional, so a rail that skipped one may already have broadcast.
         let stopReason = "pay-dem-settlement-ambiguous";
         let broadcastReleased = false;
-        let reserveFailed = false;
-        const reserveWallet = async (): Promise<NonNullable<typeof claim>> => {
-          if (claim !== undefined) return claim;
-          let next: WalletSpendReservationClaimV1;
-          try {
-            next = await walletSpendAuthority.reserve(reservation);
-          } catch (error) {
-            reserveFailed = true;
-            throw error;
-          }
-          if (next.status !== "reserved") {
-            claimFailure = walletClaimControl(next);
-            throw new DacsPayDemBuyerPaymentError(
-              "pay-dem-wallet-reservation-unavailable",
-            );
-          }
-          claim = next;
-          return next;
-        };
-        if (!deferWalletReservationUntilPrepared) {
-          try {
-            await reserveWallet();
-          } catch {
-            return claimFailure ?? control("pay-dem-wallet-reservation-unavailable");
-          }
-        }
         let settlement: Readonly<SettleResult>;
         try {
           let preparedNonce: number | undefined;
           let beginEffect: Promise<void> | undefined;
+          let signing: Promise<void> | undefined;
+          const prepare = walletPermit.recordDemPreparation?.bind(walletPermit);
+          const claimSignature = (): Promise<void> | undefined => {
+            if (!signing && payDemDeadlinePassed(database, order.deadline)) {
+              throw new DacsPayDemBuyerPaymentError(PAY_DEM_DEADLINE_PASSED_UNPAID);
+            }
+            return signing ??= prepare?.("signing");
+          };
           const beginPreparedEffect = async (): Promise<void> => {
             if (preparedNonce === undefined) {
-              throw new DacsPayDemBuyerPaymentError(
-                "pay-dem-prepared-transfer-checkpoint-missing",
-              );
+              throw new DacsPayDemBuyerPaymentError(CHECKPOINT_MISSING);
             }
-            const reserved = await reserveWallet();
             // A hold that plans a nonce may only be paid by a transfer signed with that nonce.
-            const planned = reserved.permit.plannedTransferNonce;
+            const planned = walletPermit.plannedTransferNonce;
             if (planned !== undefined && planned !== preparedNonce) {
               throw new DacsPayDemBuyerPaymentError("pay-dem-planned-nonce-mismatch");
             }
-            beginEffect ??= reserved.permit.beginEffect();
+            beginEffect ??= walletPermit.beginEffect();
             await beginEffect;
           };
-          const actorEffectFence = settlementFence(payment, fence);
-          const railEffectFence = deferWalletReservationUntilPrepared
-            ? Object.freeze({
-                ...actorEffectFence,
+          const combinedFence = combineWalletSpendEffectFenceV1(
+            settlementFence(payment, fence), walletPermit);
+          if (holds && !prepare) return control(WALLET_HOLD_UNRESOLVED);
+          const railEffectFence = holds === undefined
+            ? combinedFence
+            : Object.freeze({
+                ...combinedFence,
                 async assertCurrent(): Promise<void> {
-                  await actorEffectFence.assertCurrent();
-                  if (claim === undefined) {
-                    // The core rail asserts once before preparing a transfer.
-                    // Deferred reservation is safe there only while no
-                    // prepared checkpoint exists; the journal hook acquires
-                    // and begins the wallet effect before confirmation.
-                    if (preparedNonce === undefined) return;
-                    throw new DacsPayDemBuyerPaymentError(
-                      "pay-dem-wallet-reservation-missing",
-                    );
-                  }
-                  if (beginEffect === undefined) {
+                  // Asserted once before signing; from the saved transfer on, only
+                  // a payment whose hold has begun may go further.
+                  if (preparedNonce !== undefined && beginEffect === undefined) {
                     throw new DacsPayDemBuyerPaymentError(
                       "pay-dem-wallet-effect-not-begun",
                     );
                   }
                   await beginEffect;
-                  await claim.permit.assertCurrent();
+                  await combinedFence.assertCurrent();
+                  if (preparedNonce === undefined) await claimSignature();
                 },
-              })
-            : combineWalletSpendEffectFenceV1(actorEffectFence, claim!.permit);
+              });
           const raw = await rail.settle({
             recipient: payment.payee,
             amount: payment.amountOs,
@@ -985,15 +1031,19 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             recovery: recoveryContext(payment),
             journalPreparedTransfer: async (rawPrepared) => {
               const captured = capturePrepared(rawPrepared, payment);
+              if (holds && prepare) {
+                await claimSignature();
+                await prepare("checkpoint");
+              }
               await fence.checkpoint(PREPARED_CHECKPOINT, captured);
               preparedNonce = captured.nonce;
               stopReason = "pay-dem-stopped-before-broadcast";
               await beginPreparedEffect();
               // Only the SDK's own rail is known to confirm next and to broadcast
               // after the second hook.
-              stopReason = deferWalletReservationUntilPrepared
-                ? "pay-dem-transfer-not-confirmed"
-                : "pay-dem-settlement-ambiguous";
+              stopReason = holds === undefined
+                ? "pay-dem-settlement-ambiguous"
+                : "pay-dem-transfer-not-confirmed";
             },
             assertCurrentBeforeBroadcast: async () => {
               stopReason = "pay-dem-stopped-before-broadcast";
@@ -1013,16 +1063,15 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           }
           const { execution: _execution, message: _message, ...settlementData } = raw;
           settlement = captureSettlement(settlementData, payment);
-          await claim!.permit.settle(walletSettlement(payment, settlement));
+          await walletPermit.settle(walletSettlement(payment, settlement));
           await options.publishNotice({
             notice: createDacsPayDemPaymentNoticeV1(payment, settlement),
             fence,
           });
         } catch {
-          if (claimFailure !== undefined) return claimFailure;
           // Still indeterminate either way: a prepared checkpoint may exist and
           // only reconciliation can retire it. The reason says how far it got.
-          return control(reserveFailed ? "pay-dem-wallet-reservation-failed" : stopReason);
+          return control(stopReason);
         }
         return result(settlement);
       },
@@ -1055,8 +1104,20 @@ export function createDacsPayDemBuyerPaymentTrackV1(
               reasonCode: "pay-dem-payment-notice-pending",
             });
           }
+          return captured;
         }
-        return captured;
+        if (holds === undefined ||
+            (captured.status === "operator-action" && captured.reasonCode !== CHECKPOINT_MISSING) ||
+            database.loadEffectCheckpoint("payment", fence.effectId, PREPARED_CHECKPOINT) !== undefined) {
+          return captured;
+        }
+        // No signed transfer was saved, so this database gave the node nothing.
+        // It is not signed again; at the deadline the wallet says if it is unpaid.
+        const end = await holds.endAtDeadline(holdOrder(payment, wallet, fence.effectId));
+        if (end === "not-held") return captured;
+        return end === "ended"
+          ? Object.freeze({ status: "operator-action" as const, reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID })
+          : Object.freeze({ status: "indeterminate" as const, reasonCode: captured.reasonCode });
       },
       // A completed payment is read from the node again before it is reported.
       // This only reads: no wallet accounting and no notice.

@@ -3,9 +3,9 @@ import type { WalletSpendAuthorityV1 } from "@kynesyslabs/dacs";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
 
 /**
- * Makes the purchase wait while the wallet authority would refuse a DEM hold for a reason that can pass
- * by itself: the balance cannot be read, or other purchases hold the wallet. It runs before anything is
- * claimed or signed. What the spending limits allow is decided by the reservation, not here.
+ * Makes a purchase on a host's own rail wait while the wallet authority would refuse a DEM hold for a reason
+ * that can pass by itself: the balance cannot be read, or other purchases hold the wallet. It runs before
+ * anything is claimed or signed. What the spending limits allow is decided by the reservation, not here.
  */
 export async function requireFreeDemWallet(
   authority: Readonly<Pick<WalletSpendAuthorityV1, "inspect">>,
