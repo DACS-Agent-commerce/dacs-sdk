@@ -1186,6 +1186,27 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return { disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,failure,
       reason:`the node recorded storage write ${hash} as failed in block ${tx.blockNumber}${cause}; nothing was applied. It is never resent or re-made automatically.` };
   }
+  // Whether `content` steps the account number of `address` by one: exactly one nonce edit, whatever case the node prints the account in.
+  const stepsNonceOf = (content, address) => {
+    const steps=Array.isArray(content.gcr_edits) ? content.gcr_edits.filter((edit) => edit?.type==='nonce') : [];
+    return steps.length===1 && steps[0].operation==='add' && steps[0].amount===1 && steps[0].isRollback!==true && nativeAddress(steps[0].account)===nativeAddress(address);
+  };
+  // Whether the transaction `content` is a write for the logical address of the CREATE `create`, by its metadata or its program name.
+  const sameLogicalAddress = (content, create) => content.type==='storageProgram' && (content.data?.[1]?.programName===create.programName
+    || content.data?.[1]?.metadata?.logicalAddress===create.metadata.logicalAddress);
+  // A CREATE released because another transaction used its account number: it stays released while the node knows nothing of it or lists
+  // it as failed, and an interrupted lane write is repaired. Any other answer holds. Its rows never change back.
+  async function releasedStorageWrite(address,hash,r,binding,status,latest) {
+    let over=status?.state==='unknown' && Object.keys(status).length===1;
+    if(['included','failed'].includes(status?.state)) {
+      const tx=await node('getTxByHash',{hash});
+      if(tx?.status==='confirmed') fail('readback_unverified','the node shows a released storage write as confirmed');
+      over=tx?.status==='failed' && (await failedStorageWrite(hash,r,binding,status,tx)).disposition==='failed';
+    }
+    if(!over) return {disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,true)};
+    if(latest?.hash===hash && latest.stage!=='failed') await retain(lane(address),r);
+    return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,consumedByHash:r.failure.supersededByHash};
+  }
   async function readback(address, hash, writeProof, failedNonceFence, consumedByHash) {
     if (!ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('invalid_params','a public native writer and hash are required');
     return fenced(() => laneLock(address, async () => {
@@ -1194,10 +1215,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const kept=await journal.get(intent(hash)),r=kept ?? (latest?.hash === hash ? latest : null);
       if (!r || r.hash !== hash || r.signedTransaction?.content?.from !== address) fail('not_issued','this hash is not the retained native transfer by this writer');
       if(!agreement && r.signedTransaction.content.type!=='native') fail('native_only','the native-only capability does not read or release Agreement CREATE');
+      // The seller's own lost CREATE is released by the same proof as a payment, but only with a mark of its tries.
+      const lostArtifact=sellerArtifactCreate(r.signedTransaction.content),released=lostArtifact && r.stage==='failed' && HASH.test(r.failure?.supersededByHash ?? '');
       if(consumedByHash!==undefined){
-        if(!agreement || r.signedTransaction.content.type!=='native' || !HASH.test(consumedByHash ?? '') || consumedByHash===hash || !Number.isSafeInteger(r.nonce) || r.nonce<0)fail('invalid_params','supersession requires a different native hash at the retained nonce');
+        if(!agreement || (lostArtifact ? r.stage!=='failed' && !triesOf(r) : r.signedTransaction.content.type!=='native') || !HASH.test(consumedByHash ?? '') || consumedByHash===hash || !Number.isSafeInteger(r.nonce) || r.nonce<0)fail('invalid_params','supersession requires a different native hash at the retained nonce');
         if(r.stage==='observed')fail('readback_unverified','an observed intent cannot be superseded');
-        if(r.stage==='failed'){
+        if(released && r.failure.supersededByHash!==consumedByHash)fail('readback_unverified','the retained failure does not prove this supersession');
+        if(r.stage==='failed' && !released){
           const f=r.failure,fence=f?.supersededByHash===undefined && Number.isSafeInteger(f?.nonceFence) && f.nonceFence>=0;
           if((f?.supersededByHash!==consumedByHash && !fence) || !Number.isSafeInteger(f.blockNumber) || f.blockNumber<0 || r.networkBinding?.network!==pinned.network || r.networkBinding.chainIdentity!==pinned.chainIdentity)fail('readback_unverified','the retained failure does not prove this supersession');
           // This bound inclusion (or nonce-fence) proof was retained before the interrupted lane write.
@@ -1209,20 +1233,30 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         }
       }
         const binding=await binder.recover(r.networkBinding);
-        if(consumedByHash!==undefined){
+        if(consumedByHash!==undefined && !released){
+          const noted=lostArtifact ? await context() : null;
           const status=await readStatus(consumedByHash);
           const tx=await node('getTxByHash',{hash:consumedByHash});
           const c=tx?.content;
           if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
-            || c?.type!=='native' || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
+            || (lostArtifact ? c?.from!==address || !stepsNonceOf(c,address) || sameLogicalAddress(c,r.signedTransaction.content.data[1]) : c?.type!=='native')
+            || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
           const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
           if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
-          // Nonce owner as settlement reads it; an alternate signing key's body also needs the bound account nonce consumed.
-          if(c.from!==address && !(nonceFromNode(await node('getAddressNonce',{address}))>=r.nonce))fail('readback_unverified','the bound sender nonce is not yet consumed');
+          // Nonce owner as settlement reads it; an alternate signing key's body, and any for a lost CREATE, also needs the bound account nonce consumed.
+          if((lostArtifact || c.from!==address) && !(nonceFromNode(await node('getAddressNonce',{address}))>=r.nonce))fail('readback_unverified','the bound sender nonce is not yet consumed');
           // Nonce first, then r's status: r cannot land once the nonce is consumed, so the node's absent answer for r proves another transfer consumed it.
           // Only exactly {state:'unknown'} is absent; pending, unavailable or any other answer is refused and retried later.
           if(c.from!==address){const own=await node('getTransactionStatus',{hash});if(own?.state!=='unknown' || Object.keys(own).length!==1)fail('readback_unverified','the retained native transfer may itself have consumed the bound sender nonce');}
+          if(lostArtifact){
+            // The CREATE is read last, status then body, for the same reason; the body search must have gone past the other transaction's block.
+            const own=(message)=>raw({method:'nodeCall',params:[{message,data:{hash}}]}),ownStatus=await own('getTransactionStatus');
+            if(!storageWriteAbsent(ownStatus,await own('getTxByHash'),status.blockNumber))fail('readback_unverified','the node does not clearly answer that it knows nothing of the retained storage write');
+            // All of it was read from one chain over one connection.
+            await binder.recover(r.networkBinding);
+            if(!sameContext(noted,await context()))fail('readback_unverified','the connection changed during the proof');
+          }
           writeProofs.delete(hash);
           const failed={...r,stage:'failed',failure:{supersededByHash:consumedByHash,blockNumber:status.blockNumber},networkBinding:binding};
           // Intent first; retrying the same proof also repairs an interrupted lane write.
@@ -1231,6 +1265,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,consumedByHash};
         }
         const status=await readStatus(hash);
+        if(released) return releasedStorageWrite(address,hash,r,binding,status,latest);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         if (storageWrite && status?.state==='failed') {
           const tx=await node('getTxByHash',{hash});
