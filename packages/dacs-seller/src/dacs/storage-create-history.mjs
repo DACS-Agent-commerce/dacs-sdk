@@ -24,8 +24,9 @@ function touchesProgram(row, nativeAddress) {
  * `readRows({ start, limit })` resolves one page of that history, newest first. The history is read to its end, at most
  * PAGE_ROWS * MAX_PAGES rows, and its newest row must be the same afterwards. Exactly one confirmed row may write to the
  * program, and it must be the CREATE. The hash is only a pointer: the caller authenticates the transaction it names.
- * Otherwise calls `reject(code, message)`, which throws: `indeterminate` for a history that is malformed, incomplete, over the
- * bound, changed during the read or without the program, and `invalid` for any other or further write to it.
+ * Otherwise calls `reject('indeterminate', message)`, which throws: the history is malformed, incomplete, over the bound,
+ * changed during the read, without the program or with any other or further write to it. No row is authenticated here, so
+ * none of them says that the program itself is invalid.
  */
 export async function findStorageCreateHash({ readRows, nativeAddress, reject }) {
   const writes = [];
@@ -52,6 +53,6 @@ export async function findStorageCreateHash({ readRows, nativeAddress, reject })
   }
   if ((await page({ start: 0, limit: 1 }))[0]?.hash !== newest) reject('indeterminate', 'the storage history changed while it was read');
   if (writes.length === 0) reject('indeterminate', 'the storage history does not hold the creating transaction');
-  if (writes.length > 1 || writes[0].content.data[1].operation !== 'CREATE_STORAGE_PROGRAM') reject('invalid', 'the storage history holds another write to the program');
+  if (writes.length > 1 || writes[0].content.data[1].operation !== 'CREATE_STORAGE_PROGRAM') reject('indeterminate', 'the storage history holds another write to the program');
   return writes[0].hash;
 }
