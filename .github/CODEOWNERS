@@ -48,6 +48,12 @@
 /scripts/node-qualification-record.mjs @randomblocker
 /scripts/qualification-result-records.mjs @randomblocker
 /scripts/qualification-producer.mjs @randomblocker
+/scripts/qualification-observe-command.mjs @randomblocker
+/scripts/qualification-observation.mjs @randomblocker
+/scripts/qualification-observer.mjs @randomblocker
+/scripts/qualification-suites/ @randomblocker
+/scripts/qualification-trust.json @randomblocker
+/deploy/qualification-child.mjs @randomblocker
 /scripts/run-qualification.mjs @randomblocker
 /scripts/qualification-two-process.mjs @randomblocker
 /scripts/qualification-approval-source.mjs @randomblocker
@@ -56,6 +62,10 @@
 /scripts/verify-package-lifecycle.mjs @randomblocker
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker
+/scripts/qualification-plugin.mjs @randomblocker
+/scripts/qualification-plugin-run.mjs @randomblocker
+/scripts/qualification-resolution-recorder.mjs @randomblocker
+/scripts/qualification-plugin-tree.mjs @randomblocker
 /package.json @randomblocker
 /package-lock.json @randomblocker
 /.github/workflows/ @randomblocker

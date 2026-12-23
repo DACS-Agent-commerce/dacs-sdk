@@ -1,0 +1,6 @@
+{
+  "kind": "plugin-regression:http-mcp",
+  "runner": "node-test",
+  "files": ["regression.fixture-regression.mjs"],
+  "required": [{ "file": "regression.fixture-regression.mjs", "test": "the regression runs as a local module" }]
+}

@@ -232,16 +232,21 @@ test("a record with no test run is refused before any file is read", async () =>
 test("a read with an unsupported extension or a limit that is not a positive integer refuses before any file operation", async () => {
   const model = modelWithParent();
   const digest = sha256("any");
-  for (const extension of [".log", ".txt", "json", undefined]) {
+  for (const extension of [".txt", "json", undefined]) {
     await assert.rejects(readTestRunFile(model.fs, EVIDENCE, digest, extension, 16), TypeError, String(extension));
   }
   for (const limit of [0, -1, 1.5, "16", Number.NaN, 2 ** 53, undefined]) {
     await assert.rejects(readTestRunFile(model.fs, EVIDENCE, digest, ".json", limit), TypeError, String(limit));
   }
-  for (const [bytes, extension] of [["text", ".json"], [new Uint8Array(1), ".json"], [undefined, ".jsonl"], [Buffer.alloc(1), ".log"], [Buffer.alloc(1), ".txt"]]) {
+  for (const [bytes, extension] of [["text", ".json"], [new Uint8Array(1), ".json"], [undefined, ".jsonl"], [Buffer.alloc(1), ".txt"]]) {
     await assert.rejects(publish(model, bytes, extension), TypeError, `${String(bytes)} ${extension}`);
   }
   assert.deepEqual(model.operations, []);
+
+  const stderr = Buffer.from([0xff, 0, 0x0a]);
+  const retained = await publish(model, stderr, ".log");
+  assert.equal(retained.path, `${RETAINED}/${sha256(stderr)}.log`);
+  assert.deepEqual(await readTestRunFile(model.fs, EVIDENCE, retained.sha256, ".log", stderr.length), stderr);
 });
 
 // The paths `fsync` reached, in order, and the position of the last `fsync` of `path`.

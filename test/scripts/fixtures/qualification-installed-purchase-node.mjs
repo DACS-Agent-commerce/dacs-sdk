@@ -29,6 +29,10 @@ export function createInstalledPurchaseNode({ feeForm }) {
       node.listingReads++;
       return Response.json({ success: true, data: node.listing, owner: node.writer, storageAddress: node.summary.anchor.locator });
     }
+    // Once the Listing is read, the endpoint answers for a network other than the approved testnet.
+    if (node.leavesTestnet && node.listingReads && message === "getBlockByNumber" && data.blockNumber === 0) {
+      return ok({ number: 0, status: "confirmed", hash: "9".repeat(64), content: {} });
+    }
     if (message === "getParticipantEnrollmentProof") {
       const { sellerClaim, participantClaim, nonce, listingPin } = data;
       const answer = unsignedResponse({ request: { sellerClaim, participantClaim, nonce, listingPin }, observedBlock }, [entryFor(data.participantClaim)]);

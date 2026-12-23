@@ -1,0 +1,6 @@
+{
+  "kind": "plugin-regression:stdio",
+  "runner": "tsx-test",
+  "files": ["regression.fixture-regression.ts"],
+  "required": [{ "file": "regression.fixture-regression.ts", "test": "the regression runs as a local module" }]
+}
