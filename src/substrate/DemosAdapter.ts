@@ -1569,7 +1569,7 @@ export class DemosAdapter implements SubstrateAdapter {
         observations[0],
         evidence.transactionRef,
         evidence.writer,
-        signed.content.reference_block,
+        signed.content,
       ),
       observations[1],
       observations[2],
@@ -1584,7 +1584,7 @@ export class DemosAdapter implements SubstrateAdapter {
     transactionResult: unknown,
     hash: string,
     sender: string,
-    signedReferenceBlock: unknown,
+    signedContent: unknown,
     readNetworkInfo = (): Promise<unknown> => this.#requireDemos().getNetworkInfo(),
   ): Promise<unknown> {
     const transaction = isRecord(transactionResult) &&
@@ -1595,7 +1595,7 @@ export class DemosAdapter implements SubstrateAdapter {
     const content = await withSignedReferenceBlock({
       hash,
       sender,
-      signedReferenceBlock,
+      signedContent,
       content: transaction.content,
       transaction,
       signedMessage: async () =>
@@ -1640,7 +1640,7 @@ export class DemosAdapter implements SubstrateAdapter {
       transaction,
       receipt.transactionRef.value,
       proof.writer,
-      isRecord(holder) ? holder.reference_block : undefined,
+      holder,
     );
     if (!isRecord(compared) || !isRecord(compared.content)) return false;
     const evidence: DemosWriteEvidence = {
@@ -2670,7 +2670,7 @@ export class DemosAdapter implements SubstrateAdapter {
       transaction,
       record.txRef ?? "",
       record.owner,
-      content?.reference_block,
+      content,
       () => this.waitFor(
         ctx,
         () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,

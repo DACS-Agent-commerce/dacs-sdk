@@ -57,7 +57,7 @@ const DIAGNOSTIC_CODES = new Set([
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
   detail: ['owner-permissions', 'not-private', 'not-canonical',
-    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable',
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'reference-block-unproven', 'history-unavailable',
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',

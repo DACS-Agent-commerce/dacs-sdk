@@ -15,12 +15,14 @@ import { isRecord } from "../internal/isRecord.js";
 const SIGNED_MEMBER_ORDERS: readonly (readonly string[])[] = [
   // A native transfer, and a storage write prepared by demosdk.
   ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee", "from_ed25519_address", "gcr_edits", "reference_block"],
+  // A native transfer a buyer's wallet approved: its approval holds the prepared content with sorted members.
+  ["amount", "data", "from", "nonce", "timestamp", "to", "transaction_fee", "type", "from_ed25519_address", "gcr_edits", "reference_block"],
   // A storage CREATE prepared with sorted members, by a seller and by a buyer.
   ["amount", "chainIdentity", "data", "from", "from_ed25519_address", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "gcr_edits", "reference_block"],
   ["amount", "chainIdentity", "data", "from", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "from_ed25519_address", "gcr_edits", "reference_block"],
   // A payment-evidence CREATE, prepared with its reference block.
   ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee", "network", "chainIdentity", "reference_block", "from_ed25519_address", "gcr_edits"],
-  // The first two without a reference block.
+  // A native transfer or a storage write prepared by demosdk, and a seller's CREATE, without a reference block.
   ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee", "from_ed25519_address", "gcr_edits"],
   ["amount", "chainIdentity", "data", "from", "from_ed25519_address", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "gcr_edits"],
 ];
@@ -33,8 +35,11 @@ const signedCount = (value: unknown): unknown =>
   typeof value === "string" && DECIMAL_TEXT.test(value) && isCount(Number(value)) ? Number(value) : value;
 const signedAmount = (value: unknown): unknown => (isCount(value) ? String(value) : value);
 
-/** The signed form of `content` when it hashes to `hash` in one of the signed member orders, else null. */
-function rebuildSignedContent(hash: string, content: Record<string, unknown>): Record<string, unknown> | null {
+/**
+ * The signed form of `content` when it hashes to `hash` in the member order of `like`, in its own or in one of the signed member
+ * orders, else null.
+ */
+function rebuildSignedContent(hash: string, content: Record<string, unknown>, like: Record<string, unknown> = content): Record<string, unknown> | null {
   const { transaction_fee: fee, gcr_edits: edits } = content;
   const signed: Record<string, unknown> = {
     ...content,
@@ -48,7 +53,7 @@ function rebuildSignedContent(hash: string, content: Record<string, unknown>): R
       ? edits.map((edit: unknown) => (isRecord(edit) && edit.txhash === hash ? { ...edit, txhash: "" } : edit))
       : edits,
   };
-  for (const order of SIGNED_MEMBER_ORDERS) {
+  for (const order of [Object.keys(like), Object.keys(signed), ...SIGNED_MEMBER_ORDERS]) {
     if (order.length !== Object.keys(signed).length || !order.every((member) => Object.hasOwn(signed, member))) continue;
     const ordered = Object.fromEntries(order.map((member) => [member, signed[member]]));
     if (sha256Hex(JSON.stringify(ordered)) === hash) return ordered;
@@ -119,8 +124,11 @@ export interface DemosReferenceBlockInput {
   hash: string;
   /** The address that must have signed the transaction. */
   sender: string;
-  /** `reference_block` of the signed content the caller compares with; undefined when that content has none. */
-  signedReferenceBlock: unknown;
+  /**
+   * The signed content the caller compares with. Its member order is tried first. A caller that holds only its `reference_block`
+   * gives an object with that member; nothing is added when it has none.
+   */
+  signedContent: unknown;
   /** The answer's content in the form the caller compares, with any network binding the answer left out already restored. */
   content: unknown;
   /** The node's `getTxByHash` answer. */
@@ -142,16 +150,16 @@ export interface DemosReferenceBlockInput {
  * changed. Errors of `signedMessage` propagate.
  */
 export async function withSignedReferenceBlock({
-  hash, sender, signedReferenceBlock, content, transaction, signedMessage,
+  hash, sender, signedContent, content, transaction, signedMessage,
 }: DemosReferenceBlockInput): Promise<unknown> {
-  if (!isCount(signedReferenceBlock) || !isRecord(content) || !isRecord(transaction) || !isRecord(transaction.attrs)) return content;
+  if (!isRecord(signedContent) || !isCount(signedContent.reference_block) || !isRecord(content) || !isRecord(transaction) || !isRecord(transaction.attrs)) return content;
   const beside = transaction.attrs.reference_block;
   if (Object.hasOwn(content, "reference_block")) {
     return beside === undefined || beside === null || beside === content.reference_block ? content : null;
   }
-  if (beside !== signedReferenceBlock) return content;
+  if (beside !== signedContent.reference_block) return content;
   const completed = { ...content, reference_block: beside };
-  if (rebuildSignedContent(hash, completed) === null) return content;
+  if (rebuildSignedContent(hash, completed, signedContent) === null) return content;
   const message = await signedMessage();
   return message !== null && signedBy(sender, message, transaction.signature) ? completed : content;
 }

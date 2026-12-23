@@ -15,6 +15,7 @@ const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { RPC_URL, completeConfig, publishedCreate, scriptedNode, signedListing } = await import('./helpers/listing-publish-world.mjs');
 const { authenticatedListingReadback } = await import('../src/devnet-demo/listing.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
+const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
 
 const RECORD = TP1_APPROVED_IDENTITY_RECORD, HISTORY = 'getTransactionHistory';
 const HISTORY_PAGE_ROWS = 50, HISTORY_MAX_PAGES = 40, HISTORY_PAGE_BYTES = 4 * 1024 * 1024, READ_DEADLINE_MS = 10_000;
@@ -208,6 +209,27 @@ test('one changed byte in the Listing, its metadata, the signature or any rebuil
   }
   published.native = native;
   assert.equal((await read()).receipt.transactionRef.value, tx.hash);
+});
+
+test('a stored signed CREATE reads back in either form a node returns, and a node that leaves out its reference block is named', async (t) => {
+  const { published, node, read } = world(t, { published: publishedCreate(signedListing(CONFIG).listing, { alter: (signed) => { signed.reference_block = 5; } }) });
+  const { listing, signedProjection } = await read(), { tx } = published;
+  const confirm = () => authenticatedListingReadback({ reader: { readPublishedListing: () => read({ signedProjection }) },
+    logicalAddress: published.logicalAddress, listing, expectedReference: null, signedProjection });
+  assert.equal((await confirm()).receipt.transactionRef.value, tx.hash);
+  // The signed content as it was signed, with the reference block in it.
+  published.tx = { ...tx, content: structuredClone(signedProjection.content) };
+  assert.equal((await confirm()).receipt.transactionRef.value, tx.hash);
+  node.calls.length = 0;
+  published.tx = { ...tx, attrs: {} };
+  await assert.rejects(confirm(), (error) => {
+    assert.match(error.message, /reference-block-unproven/);
+    assert.deepEqual(sellerDiagnostic(error.code, error), { code: 'listing_publication_unconfirmed', detail: 'reference-block-unproven' });
+    return true;
+  });
+  assert.deepEqual(node.calls.filter((message) => !/^(get|search|GET )/.test(message)), [], 'only reads');
+  published.tx = tx;
+  assert.equal((await confirm()).receipt.transactionRef.value, tx.hash, 'a later read of the same CREATE confirms it');
 });
 
 test('another seller\'s Listing under this seller\'s name refuses, whatever the node says its owner is', async (t) => {

@@ -1088,7 +1088,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The answer's content for these comparisons. A reference block the node returns in `attrs`, beside the content, is put
   // in only when the transaction hash and the retained sender's signature prove that value was signed.
   const comparedContent=(tx,content,expected,hash,read=node)=>withSignedReferenceBlock({ hash,sender:expected.from,
-    signedReferenceBlock:expected.reference_block,content,transaction:tx,signedMessage:async()=>{
+    signedContent:expected,content,transaction:tx,signedMessage:async()=>{
       const prefix=await readTransactionSignaturePrefix(read,tx.blockNumber);
       return prefix===null?null:prefix+hash;
     } });

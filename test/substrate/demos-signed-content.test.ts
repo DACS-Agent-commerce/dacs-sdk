@@ -14,12 +14,13 @@ const recorded = JSON.parse(readFileSync(new URL(
 const answer = recorded.reads.getTxByHash;
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-// The orders the wallets sign in: a native transfer, a seller's CREATE, a buyer's CREATE and a payment-evidence CREATE.
+// The orders the wallets sign in: a native transfer, a seller's CREATE, a buyer's CREATE, a payment-evidence CREATE and an approved native transfer.
 const SIGNED_ORDERS = [
   "type,from,to,amount,data,nonce,timestamp,transaction_fee,from_ed25519_address,gcr_edits,reference_block",
   "amount,chainIdentity,data,from,from_ed25519_address,network,nonce,timestamp,to,transaction_fee,type,gcr_edits,reference_block",
   "amount,chainIdentity,data,from,network,nonce,timestamp,to,transaction_fee,type,from_ed25519_address,gcr_edits,reference_block",
   "type,from,to,amount,data,nonce,timestamp,transaction_fee,network,chainIdentity,reference_block,from_ed25519_address,gcr_edits",
+  "amount,data,from,nonce,timestamp,to,transaction_fee,type,from_ed25519_address,gcr_edits,reference_block",
 ];
 
 /** A transaction signed by a new key with its members in `order` and `referenceBlock`. */
@@ -37,7 +38,7 @@ function signedInOrder(order: string, referenceBlock = 9) {
 /** The comparison content for the node's answer to `signed`, with the network binding of the signed content restored as the callers do. */
 function compared(signed: { hash: string; content: Content; signature: unknown }, transaction: Content, signedMessage: () => string | null = () => signed.hash) {
   const { network, chainIdentity } = signed.content;
-  return withSignedReferenceBlock({ hash: signed.hash, sender: signed.content.from as string, signedReferenceBlock: signed.content.reference_block,
+  return withSignedReferenceBlock({ hash: signed.hash, sender: signed.content.from as string, signedContent: signed.content,
     content: { ...(transaction.content as Content), ...(network === undefined ? {} : { network, chainIdentity }) }, transaction, signedMessage });
 }
 
@@ -58,13 +59,35 @@ describe("withSignedReferenceBlock", () => {
     expect(await compared(signed, nodeTransactionAnswer(signed))).toHaveProperty("reference_block", 9);
   });
 
-  it("does not add it for a transaction signed in any other order", async () => {
+  it("needs the caller's signed content, the served order or a known order to rebuild one signed in any other order", async () => {
     const [native, seller] = SIGNED_ORDERS.map((order) => order.split(","));
-    const served = [...Object.keys(answer.content), "reference_block"];
-    for (const order of [served, [...native!].reverse(), [...native!].sort(), [...seller!].sort(), ["reference_block", ...native!.slice(0, -1)], [...seller!.slice(0, -2), "reference_block", "gcr_edits"]]) {
-      const signed = signedInOrder(order.join());
-      expect(await compared(signed, nodeTransactionAnswer(signed))).not.toHaveProperty("reference_block");
+    const served = signedInOrder([...Object.keys(answer.content), "reference_block"].join()), servedAnswer = nodeTransactionAnswer(served);
+    expect(await compared({ ...served, content: { from: served.content.from, reference_block: 9 } }, servedAnswer)).toHaveProperty("reference_block", 9);
+    for (const order of [[...native!].reverse(), [...native!].sort(), [...seller!].sort(), ["reference_block", ...native!.slice(0, -1)], [...seller!.slice(0, -2), "reference_block", "gcr_edits"]]) {
+      const signed = signedInOrder(order.join()), { from, network, chainIdentity } = signed.content;
+      expect(await compared(signed, nodeTransactionAnswer(signed))).toHaveProperty("reference_block", 9);
+      // The caller's copy without the signed order: only the network binding, the sender and the reference block.
+      const unordered = { from, reference_block: 9, ...(network === undefined ? {} : { network, chainIdentity }) };
+      expect(await compared({ ...signed, content: unordered }, nodeTransactionAnswer(signed))).not.toHaveProperty("reference_block");
     }
+  });
+
+  it.each(SIGNED_ORDERS)("takes only the member order from the caller's signed content, signed in the order %s", async (order) => {
+    const signed = signedInOrder(order), transaction = deepFreeze(nodeTransactionAnswer(signed));
+    const matches = async (change: Content) => {
+      const own = { ...signed.content, ...change }, content = await compared({ ...signed, content: own }, transaction);
+      return content !== null && demosTransactionContentMatches(own, content as Content, signed.hash);
+    };
+    expect(await matches({})).toBe(true);
+    const { transaction_fee: fee, gcr_edits: [edit] } = signed.content as { transaction_fee: Content; gcr_edits: Content[] };
+    for (const change of [{ type: "native" }, { to: "stor-2" }, { amount: "1" }, { nonce: 5 }, { timestamp: 5 }, { reference_block: 8 }, { data: ["storageProgram", { z: 1, a: 3 }] },
+      { transaction_fee: { ...fee, network_fee: "6" } }, { gcr_edits: [{ ...edit, amount: 2 }] }, { from: `0x${"0".repeat(64)}` }, { from_ed25519_address: `0x${"0".repeat(64)}` },
+      ...(Object.hasOwn(signed.content, "network") ? [{ network: "other" }, { chainIdentity: "d".repeat(64) }] : [])]) {
+      expect(await matches(change), JSON.stringify(change)).toBe(false);
+    }
+    // Every value of the result is the answer's own, whatever the caller's copy says.
+    const { network, chainIdentity } = signed.content, binding = network === undefined ? {} : { network, chainIdentity };
+    expect(await compared({ ...signed, content: { ...signed.content, amount: "1", nonce: 5 } }, transaction)).toEqual({ ...transaction.content, ...binding, reference_block: 9 });
   });
 
   it.each(Object.entries(unprovedReferenceBlocks(answer, answer.attrs.reference_block as number)))("does not match the signed content with %s", async (_name, change) => {
@@ -95,8 +118,8 @@ describe("withSignedReferenceBlock", () => {
 
   it("does not add a value the caller's signed content does not hold", async () => {
     const signed = signedInOrder(SIGNED_ORDERS[0]!), transaction = nodeTransactionAnswer(signed);
-    for (const [signedReferenceBlock, added] of [[9, true], [8, false], ["9", false]] as const) {
-      const content = await withSignedReferenceBlock({ hash: signed.hash, sender: signed.content.from as string, signedReferenceBlock,
+    for (const [reference_block, added] of [[9, true], [8, false], ["9", false]] as const) {
+      const content = await withSignedReferenceBlock({ hash: signed.hash, sender: signed.content.from as string, signedContent: { ...signed.content, reference_block },
         content: transaction.content, transaction, signedMessage: () => signed.hash });
       expect(Object.hasOwn(content as Content, "reference_block")).toBe(added);
     }
@@ -116,7 +139,7 @@ describe("withSignedReferenceBlock", () => {
     const signedMessage = vi.fn(() => payment.hash);
     for (const attrs of [answer.attrs, { reference_block: "text" }, null, undefined]) {
       const transaction = { ...answer, attrs };
-      const content = await withSignedReferenceBlock({ hash: payment.hash, sender: payment.content.from as string, signedReferenceBlock: undefined,
+      const content = await withSignedReferenceBlock({ hash: payment.hash, sender: payment.content.from as string, signedContent: answer.content,
         content: transaction.content, transaction, signedMessage });
       expect(content).toBe(transaction.content);
     }
@@ -169,8 +192,8 @@ describe("rebuildDemosSignedTransaction", () => {
   });
 
   it("rebuilds nothing signed in any other order", () => {
-    const [native, seller, buyer, evidence] = SIGNED_ORDERS.map((order) => order.split(","));
-    for (const order of [without(buyer!.join()), without(evidence!.join()), [...native!].reverse().join(), [...seller!].sort().join(), ["gcr_edits", ...native!.filter((member) => member !== "gcr_edits")].join()]) {
+    const [native, seller, buyer, evidence, approved] = SIGNED_ORDERS.map((order) => order.split(","));
+    for (const order of [without(buyer!.join()), without(evidence!.join()), without(approved!.join()), [...native!].reverse().join(), [...seller!].sort().join(), ["gcr_edits", ...native!.filter((member) => member !== "gcr_edits")].join()]) {
       expect(rebuild(nodeTransactionAnswer(signedInOrder(order), { attrs: { reference_block: 9 } }))).toBeNull();
     }
   });

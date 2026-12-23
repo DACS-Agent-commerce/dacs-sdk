@@ -325,7 +325,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (signed.content.from !== owner) mark('transaction lacks the exact writer authorization');
     if (c.from !== owner || c.from_ed25519_address !== owner) (executedIsSigned ? mark : unmarked)('transaction lacks the exact writer authorization');
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
-    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx,
+    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx,
       content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
       signedMessage: () => `${signaturePrefix}${txHash}` });
     if (comparison === null) reject('invalid', 'executed transaction names two reference blocks');

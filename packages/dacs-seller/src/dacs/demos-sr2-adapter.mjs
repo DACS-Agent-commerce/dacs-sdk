@@ -99,6 +99,7 @@ export class DemosSr2Error extends Error {
   constructor(code, message, options) { super(message, options); this.code = code; if (options?.status !== undefined) this.status = options.status; }
 }
 const reject = (code, message, options) => { throw new DemosSr2Error(code, message, options); };
+const rejectUnprovenBlock = (message) => { throw Object.assign(new DemosSr2Error('indeterminate', message), { observation: 'reference-block-unproven' }); };
 
 /**
  * Refuses (`indeterminate`) a node reply that carries the simulation marker and cancels its body, so a passive read never takes
@@ -409,12 +410,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
     // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
     const served = sourceBoundStorageComparison({ network: expectedNetwork, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected });
-    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx, content: served,
+    const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx, content: served,
       signedMessage: () => transactionSignatureMessage(domain, txHash, tx.blockNumber) });
-    if (comparison === null) reject('indeterminate', 'executed transaction names two reference blocks');
+    if (comparison === null) rejectUnprovenBlock('executed transaction names two reference blocks');
     const signedForSource = !expectedNetwork || (signed.content.network === expectedNetwork && signed.content.chainIdentity === expectedIdentity);
     if (signedForSource && signed.content.reference_block !== undefined && !demosTransactionContentMatches(signed.content, comparison, txHash)
-      && demosTransactionContentMatches(signed.content, { ...served, reference_block: signed.content.reference_block }, txHash)) reject('indeterminate', 'the node does not prove the signed reference block');
+      && demosTransactionContentMatches(signed.content, { ...served, reference_block: signed.content.reference_block }, txHash)) rejectUnprovenBlock('the node does not prove the signed reference block');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.
     if (embedded && !demosTransactionContentMatches(signed.content, c, txHash)

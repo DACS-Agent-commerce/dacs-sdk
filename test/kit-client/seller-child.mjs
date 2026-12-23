@@ -168,7 +168,7 @@ async function refreshFixtureWindow(world, stage5, now) {
   node.applied.delete(stage5.reference.transactionRef.value);
   node.applied.set(tx.hash, tx);
   const published = validateListingStageRecord({ ...stage5, ...await adoptedStageFields(node, listing) });
-  writeFileSync(join(world.dataDirectory, 'listing', listing.listingId, '5-published.json'), canonicalize(published));
+  writeFileSync(join(world.dataDirectory, 'listing', listing.listingId, '5-published.json'), `${JSON.stringify(published)}\n`);
   world.listing = listing;
   world.stage5 = published;
 }

@@ -485,7 +485,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && isObject(reported.content);
     if (!envelopeMatches) return false;
     const content = await withSignedReferenceBlock({
-      hash: tx.hash, sender: signer, signedReferenceBlock: tx.content.reference_block, content: comparedExecutedContent(tx.content, reported.content), transaction: executed,
+      hash: tx.hash, sender: signer, signedContent: tx.content, content: comparedExecutedContent(tx.content, reported.content), transaction: executed,
       signedMessage: async () => {
         const prefix = await readTransactionSignaturePrefix((message, data) => nodeRead(message, data, signal), blockNumber);
         return prefix === null ? null : `${prefix}${tx.hash}`;
