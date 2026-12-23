@@ -26,8 +26,10 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  const checked=authorize=>{if(!authorize)return true;try{return authorize()===true;}catch{return false;}};
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.
- const controls={nonce:0,request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
- const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding,journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null})};
+ // controls.usedBy: the transactions the wallet's history names, by the account number each used; none by default.
+ const controls={nonce:0,usedBy:new Map(),request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
+ const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding,journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null}),
+  chainReader:()=>({findTransferAtNonce:async(address,nonce)=>controls.usedBy.has(nonce)?{status:'found',hash:controls.usedBy.get(nonce)}:{status:'unknown'}})};
  const buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:fixtureBuyer.claim,buyerForJob:()=>controls.accessClosed?null:fixtureBuyer.address});
  // controls.runCreate, controls.stopped and controls.withheldReopen (optional): the runCreate, the host stop check and the
  // wallet's withheld-broadcast reopen of anchors opened after they are set. controls.approvedCreateRequests (optional) is the
