@@ -283,7 +283,8 @@ function readRequest(req, timeoutMs) {
 // command, which reaches a Base route only through its dispatch. Without it that path answers 404.
 // `trackPaymentWork(start)` starts a command's payment as the host's own work and returns its promise: the payment may go on after its
 // command was answered (seller-payment-dispatch.mjs), and the host waits for it before it closes. By default it is only started.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, trackPaymentWork = (start) => start() } = {}) {
+// `hostClosing()` says whether the host has begun to close; a command then no longer waits for a running payment.
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, hostClosing = () => false, trackPaymentWork = (start) => start() } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
@@ -607,7 +608,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry; the ordinary route keeps the direct one.
   const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
   // A payment command is answered inside its request's life, and its payment may go on after that (seller-payment-dispatch.mjs).
-  const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, journal: wire.journal, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN, stopped: () => readStopPredicate(wire.stopped).stopped });
+  const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, journal: wire.journal, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN, stopped: () => hostClosing() || readStopPredicate(wire.stopped).stopped });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
   const runBaseRoute = async ({ path, header, rawBody, body, request, onOpened }) => {
     const options = { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes };

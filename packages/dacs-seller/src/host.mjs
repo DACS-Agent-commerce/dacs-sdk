@@ -713,7 +713,7 @@ export async function startSellerHost(options) {
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
-      delegatedCommands, trackPaymentWork: contextWork.track, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+      delegatedCommands, trackPaymentWork: contextWork.track, hostClosing: () => closeCalled || phases.phase() === 'closed', publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;

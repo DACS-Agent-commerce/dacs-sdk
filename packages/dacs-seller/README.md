@@ -2294,8 +2294,9 @@ half of what its request has left: with the payment's own answer, or with the si
 "reason":"payment_in_progress"}` while the payment goes on in the host. A host lets 8 payments go on that way; one more keeps its
 command waiting. Another command for the same transaction and payer waits for the running payment within the same limit, and only then is
 its request opened and checked: it gets the stored result once the payment is done, else the in-progress answer. At most 4 commands of a
-host wait like that, one more is answered at once, and a stopped host ends the wait. Another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
-again just then gets it too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
+host wait like that, one more is answered at once, and a host that stops or closes ends the wait. If the running payment ends without a
+result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command finds out why. Another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
+again just then gets the in-progress answer too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
 has expired, also when it expires while the answer waits for its signature: it is refused 408 `peer_expired`, unsigned, and a new
 command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
 

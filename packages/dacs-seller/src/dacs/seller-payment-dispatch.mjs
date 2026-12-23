@@ -38,7 +38,7 @@ export class DispatchedAnswer {
  * attempt keeps the outcome. `runRoute(answer, options)` runs the Base payment route and writes its answer to `answer`;
  * `send(answer, status, value, request)` writes one after the credit check a 200 needs, and when that check fails for the early answer,
  * the answer is 503 `uncertain`; `now()` is the wire's clock; `trackWork(start)` starts the payment as the host's own work, which the
- * host waits for before it closes; `stopped()` says whether the host was stopped, which ends a command's wait for a running payment;
+ * host waits for before it closes; `stopped()` says whether the host was stopped or is closing, which ends a command's wait for a running payment;
  * `journal` is the wire journal, read only for whether a payment's finished outcome is stored.
  * `options.request` is the signed request's payload, read only for its job and expiry. Rejects as `trackWork` does, before anything ran.
  */
@@ -85,7 +85,7 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
     waiting++;
     try {
       await Promise.race([live.ended, new Promise((resolve) => {
-        const look = () => { if (stopped() || performance.now() - started >= wait || now() >= from + wait) resolve(); else timer = setTimeout(look, CLOCK_CHECK_MS); };
+        const look = () => { if (stopped() || performance.now() - started >= wait || now() >= from + wait) resolve(); else timer = setTimeout(look, Math.min(CLOCK_CHECK_MS, Math.ceil(wait - (performance.now() - started)))); };
         look();
       })]);
     } finally { clearTimeout(timer); waiting--; }
@@ -94,7 +94,7 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
 
   return async (options) => {
     const claim = claimOf(options.body), own = new DispatchedAnswer(), waitedFor = await runningPayment(options.request, claim);
-    // The stop that ended the wait is answered unsigned, as to the command whose payment runs: the buyer asks again.
+    // The stop or close that ended the wait is answered unsigned, as to the command whose payment runs: the buyer asks again.
     if (waitedFor && stopped()) {
       await send(own, 503, { error: 'seller_stopped', message: 'seller_stopped' }, null);
       return own;

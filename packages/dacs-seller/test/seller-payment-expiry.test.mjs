@@ -489,21 +489,29 @@ async function runningWorld(t, hold = HOLDS['between the evidence and the delive
 
 test('commands that come while the payment runs get its receipt as soon as it is done, and it runs once', HELD, async (t) => {
   const { w, held, calls } = await runningWorld(t);
-  const names = ['a', 'b', 'c'], asked = await askWhileRunning(w, names);
+  // As many commands as may wait have waited to their limit: each has given its place back.
+  const early = await askWhileRunning(w, ['e', 'f', 'g', 'h']);
+  w.advance(PAYMENT_ANSWER_WAIT_MS);
+  for (const answer of early) await assertInProgress(w, await answer);
+  const names = ['a', 'b', 'c', 'd'], asked = await askWhileRunning(w, names);
   for (const answer of asked) assert.equal(await isSettled(answer), false, 'no command is answered before the payment ends');
   const released = performance.now();
-  // The wire's clock stands still, so only the end of the payment can end their wait.
   held.release();
-  for (const answer of await Promise.all(asked)) await assertReceipt(w, answer);
+  for (const [index, answer] of (await Promise.all(asked)).entries()) {
+    await assertReceipt(w, answer);
+    assert.equal(answer.json.request.requestId, `TEST-payment-${names[index]}`, 'each command gets its own answer');
+  }
   assert.ok(performance.now() - released < PAYMENT_ANSWER_WAIT_MS, 'answered well inside the limit');
   assert.deepEqual([w.effects(), attempts(w), w.counts.baseCalls.submitDelegatedPayment], [ONE_OF_EACH, [{ status: 200 }], calls], 'one attempt did all the work');
 });
 
 test('a command waits only for its own transaction and payer', HELD, async (t) => {
   const { w, held } = await runningWorld(t);
-  // The clock stands still: a command that waited would not be answered at all.
-  const other = await w.pay('other', { ...w.body, txHash: '1'.repeat(64) });
-  assert.deepEqual([other.status, refusalOf(other)], [409, 'payment_already_recorded'], other.text);
+  for (const [name, claim] of Object.entries({ other: { txHash: '1'.repeat(64) }, payer: { payerPayingKey: '2'.repeat(64) } })) {
+    const asked = performance.now(), answer = await w.pay(name, { ...w.body, ...claim });
+    assert.deepEqual([answer.status, refusalOf(answer)], [409, 'payment_already_recorded'], answer.text);
+    assert.ok(performance.now() - asked < PAYMENT_ANSWER_WAIT_MS / 2, 'answered without a wait');
+  }
   held.release();
   await workEnded(w);
   assert.deepEqual(w.effects(), ONE_OF_EACH);
@@ -544,19 +552,25 @@ test('KILL ends the wait of a command, which is refused as any other under KILL'
   const { w, held } = await runningWorld(t), kill = join(w.native.dataDirectory, 'KILL');
   const [asked] = await askWhileRunning(w, ['waited']);
   writeFileSync(kill, '');
-  try { assertUnsigned(await asked, 503, 'seller_stopped'); } finally { rmSync(kill); held.release(); }
+  const stopped = performance.now();
+  try {
+    assertUnsigned(await asked, 503, 'seller_stopped');
+    assert.ok(performance.now() - stopped < PAYMENT_ANSWER_WAIT_MS / 2, 'the stop ended the wait');
+  } finally { rmSync(kill); held.release(); }
   await workEnded(w);
   await assertReceipt(w, await w.pay('later'));
   assert.deepEqual(w.effects(), ONE_OF_EACH);
 });
 
-test('a host that closes while a command waits finishes the payment once and answers after its restart', HELD, async (t) => {
+test('a host that closes ends the wait of a command, finishes the payment once and answers after its restart', HELD, async (t) => {
   const { w, held } = await runningWorld(t);
   const [asked] = await askWhileRunning(w, ['waited']);
-  const answered = asked.catch(() => null), restarted = w.restart();
+  const closing = performance.now(), restarted = w.restart();
+  assertUnsigned(await asked, 503, 'seller_stopped');
+  assert.ok(performance.now() - closing < PAYMENT_ANSWER_WAIT_MS / 2, 'the close ended the wait');
   assert.equal(await isSettled(restarted), false, 'the host waits for the running payment');
   held.release();
-  await Promise.all([answered, restarted]);
+  await restarted;
   let last = await w.pay('later');
   // A payment the closing host could not finish keeps its attempt's lease: a paid buyer is told to ask again.
   if (last.json.result?.answer?.reason === IN_PROGRESS.reason) { w.advance(PAST_LEASE_MS); last = await w.pay('last'); }
