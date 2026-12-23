@@ -9,7 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, assertTp1Authority, assertTp1Binding, discoverySigningBytes, isReadRoute, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, wireRequestHash, assertTp1Authority, assertTp1Binding, discoverySigningBytes, isReadRoute, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { loadDacsSecretV1 } from '@kynesyslabs/dacs-node/secrets';
 import { SELLER_STATE_SIGNING_DOMAIN } from './dacs/seller-durable-state.mjs';
 import { assertKitOperationAdmitted } from './kit-operation-guard.mjs';
@@ -28,7 +28,7 @@ const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'he
 const PKCS8_ED25519_BYTES = PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES;
 const MAX_REFUSAL_BODY_BYTES = 4096;
 const SESSION_ANSWER = 'session-answer';
-const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', SESSION_ANSWER]);
+const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', SESSION_ANSWER]);
 /** The domain of a session route answer's signing bytes: this text, then the canonical JSON of its ten signed members. */
 export const SESSION_ANSWER_DOMAIN = 'dacs-session-answer:v1:';
 // The three session routes whose answers the session-answer purpose signs, as the delegated session store records them.
@@ -186,8 +186,27 @@ function assertClosedRefusalBody(body) {
   }
 }
 
+// The one non-final 200 on an effect route. Rebuild the whole delegated answer, including the projection of
+// the signed request. Neither extra members nor an alternative encoding may travel under this purpose.
+function paymentProgress(payload, body) {
+  if (payload.path !== DACS_SELLER_HTTP_PATHS.payments || payload.status !== 200) return false;
+  const { request } = JSON.parse(body);
+  const { requestId, generation, contextScopeHash, bodyHash, wireBodyHash, expiresAt } = request;
+  if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !Number.isSafeInteger(generation) || generation < 0
+    || ![contextScopeHash, bodyHash].every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) return false;
+  const { method, path, jobId, buyer, seller, listingPin, agreementHash, nonce, profile } = payload;
+  const common = { method, path, jobId, buyer, seller, listingPin, agreementHash, nonce, expiresAt };
+  if (wireRequestHash({ ...common, version: '1', kind: 'request', bodyHash: wireBodyHash, profile }) !== payload.requestHash) return false;
+  return body === canonicalize({ request: { ...common, route: path, requestId, bodyHash, wireBodyHash, generation, contextScopeHash },
+    result: { answer: { status: 'held', reason: 'payment_in_progress' } } });
+}
+
 function assertAnswerPurpose(purpose, payload, body) {
   if (payload.bodyHash !== sha256Hex(body)) throw refusedRole('body-mismatch');
+  if (purpose === 'payment-progress') {
+    if (!refusing(() => refusedRole('not-payment-progress'), () => paymentProgress(payload, body))) throw refusedRole('not-payment-progress');
+    return;
+  }
   if (purpose === 'read-answer') {
     if (!isReadRoute(payload.path) || payload.status < 200 || payload.status > 299) throw refusedRole('not-a-read-answer');
     return;
@@ -265,6 +284,7 @@ async function readOnlyScope(request) {
   const { purpose, binding, local, body, live, evidence } = isPlainRecord(request) ? request : {};
   if (!READ_ONLY_PURPOSES.includes(purpose)) throw refusedRole('purpose');
   if (purpose === 'discovery' ? body !== undefined : typeof body !== 'string' || Buffer.byteLength(body) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) throw refusedRole('body');
+  if (purpose === 'payment-progress' && typeof live !== 'function') throw refusedRole('not-live');
   const session = purpose === SESSION_ANSWER;
   if (!session && evidence !== undefined) throw refusedRole('evidence');
   const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live,
@@ -292,7 +312,7 @@ function assertSigningAuthority({ purpose, binding, local, evidence }, payload) 
 
 // A discovery document that says ready lets buyers start purchases, and a session success lets a buyer start a session, so each
 // signs only while the kit operation guard admits.
-const needsAdmission = ({ purpose }, payload) => (purpose === 'discovery' && payload.ready !== false) || (purpose === SESSION_ANSWER && payload.status === 200);
+const needsAdmission = ({ purpose }, payload) => purpose === 'payment-progress' || (purpose === 'discovery' && payload.ready !== false) || (purpose === SESSION_ANSWER && payload.status === 200);
 const assertReadyAdmitted = (scope, payload) => { if (needsAdmission(scope, payload)) assertKitOperationAdmitted('sellerKey.readOnlyAnswerSigner'); };
 
 // A caller's `live`, when given, answers whether its signature is still wanted: a throw or any answer but `true` refuses.

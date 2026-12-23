@@ -2,10 +2,15 @@
 // payments: readiness and the Listing window, a crash at either side of a payment's completion, the decorated payment answer, the
 // bundle routes and the buyer copy. Every effect is counted where it happens: the delegated key's signatures, the answer
 // signatures, the calls that reach the agent's Base methods, the node's transfers and CREATEs, and the command rows.
+import { WireError } from '@kynesyslabs/dacs/wire';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { canonicalize, finalityCommitmentAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { createRefusalDiagnostics, refusalIdentity, DIAGNOSTIC_LINES_WAITING_MAX, writeDiagnosticLine } from '../src/seller-diagnostics.mjs';
+import { readSellerSessionState } from '../src/dacs/seller-transport-auth.mjs';
+import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
@@ -333,4 +338,77 @@ test('a command that is neither held nor answered fails the wait with a named me
   await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, new Promise(() => {}), 'it was held', 20), /timed out after 20 ms waiting for it was held/);
   await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, Promise.resolve(), 'it was held', 20), /answered before it was held/);
   assert.equal(await heldBefore({ reached: Promise.resolve('held') }, new Promise(() => {}), 'it was held', 20), 'held');
+});
+
+
+// The operator's lines, as the process hands them to stderr; `stuck` keeps every write from ending until `finish()`.
+function stderrLines(t, { stuck = false } = {}) {
+  const lines = [], ends = [], { write } = fs;
+  t.mock.method(fs, 'write', (fd, ...rest) => {
+    if (fd !== 2) return write.call(fs, fd, ...rest);
+    const [line, done] = rest;
+    lines.push(line);
+    if (stuck) ends.push(done); else setImmediate(done);
+  });
+  return { lines, finish: () => { stuck = false; for (const done of ends.splice(0)) done(); } };
+}
+
+test('an unsigned command failure reports only its route, codes and error classes', async (t) => {
+  const w = await paidDelegatedHostWorld(t), s = await paidReady(w);
+  const marker = 'private-test-marker', { lines } = stderrLines(t);
+  const held = w.holdAfterCompletion();
+  const sent = w.command(s, { route: PAYMENTS, requestId: 'TEST-report', payload: await w.payload(s, PAYMENTS) });
+  await heldBefore(held, sent, 'completed');
+  try { readSellerSessionState(() => { throw Object.assign(new TypeError(marker), { code: 'EIO' }); }); }
+  catch (error) { error.message = marker; held.release(error); }
+  const answer = await sent;
+  assert.deepEqual([answer.status, answer.peerHeader], [503, null]);
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes(marker) && !lines[0].includes('.mjs'), 'no message and no stack');
+  assert.deepEqual(JSON.parse(lines[0]), { route: DELEGATED_COMMANDS_PATH, status: 503, class: 'SellerTransportError', code: 'session_admission_unavailable',
+    causes: [{ class: 'TypeError', code: 'EIO' }], omitted: 0 });
+});
+
+test('a stderr that takes no line delays no refusal, and the line is written once it takes one again', async (t) => {
+  const w = await paidDelegatedHostWorld(t), s = await paidReady(w), stderr = stderrLines(t, { stuck: true });
+  t.after(() => stderr.finish());
+  writeDiagnosticLine('TEST a line that stays in stderr');
+  const held = w.holdAfterCompletion();
+  const sent = w.command(s, { route: PAYMENTS, requestId: 'TEST-stuck', payload: await w.payload(s, PAYMENTS) });
+  await heldBefore(held, sent, 'completed');
+  held.release(Object.assign(new Error('TEST'), { code: 'EIO' }));
+  assert.equal((await sent).status, 503, 'the refusal went out');
+  assert.deepEqual(stderr.lines, ['TEST a line that stays in stderr\n'], 'its line waits behind the first');
+  for (let at = 1; at < DIAGNOSTIC_LINES_WAITING_MAX; at++) writeDiagnosticLine(`TEST ${at}`);
+  writeDiagnosticLine('TEST no place left');
+  stderr.finish();
+  while (stderr.lines.length <= DIAGNOSTIC_LINES_WAITING_MAX) await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(JSON.parse(stderr.lines[1]).status, 503);
+  assert.deepEqual(stderr.lines.slice(2), Array.from({ length: DIAGNOSTIC_LINES_WAITING_MAX - 1 }, (_, at) => `TEST ${at + 1}\n`), 'the line that found no place is dropped');
+});
+
+test('a refusal line names every server-side refusal the wire can raise', () => {
+  const directory = new URL('../../../src/wire/', import.meta.url), raised = new Set();
+  for (const name of fs.readdirSync(directory).filter((file) => file.endsWith('.ts'))) {
+    for (const [, code] of fs.readFileSync(new URL(name, directory), 'utf8').matchAll(/(?:fail|WireError)\(\s*"([a-z0-9_]+)", 5\d\d/g)) raised.add(code);
+  }
+  assert.ok(raised.has('commitment_unverified') && raised.size > 40);
+  for (const code of raised) assert.deepEqual(refusalIdentity(new WireError(code, 503)), { code, class: 'WireError' });
+  assert.equal(refusalIdentity(new WireError('TEST_unlisted', 503)).code, 'seller_diagnostic_unknown');
+});
+
+test('refusal counts are separate by route and code, and causes stop at four', () => {
+  let now = 0;
+  const report = createRefusalDiagnostics(new Set([PAYMENTS, COMMITMENTS]), () => now);
+  const error = Object.assign(new Error(), { code: 'tp1_fence_timeout' });
+  error.cause = error;
+  assert.equal(report(PAYMENTS, 500, error).causes.length, 4);
+  assert.equal(report(PAYMENTS, 500, error), null);
+  now = 9999;
+  assert.equal(report(PAYMENTS, 503, error), null);
+  assert.equal(report(COMMITMENTS, 500, error).omitted, 0);
+  assert.equal(report(PAYMENTS, 500, new Error()).omitted, 0);
+  now++;
+  assert.equal(report(PAYMENTS, 500, error).omitted, 2);
 });

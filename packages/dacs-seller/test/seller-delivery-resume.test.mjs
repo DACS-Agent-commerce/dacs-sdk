@@ -22,12 +22,15 @@ const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledge
 const RESUME_TEST = { timeout: 300_000 };
 const PROOF_LIFETIME_MS = 30_000;
 // The runner's fulfilment lease (seller-agent.mjs leaseTtlMs) and one millisecond: a lease read before this wait has ended after it.
-// A signed request lives at most 30 seconds, so by then the request has expired too, and its own check refuses first.
+// A signed request lives at most 30 seconds, so by then the request has expired too. That alone stops no accepted payment, but no
+// answer is signed for the expired request any more: it gets the unsigned OUTLIVED.
 const PAST_FULFILMENT_LEASE_MS = 60_001;
-// The two payments CREATEs: where each is written and its artifact kind.
+const OUTLIVED = Object.freeze([408, 'peer_expired', null]);
+// The two payments CREATEs: where each is written, its artifact kind and the wait that ends the lease it is sent under. The delivery
+// evidence is written after the Deliverable, outside the runner's fulfilment lease, so the lease that ends for it is the attempt's own.
 const LANES = Object.freeze([
-  { name: 'Deliverable', address: deliverableAddress, artifactKind: 'Deliverable' },
-  { name: 'delivery SettlementEvidence', address: deliveryEvidenceAddress, artifactKind: 'SettlementEvidence' },
+  { name: 'Deliverable', address: deliverableAddress, artifactKind: 'Deliverable', pastLeaseMs: PAST_FULFILMENT_LEASE_MS },
+  { name: 'delivery SettlementEvidence', address: deliveryEvidenceAddress, artifactKind: 'SettlementEvidence', pastLeaseMs: PAST_LEASE_MS },
 ]);
 
 // A new job whose payments CREATE of `lane` is withheld by the first payments request, then a wait past that attempt's lease.
@@ -320,24 +323,44 @@ async function claimByAnotherBeforeResume(t) {
   }
 }
 
-// A fulfilment lease that ends inside the resume after the proof was used refuses before registration with the request's own expiry and
-// sends nothing; an unchanged re-hold control then broadcasts once.
+// The lease of a lane that ends inside the resume after the proof was used refuses before registration and sends nothing; an unchanged
+// re-hold control then broadcasts once.
 async function leaseEndsInsideResume(t) {
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(155 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
-    const before = r.effects();
-    // The runner's lease ends at the resume's first node read after the proof was used: the check before registration refuses.
-    const used = r.ledgerFiles().length;
-    let fired = false;
-    const remove = r.world.addReply(() => { if (!fired && r.ledgerFiles().length > used) { fired = true; r.clock.advance(PAST_FULFILMENT_LEASE_MS); } return undefined; });
-    await assertRefusedBeforeRegister(r, jobId, await r.payment(jobId, { resume: true, address }), 'peer_expired', before, { address });
-    remove();
-    assert.equal(fired, true, `${lane.name}: the lease ended inside the resume`);
+    const before = r.effects(), signatures = signatureCount(r);
+    // The lease ends at the resume's first node read after the proof was used: the check before registration refuses.
+    const ended = afterProofUsed(r, () => r.clock.advance(lane.pastLeaseMs));
+    const answer = await r.payment(jobId, { resume: true, address });
+    assert.equal(ended.fired(), true, `${lane.name}: the lease ended inside the resume`);
+    assert.deepEqual([answer.status, answer.body.error, answer.signed, answer.buyerClass], [408, 'peer_expired', false, 'unknown'], `${lane.name}: nothing is signed for the expired request`);
+    assert.equal(r.ledgerHas(answer.proof), true, `${lane.name}: the proof was used up`);
+    assert.deepEqual(r.effects(), before, `${lane.name}: nothing was confirmed or broadcast`);
+    assert.equal(signatureCount(r), signatures, `${lane.name}: nothing was signed`);
+    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
     r.clock.advance(PAST_LEASE_MS);
     await assertResumed(r, jobId, lane, { address, retained });
   }
+}
+
+// The request's age alone stops no accepted payment: a delivery evidence whose request expires after the proof was used, while the
+// attempt still holds its own lease, is sent once. The expired request gets no signed answer; a new request reads the stored result.
+async function evidencePastItsRequest(t) {
+  const [, lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(157);
+  const { address, retained } = await withheldPayment(r, jobId, lane);
+  const before = r.effects(), signatures = signatureCount(r);
+  const expired = afterProofUsed(r, () => r.clock.advance(PAST_FULFILMENT_LEASE_MS));
+  const answer = await r.payment(jobId, { resume: true, address });
+  assert.equal(expired.fired(), true, 'the request expired inside the resume');
+  assert.deepEqual([answer.status, answer.body.error, answer.signed], [408, 'peer_expired', false], 'nothing is signed for the expired request');
+  assert.deepEqual(r.broadcasts(jobId, address), [retained], 'the withheld CREATE was sent once, with its own bytes');
+  const sent = { ...before, broadcastTx: before.broadcastTx + 1 };
+  assert.deepEqual([r.effects(), signatureCount(r)], [sent, signatures], 'and nothing else was signed, confirmed or sent');
+  const read = await r.payment(jobId);
+  assert.equal(read.status, 200, `a new request reads the stored result: ${JSON.stringify(read.body)}`);
+  assert.deepEqual([r.effects(), signatureCount(r)], [sent, signatures], 'the new request signed, confirmed and sent nothing');
 }
 
 // A contest of the settlement, made at the first node request after the reopen's dispatch started or while the
@@ -367,20 +390,21 @@ async function contestInsideResume(t) {
     broadcasts: 0, signatures: 0, eligibility: eligibility[point] }))));
 }
 
-// A purchase hold re-applied after the reopen's dispatch started and a fulfilment lease that ends after that dispatch started each
-// answer the explicit resume 503 operation_uncertain with the proof used, send nothing and leave the CREATE never-transmitted.
+// A purchase hold re-applied after the reopen's dispatch started and a lane's lease that ends after that dispatch started each send
+// nothing, with the proof used, and leave the CREATE never-transmitted. The hold answers the explicit resume 503 operation_uncertain;
+// the lease ends after the request did, so that one gets no signed answer.
 async function holdOrLeaseAfterDispatch(t) {
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
     const cases = [
-      ['purchase hold re-applied after the reopen dispatch started', () => setPurchaseAdmission('held')],
-      ['lease ended after the reopen dispatch started', (r) => r.clock.advance(PAST_FULFILMENT_LEASE_MS)],
+      ['purchase hold re-applied after the reopen dispatch started', () => setPurchaseAdmission('held'), UNCERTAIN],
+      ['lease ended after the reopen dispatch started', (r) => r.clock.advance(lane.pastLeaseMs), OUTLIVED],
     ];
-    for (const [at, [name, hook]] of cases.entries()) {
+    for (const [at, [name, hook, refusal]] of cases.entries()) {
       const r = await resumeHostWorld(t);
       const jobId = resumeJob(180 + 2 * index + at);
       const { address } = await withheldPayment(r, jobId, lane);
-      expected.push({ lane: lane.name, case: name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'never-transmitted' });
+      expected.push({ lane: lane.name, case: name, fired: true, answer: refusal, proofUsed: true, broadcasts: 0, eligibility: 'never-transmitted' });
       observed.push({ lane: lane.name, case: name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'reopen', () => hook(r)), r.effects()) });
     }
   }
@@ -418,8 +442,8 @@ async function fenceLost(t) {
   assert.deepEqual(observed, expected);
 }
 
-// A fulfilment lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
-// broadcast's RPC header is signed, is seen there: the resume answers 503 operation_uncertain and nothing is sent, and as the transport
+// A lane's lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
+// broadcast's RPC header is signed, is seen there: nothing is sent and the expired request gets no signed answer, and as the transport
 // had marked that send started, the CREATE reads back only from then on.
 async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
@@ -427,8 +451,8 @@ async function leaseEndsAtAuthorityRead(t) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
-    expected.push({ lane: lane.name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
-    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(PAST_FULFILMENT_LEASE_MS)), r.effects()) });
+    expected.push({ lane: lane.name, fired: true, answer: OUTLIVED, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
+    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(lane.pastLeaseMs)), r.effects()) });
   }
   assert.deepEqual(observed, expected);
 }
@@ -450,6 +474,10 @@ test('for Deliverable and SettlementEvidence, a stale or replaced fulfilment-fen
   await leaseEndsInsideResume(t);
   await holdOrLeaseAfterDispatch(t);
   await leaseEndsAtAuthorityRead(t);
+});
+
+test('a delivery evidence whose payments request expires inside its explicit resume is still sent once, and a new request reads the stored result', RESUME_TEST, async (t) => {
+  await evidencePastItsRequest(t);
 });
 
 test('a payments resume killed between the durable claim and the registration leaves the proof consumed: replay registers nothing; a new explicit invocation with a fresh proof resumes the still-eligible Deliverable', RESUME_TEST, async (t) => {
