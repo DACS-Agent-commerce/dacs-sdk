@@ -421,6 +421,8 @@ const host = await startSellerHost({
     return capabilities({ lease, ...writers, artifactAnchor, walletSession });
   },
 });
+// Optional startSellerHost options beside dataDirectory and buildCapabilities: signal with abortDeadlineMs
+// (cancelling the start), beforeListen, and delegatedSessions (all described below).
 // walletOperations is { signCreate, broadcast, readAccountNonce, readTransactionState, readNetworkInfo };
 // paymentEvidenceReads, deliveryReads, artifactWrites and walletPorts are the operator's node reads and writes,
 // and createArtifactAnchor and createExampleWalletSession the operator's own builders.
@@ -444,9 +446,15 @@ const host = await startSellerHost({
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
 
-`startSellerHost` takes two options, and two optional ones for cancelling the start (see
-[What the host does and does not do](#what-the-host-does-and-does-not-do)). `dataDirectory` is checked and locked first: a second host on the same
-directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
+`startSellerHost` takes two required options, `dataDirectory` and `buildCapabilities`, and four optional ones:
+`signal` with `abortDeadlineMs` for cancelling the start (see
+[What the host does and does not do](#what-the-host-does-and-does-not-do)), a `beforeListen` function, and
+`delegatedSessions` (see [Delegated session keys](#delegated-session-keys)). `beforeListen` is awaited under the
+lock as `beforeListen({ requestAdmissionCompensation, register })` after the startup sweep and before the host
+listens: `requestAdmissionCompensation(jobId)` runs operator-abort compensation for one job, and `register` is the
+lease's. A non-function `beforeListen` is refused `host_capability_factory_required` before any file is touched,
+and a hook that rejects fails the start with its error. `dataDirectory` is checked and locked first: a second
+host on the same directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
 `buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled, { stop }), sellerSessions,
 admissionBuyerForJob(jobId), admissionBuyerLookupReady(), signal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`. Build every
 writable journal and live capability inside it and register each one's closer, with an optional promise for its
@@ -991,9 +999,10 @@ must send the public `Host`, or it is answered 421.
   job's CREATE whose resent broadcast the node refused, or that stopped after its signature and before the wallet kept the signed
   bytes, stays suspended, and later publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
   paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
-- It fails closed on configuration. Top-level options other than `dataDirectory` and
-  `buildCapabilities`, and a relative, shared or symlinked data directory, are refused before any
-  file. Unknown or missing capabilities, a malformed `listener` (proxy mode on a non-loopback host,
+- It fails closed on configuration. Top-level options other than `dataDirectory`,
+  `buildCapabilities`, `signal`, `abortDeadlineMs`, `beforeListen` and `delegatedSessions`, and a
+  relative, shared or symlinked data directory, are refused before any file.
+  Unknown or missing capabilities, a malformed `listener` (proxy mode on a non-loopback host,
   a `publicOrigin` that is not the Listing's endpoint), a signer without its three roles, and a
   signer that does not control the Listing are refused after the state lock and the factory, before
   the host opens any state of its own; the factory's registrations are closed and the lock released.

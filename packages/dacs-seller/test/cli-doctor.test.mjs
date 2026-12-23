@@ -780,12 +780,13 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
     await limited(over, 'cleanup');
   });
   const allocations = (count) => (live) => { for (let index = 1; index <= count; index += 1) admittedAllocation(live, index); };
+  const readCapacity = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
   await t.test('capacity rows', async (t) => {
     const full = await storeWorld(t, allocations(32));
-    assert.equal(readSellerCapacityReport(full.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }).allocations.length, 32);
+    assert.equal(readCapacity(full).allocations.length, 32);
     assert.equal(shown((await readinessAt(full)).check('readiness')), 'PASS');
     const over = await storeWorld(t, allocations(33));
-    assert.deepEqual(readSellerCapacityReport(over.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }), { status: 'report-limit', reason: null });
+    assert.deepEqual(readCapacity(over), { status: 'report-limit', reason: null });
     await limited(over, 'allocation');
   });
   await t.test('capacity bytes', async (t) => {
@@ -796,10 +797,9 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
       live.admit(jobId);
       live.db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, 'TEST-allocation', 'live', 1, ?)").run(jobId, JSON.stringify({ slots: {} }));
     });
-    const read = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
-    assert.equal(read(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
+    assert.equal(readCapacity(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
     const over = await report(MAX_REPORT_BYTES - fixed + 1);
-    assert.equal(read(over).status, 'report-limit');
+    assert.equal(readCapacity(over).status, 'report-limit');
     await limited(over, 'allocation');
   });
   await t.test('suspension items', async (t) => {

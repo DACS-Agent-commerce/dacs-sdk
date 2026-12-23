@@ -298,7 +298,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot proves its payment can never land only where the bound network counts one
-  // nonce for every key of the account; set only once P40 has shown that there. Cancel and verify_deal's mismatch both rely on it.
+  // nonce for every key of the account; set it only when that holds there. Cancel, verify_deal's mismatch and alternate-key supersession, and verifyDealPassive's unused verdict all rely on it.
   const slotProofEnabled = config.nonceSlotProof === 'account';
   // Only pre-payment open states (ACTIONABLE) hold an unpaid slot; any other
   // status, including one added later, frees it. payment_mismatch frees the
@@ -2004,7 +2004,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // What took the slot is read as settlement reads it: observeTransfer decodes type, payer, payee, amount,
       // inclusion and failure; the canonical body's nonce is read with nodeProjectedNonce. Its status must read confirmed, as settlement
       // requires: inclusion can hold a failed execution, which proves nothing about the payload. The body must also be the slot's own
-      // transaction: its hash, payer and nonce must agree with the slot and the observation. Anything else leaves it open.
+      // transaction: its hash, block, payer (from_ed25519_address) and nonce must agree with the slot and the observation. Anything else leaves it open.
       let taken = null, unreadable = 'it is not an included transfer from this wallet at this nonce';
       try {
         const slotHash = canonicalHash(slot.hash);

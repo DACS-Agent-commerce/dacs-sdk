@@ -71,6 +71,14 @@ if (scenario?.startsWith("approval-") && !await approvals()) process.exitCode = 
 else if (scenario === "hang") setInterval(() => {}, 60000);
 else if (scenario === "crash") { emit(agreement); process.exitCode = 1; }
 else if (scenario !== "no-lines") {
+  if (scenario === "exit-seller") {
+    const { pid, child } = JSON.parse(readFileSync(config.listener));
+    process.kill(pid, 0);
+    process.kill(child, 0);
+    process.kill(pid, "SIGKILL");
+    const alive = target => { try { process.kill(target, 0); return true; } catch (error) { return error.code !== "ESRCH"; } };
+    while (alive(pid) || alive(child) || alive(-pid)) await new Promise(resolve => setImmediate(resolve));
+  }
   if (scenario === "wrong-hash") payment.hash = "wrong";
   if (scenario === "missing") delete payment.feeTotalOs;
   if (scenario === "fee-null" || scenario === "null") payment.feeTotalOs = null;
