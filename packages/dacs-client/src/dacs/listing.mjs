@@ -42,6 +42,12 @@ export function listingSigningMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
+/** Whether `value` is a whole signed Listing. It says nothing about who signed it or whether its signature verifies. */
+export function isSignedListing(value) {
+  const { signature, ...draft } = value ?? {};
+  return typeof signature?.value === 'string' && isListingDraft(draft);
+}
+
 /**
  * Builds the unsigned identity bundle `address` presents to the seller, with its hash and the wallet message that signs it.
  * `sessionNonce` is the nonce of the seller's challenge; the client derives none. Throws TypeError unless it is 64 lowercase hex.
