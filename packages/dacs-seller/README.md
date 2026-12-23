@@ -895,11 +895,15 @@ must send the public `Host`, or it is answered 421.
   carries the Agreement co-signature answers the signed `seller_stopped` refusal instead.
   An entry the host cannot inspect counts as present.
   When an effect pass sees KILL, the operation guard switched off, or a stop check that fails, the operation it was about to act
-  for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A graceful host close records nothing, and neither
+  for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A paid order's own steps are the exception: the
+  seller's signature over its payment evidence, the signature and send of its payment evidence CREATE, the signatures inside its
+  delivery evidence, and the signed answer to each payment claim, verified or not. KILL or a failed stop check refuses these only
+  while it lasts, and the buyer's next payment claim goes on with them. A buyer that received the signed `seller_stopped` answer
+  first runs its `protocolRecheck`. The guard switched off suspends these steps like any other. A graceful host close records nothing, and neither
   does a pass that simply ran out of time. A stop seen while another pass is still running is recorded when that pass ends.
   A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
   returns readback only; the record may still be pending when that read answers.
-  Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended, a withheld
+  Removing KILL, restarting or switching the guard back on resumes nothing that is suspended: a suspended operation stays suspended, a withheld
   CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
   Only an explicit resume clears a suspension, at most once, and only for a CREATE that was signed and never sent:
   - A suspended job CREATE resumes on the buyer's new explicit request, the public
@@ -911,10 +915,11 @@ must send the public `Host`, or it is answered 421.
   - The suspension is cleared only after the node accepted the resent CREATE. A refused broadcast, or a 200 answer with a failed
     body or another hash, keeps it suspended, and the history of that send makes a second resume ineligible.
   Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
-  `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and `demo/recovery/` suspensions stay
-  suspended, and so does any CREATE stopped before its first signature. Leave `effects/suspensions/` as it is:
+  Such suspensions, when recorded, stay: `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
+  `demo/recovery/`. So does any CREATE stopped before its first signature, except a paid order's payment evidence CREATE, which a
+  stop does not suspend. Leave `effects/suspensions/` as it is:
   `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
-  job's CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
+  job's Deliverable or delivery evidence CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
   publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
   paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
 - It fails closed on configuration. Top-level options other than `dataDirectory` and

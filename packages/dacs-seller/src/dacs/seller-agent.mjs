@@ -1310,7 +1310,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { ref: fixtureRef(logicalAddress, contentHash(artifact)), receipt };
   }
 
-  const signEvidence = (jobId, unsigned) => signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId }) });
+  const signEvidence = (jobId, unsigned) => signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId, resumesAfterStop: true }) });
 
   function sameNativeDeliveryReceipt(left, right) {
     if (!left || !right) return false;
@@ -1893,8 +1893,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // retryable classification; only an explicit invalid verdict fails.
         return verdict;
       },
-      evidenceSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId: session.jobId }) },
-      auditSourceCommitmentSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId: session.jobId }) },
+      evidenceSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId: session.jobId, resumesAfterStop: true }) },
+      auditSourceCommitmentSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId: session.jobId, resumesAfterStop: true }) },
       verifyEvidenceSignature: verifySellerComponent,
       verifyAuditSourceCommitmentSignature: verifySellerComponent,
       // DeliveryEvidence publication is deferred (delivery-ready stops before it); these SDK callbacks hold.

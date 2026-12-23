@@ -227,6 +227,7 @@ export const WEIGHTS = {
     "operator-custody-parent-durability.test.mjs": 1.9,
     "operator-custody-retained-sync.test.mjs": 1.9,
     "operator-inputs.test.mjs": 0.8,
+    "paid-claim-after-stop.test.mjs": 281,
     "party-vet-store.test.mjs": 1.3,
     "passive-listing-reader.test.mjs": 0.6,
     "payment-evidence-pass.test.mjs": 0.5,

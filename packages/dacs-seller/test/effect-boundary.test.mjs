@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { createEffectBoundary } from '../src/dacs/effect-boundary.mjs';
 import { DEFAULT_HISTORY_IO } from '../src/dacs/effect-history.mjs';
+import { suspensionState } from '../src/dacs/operation-suspension.mjs';
 import { FEE_CEILING_OS, NEVER, SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended, stillPending } from './helpers/effect-boundary-fixture.mjs';
 
 const DEADLINE_MS = 10000;
@@ -330,6 +331,33 @@ test('a stop check that rejects, stalls or answers a non-boolean counts as stopp
   await w.clock.advance(DEADLINE_MS - 6000);
   await outcome;
   assert.deepEqual([await states(history), w.counts.transport], [['signed', 'dispatch-started', 'dispatch-withheld'], 0]);
+});
+
+test('a stop or a failed stop check refuses the pass of an operation that resumes after a stop and is not recorded; for any other operation it is', async (t) => {
+  // The second stop check of a pass is EB5r's, whose timeout is never recorded: other work may have spent its window.
+  for (const [name, hook, code, recordedAtEb5r] of [
+    ['throws', () => { throw failure('stop_source_down'); }, 'stop_check_failed', true],
+    ['answers a string', () => 'false', 'stop_check_invalid', true],
+    ['never settles', () => NEVER, 'stop_check_timeout', false],
+    ['answers true', () => true, 'seller_stopped', true],
+  ]) for (const [check, step, recorded] of [[1, 'EB2', true], [2, 'EB5r', recordedAtEb5r]]) for (const resumesAfterStop of [true, false]) {
+    const w = await ebWorld(t), label = `${name} at ${step}, resumesAfterStop ${resumesAfterStop}`;
+    w.control.stopHook = (n) => (n === check ? hook() : false);
+    const outcome = assert.rejects(w.build().boundary.pass(w.op({ resumesAfterStop }), w.sign(), w.send()), { code }, label);
+    await flush();
+    if (code === 'stop_check_timeout') await w.clock.advance(DEADLINE_MS);
+    await outcome;
+    assert.deepEqual([w.counts.signer, w.counts.transport], [0, 0], label);
+    assert.deepEqual((await suspensionState(w.dataDirectory)).map(({ cause, boundary }) => [cause, boundary]), recorded && !resumesAfterStop ? [[code, step]] : [], label);
+  }
+});
+
+test('the guard switched off is recorded for an operation that resumes after a stop, also when a stop wraps it', async (t) => {
+  for (const resumesAfterStop of [true, false]) {
+    const w = await ebWorld(t), wrapped = Object.assign(failure('seller_stopped'), { cause: failure('kit_operation_guard_off') });
+    await assert.rejects(w.build().boundary.withFence(w.op({ resumesAfterStop }), async () => { throw wrapped; }), wrapped);
+    assert.deepEqual((await suspensionState(w.dataDirectory)).map(({ state, cause }) => [state, cause]), [['suspended', 'seller_stopped']], `resumesAfterStop ${resumesAfterStop}`);
+  }
 });
 
 test('fence ownership: a late acquisition is released, nested work reuses the capability, and a foreign capability or a non-owner release is refused', async (t) => {

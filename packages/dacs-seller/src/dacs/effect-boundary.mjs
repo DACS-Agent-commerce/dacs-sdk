@@ -165,10 +165,12 @@ function assertStage(stage) {
  * bigint; null refuses paid writes with fee_ceiling_required), `history` a createEffectHistory(), `clock`
  * `{ now(), after(ms, callback) -> cancel }` on a monotonic source. The kit guard is read at every check.
  * Throws TypeError for a missing or malformed input. An `op` is `{ operationId, lane, kind, paidWrite,
- * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf }`: `kind` is 'native-transaction' (never sent twice in a
+ * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf, resumesAfterStop }`: `kind` is 'native-transaction' (never sent twice in a
  * stage), 'seller-create' or 'wire-request' (retained bytes may be sent again by a new pass);
  * `approvalRef` null or `{ revision() }` (null once the hold is gone); `k1Rev` null or `{ expected, current() }`.
  * `suspensions` is a createOperationSuspensions(); `suspensionOf` is absent or one or two other operation ids.
+ * `resumesAfterStop: true` marks a paid order's operation: a stop refuses it only while the stop lasts and is not recorded as its
+ * suspension, so its next pass after the stop runs. The guard switched off is recorded for it as for any other operation.
  * A stop refusal (SUSPENSION_CAUSES; a stop-check timeout only at EB2) that a pass observes is recorded under the fence as the
  * operation's suspension before the refusal leaves, or logged once as `seller-suspension:` on stderr when it cannot be. Each
  * `withFence` pass refuses `seller_stopped` (503, cause 'operation_suspended') while its operation or a `suspensionOf` id is
@@ -270,7 +272,7 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
   // A refusal that carries the host's graceful-close reason records no suspension. Nor does a stop answered by the check that
   // `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL), whichever way it is observed; a failed, timed-out
-  // or invalid check, or a guard switched off, is recorded.
+  // or invalid check, or a guard switched off, is recorded. An operation that resumes after a stop records only the guard switched off.
   const gracefulClose = (code) => ['seller_stopped', 'writes_stopped'].includes(code) && stopped.shutdownOnly?.() === true;
   function observedStop(op, boundary, error) {
     const chain = [];
@@ -281,6 +283,7 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
       || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
     if (gracefulClose(stop.code)) return null;
     for (const link of chain) handledStops.add(link);
+    if (op.resumesAfterStop === true && !chain.some((link) => link.code === 'kit_operation_guard_off')) return null;
     return stop.code;
   }
 
