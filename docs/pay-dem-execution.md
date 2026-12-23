@@ -86,9 +86,10 @@ payment settles with the node record's figure, and the `message` of the
 `rail.settle` result names both figures. Above the maximum the payment is not
 settled: `rail.settle` returns a not-ok result whose `message` names the
 executed, maximum and confirmed figures. The intent stays held and nothing is
-sent again; every later call for that key reports the same. The bridge's result
-carries no message. After a restart the bridge applies the same rule with the
-journalled maximum, and above it throws an error that names the figures.
+sent again; while it is held, a later call for that key throws the settlement
+store's held-intent error. The bridge's result carries no message. After a
+restart the bridge applies the same rule with the journalled maximum, and above
+it throws an error that names the figures.
 
 After a restart, a recorded outcome is not trusted on its own. When the
 settlement store returns an outcome that this bridge has not itself produced or
