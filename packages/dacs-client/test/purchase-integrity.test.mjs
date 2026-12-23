@@ -37,7 +37,7 @@ function world(t,{aStatus='included',bStatus='pending',networkIdentity=async()=>
   events:()=>active.db.prepare('SELECT type,data FROM operation_events WHERE operation_id = ? ORDER BY seq').all(op.id).map(row=>[row.type,JSON.parse(row.data)]),
   coords:()=>active.coordinates};
 }
-for(const restart of [false,true])for(const order of ['reported-B','observed-B'])for(const aStatus of ['included','pending','mismatch']) {
+for(const restart of [false,true])for(const order of ['reported-B','observed-B'])for(const aStatus of ['included','pending','mismatch','unavailable','failed']) {
  test(`D15 completion-orders/existing-b-observation/other-purchase-lane${restart?'/restart':''}: ${order}, stale A ${aStatus}`,async t=>{
   const w=world(t,{aStatus}),pending=w.verify();await w.readingA;
   try {
@@ -48,7 +48,7 @@ for(const restart of [false,true])for(const order of ['reported-B','observed-B']
    assert.deepEqual(after.coordinate.observation,before.coordinate.observation,'stale A cannot overwrite B observation');
    assert.equal(after.operation.status,before.operation.status,'stale A cannot settle or change B status');
    assert.equal(after.coordinate.verifiedAt,before.coordinate.verifiedAt,'stale A cannot verify B');
-   assert.deepEqual(after.consumptions.map(row=>[row.from_address,row.network,row.nonce,row.tx_hash,row.operation_id]),aStatus!=='pending'?[[WALLET,'testnet',7,A,w.op.id]]:[],'stale A records only the number that its confirmed transaction used');
+   assert.deepEqual(after.consumptions.map(row=>[row.from_address,row.network,row.nonce,row.tx_hash,row.operation_id]),['included','mismatch'].includes(aStatus)?[[WALLET,'testnet',7,A,w.op.id]]:[],'stale A records only the number that its confirmed transaction used');
    assert.deepEqual(after.other,before.other,'stale A cannot supersede another purchase');
    assert.deepEqual(after.otherCoordinate,before.otherCoordinate,'stale A cannot consume another lane');
    assert.equal(answer.verification.outcome,'stale_readback','caller receives the current pointer without a stale success');
@@ -61,6 +61,14 @@ for(const restart of [false,true])test(`D15 completion-orders${restart?'/restart
 });
 for(const verified of [false,true])test(`D15 coordinate CAS: stale A ${verified?'verified':'unverified'} observation cannot replace B`,t=>{
  const w=world(t);assert.equal(w.reportB(),true);w.coords().recordObservation(w.op.id,{txHash:B,status:'pending'},false);const before=w.state();w.coords().recordObservation(w.op.id,{txHash:A,status:'included'},verified);assert.deepEqual(w.state().coordinate,before.coordinate);
+});
+test('an observation that names no transaction hash verifies and changes nothing, with or without a hash reported before',t=>{
+ const w=world(t),before=w.state();
+ assert.deepEqual([before.coordinate.reportedTxHash,before.otherCoordinate.reportedTxHash],[A,null]);
+ for(const {id} of [w.op,w.other]) {
+  try {w.coords().recordObservation(id,{status:'included'},true);}catch{/* a store may refuse it or match no row */}
+  assert.deepEqual(w.state(),before);
+ }
 });
 
 // The network identity is read before the payment. Its first read, for hash A, waits until the test lets it answer.
