@@ -332,6 +332,24 @@ test('a commitment check the node leaves open says why in the operator\'s log, o
   assert.ok(causes.length > 0 && causes.every((cause) => cause.code !== 'seller_diagnostic_unknown'), lines[0]);
 });
 
+test('a chain identity that changes during the commitment check is refused with and without the connection', async (t) => {
+  const w = await commitmentWorld(t), { record, anchorReceipt } = w.anchored;
+  const fenced = () => w.port.artifactAnchor.verifyReceipt({ logicalAddress: anchorReceipt.logicalAddress, artifact: record, artifactKind: 'FinalityCommitmentRecord', receipt: anchorReceipt, fresh: true });
+  for (const [label, check] of [['without', () => w.read()], ['with', fenced]]) {
+    let changed = false;
+    w.node.reply = (row) => {
+      const { message, data } = row.body?.params?.[0] ?? {};
+      if (message === 'getTxByHash') changed = true;
+      return changed && message === 'getBlockByNumber' && data?.blockNumber === 0 ? jsonResponse(ok({ number: 0, status: 'confirmed', hash: 'b'.repeat(64), content: {} })) : undefined;
+    };
+    const verdict = await check();
+    w.node.reply = null;
+    assert.equal(changed, true, `${label}: the transaction was read before the change`);
+    assert.notEqual(verdict, 'valid', label);
+    assert.equal(await check(), 'valid', `${label}: and good again`);
+  }
+});
+
 test('a commitment this seller wrote over another connection binding is refused with and without the connection', async (t) => {
   const w = await commitmentWorld(t), anchored = w.anchored;
   w.options = { ...w.options, transportAuthority: 'TEST-other-authority' };

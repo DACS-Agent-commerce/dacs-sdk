@@ -49,7 +49,7 @@ test('a signed 5xx or an expired request of a commitment or payment gives no res
   assert.equal(refusedWithoutResult(PAYMENTS, undefined), false, 'an answer that refuses nothing');
 });
 
-test('the gap counts from the latest send of any ask once one of them got no result, and an unusable time holds nothing back', () => {
+test('the gap counts from the latest send of any ask while the latest answer gave no result, and an unusable time holds nothing back', () => {
   const NOW = 1_000_000, refused = { route: PAYMENTS, stage: 'answered', refusal: { status: 503, error: 'operation_uncertain', message: 'TEST' } }, lost = { route: PAYMENTS, stage: 'pending', reaskOf: 'first' };
   const heldBack = (entries, sentAt) => reaskHeldBack({ delegatedCommandHandoffs: { ...entries, other: refused },
     sellerRequests: Object.fromEntries(Object.entries({ ...sentAt, other: NOW }).map(([requestId, at]) => [sessionRequestKey(requestId), { sentAt: at }])) }, 'first', NOW);
@@ -57,6 +57,9 @@ test('the gap counts from the latest send of any ask once one of them got no res
   assert.equal(heldBack({ first: refused }, { first: NOW - REASK_GAP_MS }), null, 'the gap has passed');
   assert.equal(heldBack({ first: refused, second: lost }, { first: 0, second: NOW - 1 }), refused, 'a lost ask counts as a send');
   assert.equal(heldBack({ first: { ...lost, reaskOf: undefined }, second: lost }, { first: 0, second: NOW - 1 }), null, 'no answer without a result');
+  const [earlier, running, later] = [{ ...refused, revision: 1 }, { route: PAYMENTS, stage: 'answered', reaskOf: 'first', revision: 2 }, { ...refused, reaskOf: 'first', revision: 3 }];
+  assert.equal(heldBack({ first: earlier, second: running }, { first: 0, second: NOW - 1 }), null, 'the latest answer is no refusal');
+  assert.equal(heldBack({ first: earlier, second: running, third: later }, { first: 0, second: 0, third: NOW - 1 }), later, 'the latest answer gave no result again');
   assert.equal(heldBack({ first: refused }, { first: NOW + 1 }), null, 'the clock was set back');
   assert.equal(heldBack({ first: refused }, { first: undefined }), null, 'no time was saved');
 });
@@ -92,6 +95,16 @@ test('a paid order stays open through every signed answer without a result, is a
   for (const [, entry] of later) assert.deepEqual([entry.reaskOf, canonicalize(savedCommandBody(entry).body.payload)], [firstId, payload], 'it names the first command and carries its payload');
   assert.equal(new Set(b.commandSends(PAYMENTS).map(({ requestId }) => requestId)).size, NO_RESULT.length + 1, 'every ask had its own command ID');
   assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
+});
+
+test('a paid order that got no result and then the answer that its payment runs is asked again after the short pause, in the same call', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  b.changeNext(PAYMENTS, resignedAnswer(b, () => ({ status: 'held', reason: 'payment_in_progress' })));
+  b.advanceBoth(REASK_GAP_MS);
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 3, 'the refused claim, the ask that met the running payment and the next one');
+  assertReceiptHeld(b, p);
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
 });
 
 test('a definite refusal, a signed rejection and a withheld payment are not asked again', async (t) => {

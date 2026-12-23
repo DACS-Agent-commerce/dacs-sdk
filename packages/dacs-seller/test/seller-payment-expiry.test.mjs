@@ -380,3 +380,21 @@ for (const barrier of ['KILL', 'expired', 'credit']) {
     await workEnded(w, 45_000);
   });
 }
+
+test('a settlement credit lost between the check of an early payment answer and its signature leaves the answer unsigned', HELD, async (t) => {
+  const w = await expiryWorld(t), held = w.holdObservation(), sent = w.pay('credit-lost');
+  await held.reached;
+  let checks = 0;
+  const lost = t.mock.method(w.agent(), 'assertSettlementCredit', () => { checks += 1; if (checks > 1) throw new Error('TEST credit'); });
+  try {
+    w.advance(PAYMENT_ANSWER_WAIT_MS);
+    const answer = await sent;
+    assert.deepEqual([checks, answer.status, answer.json.error, answer.peerHeader], [2, 503, 'operation_uncertain', null], answer.text);
+  } finally {
+    lost.mock.restore();
+    held.release();
+  }
+  await workEnded(w, 45_000);
+  await assertReceipt(w, await w.pay('after'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});

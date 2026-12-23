@@ -241,13 +241,13 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:TP1_APPROVED_IDENTITY_RECORD,
     fetchImpl:passiveSource.fetchImpl,observeIdentity:passiveSource.observeIdentity,now});
   // The passive reader accepts any writer's record on the approved chain. This keeps the two checks the source makes for the seller's
-  // own CREATE: it names this source's exact binding, and the connection is that binding's, unchanged, from before the read to after it.
+  // own CREATE: it names this source's exact binding, and the connection and its chain are that binding's from before the read to after it.
   async function passiveVerdict(request,options) {
     const declared=sourceCapability.transportBinding,connection=()=>canonicalize(passiveSource.currentLocal()),before=passiveSource.currentLocal(),held=canonicalize(before);
     if(before.endpoint!==declared.endpoint||before.transportAuthority!==declared.transportAuthority) return 'invalid';
     if(canonicalize(request.signedProjection.content.data[1].metadata.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
     const verdict=await passiveReader.verifyReceipt(request,options);
-    return verdict==='valid'&&connection()!==held?'indeterminate':verdict;
+    return verdict==='valid'&&(await passiveSource.observeIdentity().catch(error=>{options?.onIndeterminate?.(error);})!==declared.chainIdentity||connection()!==held)?'indeterminate':verdict;
   }
   const signRpc=Object.hasOwn(ports,'signRpc')?ports.signRpc:storageWriteRpcSigner(signer,claim);
   const sleep=ports.sleep ?? (ms=>new Promise(resolve=>setTimeout(resolve,ms)));

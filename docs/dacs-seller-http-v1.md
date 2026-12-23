@@ -666,8 +666,8 @@ expiry, and the suspended command's payment body:
 A payment command sent with `x-dacs-replay-only: 1` asks only for what the
 seller stored for it. It is the exact command the buyer sent during its
 session, with the same request ID and body, and it is also answered after the
-session ended. Every other check of a command still applies. Its signed answer
-is one of:
+session, its capability or the buyer's delegation ended. Every other check of a
+command still applies. Its signed answer is one of:
 
 - the payment's stored result, whichever command brought it;
 - the stored refusal of this command;

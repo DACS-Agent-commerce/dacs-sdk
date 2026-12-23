@@ -2298,7 +2298,7 @@ has expired: it is refused 408 `peer_expired`, unsigned, and a new command reads
 
 A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
 seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's
-delegation; every check of a command but the session's end still applies. It gets the payment's stored result, the command's stored
+delegation. The ends of the session, the capability and the delegation don't count for it; every other check of a command does. It gets the payment's stored result, the command's stored
 refusal or `payment_in_progress`, signed for the archived request. It accepts no payment, signs and sends no transaction and writes
 nothing. A command the seller has no record of is refused 503 `operation_uncertain`, or 408 `seller_session_expired` after the session.
 

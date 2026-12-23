@@ -119,14 +119,15 @@ export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
- * or null when it may be asked now. An ask is held back while one of them was answered without a result and the latest send of any
- * of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
+ * or null when it may be asked now. An ask is held back while the latest answer to any of them gave no result and the latest send of
+ * any of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
  */
 export function reaskHeldBack(p, firstId, time) {
-  const asks = Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId);
-  const [, refused] = asks.find(([, entry]) => refusedWithoutResult(entry.route, entry.refusal)) ?? [];
+  const asks = Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId)
+    .sort(([, a], [, b]) => b.revision - a.revision);
+  const [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
   const sinceSent = time - Math.max(...asks.map(([requestId]) => p.sellerRequests?.[sessionRequestKey(requestId)]?.sentAt ?? 0));
-  return refused && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? refused : null;
+  return answered && refusedWithoutResult(answered.route, answered.refusal) && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? answered : null;
 }
 
 /**

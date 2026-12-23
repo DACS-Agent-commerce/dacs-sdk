@@ -386,8 +386,12 @@ export function wireAuthenticator(wire, agent) {
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });
-      // Only a freshly opened request has admission deadlines. A replay-only lookup signs against an archived envelope.
-      const live = () => wire.stopped() === false && (!admitted.has(request) || !expired(request));
+      // Asked again right before the progress answer is signed; a lost settlement credit throws. Only a freshly opened request has
+      // admission deadlines: a replay-only lookup signs against an archived envelope.
+      const live = () => {
+        agent.assertSettlementCredit(request.jobId);
+        return wire.stopped() === false && (!admitted.has(request) || !expired(request));
+      };
       return wire.answers.signAnswer({ request, status, text, live }, signWith);
     },
   });
