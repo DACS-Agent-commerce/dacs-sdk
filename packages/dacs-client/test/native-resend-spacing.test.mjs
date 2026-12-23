@@ -219,3 +219,29 @@ test('a write that never lands keeps the history small', async (t) => {
   assert.ok(tries >= 25 && tries <= 40, `${tries} tries in 30 days`);
   assert.ok((await c.states(tx)).length - before <= 6 * tries, 'at most six history records for each try');
 });
+
+test('recoverStorageWrite uses one clock reading for its due decision and keeps the write pending without saving when the clock is invalid', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-resend-clock-')), path = join(directory, 'journal.sqlite');
+  const journal = openDurableWalletJournal({ path, mode: 'create' });
+  t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
+  let clock = () => NOW;
+  const world = createWorld({ journal, now: () => clock() }), tx = await world.makeCreate(JOB_IDS[0], 1);
+  await world.retain(tx, 'broadcast-accepted', { signed: true, tries: { count: 0, lastAt: NOW } });
+
+  // A clock that ticks from NOW - 1 to NOW between two readings must still make one consistent decision (not resend inside the gap).
+  let reads = 0;
+  clock = () => (reads++ === 0 ? NOW - 1 : NOW);
+  assert.equal(await reasonOf(world, tx), 'resend_not_due');
+  assert.equal(reads, 1, 'one clock reading for the whole decision');
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+  for (const row of await rowsOf(journal, world, tx)) assert.deepEqual(row.storageWriteTries, { count: 0, lastAt: NOW - 1 });
+
+  // A clock that returns no safe integer or a negative value keeps the write pending and saves nothing.
+  for (const bad of [-1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, null, undefined, '1000']) {
+    const before = await rowsOf(journal, world, tx);
+    clock = () => bad;
+    assert.equal(await reasonOf(world, tx), 'not_sent_again', String(bad));
+    assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, String(bad));
+    assert.deepEqual(await rowsOf(journal, world, tx), before, `${String(bad)}: nothing is saved`);
+  }
+});

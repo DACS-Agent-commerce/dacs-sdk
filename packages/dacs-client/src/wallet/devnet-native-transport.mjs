@@ -1049,10 +1049,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // row without exactly these two integers has no mark, and its bytes are never sent again.
   const triesOf = ({ storageWriteTries:tries }) => tries && Object.keys(tries).length===2 && [tries.count,tries.lastAt].every((value) => Number.isSafeInteger(value) && value>=0) ? tries : null;
   // When the bytes of a row may go out again: the gap doubles with each try, up to a day. A last time in the future gives now, so
-  // that a try can save the new time. Null when they may never go out again.
-  const nextTryAt = (row) => {
-    const tries=triesOf(row),at=now();
-    if(!tries || !RESENDABLE_STAGES.has(row.stage)) return null;
+  // that a try can save the new time. Null when they may never go out again or the clock gives no valid timestamp.
+  const nextTryAt = (row, at = now()) => {
+    const tries=triesOf(row);
+    if(!tries || !RESENDABLE_STAGES.has(row.stage) || !Number.isSafeInteger(at) || at<0) return null;
     return tries.lastAt>at ? at : tries.lastAt+Math.min(RESEND_GAP_MS*2**tries.count,RESEND_GAP_MAX_MS);
   };
   // The tries a pending readback names. Only the intent row decides a resend: a write that has none keeps no next time.
@@ -1337,8 +1337,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // The intent row first: it decides, also after a crash between the two.
       const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
       if(own) {
-        const tries=triesOf(r),due=nextTryAt(r),at=now();
-        if(due===null) return tries ? pending : answered('saved_before_resend_rule');
+        const tries=triesOf(r);
+        if(!tries || !RESENDABLE_STAGES.has(r.stage)) return tries ? pending : answered('saved_before_resend_rule');
+        const at=now();
+        if(!Number.isSafeInteger(at) || at<0) return pending;
+        const due=nextTryAt(r,at);
+        if(due===null) return pending;
         // The clock was set back: the gap starts now, and that is saved, or it would start again at every read.
         if(tries.lastAt>at) await save({ storageWriteTries:{ count:tries.count,lastAt:at } });
         if(tries.lastAt>at || due>at) return answered('resend_not_due');
@@ -1365,7 +1369,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(!await absent()) return answered('write_not_clearly_unknown');
           // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
           // process starts a try in it.
-          if(own) await save({ storageWriteTries:{ count:r.storageWriteTries.count+1,lastAt:now() } });
+          if(own) {
+            const tryAt=now();
+            if(!Number.isSafeInteger(tryAt) || tryAt<0) return pending;
+            await save({ storageWriteTries:{ count:r.storageWriteTries.count+1,lastAt:tryAt } });
+          }
           const headers=async()=>{
             const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
             return {identity,timestamp,signature:await boundary.signAuthentication(()=>signRpc(sha(`${identity}:${timestamp}`)))};
