@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
-import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const BLOCK = 74004;
@@ -149,7 +149,7 @@ test('a storage CREATE included with no body is not read as failed', async (t) =
 });
 
 const STATUS_SHAPES = { 'failed status': { state: 'failed' }, 'included status': { state: 'included', blockNumber: BLOCK } };
-const pendingRead = (tx) => ({ disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null });
+const pendingRead = (tx, nextAt = 10 * 60_000) => ({ disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null, tries: { count: 0, nextAt } });
 
 for (const [shape, status] of Object.entries(STATUS_SHAPES)) {
   const named = (answers, tx) => { answers.getTransactionStatus = () => reply(status); answers.getTxByHash = () => reply(failedBody(tx)); };
@@ -226,8 +226,25 @@ test('a sent storage CREATE recorded as failed whose named block omits the hash 
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(failedBody(tx));
   answers.getBlockByNumber = confirmedBlock('c'.repeat(64));
-  assert.deepEqual(await world.readback(tx.hash), { ...pendingRead(tx), referenceBlock: REFERENCE_BLOCK });
+  assert.deepEqual(await world.readback(tx.hash), { ...pendingRead(tx, NOW + 10 * 60_000), referenceBlock: REFERENCE_BLOCK });
   assert.deepEqual(world.sent, { confirms: [tx.hash], broadcasts: [tx.hash] });
+});
+
+test('a failed storage CREATE whose block read fails returns nextAt: null when only the lane row is kept', async (t) => {
+  const answers = {};
+  const { world, journal } = scriptedWorld(t, answers);
+  const tx = await world.makeCreate(JOB_IDS[0], 1);
+  await world.retain(tx, 'broadcast-accepted');
+  const laneRow = await journal.get(world.laneKey);
+  const dir = mkdtempSync(join(tmpdir(), 'failed-storage-write-lane-only-'));
+  const laneOnly = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  t.after(() => { laneOnly.close(); rmSync(dir, { recursive: true, force: true }); });
+  await laneOnly.put(world.laneKey, laneRow);
+  const laneOnlyWorld = createWorld({ journal: laneOnly, answer: (message, call) => answers[message]?.(call) });
+  answers.getTransactionStatus = () => reply({ state: 'failed' });
+  answers.getTxByHash = () => reply(failedBody(tx));
+  answers.getBlockByNumber = confirmedBlock('c'.repeat(64));
+  assert.deepEqual(await laneOnlyWorld.readback(tx.hash), pendingRead(tx, null));
 });
 
 test('a failed storage CREATE body that names another hash is refused', async (t) => {

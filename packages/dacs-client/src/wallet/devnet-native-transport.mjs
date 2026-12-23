@@ -1174,11 +1174,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The named confirmed block is then read and must list the hash. A block that
   // cannot be read, or does not list it, leaves the write pending, not failed.
   // The node's code and message are repeated only when short, printable text.
-  async function failedStorageWrite(hash,r,binding,status,tx) {
+  async function failedStorageWrite(hash,r,binding,status,tx,intentKept) {
     if(tx.hash!==hash || !Number.isSafeInteger(tx.blockNumber) || tx.blockNumber<0 || (status.blockNumber!==undefined && status.blockNumber!==tx.blockNumber)
       || !(await storageExecutionMatches(tx,r.signedTransaction.content,hash,binding))) fail('readback_unverified','the failed storage write differs from the retained signed transaction');
     const block=await node('getBlockByNumber',{ blockNumber:tx.blockNumber }).catch(() => null);
-    if(!includedInBlock(block,hash,tx.blockNumber)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r) };
+    if(!includedInBlock(block,hash,tx.blockNumber)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,intentKept) };
     const attrs=tx.attrs ?? {},text=(value)=>typeof value==='string' && value.length<=NODE_FAILURE_TEXT_MAX_LENGTH && !NODE_FAILURE_TEXT_UNSAFE.test(value) ? value : null;
     const failure={ blockNumber:tx.blockNumber,code:text(attrs.code),message:text(attrs.message),
       referenceBlock:Number.isSafeInteger(attrs.reference_block) && attrs.reference_block>=0 ? attrs.reference_block : null };
@@ -1234,7 +1234,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         if (storageWrite && status?.state==='failed') {
           const tx=await node('getTxByHash',{hash});
-          if(tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx);
+          if(tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
         }
         if (status?.state !== 'included' || !Number.isSafeInteger(status.blockNumber)) {
           // A broadcast withheld at its last check was never sent: it is finished, and an interrupted lane write is repaired.
@@ -1246,7 +1246,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         writeProofs.delete(hash);
         const reused=cached && writeProof && canonicalize(writeProof)===canonicalize({disposition:'included',receipt:cached.receipt,noResend:true}) && sameContext(cached.context,await context()) && cached.signed===JSON.stringify(r.signedTransaction) && cached.receipt.blockNumber===status.blockNumber;
         const tx=reused?null:await node('getTxByHash',{hash});
-        if(storageWrite && tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx);
+        if(storageWrite && tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
           if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction.content,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
           let resolved=r.stage==='failed';
