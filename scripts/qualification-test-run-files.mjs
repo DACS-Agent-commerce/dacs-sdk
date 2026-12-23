@@ -10,8 +10,8 @@ import { nodeEvidenceFs, QualificationEvidenceError } from "./produce-qualificat
 
 /** The directory under the evidence directory that holds the retained test-run files. */
 export const TEST_RUNS_DIRECTORY = "test-runs";
-// `.json` is a suite definition; `.jsonl` a report or another JSONL file a record names.
-const EXTENSIONS = Object.freeze([".json", ".jsonl"]);
+// `.json` holds a suite or an observed run’s proof, `.jsonl` a report or resolution log, and `.log` the runner’s stderr.
+const EXTENSIONS = Object.freeze([".json", ".jsonl", ".log"]);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const sha256Of = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -27,7 +27,7 @@ function assertExtension(extension) {
 
 /** Publishes `bytes` (a Buffer, empty allowed) once, durably, as `<evidenceDirectory>/test-runs/<sha256><extension>`.
  * Resolves `{sha256, path, outcome}`, outcome `created` or, after a directory sync, `identical`. Throws `TypeError`
- * before any file operation when `bytes` is not a Buffer or `extension` is not `.json` or `.jsonl`;
+ * before any file operation when `bytes` is not a Buffer or `extension` is not `.json`, `.jsonl` or `.log`;
  * `evidence_write_failed` when the name holds other bytes, which are left as they are; and the publisher's codes. */
 export async function publishTestRunFile(publisher, evidenceDirectory, bytes, extension) {
   if (!Buffer.isBuffer(bytes)) throw new TypeError("test-run file bytes must be a Buffer");
@@ -45,7 +45,7 @@ export async function publishTestRunFile(publisher, evidenceDirectory, bytes, ex
 
 /** Reads `<evidenceDirectory>/test-runs/<sha256><extension>` through `fs`, asking for `maxBytes + 1` bytes. Returns the
  * bytes when there are at most `maxBytes` of them and they hash to `sha256`. Throws `TypeError` before any file operation
- * for an extension other than `.json` or `.jsonl` or a limit that is not a positive safe integer, and
+ * for an extension other than `.json`, `.jsonl` or `.log` or a limit that is not a positive safe integer, and
  * `test_run_incomplete` with reason `retained-file-missing` (also for a digest that is not 64 lower-case hex digits; the
  * file operation's error is the cause), `retained-file-oversized` or `retained-file-digest-mismatch`. */
 export async function readTestRunFile(fs, evidenceDirectory, sha256, extension, maxBytes) {
