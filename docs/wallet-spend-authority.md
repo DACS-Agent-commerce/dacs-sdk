@@ -157,11 +157,12 @@ command that ends it. An operator can do this:
 
 ### A payment still unconfirmed after its deadline
 
-When a check of a saved transfer remains indeterminate past the signed
-deadline, the SDK buyer reports `pay-dem-unconfirmed-after-deadline`.
-This includes a transfer the node cannot find and one without a readable
-nonce. The payment stays open and the wallet stays held. A later check
-can still settle the payment on proof of execution.
+When sending began, or the wallet cannot confirm that it never began, and a
+check of the saved transfer remains indeterminate past the signed deadline, the
+SDK buyer reports `pay-dem-unconfirmed-after-deadline`. This includes a
+transfer the node cannot find and one without a readable nonce. The payment
+stays open and the wallet stays held. A later check can still settle the
+payment on proof of execution.
 
 The buyer service's `getOrderStatus(jobId)` includes `unconfirmedPayment`
 with `code`, `txHash` and this `message`:
