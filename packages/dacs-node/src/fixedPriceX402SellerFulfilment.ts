@@ -1,4 +1,5 @@
 import {
+  paymentTimeIsInOrder,
   getAuthenticatedRailProvenance,
   isAuthenticatedRailDefinition,
   encodeAddressSegment,
@@ -408,7 +409,8 @@ function buildAuditSource(input: Readonly<{
       payment.commitment.contentHash !== contentHash(
         commitment.commitment.record as unknown as Record<string, unknown>,
       ) || payment.commitment.finalizedAt !== commitment.commitment.committedAt ||
-      payment.evidenceInput.observedAt < commitment.commitment.committedAt ||
+      !paymentTimeIsInOrder(payment.settlementIdentity.kind, payment.sessionBinding,
+        payment.evidenceInput.observedAt, commitment.commitment.committedAt) ||
       payment.phaseIndex !== 2 || application.listing.pipeline.length !== 4 ||
       application.listing.pipeline[payment.phaseIndex]?.kind !== paymentKind) {
     throw new DacsFixedPriceX402SellerFulfilmentError(
@@ -503,7 +505,8 @@ function buildAuditSource(input: Readonly<{
     ],
     startedAt: commitment.agreement.generatedAt,
     // `generatedAt` is the buyer's clock. A payment's block can be stamped before it, and the session never goes back.
-    lastUpdatedAt: Math.max(commitment.agreement.generatedAt, payment.evidenceInput.observedAt),
+    lastUpdatedAt: Math.max(commitment.agreement.generatedAt, commitment.commitment.committedAt,
+      payment.evidenceInput.observedAt),
     recipeRegistryVersion: input.recipeRegistryVersion,
     railRegistryVersion: input.railRegistryVersion,
   };

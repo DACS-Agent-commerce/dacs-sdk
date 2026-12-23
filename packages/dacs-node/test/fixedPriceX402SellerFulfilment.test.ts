@@ -456,6 +456,41 @@ describe("fixed-price x402 seller fulfilment adapter", () => {
     return { h, run, writes: adapter.anchorWriteOnce };
   }
 
+  it.each([[400, false], [60_000, false], [60_000, true]] as const)(
+    "delivers once for bound inclusion %i ms earlier with earlier depth %s across workers",
+    async (offset, earlyDepth) => {
+      const paid = paymentAuthorization();
+      if (paid.settlementIdentity.kind !== "evm") throw new Error("expected EVM");
+      const includedAt = paid.commitment.finalizedAt - offset;
+      const observedAt = earlyDepth ? includedAt + 1_000 : paid.evidenceInput.observedAt;
+      const evidenceInput = { ...paid.evidenceInput, observedAt,
+        settlementFinality: { ...paid.evidenceInput.settlementFinality, finalityObservedAt: observedAt } };
+      const { h, run, writes } = await deliveryRun({ id: "block:111", height: "111", timestamp: NOW }, {
+        ...paid, settlementIdentity: { ...paid.settlementIdentity, includedAt },
+        evidenceInput, evidenceHash: sha256Hex(canonicalize(evidenceInput)),
+      });
+      h.fixture.session.phaseResults[1]!.invokedAt = observedAt;
+      for (const worker of ["worker-a", "worker-b"]) {
+        expect(await run(worker)).toMatchObject({ decision: "completed" });
+      }
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(h.counts).toMatchObject({ evidence: 1, final: 1 });
+    },
+  );
+
+  it("waits for the payment observation before preparing a delivery", async () => {
+    const paid = paymentAuthorization();
+    const { h, run, writes } = await deliveryRun({ id: "block:111", height: "111", timestamp: NOW }, paid);
+    const prepare = vi.spyOn(h.deps, "prepareDelivery");
+    h.deps.nowMs = () => paid.evidenceInput.observedAt - 1;
+    expect(await run("worker-a")).toMatchObject({ decision: "indeterminate", code: "clock-invalid" });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    h.deps.nowMs = () => NOW;
+    expect(await run("worker-b")).toMatchObject({ decision: "completed" });
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
   describe.each([
     ["DEM", () => demPaymentAuthorization(110)],
     ["x402", paymentAuthorization],
