@@ -106,7 +106,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
   let observer, capability;
   try {
-    observer = createNodeObserver({ owner, clock });
+    observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
     capability = createNodeAuthorityCapability({ owner, claim: () => claim });
   } catch (error) {
     owner.close();
