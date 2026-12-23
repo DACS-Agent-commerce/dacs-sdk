@@ -91,7 +91,6 @@ export interface CommitmentReceiptReader {
 export interface CommitmentScope {
   seller: string;
   listingPin: ListingPin;
-  now: number;
   binding: Tp1Binding;
   /** The job, Agreement hash and buyer from the authenticated request, never derived from the record. */
   request: { jobId: string; agreementHash: string; buyer: string };
@@ -273,9 +272,8 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
  * and time must equal what the evidence gives. A legacy record, a receipt that
  * is not a CORE §5.1 AnchorReceipt or a transaction reference that is not a
  * ChainTxRef, a pending or unestablished receipt, a record for another job,
- * Agreement, Listing or party pair, a signer other than the seller, a receipt
- * time before the Agreement's `generatedAt` or more than the tolerated clock
- * skew ahead is refused (`continuation_commitment_invalid`). So is a
+ * Agreement, Listing or party pair, or a signer other than the seller is
+ * refused (`continuation_commitment_invalid`). So is a
  * commitment the Standard's post-finality checks make invalid (DACS-3 §8.5.2,
  * checks 5 and 6 re-evaluated at `committedAt`, as the SDK gate does): a
  * receipt time before the Listing's `notBefore` or after its `notAfter`, or
@@ -337,9 +335,9 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
   // A stated result is the gate's own: its derived members must be what the evidence gives. A party never supplies the time.
   if (stated && (c.recordKind !== "finality" || c.logicalAddress !== logicalAddress || c.agreementHash !== record.agreementHash ||
       c.committedAt !== committedAt || typeof c.resumed !== "boolean")) invalid();
-  // A purchase is committed after its Agreement exists (the gate's generatedAt <= committedAt).
-  if (!isUint(generatedAt) || committedAt < generatedAt) invalid();
-  if (!isUint(scope.now) || committedAt > scope.now + DACS_SELLER_HTTP_LIMITS.maxClockSkewMs) invalid();
+  // The record holds the Agreement's hash, so the Agreement existed before it. No clock is compared with
+  // the block's time: the reader below asks the chain whether that block is final.
+  if (!isUint(generatedAt)) invalid();
   // DACS-3 §8.5.2 :659-661: checks 5 and 6 re-evaluated at the receipt time (the gate's validateAuthoritativeTime).
   // The deadline is the Agreement's settle-by time: one committed after it is refused, as seller payment intake refuses it.
   const limit = committedAt + terms.deadlineMs;

@@ -255,7 +255,7 @@ async function commitmentTime(commitment: unknown, agreement: unknown, listing: 
   // Verify and compare the endpoint from the same admitted, frozen Listing.
   const signedListing = types.isUint8Array(listing) ? admitWireJson(ownedBytes(listing, "continuation_listing_invalid", 500,
     { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "continuation_listing_invalid", status: 500 }), MAX_WIRE_ARTIFACT_BYTES, "continuation_listing_invalid", 500) : listing;
-  const committedAt = await commitmentReceiptTime(commitment, agreement, signedListing, reader, { binding: scope.binding, seller: scope.seller, listingPin: scope.listingPin, now: scope.now,
+  const committedAt = await commitmentReceiptTime(commitment, agreement, signedListing, reader, { binding: scope.binding, seller: scope.seller, listingPin: scope.listingPin,
     request: { jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer } });
   if (!isRecord(signedListing) || !isRecord(signedListing.seller) || signedListing.seller.publicEndpoint !== scope.publicEndpoint) {
     fail("continuation_listing_invalid", 500, "ENDPOINT");

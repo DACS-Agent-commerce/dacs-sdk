@@ -3,6 +3,7 @@
 // The caller supplies independently trusted pins, the actual transport owner
 // and an existing durable public journal. Tests may supply labelled TEST
 // authority; that is not provided live authority or independent validation.
+import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
 import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
@@ -14,7 +15,7 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent, withheldBroadcast } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
@@ -61,9 +62,6 @@ const ADDRESS = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const CONTEXT = ['network', 'endpoint', 'transportAuthority', 'connectionId'];
 const sameContext = (a,b) => CONTEXT.every((k) => a?.[k] === b?.[k]);
-// A lane or intent record the broadcast finished at its last check, before anything was sent: it holds no lane and
-// its bytes may be confirmed and broadcast again.
-const withheldBroadcast = (record) => record?.stage === 'failed' && record.failure?.withheld === true;
 // RPC auth headers are fresh and single-use. Wallets stamp them with their own
 // clock in ms and sign a new set for every request (the embedded wallet for
 // bind and signature, the SDK for confirmTx and broadcastTx), so a set more
@@ -138,10 +136,6 @@ const declaredPolicy = (policy, binding, isFixtureLabel, requirement) => Object.
 export const BOUNDARY_METHODS = ['holdFence', 'withOperation', 'signPass', 'dispatchPass', 'signAuthentication'];
 // The lease's expiry timer fires this long after the lease expires, so a timer that fires early still finds it expired.
 const LEASE_EXPIRY_MARGIN_MS = 1;
-// The fee members of a confirmation's gas operation, each a canonical decimal OS string.
-const FEE_MEMBERS = ['network_fee', 'rpc_fee', 'additional_fee'];
-// The SDK debits 1 DEM of gas on every write, beside the fees its transaction signs.
-const SDK_GAS_OS = 1_000_000_000n;
 // The only own keys of a wallet nonce lane's scope.
 const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
 // How many of its own records (isSignedHeldSendHistory) the first send of a signed-held Listing CREATE has written when each
@@ -199,6 +193,30 @@ export { nativeWalletLaneKey };
 
 /** decodeSignedTransaction(bytes) returns the transaction a dispatch history `signed` record holds: its base64 bytes as UTF-8 JSON. Throws for bytes that are not. Package-internal. */
 export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
+
+const nativeAddress = (v) => { const m = typeof v === 'string' ? /^(?:0x)?([0-9a-fA-F]{64})$/.exec(v.trim()) : null; return m ? `0x${m[1].toLowerCase()}` : null; };
+const decimalOs = (v) => typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) > 0n ? v : null;
+const settledAmountOs = (projected, argument) => {
+  if (typeof argument === 'string') return decimalOs(argument) !== null && (decimalOs(projected) ?? (Number.isSafeInteger(projected) && projected > 0 ? String(projected) : null)) === argument ? argument : null;
+  return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
+};
+/**
+ * nativeTransferTerms(content) returns a native send's settlement terms `{ payer, nonce, to, amountOs }`. A payload prepared here
+ * names its payer in `from` until `from_ed25519_address` is set. Settlement reads the payer of a transfer on the chain only from
+ * `from_ed25519_address` (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles on) and the other terms as
+ * here: the nonce (an integer, or its decimal text as a node projects it), the payee (content.to, which
+ * must equal the send's own payee argument) and the amount in OS (the send's amount argument; a decimal OS string with
+ * content.amount the same OS as a string or number, or a whole-DEM number equal to content.amount). Addresses are compared as
+ * 0x and lowercase hex. A term settlement cannot read is null; null for anything not native. Package-internal.
+ */
+export const nativeTransferTerms = (content) => {
+  if (content?.type !== 'native') return null;
+  const args = Array.isArray(content.data) && content.data[0] === 'native' && Array.isArray(content.data[1]?.args) && content.data[1].args.length === 2 ? content.data[1].args : null;
+  const nonce = nodeProjectedNonce(content.nonce);
+  const to = nativeAddress(content.to);
+  return { payer:nativeAddress(content.from_ed25519_address === undefined ? content.from : content.from_ed25519_address),nonce,
+    to:to !== null && args && nativeAddress(args[0]) === to ? to : null,amountOs:args ? settledAmountOs(content.amount,args[1]) : null };
+};
 
 // transportOwner owns the ACTUAL endpoint/connection. acquireConnectionFence()
 // returns { context, release() }, holding that connection until release; its
@@ -334,6 +352,18 @@ export function sourceBlockReader({ chainIdentity, reviewedReads, fallback, bloc
  * The pin names its genesis representation: the literal-error fallback taken from `record`, or, with
  * `stabilisedGenesis` (see `createDemosNetworkBinder`), the stabilised one in its place.
  */
+// The block-zero error envelope, block-one layout and reviewed block-two hash options, shared by the transport and the source
+// observer: each is admitted only with the literal-error binder fallback (never a stabilised genesis) and with the others.
+function assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash }) {
+  const refuse = (message) => { throw new TypeError(message); };
+  if (blockZeroErrorEnvelope !== null && blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE) refuse('the native block-zero error envelope policy is unsupported');
+  if (blockZeroErrorEnvelope !== null && fallback === null) refuse('the native block-zero error envelope requires an explicit binder fallback');
+  if (blockOneLayout !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) refuse('the native block-one layout policy is unsupported');
+  if (blockOneLayout !== null && (fallback === null || blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE)) refuse('the native block-one layout requires the exact observed block-zero fallback');
+  if (reviewedBlockTwoHash !== null && !HASH.test(reviewedBlockTwoHash)) refuse('the reviewed native block-two hash must be canonical');
+  if (blockOneLayout === DEVNET_NODE2_BLOCK_LAYOUT && reviewedBlockTwoHash === null) refuse('the native block-one layout requires the exact reviewed block-two hash');
+  if (reviewedBlockTwoHash !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) refuse('the reviewed block-two hash requires the exact native block-one layout');
+}
 export function createSourceObserver({ record, owner, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null, now = () => Date.now(), timeoutMs }) {
   if (typeof owner?.currentLocal !== 'function' || typeof owner.getContext !== 'function' || typeof owner.fetchImpl !== 'function') throw new TypeError('an unopened transport owner is required');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new TypeError('the observer read deadline must be a positive integer of milliseconds');
@@ -345,6 +375,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
   const reviewedReads = {};
   const bind = ({ signal } = {}) => createDemosNetworkBinder({ expected, fallback, stabilisedGenesis, now, timeoutMs, maxAgeMs:IDENTITY_MAX_AGE_MS,
     reader:sourceBlockReader({ chainIdentity:expected.chainIdentity, reviewedReads, fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash, strictEnvelope:false, signal, context:async () => owner.getContext(), post, now }) }).bind();
+  assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash });
   return Object.freeze({ bind, post });
 }
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
@@ -376,13 +407,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // There is no observed-node pin admission or default fallback here.
   // The chain identity is canonicalised here once; every key, binding and comparison below uses this form.
   const pinned = expected ? pinnedFrom(expected) : expected;
-  if (blockZeroErrorEnvelope !== null && blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE) throw new TypeError('the native block-zero error envelope policy is unsupported');
-  if (blockZeroErrorEnvelope !== null && fallback === null) throw new TypeError('the native block-zero error envelope requires an explicit binder fallback');
-  if (blockOneLayout !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) throw new TypeError('the native block-one layout policy is unsupported');
-  if (blockOneLayout !== null && (fallback === null || blockZeroErrorEnvelope !== DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE)) throw new TypeError('the native block-one layout requires the exact observed block-zero fallback');
-  if (reviewedBlockTwoHash !== null && !HASH.test(reviewedBlockTwoHash)) throw new TypeError('the reviewed native block-two hash must be canonical');
-  if (blockOneLayout === DEVNET_NODE2_BLOCK_LAYOUT && reviewedBlockTwoHash === null) throw new TypeError('the native block-one layout requires the exact reviewed block-two hash');
-  if (reviewedBlockTwoHash !== null && blockOneLayout !== DEVNET_NODE2_BLOCK_LAYOUT) throw new TypeError('the reviewed block-two hash requires the exact native block-one layout');
+  assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash });
   if(agreement && new URL(pinned?.endpoint ?? 'https://held.invalid').pathname !== '/') throw new TypeError('the explicit Agreement source supports the SDK root RPC contract only');
   if (settlement && (!settlementPublication || JSON.stringify(Object.keys(settlementPublication).sort()) !== JSON.stringify(['artifactKind','authority','phase','phaseIndex','policy','railId'])
     || settlementPublication.policy !== DEVNET_SETTLEMENT_POLICY || settlementPublication.artifactKind !== 'SettlementEvidence'
@@ -647,29 +672,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // it was refused for (nativeTransferRefused). One entry per payload, the
   // last REFUSALS_KEPT; only the payer's own signed requests reach a gate.
   const refusedKey = (address) => `devnet/refused-transfers/${JSON.stringify([pinned.network,pinned.chainIdentity,address])}`;
-  // A native send's settlement terms, read as settlement reads them
-  // (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles
-  // on): the payer (from_ed25519_address when present, else from), the nonce
-  // (an integer, or its decimal text as a node projects it), the payee
-  // (content.to, which must equal the send's own payee argument) and the
-  // amount in OS (the send's amount argument; a decimal OS string with
-  // content.amount the same OS as a string or number, or a whole-DEM number
-  // equal to content.amount). Addresses are compared as 0x and lowercase hex.
-  // A term settlement cannot read is null; null for anything not native.
-  const nativeAddress = (v) => { const m = typeof v === 'string' ? /^(?:0x)?([0-9a-fA-F]{64})$/.exec(v.trim()) : null; return m ? `0x${m[1].toLowerCase()}` : null; };
-  const decimalOs = (v) => typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) > 0n ? v : null;
-  const settledAmountOs = (projected, argument) => {
-    if (typeof argument === 'string') return decimalOs(argument) !== null && (decimalOs(projected) ?? (Number.isSafeInteger(projected) && projected > 0 ? String(projected) : null)) === argument ? argument : null;
-    return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
-  };
-  const transferOf = (content) => {
-    if (content?.type !== 'native') return null;
-    const args = Array.isArray(content.data) && content.data[0] === 'native' && Array.isArray(content.data[1]?.args) && content.data[1].args.length === 2 ? content.data[1].args : null;
-    const nonce = nodeProjectedNonce(content.nonce);
-    const to = nativeAddress(content.to);
-    return { payer:nativeAddress(content.from_ed25519_address === undefined ? content.from : content.from_ed25519_address),nonce,
-      to:to !== null && args && nativeAddress(args[0]) === to ? to : null,amountOs:args ? settledAmountOs(content.amount,args[1]) : null };
-  };
   // Every term read, and paid by the transaction's own signer, whose lane the
   // source keeps its records and claims on.
   const readable = (transfer, from) => !!transfer && transfer.payer !== null && transfer.payer === nativeAddress(from) && transfer.nonce !== null && transfer.to !== null && transfer.amountOs !== null;
@@ -679,7 +681,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // is cancelled through (cancelNativeTransfer), so only it keeps records and
   // claims: the native-only capability names, claims and refuses nothing.
   const identityOf = async (content) => {
-    const transfer = agreement ? transferOf(content) : null;
+    const transfer = agreement ? nativeTransferTerms(content) : null;
     if (!transfer) return null;
     const { payer, ...terms } = transfer;
     return { ...terms,payloadDigest:await nativePayloadDigest(content),readable:readable(transfer,content.from) };
@@ -738,7 +740,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const transferClaimed = async (address, transfer) => {
     if ((await journal.get(claimsKey(address)))?.claims?.some((c) => sameTransfer(c,transfer) && live(c))) return 'signature-lease';
     const latest = await journal.get(lane(address));
-    return latest && !['observed','failed'].includes(latest.stage) && sameTransfer(transferOf(latest.signedTransaction?.content),transfer) ? latest.stage : null;
+    return latest && !['observed','failed'].includes(latest.stage) && sameTransfer(nativeTransferTerms(latest.signedTransaction?.content),transfer) ? latest.stage : null;
   };
   // released: the wallet released the lease, or its broadcast was claimed or
   // refused, so its claim goes. Expiry ends it at the next write (writeClaims)
@@ -973,7 +975,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // The boundary's operation for a lease's transaction: the lease's operation, on the sender's lane.
   const operationOf = (lease, tx) => ({ operationId:lease.operationId, lane:lane(tx.content.from), kind:tx.content.type === 'native' ? 'native' : 'create', paidWrite:true,
-    debitOs:tx.content.type === 'native' ? signedFeesOs(tx.content.transaction_fee) : '0', pinVersion:pinned.pinVersion });
+    debitOs:tx.content.type === 'native' ? signedDebitOs(tx.content.transaction_fee) : '0', pinVersion:pinned.pinVersion });
   // Runs `confirmOnce(bytes, final)` as the boundary's confirm stage inside the lease's hold: the signed
   // bytes, `confirm-started` before the node sees them, then `confirm-acknowledged` with the
   // node's answer and gas when `accepted()`, or `confirm-unknown` with the cause.
@@ -1030,14 +1032,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
   // read, which refuses the broadcast or the recovery resend.
-  const signedFeesOs = (transactionFee, gasOs = SDK_GAS_OS) => {
-    const fees = FEE_MEMBERS.map((member) => signedFeeOs(transactionFee?.[member]));
-    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), gasOs)) : null;
+  const signedDebitOs = (transactionFee, gasOs = SDK_GAS_OS) => {
+    const fees = signedFeesOs(transactionFee);
+    return fees === null ? null : String(fees + gasOs);
   };
-  const signedFeeOs = (fee) => (canonicalDecimal(fee) ? fee : Number.isSafeInteger(fee) && fee >= 0 ? String(BigInt(fee) * 1_000_000_000n) : null);
   // The fee view `networkFeeCeilingOnly` compares with the ceiling: the sum of the three signed fees alone, or `null`
   // (refused). Neither the amount sent nor the SDK's gas charge is part of it.
-  const feeCeilingDebitOs = (tx) => signedFeesOs(tx.content.transaction_fee, 0n);
+  const feeCeilingDebitOs = (tx) => signedDebitOs(tx.content.transaction_fee, 0n);
   // Whether the history may hold a confirmation the node received without its answer being kept: a confirm-unknown after the
   // last acknowledgement, or a confirm-started after it whose pass was not withheld (refused before its request).
   const confirmUnsure = (records) => {
@@ -1167,7 +1168,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const tx=await node('getTxByHash',{hash:consumedByHash});
           const c=tx?.content;
           if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
-            || c?.type!=='native' || (c.from_ed25519_address??c.from)!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
+            || c?.type!=='native' || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
           const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
           if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
@@ -1342,7 +1343,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           };
           // The resend's fee ceiling reads the debit of the signed transaction it resends, as the broadcast's does;
           // a refusal there comes before the attempt is reserved, and nothing is sent.
-          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',confirmedDebitOs:signedFeesOs(tx.content.transaction_fee) });
+          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',confirmedDebitOs:signedDebitOs(tx.content.transaction_fee) });
           r={...r,storageWriteSubmission:classifyStorageWriteSubmission(answer,hash)};
           await retain(intent(hash),r); await retain(lane(address),r);
           return pending;
@@ -1564,7 +1565,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             };
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
-            const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedFeesOs(tx.content.transaction_fee);
+            const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedDebitOs(tx.content.transaction_fee);
             // A Listing CREATE the node accepted is followed by one more stop check, so a stop during its answer ends the run
             // before readback; the acknowledgement stays recorded and the bytes are never sent again.
             const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
@@ -1747,7 +1748,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           let read;
           try { read=r.stage==='observed' ? { disposition:'included' } : await readback(address,hash); }
           catch { pending=true; continue; }
-          if(read.disposition==='included') return { hash,sameTerms:sameTransfer(transferOf(r.signedTransaction.content),transfer) };
+          if(read.disposition==='included') return { hash,sameTerms:sameTransfer(nativeTransferTerms(r.signedTransaction.content),transfer) };
           if(read.disposition!=='failed') pending=true;
         }
         return pending ? 'pending' : null;

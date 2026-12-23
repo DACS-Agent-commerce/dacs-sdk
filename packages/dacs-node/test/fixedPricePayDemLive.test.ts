@@ -110,8 +110,7 @@ describe("fixed-price pay-dem live factories", () => {
     } as never);
 
     expect(result).toHaveProperty("buyer");
-    // The reconciliation reads the wallet's account nonce through the bounded Demos reader.
-    expect(factories.buyerReconciliation).toHaveBeenCalledWith(observer, expect.any(Function));
+    expect(factories.buyerReconciliation).toHaveBeenCalledWith(observer);
     expect(factories.buyerCommerce).toHaveBeenCalledWith(expect.objectContaining({
       context,
       observeDemosTransfer: observer,

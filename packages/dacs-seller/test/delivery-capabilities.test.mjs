@@ -302,6 +302,16 @@ test('native delivery maps successful publish, reconcile and retained readback a
   assert.equal((await readDevnetPurchasedReport(capability, scope)).status, 'absent');
 });
 
+test('a delivery read back from a numbered block names that block with its time', async () => {
+  const f = await reportFixture(), receiptHash = contentHash(f.report);
+  const deliveryBinding = { jobId: JOB, payloadHash: receiptHash, agreementHash: f.report.agreementHash, listing: f.report.listing, fulfilmentId: 'TEST-fulfilment' };
+  const anchor = { authority: 'TEST-native', writer: seller.claim, publish: async () => ({ status: 'indeterminate' }), readRetained: async () => ({ status: 'absent' }), verifyReceipt: async () => 'valid',
+    read: async () => ({ status: 'present', artifact: f.report, deliveryBinding, receipt: { writer: seller.claim, transactionRef: { value: 'TEST-write' }, blockRef: { height: '111', timestamp: NOW } } }) };
+  const capability = createDevnetDemoDeliveryCapability({ authority: anchor.authority, anchor });
+  assert.deepEqual(await reconcileNativeDemDelivery(capability, { jobId: JOB, logicalAddress: `dacs4:deliverable:${JOB}`, receiptContentHash: receiptHash, deliveryBinding, report: f.report }),
+    { status: 'complete', reconciliationId: 'TEST-write', observedAt: NOW, blockNumber: 111 });
+});
+
 test('the purchased-report and delivery-evidence readers read the anchor passively: no resend', async () => {
   const f = await reportFixture(), receiptHash = contentHash(f.report);
   const deliveryBinding = { jobId: JOB, payloadHash: receiptHash, agreementHash: f.report.agreementHash, listing: f.report.listing, fulfilmentId: 'TEST-fulfilment' };

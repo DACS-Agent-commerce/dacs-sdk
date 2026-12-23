@@ -87,7 +87,7 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
     ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests, reconcileApprovals: approve?.reconcile });
+    approvedCreateRequests, reconcileApprovals: approve?.reconcile, journalRoom: session.journalRoom });
 }
 
 // The session's payment-evidence journal, which signs and sends only in runCreate passes and asks its approvals before them,
@@ -147,7 +147,8 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
- *   paymentEvidence, nativePaymentEvidence, endApprovalWaits, readBalance, close }`:
+ *   journalRoom, paymentEvidence, nativePaymentEvidence, endApprovalWaits, readBalance, close }`:
+ *   - `journalRoom` is the wallet journals' room (createWalletJournalRoom), which the host gives its purchase capacity;
  *   - `paymentEvidence` is the session's payment-evidence journal. It signs and sends only in `runCreate` passes and asks the
  *     operator's approval before each pass. `nativePaymentEvidence` is the native payment-evidence consumer anchoring through it;
  *   - `endApprovalWaits()` ends every approval that journal waits for and refuses later ones and every new signature
@@ -227,7 +228,7 @@ export function createSellerWalletSession(options) {
         if (closed) throw sessionClosed();
         return owner.acquireConnectionFence();
       },
-      address: wallet.address, observer: wallet.observer, artifactJournal: wallet.artifactJournal, readBalance: wallet.readBalance,
+      address: wallet.address, observer: wallet.observer, artifactJournal: wallet.artifactJournal, journalRoom: wallet.journalRoom, readBalance: wallet.readBalance,
       close() {
         closed = true;
         sessionClosing ??= wallet.close();

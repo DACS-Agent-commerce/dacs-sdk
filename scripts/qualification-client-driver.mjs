@@ -7,7 +7,7 @@ import { admitRawJson } from "@kynesyslabs/dacs";
 import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
 import {
   BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createBuyerHostInputs,
-  createCoordinateStore, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
+  createCoordinateStore, createDelegatedPurchaseApprovalReader, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
   createPaidSendAuthorizer, createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations,
   createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore, driveCompletedPublicPurchase,
   openBuyerEnrollment, openChildApprovalStep,
@@ -33,6 +33,8 @@ const exact = (value, names) => record(value) && Object.keys(value).length === n
 const origin = value => typeof value === "string" && value.startsWith("https://") && new URL(value).origin === value;
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 function refuse(code, cause) { throw Object.assign(new Error(code, { cause }), { code }); }
+// The composition errors raised while no stop was requested. A stop that arrives during their cleanup must not report them as a clean stop.
+const failedBeforeStop = new WeakSet();
 
 function childInput(raw) {
   try {
@@ -150,16 +152,26 @@ function deliveryFor(inputs, session, walletAgreement, listing) {
     reconcile: readDelivery, read: readDelivery, verifyReceipt: receipts.verifyReceipt });
 }
 
-function paidAdapters({ session, owner, approval, stopped, feeCeilingOs }) {
+function paidAdapters({ session, owner, approval, stopped }) {
   const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
-  const authorizeForCall = request => authorizePaidSend(session.wallet, request, { feeCeilingOs });
-  const obtainPaidWritePermit = (request, members) => authorizePaidSend(members, request, { feeCeilingOs });
+  // The purchase gives each paid write its own limit. The authorizer refuses a missing or unusable one before it asks the wallet,
+  // and the pass of a permit takes the limit that permit was approved with.
+  const limits = new WeakMap();
+  async function permitFor(wallet, request, feeCeilingOs) {
+    const permit = await authorizePaidSend(wallet, request, { feeCeilingOs });
+    limits.set(permit, feeCeilingOs);
+    return permit;
+  }
+  const authorizeForCall = (request, options) => permitFor(session.wallet, request, options?.feeCeilingOs);
+  const obtainPaidWritePermit = (request, members) => permitFor(members, request, members.feeCeilingOs);
   async function refreshAuthority({ signal }) {
     signal.throwIfAborted();
     await assertTp1Binding(session.binding, owner.currentLocal());
     signal.throwIfAborted();
   }
   async function sendInPass(view, args) {
+    const feeCeilingOs = limits.get(args[1].paidApproval);
+    if (feeCeilingOs === undefined) refuse("paid_write_limit_missing");
     const fence = await owner.acquireConnectionFence();
     try {
       const pass = session.effectPass({ fence, context: passContext(), deadline: Date.now() + PAID_PASS_WINDOW_MS,
@@ -225,13 +237,14 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
       const endpoint = operation.state.protocol.listing?.seller?.publicEndpoint;
       if (operation.terms.seller.claim !== listing.seller || operation.terms.protocol.sellerAgent !== input.sellerOrigin ||
           endpoint !== listing.endpoint) refuse("seller_agent_changed");
-      return Object.freeze({ endpoint });
+      return Object.freeze({ endpoint, approval: createDelegatedPurchaseApprovalReader({ db, accountId: accounts.accountId,
+        purchaseId: operation.id, binding: session.binding }) });
     }
     const inputs = await createBuyerProtocolInputs({ hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs });
     if (typeof inputs.close === "function") own(inputs);
     const keys = Reflect.ownKeys(inputs);
     if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
-    const adapters = paidAdapters({ session, owner, approval, stopped, feeCeilingOs });
+    const adapters = paidAdapters({ session, owner, approval, stopped });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
     const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
@@ -259,7 +272,11 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     const purchase = { sellerOrigin: input.sellerOrigin, purchaseService, protocolPurchases, wallet: adapters.walletForCall,
       chain, listing, accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend: adapters.authorizeForCall };
     return { purchase, feeChain, session, owner, journal, ...adapters, close };
-  } catch (error) { await close().catch(() => {}); throw error; }
+  } catch (error) {
+    if (!stopped()) failedBeforeStop.add(error);
+    await close().catch(() => {});
+    throw error;
+  }
 }
 
 /** Returns the confirmed gas and component fees in OS, or null for incomplete or ambiguous evidence. */
@@ -310,7 +327,7 @@ async function main() {
     const completed = await driveCompletedPublicPurchase(purchase);
     await report(completed, feeChain);
   } catch (cause) {
-    if (flag) emit({ event: "stopped", operationId });
+    if (flag && !failedBeforeStop.has(cause)) emit({ event: "stopped", operationId });
     else error = cause;
   } finally {
     try { await dispose([() => step?.close(), () => buyer?.close()]); } catch (cause) { error ??= cause; }
@@ -324,5 +341,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) await main().catch(error
   const code = /^[a-z][a-z0-9_]{0,80}$/.test(name) ? name : "driver_failed";
   process.stderr.write(code + "\n");
   emit({ event: "error", code });
-  process.exitCode = code === "driver_input_invalid" ? 2 : 1;
+  // Something in the installed libraries can set process.exitCode back to 0 after this point, so the code is set as the process exits.
+  process.once("exit", () => { process.exitCode = code === "driver_input_invalid" ? 2 : 1; });
 });

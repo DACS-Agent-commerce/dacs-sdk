@@ -72,6 +72,13 @@ test('the production reader answers valid for the same offered receipt on two di
   assert.deepEqual(r.node.sites(), FULL_CHECK, 'the second call reads the chain again');
 });
 
+test('a receipt observed by a clock behind its block is valid', async () => {
+  const r = await readerWorld(), behind = r.offered.anchorReceipt.blockRef.timestamp - 600_000;
+  r.clock.now = behind;
+  assert.equal(await r.reader(altered(r.offered, (o) => { observedAt(o.anchorReceipt, behind); }), CHAIN), 'valid');
+  assert.deepEqual(r.node.sites(), FULL_CHECK);
+});
+
 test('regression coverage: invalid is continuation_commitment_invalid and indeterminate is commitment_unverified 503', async (t) => {
   const { validReceipt } = await import('./helpers/wire-client-fixture.mjs');
   const answering = (verdict) => Object.assign(async () => verdict, { chainIdentity: validReceipt.chainIdentity });
@@ -91,10 +98,8 @@ test('the reader\'s chainIdentity comes from the source capability; regression c
 test('each independently altered receipt time, block, native address, transaction reference, record hash, writer or chain is refused at its own direct reader or adapter check', async (t) => {
   const r = await readerWorld();
   const otherAddress = `stor-${'9'.repeat(40)}`, otherHash = 'c'.repeat(64);
-  const block = r.offered.anchorReceipt.blockRef;
   const cases = [
     ['a malformed receipt time', (o) => { o.anchorReceipt.observedAt = 'TEST-time'; }, []],
-    ['a receipt time before the containing block', (o) => { observedAt(o.anchorReceipt, block.timestamp - 1); }, FULL_CHECK],
     ['another block hash', (o) => { o.anchorReceipt.blockRef.id = 'b'.repeat(64); }, FULL_CHECK],
     ['another block height', (o) => { o.anchorReceipt.blockRef.height = '8'; }, FULL_CHECK],
     ['another native address', (o) => { o.nativeAddress = otherAddress; o.anchorReceipt.nativeAddress = otherAddress; o.anchorTxRef.address = otherAddress; }, []],

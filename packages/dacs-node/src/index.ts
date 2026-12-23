@@ -80,6 +80,10 @@ export * from "./walletSpendRuntime.js";
 export * from "./walletSpendPostgres.js";
 export * from "./walletSpendRemote.js";
 export {
+  openDacsWalletSpendFileWitnessV1,
+  type DacsWalletSpendFileWitnessV1,
+} from "./walletSpendFileWitness.js";
+export {
   startDacsWalletSpendTestnetAuthorityV1,
   type DacsWalletSpendTestnetAuthorityV1,
 } from "./walletSpendTestnetService.js";

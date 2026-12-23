@@ -29,6 +29,7 @@ import {
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
+import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
 import {
   isSellerFulfilmentHandoff,
   isValidSellerReceiptClaim,
@@ -259,6 +260,12 @@ export type SellerDeliveryReconciliation =
       reconciliationId: string;
       /** Immutable time of the terminal delivery event; identical on every replay. */
       observedAt: number;
+      /**
+       * Final block that holds the delivery, on the commitment's chain. When given, `observedAt` is
+       * that block's own time, and the block's place after the commitment and the payment decides,
+       * not the seller's clock.
+       */
+      blockNumber?: number;
     }
   | {
       status: "failed";
@@ -1362,22 +1369,18 @@ function sessionRecordViolation(
   if (!Array.isArray(value.phaseResults) || value.phaseResults.length !== deliveryPhaseIndex) {
     return "SessionRecord must contain each and only the phases before delivery";
   }
+  // The place in this saved list is the order of the phases. `invokedAt` only records a time, some
+  // from the seller's clock and some from a block, so it proves no order.
   const indices = new Set<number>();
-  let priorInvokedAt: number | undefined;
   for (let index = 0; index < deliveryPhaseIndex; index++) {
     const entry = value.phaseResults[index];
     if (!isRecord(entry) || !hasOnlyKeys(entry, ["index", "step", "invokedAt", "result", "contextDelta"]) ||
         entry.index !== index || indices.has(index) || !isPhaseStep(entry.step) ||
         !exact(entry.step, listing.pipeline[index]) || !isSafeUint(entry.invokedAt) ||
-        (entry.invokedAt as number) < (value.startedAt as number) ||
         (entry.invokedAt as number) > (value.lastUpdatedAt as number) ||
         !isRecord(entry.result) || !isRecord(entry.contextDelta)) {
       return `SessionRecord phaseResults[${index}] is not the exact contiguous pipeline entry`;
     }
-    if (priorInvokedAt !== undefined && (entry.invokedAt as number) < priorInvokedAt) {
-      return "SessionRecord phase invocation times are not monotonic";
-    }
-    priorInvokedAt = entry.invokedAt as number;
     indices.add(index);
     const result = entry.result;
     if (!hasOnlyKeys(result, [
@@ -1411,8 +1414,7 @@ function sessionRecordViolation(
   const commitmentDelta = (commitmentEntry.contextDelta as Record<string, unknown>)[
     "commit-payee-bound-agreement"
   ];
-  if ((commitmentEntry.invokedAt as number) > authorization.commitment.finalizedAt ||
-      !Array.isArray(commitmentTxRefs) || commitmentTxRefs.length !== 1 ||
+  if (!Array.isArray(commitmentTxRefs) || commitmentTxRefs.length !== 1 ||
       !isChainTxRef(commitmentTxRefs[0]) || !isRecord(commitmentDelta) ||
       !hasOnlyKeys(commitmentDelta, [
         "agreementHash", "anchorTxRef", "anchorReceipt", "committedAt",
@@ -1625,6 +1627,16 @@ function auditSourceViolation(
     return "audit source payment evidence does not exactly match the retained authorization";
   }
   return null;
+}
+
+/**
+ * The Vet provenance retained with a consumed permit is not valid in the configured Vet mode.
+ * It is permanent for that mode: repeating the call with the same mode fails the same way.
+ */
+export class VetModeMismatchError extends Error {
+  constructor(violation: string) {
+    super(`vet_mode_mismatch: ${violation}`);
+  }
 }
 
 /**
@@ -3014,9 +3026,12 @@ async function reconcile(
       return { status: "indeterminate", reason: "delivery reconciler returned an invalid result" };
     }
     if (result.status === "complete" &&
-        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt"]) &&
+        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt", "blockNumber"]) &&
         isNonEmpty(result.reconciliationId) &&
-        isSafeUint(result.observedAt)) return result as unknown as SellerDeliveryReconciliation;
+        isSafeUint(result.observedAt) &&
+        (result.blockNumber === undefined || isSafeUint(result.blockNumber))) {
+      return result as unknown as SellerDeliveryReconciliation;
+    }
     if (result.status === "failed" &&
         hasOnlyKeys(result, ["status", "reason", "observedAt", "reconciliationId"]) &&
         isNonEmpty(result.reason) &&
@@ -3101,6 +3116,11 @@ async function runFulfilmentCoreInner(
   try {
     inspection = await deps.receiptStore.inspectPermit(request.paymentPermitId);
   } catch (error) {
+    if (error instanceof VetModeMismatchError) {
+      return indeterminate("durable-vet-mode-mismatch", [String(error)], {
+        safeToRetryDelivery: false,
+      });
+    }
     return indeterminate("payment-permit-store-unavailable", [String(error)], {
       safeToRetryDelivery: true,
     });
@@ -3895,6 +3915,12 @@ async function runFulfilmentCoreInner(
         structuredClone(proposedHandoff),
       );
     } catch (error) {
+      if (error instanceof VetModeMismatchError) {
+        return indeterminate("durable-vet-mode-mismatch", [String(error)], {
+          fulfilmentId: id,
+          safeToRetryDelivery: false,
+        });
+      }
       return indeterminate("payment-permit-store-unavailable", [String(error)], {
         fulfilmentId: id,
         // Consumption may have committed before the response was lost.
@@ -4232,10 +4258,22 @@ async function runFulfilmentCoreInner(
     });
   }
   const observedAt = reconciliation.observedAt;
+  const blockNumber = reconciliation.status === "complete" ? reconciliation.blockNumber : undefined;
+  if (blockNumber !== undefined &&
+      !deliveryBlockIsInOrder({ blockNumber, observedAt }, authorization, session)) {
+    return indeterminate("delivery-block-order-invalid", [
+      "the delivery's block is before the commitment's or the payment's block",
+    ], {
+      fulfilmentId: id,
+      safeToRetryDelivery: false,
+      recovery: { action: "reconcile-delivery" },
+    });
+  }
   // Once the permit is consumed, the retained candidate's validation time is
   // the stable causal lower bound for this exact delivery. A later authenticated
   // SessionRecord update must not invalidate an already-terminal delivery fact
-  // that followed that retained validation.
+  // that followed that retained validation. A delivery that names its block is
+  // ordered above and is not compared with this computer's clock.
   const terminalDeliveryMinimum = retainedHandoff
     ? Math.max(
         agreement.commitment.finalizedAt,
@@ -4243,8 +4281,8 @@ async function runFulfilmentCoreInner(
         retainedHandoff.candidate.validatedAt,
       )
     : minimumDeliveryTime;
-  if (!isSafeUint(observedAt) || observedAt < terminalDeliveryMinimum ||
-      observedAt > checkedAt) {
+  if (blockNumber === undefined && (!isSafeUint(observedAt) ||
+      observedAt < terminalDeliveryMinimum || observedAt > checkedAt)) {
     return indeterminate("clock-invalid", [
       "stable delivery observation is outside the finalized-state/current-clock bounds",
     ], {

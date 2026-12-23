@@ -3,11 +3,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { delegatedCommandBody } from '../src/dacs/delegated-commands.mjs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
 import { load } from './helpers/composed-recovery-hooks.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
+
+const { createWalletJournalRoom } = await import('../../dacs-seller/src/devnet-demo/wallet-journal-room.mjs');
 
 const MODES = [false, true];
 const modeName = (commitOnSignature) => (commitOnSignature ? 'commitment on signature' : 'payment-commit mode');
@@ -20,6 +26,9 @@ const DRAINING = { ready: false, causes: ['kit_capacity_drain'] };
 // A first context request is charged as one general unit after its purchase's allocation, so the exact limit holds one more.
 const CONTEXT_REQUEST_UNIT = 1;
 const CUTS = 17;
+// The dispatch history rows a seller keeps for one order: five writes of eighteen.
+const ORDER_HISTORY_ROWS = 90;
+const SELLER_ARTIFACT_KINDS = ['Listing', 'CompositeVerificationRecord', 'FinalityCommitmentRecord', 'Deliverable', 'SettlementEvidence'];
 
 /** Prepares a purchase and completes its signed begin exchange. */
 async function begin(world, key) {
@@ -29,8 +38,8 @@ async function begin(world, key) {
   return purchase;
 }
 /** Accepts the wallet delegation and identity; returns the purchase and presentation signature. */
-async function start(world, key) {
-  const purchase = await begin(world, key);
+const start = async (world, key) => identify(world, await begin(world, key));
+async function identify(world, purchase) {
   const { delegation } = await world.protocol().identityRequest(purchase.get(), world.buyer.address);
   const { message } = await world.protocol().agreementDelegation(purchase.get(), walletSign(delegation.message));
   const presentation = walletSign(message);
@@ -173,7 +182,106 @@ test('the continuation module is refused at load when it stops importing the wir
   assert.equal((await served(`${wire}\n${context}`)).source, `${wire}\n${context}`);
 });
 
+test('the buyer\'s test wallet signs a CREATE only within the fee limit it is given', async (t) => {
+  const world = await composedWorld(t, { commitOnSignature: false }), a = await start(world, 'TEST-a');
+  await plan(world, a);
+  const own = world.buyerWallet.factory, answers = [], limits = [];
+  // The same request is offered without a limit and one OS below its cost first, then as the purchase sent it.
+  world.buyerWallet.factory = (options) => {
+    const wallet = own(options);
+    return { ...wallet, async request(request, limit) {
+      for (const tried of [undefined, { feeCeilingOs: '1999999999' }]) {
+        answers.push((await wallet.request(request, tried)).error?.code);
+        assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0, 'a refused CREATE is not sent');
+        assert.equal(await options.anchorJournal.get(world.buyerWallet.lane), undefined, 'a refused CREATE is not kept');
+      }
+      limits.push(limit.feeCeilingOs);
+      return wallet.request(request, { feeCeilingOs: '2000000000' });
+    } };
+  };
+  world.restart();
+  await submit(world, a);
+  assert.deepEqual(answers, ['write-fee-cap', 'write-fee-cap']);
+  assert.deepEqual(limits, ['13000000000'], '18 DEM less the 3 DEM storage reserve and the 2 DEM a payment costs in this world, gas included');
+  assert.equal(stage(a), 'seller-committed');
+  assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1);
+});
+
+test('a purchase from a seller whose wallet journals have no room is refused before the buyer signs anything, and completes once there is room', { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'TEST-seller-journals-')), journals = [];
+  const close = () => { for (const journal of journals.splice(0)) journal.close(); };
+  const open = (mode, maxRecords) => { for (const name of ['transport', 'artifacts']) journals.push(openDurableWalletJournal({ path: join(directory, `${name}.sqlite`), mode, maxRecords })); };
+  open('create', ORDER_HISTORY_ROWS);
+  await journals[0].put('eb/TEST-other/1', 'TEST');
+  const world = await composedWorld(t, { commitOnSignature: false,
+    journalRoom: () => createWalletJournalRoom({ transportJournal: journals[0], artifactJournal: journals[1], dataDirectory: directory, artifactKinds: SELLER_ARTIFACT_KINDS }) });
+  t.after(() => { close(); rmSync(directory, { recursive: true, force: true }); });
+  assert.deepEqual(await world.ready(), DRAINING);
+  const purchase = await begin(world, 'TEST-a');
+  await assert.rejects(world.protocol().identityRequest(purchase.get(), world.buyer.address), { ...NOT_READY, message: /the seller is not ready; nothing was signed/ });
+  assert.equal(purchase.get().state.protocol.delegationMessage, undefined, 'the purchase holds no wallet message');
+  assert.deepEqual([world.sent(PATHS.contextChallenge).length, (await world.sellerCapacity()).report.allocations.length], [0, 0], 'the seller got no request and holds nothing');
+
+  close();
+  open('open', ORDER_HISTORY_ROWS + 1);
+  await world.restartSeller();
+  const a = await identify(world, purchase);
+  await plan(world, a);
+  assert.deepEqual(await world.ready(), DRAINING, 'the order keeps its room');
+  await submit(world, a);
+  assert.equal(stage(a), 'seller-committed');
+  await pay(world, a);
+  await deliver(world, a);
+});
+
 for (const commitOnSignature of MODES) {
+  test(`a wallet that keeps no fee limit is refused before a CREATE and still reads back one already sent (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
+    const world = await composedWorld(t, { commitOnSignature }), a = await start(world, 'TEST-a');
+    const own = world.buyerWallet.factory, creates = () => world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length;
+    let asked = 0;
+    const limitless = (options) => ({ ...own(options), enforcesFeeCeiling: undefined, request: async () => { asked++; throw new Error('TEST the wallet was asked'); } });
+    const useWallet = (factory) => { world.buyerWallet.factory = factory; world.restart(); };
+
+    // The plan is refused before the Agreement message exists, so the buyer signs nothing and the seller gets no proposal.
+    useWallet(limitless);
+    const refusedPlan = async (message) => {
+      await assert.rejects(plan(world, a), { code: 'paid-write-limit-unsupported', message });
+      assert.deepEqual([a.purchase.get().state.protocol.planned, world.sent(PATHS.proposals).length], [undefined, 0]);
+    };
+    await refusedPlan(/enforcesFeeCeiling: true/);
+
+    // A host's own bridge that cannot answer counts as a no, and the refusal names the missing member.
+    const askedBridge = async () => { asked++; throw new Error('TEST the bridge was asked'); };
+    world.buyerWallet.bridgeFor = () => ({ anchor: askedBridge, resume: askedBridge, verifyReceipt: askedBridge });
+    world.restart();
+    await refusedPlan(/has no keepsFeeLimit\(\)/);
+    world.buyerWallet.bridgeFor = null;
+
+    // A purchase planned with another wallet is still refused before its CREATE.
+    useWallet(own);
+    await plan(world, a);
+    useWallet(limitless);
+    await submit(world, a);
+    const pending = a.purchase.get(), { protocol } = pending.state;
+    assert.deepEqual([pending.status, protocol.stage, protocol.walletAnchor ?? null, asked, creates()], ['agreement_pending', 'agreement-signing', null, 0, 0]);
+    assert.match(protocol.attempts.at(-1).reason, /paid-write-limit-unsupported: .*nothing was issued/);
+
+    // The refusal used nothing up: a wallet that keeps the limit sends the one CREATE. The seller's commitment answers are lost.
+    if (commitOnSignature) world.lose(PATHS.commitmentSignature, { times: 1 });
+    world.lose(PATHS.commitments, { times: 1 });
+    useWallet(own);
+    await recheck(world, a);
+    assert.deepEqual([stage(a), creates()], ['agreement-anchored', 1]);
+
+    // The CREATE is on the chain, so the wallet that keeps no limit is not asked: the purchase goes on by reading.
+    useWallet(limitless);
+    await recheck(world, a);
+    assert.equal(stage(a), 'seller-committed', JSON.stringify(a.purchase.get().state.protocol.attempts?.slice(-3)));
+    await pay(world, a);
+    await deliver(world, a);
+    assert.deepEqual([asked, creates(), world.chain.transfers(world.buyer.address, world.payee).length], [0, 1, 1]);
+  });
+
   test(`an undisturbed purchase through the composed client and seller kit reaches verified delivery in both commitment modes (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     const world = await composedWorld(t, { commitOnSignature });
     const a = await start(world, 'TEST-a');

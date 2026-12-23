@@ -190,7 +190,7 @@ async function evidenceGroup(context) {
       if (new URL(url).pathname !== '/') return undefined;
       const { message, data } = JSON.parse(init.body).params[0];
       if (message === 'getTransactionStatus') return json({ result: 200, response: { state: 'included', blockNumber: observed.blockNumber } });
-      if (message === 'getTxByHash') return json({ result: 200, response: { hash: observed.txHash, status: 'confirmed', blockNumber: observed.blockNumber, content: { type: 'native', from: buyer.address,
+      if (message === 'getTxByHash') return json({ result: 200, response: { hash: observed.txHash, status: 'confirmed', blockNumber: observed.blockNumber, content: { type: 'native', from: buyer.address, from_ed25519_address: buyer.address,
         to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE, data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }] } } });
       if (message === 'getBlockByNumber' && data.blockNumber === observed.blockNumber) return json({ result: 200, response: { number: observed.blockNumber, status: 'confirmed',
         content: { timestamp: NOW / 1000, ordered_transactions: [observed.txHash] } } });

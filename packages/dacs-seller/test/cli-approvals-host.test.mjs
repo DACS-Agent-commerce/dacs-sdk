@@ -307,7 +307,7 @@ test('an unanswered non-Listing ask that expires ends undecided through OPERATOR
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 1, 'and sent once');
 });
 
-test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadline without taking `approvalQueueKey`, a job fence or a connection fence; expiry ends `approval_ask_expired` with no approval or signature; a second job write reaches its own preparation/policy check without waiting behind the first ask (a nonce conflict may refuse promptly); an accepted answer opens a fresh at-most-ten-second pass', async (t) => {
+test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadline without taking `approvalQueueKey` or a connection fence; a commit whose ask expires answers 503 with no approval or signature; a second job write reaches its own preparation/policy check without waiting behind the first ask (a nonce conflict may refuse promptly); the increase in signatures matches the number of broadcasts for the second job', async (t) => {
   const world = await purchaseWorld(t);
   world.manual.watch = false;
   const started = await world.start(), operator = operatorOf(world);
@@ -324,7 +324,7 @@ test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadli
   assert.ok(operator.ids().includes(first.approvalId), 'the first ask outlives a pass window');
   const otherWrites = world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.artifactBinding?.jobId === other).length;
   assert.ok(otherWrites > 0, 'the second job\'s writes were sent');
-  assert.equal(world.signatures.length - signatures, otherWrites, 'each signed once in its own pass while the first ask was open');
+  assert.equal(world.signatures.length - signatures, otherWrites, 'the increase in signatures matches the number of broadcasts for the second job, with the first ask still open');
   const signedWithFirstOpen = world.signatures.length;
   // The first ask expires by the monotonic clock: no approval and no signature.
   const restore = monotonicAhead(t, PAST_ASK_LIFETIME_MS);
