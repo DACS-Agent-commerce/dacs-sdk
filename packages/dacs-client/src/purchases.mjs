@@ -1328,9 +1328,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return taker && !pays(taker) ? { status: 'unused', evidence: { reservedNonce: nonce, consumingTxHash: slotHash, chainIdentity } } : null;
   }
 
+  // The anchor stage's `verified`, or null: the purchase's own claimed Agreement CREATE, executed and included on the bound chain. It is
+  // never `unused`, and a purchase without a claim reads no chain.
+  async function passiveAnchorRead(operation, { signal }) {
+    const found = await protocol?.readClaimedCreate?.(operation, { signal });
+    if (!found) return null;
+    const { chainIdentity } = await assertBoundDomain(operation, { signal });
+    return { status: 'verified', evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
+  }
+
   // One stage of one purchase from authenticated rows and pinned passive reads under one chainReadTimeoutMs deadline; it writes and sends
-  // nothing. The anchor stage, a held and a passive-only service answer unavailable after authentication with no chain read; so does any
-  // read failure, deadline, abort, hold landing or retained row change during the reads.
+  // nothing. A held and a passive-only service answer unavailable after authentication with no chain read; so does any read failure,
+  // deadline, abort, hold landing or retained row change during the reads.
   async function verifyDealPassive(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !PASSIVE_REQUEST_KEYS.has(key))) throw new TypeError('passive_request_invalid');
     const { accountId, operationId, stage, signal } = request;
@@ -1338,11 +1347,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!PASSIVE_STAGES.has(stage) || (signal !== undefined && !(signal instanceof AbortSignal))) throw new TypeError('passive_request_invalid');
     const operation = passiveOwner(accountId, operationId);
     const unavailable = Object.freeze({ status: 'unavailable', stage, operationId });
-    if (stage === 'anchor' || diagnostic()) return unavailable;
+    if (diagnostic()) return unavailable;
     const readRows = () => ({ snapshot: canonicalize({ operation: ops.get(accountId, operationId) ?? null, coords: coordinates.get(operationId) ?? null }) });
     try {
       const before = readRows();
-      const answer = await raceWithDeadline((options) => passivePaymentRead(operation, options), { timeoutMs: chainReadTimeoutMs, signal });
+      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead : passivePaymentRead)(operation, options), { timeoutMs: chainReadTimeoutMs, signal });
       if (!answer || diagnostic()) return unavailable;
       assertRetainedProofUnchanged(readRows, before);
       return Object.freeze({ status: answer.status, stage, operationId, evidence: Object.freeze(answer.evidence) });
