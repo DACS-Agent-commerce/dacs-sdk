@@ -124,10 +124,17 @@ test('a history that changes during the read, has a page of the wrong size, is o
     assert.deepEqual(await refusal(read()), { code: 'indeterminate', message }, name);
   }
 
+  for (const size of [1999, 2000]) {
+    const { published, read, historyReads } = world(t);
+    published.history = [...otherRows(published, size - 1), published.tx];
+    assert.equal((await read()).receipt.transactionRef.value, published.projection.hash, String(size));
+    assert.equal(historyReads(), HISTORY_MAX_PAGES + 2, 'forty pages, end probe and newest hash');
+  }
+
   const long = world(t);
   long.published.history = [long.published.tx, ...otherRows(long.published, HISTORY_PAGE_ROWS * HISTORY_MAX_PAGES)];
   assert.deepEqual(await refusal(long.read()), { code: 'indeterminate', message: 'the storage history is over 2000 rows' });
-  assert.equal(long.historyReads(), HISTORY_MAX_PAGES);
+  assert.equal(long.historyReads(), HISTORY_MAX_PAGES + 1, 'row 2001 appears in the end probe');
 
   const large = world(t);
   large.published.history[0].padding = 'x'.repeat(HISTORY_PAGE_BYTES);

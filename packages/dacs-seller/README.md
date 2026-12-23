@@ -1981,8 +1981,8 @@ must send the public `Host`, or it is answered 421.
   labels a live receipt has, but this read establishes no finality. It refuses
   `writer-required`, `invalid` or `indeterminate` (cause kept, also for a node
   on another chain or an answer that carries the simulation marker), the
-  signal's abort reason, and `transport_closed` after `close()`. Identity replies are
-  limited to 4 MiB and adapter replies to 1 MiB. Each name-index page holds
+  signal's abort reason, and `transport_closed` after `close()`. Identity replies and
+  storage history pages are limited to 4 MiB each and other adapter replies to 1 MiB. Each name-index page holds
   at most 50 rows and each read has a 10 s deadline. It
   never writes, signs or recovers, and keeps nothing after it closes. `fetchImpl`
   is required, with no default (a missing or non-function value refuses

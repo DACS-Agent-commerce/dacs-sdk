@@ -35,9 +35,8 @@ export async function findStorageCreateHash({ readRows, nativeAddress, reject })
     if (!Array.isArray(rows) || rows.length > options.limit) reject('indeterminate', 'malformed storage history');
     return rows;
   };
-  for (let count = 0, rows; rows === undefined || rows.length === PAGE_ROWS; count += 1) {
-    if (count === MAX_PAGES) reject('indeterminate', `the storage history is over ${PAGE_ROWS * MAX_PAGES} rows`);
-    rows = await page({ start, limit: PAGE_ROWS });
+  for (let count = 0; count < MAX_PAGES; count += 1) {
+    const rows = await page({ start, limit: PAGE_ROWS });
     for (const row of rows) {
       const touches = touchesProgram(row, nativeAddress);
       if (touches === null) reject('indeterminate', 'malformed storage history');
@@ -45,8 +44,12 @@ export async function findStorageCreateHash({ readRows, nativeAddress, reject })
     }
     newest ??= rows[0]?.hash;
     start += rows.length;
+    if (rows.length < PAGE_ROWS) break;
   }
-  if ((await page({ start, limit: 1 })).length > 0) reject('indeterminate', 'incomplete storage history page');
+  if ((await page({ start, limit: 1 })).length > 0) {
+    if (start === PAGE_ROWS * MAX_PAGES) reject('indeterminate', `the storage history is over ${start} rows`);
+    reject('indeterminate', 'incomplete storage history page');
+  }
   if ((await page({ start: 0, limit: 1 }))[0]?.hash !== newest) reject('indeterminate', 'the storage history changed while it was read');
   if (writes.length === 0) reject('indeterminate', 'the storage history does not hold the creating transaction');
   if (writes.length > 1 || writes[0].content.data[1].operation !== 'CREATE_STORAGE_PROGRAM') reject('invalid', 'the storage history holds another write to the program');
