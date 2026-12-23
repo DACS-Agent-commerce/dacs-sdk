@@ -689,6 +689,13 @@ caseTest("the delegated seller route never calls the refusing endpoint resolver"
   assert.deepEqual(bad.checkpoint(), noWrites);
 });
 
+caseTest("a failed buyer keeps its exit code when a library sets it to 0 afterwards", async t => {
+  const line = "const GAS_FEE_OS = 1_000_000_000n;";
+  const late = line + '\nprocess.once("beforeExit", () => { process.exitCode = 0; });';
+  const copy = await setup(t, { trace: true, control: "omit-authority", edits: [[line, late]] });
+  refusal(await copy.run(), "driver_input_missing");
+});
+
 caseTest("one stop flag preserves the first operation id and stops cleanly before preparation", async t => {
   const w = await setup(t, { trace: true });
   await stoppedAfterPayment(w);

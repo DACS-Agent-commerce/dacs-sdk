@@ -341,5 +341,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) await main().catch(error
   const code = /^[a-z][a-z0-9_]{0,80}$/.test(name) ? name : "driver_failed";
   process.stderr.write(code + "\n");
   emit({ event: "error", code });
-  process.exitCode = code === "driver_input_invalid" ? 2 : 1;
+  // The Demos SDK's WebAssembly modules set process.exitCode to 0 when they finish loading, which can happen after this point.
+  process.once("exit", () => { process.exitCode = code === "driver_input_invalid" ? 2 : 1; });
 });
