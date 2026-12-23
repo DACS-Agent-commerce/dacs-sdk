@@ -241,13 +241,13 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const boundChain=async limits=>{const seen=await passiveSource.observeIdentity(limits);if(seen!==sourceCapability.transportBinding.chainIdentity) throw new Error('the observed chain identity is not the bound one');return seen;};
   const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:TP1_APPROVED_IDENTITY_RECORD,
     fetchImpl:passiveSource.fetchImpl,observeIdentity:boundChain,now});
-  // The passive reader accepts any writer's record. As the source does for the seller's own CREATE, this checks that it names the exact binding
-  // and that the connection is that binding's. Before and after the read the chain must be the bound one, else the answer is 'indeterminate'.
+  // The passive reader accepts any writer's record, so this checks that it names the exact binding, as the source does for the seller's own CREATE. A verdict
+  // counts only when the connection is that binding's and the chain the bound one, before and after the read. Else it throws why: the check stays open.
   async function passiveVerdict(request,options) {
-    const declared=sourceCapability.transportBinding,connection=()=>canonicalize(passiveSource.currentLocal()),before=passiveSource.currentLocal(),held=canonicalize(before);
-    if(before.endpoint!==declared.endpoint||before.transportAuthority!==declared.transportAuthority||canonicalize(request.signedProjection.content.data[1].metadata.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
-    const verdict=await passiveReader.verifyReceipt(request,options);
-    return verdict==='valid'&&(!await boundChain().catch(error=>{options?.onIndeterminate?.(error);})||connection()!==held)?'indeterminate':verdict;
+    const declared=sourceCapability.transportBinding,connection=()=>{const local=passiveSource.currentLocal();return local.endpoint===declared.endpoint&&local.transportAuthority===declared.transportAuthority?canonicalize(local):fail('connection_changed','the connection is not the bound one');};
+    if(canonicalize(request.signedProjection.content.data?.[1]?.metadata?.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
+    const held=connection(),verdict=await passiveReader.verifyReceipt(request,options);
+    return verdict==='indeterminate'||(await boundChain(),connection())===held?verdict:fail('connection_changed','the connection changed during the check');
   }
   const signRpc=Object.hasOwn(ports,'signRpc')?ports.signRpc:storageWriteRpcSigner(signer,claim);
   const sleep=ports.sleep ?? (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
@@ -771,17 +771,17 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       && receipt.transactionRef.value===projection.hash;
   };
   async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false},{onIndeterminate}={}) {
-    // The request itself is checked first, with no read: this anchor's writer,
-    // an artifact of a kind it publishes in that writer's signed shape, and a
-    // receipt naming a transaction hash.
+    // The request itself is checked first, with no read: this anchor's writer, an artifact of a kind it publishes in that writer's signed shape,
+    // and a receipt naming a transaction hash.
     if(writer!==claim || !kinds.has(artifactKind) || !artifactValid(artifactKind,artifact,claim,verifier,vetMode) || !HASH.test(receipt?.transactionRef?.value ?? '')) return 'invalid';
-    const projection=signedProjection ?? await publicProjection(receipt.transactionRef.value);
+    // A passive check answers every read it cannot make or trust 'indeterminate', and says why.
+    const passively=passive&&passiveReader!==null,leftOpen=error=>{if(!passively) throw error;onIndeterminate?.(error);return 'indeterminate';};
+    const projection=signedProjection ?? await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
     if(!projection) { authorizeJob(artifactKind,requestJob); return 'indeterminate'; }
     if(!projectionAuthentic(projection,receipt)) return 'invalid';
-    // Authorize the signed transaction's own job before the cache, the binder
-    // or the receipt reader; a request naming another job or kind than that
-    // transaction is invalid without any read.
+    // Authorize the signed transaction's own job before the cache, the binder or the receipt reader; a request naming another job or kind
+    // than that transaction is invalid without any read.
     const bound=createBinding(projection);
     authorizeJob(bound.artifactKind,bound.jobId);
     if(bound.artifactKind!==artifactKind || bound.jobId!==requestJob) return 'invalid';
@@ -789,7 +789,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const cacheable=cachedKinds.has(artifactKind),cacheKey=cacheScope(input,projection,receipt);
     if(cacheable&&!fresh&&immutable.get(cacheKey)){await sourceCapability.observeBinding();return 'valid';}
     const request={receipt,logicalAddress,artifact,expectedWriter:writer,artifactKind,...(deliveryBinding?{deliveryBinding}:{}),receiptContentHash:contentHash(artifact),signedProjection:projection};
-    const verdict=await (passive&&passiveReader?passiveVerdict(request,{onIndeterminate}):reader.verifyReceipt(request,{onIndeterminate}));
+    const verdict=await (passively?passiveVerdict(request,{onIndeterminate}).catch(leftOpen):reader.verifyReceipt(request,{onIndeterminate}));
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }
