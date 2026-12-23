@@ -15,7 +15,7 @@ import {
 } from "./payDemOrderDeadline.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 
-/** The order's deadline passed, nothing of its payment was sent, and the wallet holds nothing for it. */
+/** The order's deadline passed, nothing of its payment was sent, and the wallet can hold nothing for it any more. */
 export const PAY_DEM_DEADLINE_PASSED_UNPAID = "pay-dem-deadline-passed-unpaid";
 /** The wallet has a hold of this order that cannot be used or ended now. */
 export const WALLET_HOLD_UNRESOLVED = "wallet-spend-reconciliation-required";
@@ -90,17 +90,22 @@ export function createPayDemWalletHolds(
   }
 
   /**
-   * Ends the hold for good once the order's deadline has passed. `kept` means that the authority refused or
-   * did not answer: the hold may stand, so the order may not be called unpaid.
+   * Ends the order at the wallet for good once its deadline has passed, also when it never took a hold.
+   * `ended` means that the authority has stored that end. `kept` means that it refused or did not answer: a
+   * hold may stand, so the order may not be called unpaid. `not-held` answers only for a payment that had
+   * taken a hold: the wallet has no record of it, which proves nothing.
    */
   async function endAtDeadline(
     order: Readonly<PayDemHoldOrderV1>,
+    { tookHold }: Readonly<{ tookHold: boolean }> = { tookHold: false },
   ): Promise<"not-due" | "ended" | "not-held" | "kept"> {
     if (!payDemDeadlinePassed(database, order.deadline)) return "not-due";
     try {
-      const answer = await authority.reconcile(order.reservation, neverBegun(order.reservation, "unpaid"));
-      if (answer === "not-held") return answer;
-      return answer === "released" || answer === "existing" ? "ended" : "kept";
+      const answer = await authority.reconcile(order.reservation, {
+        ...neverBegun(order.reservation, "unpaid"), ...(tookHold ? { requiresHold: true as const } : {}),
+      });
+      if (answer === "released" || answer === "existing") return "ended";
+      return answer === "not-held" && tookHold ? answer : "kept";
     } catch {
       return "kept";
     }
@@ -123,10 +128,8 @@ export function createPayDemWalletHolds(
       } catch {
         throw new DacsLiveEffectInputControlError("pending-retry", "pay-dem-order-deadline-unavailable");
       }
-      if (end === "kept") throw new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
-      if (end !== "not-due") {
-        throw new DacsLiveEffectInputControlError("operator-action", PAY_DEM_DEADLINE_PASSED_UNPAID);
-      }
+      if (end === "ended") throw new DacsLiveEffectInputControlError("operator-action", PAY_DEM_DEADLINE_PASSED_UNPAID);
+      if (end !== "not-due") throw new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
       await fence.assertCurrent();
       let claim: WalletSpendReservationClaimV1;
       try {

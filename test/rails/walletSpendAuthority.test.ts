@@ -1002,13 +1002,14 @@ describe("authenticated filesystem wallet spend store", () => {
     expect((await restarted.inspect()).assets[0]?.cumulativeSettledDebit).toBe("107");
   });
 
-  test("serializes the same wallet across real independent processes", async () => {
+  /** Runs one step on the same wallet in each of these processes at the same moment. */
+  async function atOnceInProcesses(steps: readonly Readonly<Record<string, string>>[]) {
     const dir = await fixture();
     const start = join(dir, "start");
     const key = Buffer.from(KEY).toString("hex");
-    const children = ["a", "b"].map((id) => {
-      const ready = join(dir, `ready-${id}`);
-      const output = join(dir, `output-${id}`);
+    const children = steps.map((step, index) => {
+      const ready = join(dir, `ready-${index}`);
+      const output = join(dir, `output-${index}`);
       const child = spawn(process.execPath, [
         "./node_modules/vitest/vitest.mjs",
         "run",
@@ -1027,8 +1028,8 @@ describe("authenticated filesystem wallet spend store", () => {
           DACS_WALLET_SPEND_READY: ready,
           DACS_WALLET_SPEND_START: start,
           DACS_WALLET_SPEND_OUTPUT: output,
-          DACS_WALLET_SPEND_RESERVATION: id,
           DACS_WALLET_SPEND_KEY: key,
+          ...step,
         },
       });
       const diagnostics: Buffer[] = [];
@@ -1063,16 +1064,26 @@ describe("authenticated filesystem wallet spend store", () => {
                 Buffer.concat(diagnostics).toString("utf8"),
             )));
       })));
-      const outcomes = await Promise.all(children.map(async ({ output }) =>
+      return await Promise.all(children.map(async ({ output }) =>
         JSON.parse(await readFile(output, "utf8")) as { status: string; reason?: string }));
-      expect(outcomes.map(({ status }) => status).sort()).toEqual(["denied", "reserved"]);
-      expect(outcomes.find(({ status }) => status === "denied")).toEqual({
-        status: "denied",
-        reason: "concurrency-limit",
-      });
     } finally {
       for (const { child } of children) child.kill("SIGKILL");
     }
+  }
+
+  test("serializes the same wallet across real independent processes", async () => {
+    const outcomes = await atOnceInProcesses(["a", "b"].map((id) => ({ DACS_WALLET_SPEND_RESERVATION: id })));
+    expect(outcomes.map(({ status }) => status).sort()).toEqual(["denied", "reserved"]);
+    expect(outcomes.find(({ status }) => status === "denied")).toEqual({
+      status: "denied",
+      reason: "concurrency-limit",
+    });
+  }, 90_000);
+
+  test("lets one of two real processes hold a DEM order or end it unpaid, never both", async () => {
+    const order = { DACS_WALLET_SPEND_RESERVATION: "one-order" };
+    const outcomes = await atOnceInProcesses([order, { ...order, DACS_WALLET_SPEND_END_UNPAID: "1" }]);
+    expect([["reserved", "refused"], ["released", "released"]]).toContainEqual(outcomes.map(({ status }) => status));
   }, 90_000);
 
   test("detects wrong keys, tampering, state deletion, and unsafe permissions", async () => {

@@ -300,13 +300,14 @@ interface RemotePermitDataV1 {
   reservation: Readonly<WalletSpendReservationV1>;
 }
 
-/** Only a DEM claim to end unpaid can report that no hold exists. */
+/** Only a claim that ends a DEM payment that had taken a hold can report that none is stored. */
 function isReconcileAnswer(
   value: unknown, reservation: unknown, observation: unknown,
 ): value is Awaited<ReturnType<WalletSpendAuthorityV1["reconcile"]>> {
   if (value !== "not-held") return value === "settled" || value === "released" || value === "existing";
   return plainObject(reservation) && reservation.phase === "pay-dem" && typeof reservation.reservationId === "string" &&
     plainObject(observation) && observation.disposition === "not-invoked" && typeof observation.evidenceHash === "string" &&
+    observation.requiresHold === true &&
     payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) === "unpaid";
 }
 

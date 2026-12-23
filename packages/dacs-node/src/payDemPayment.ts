@@ -975,8 +975,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         const order = holdOrder(payment, wallet, fence.effectId);
         const { reservation } = order;
         const end = await holds?.endAtDeadline(order) ?? "not-due";
-        if (end === "kept") return control(WALLET_HOLD_UNRESOLVED);
-        if (end !== "not-due") {
+        if (end === "ended") {
           // This stored payment was never signed: only its first claim gets here.
           return Object.freeze({
             effectControlVersion: "1" as const,
@@ -984,6 +983,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID,
           });
         }
+        if (end !== "not-due") return control(WALLET_HOLD_UNRESOLVED);
         let permit = holds?.carriedPermit(reservation.reservationId);
         if (permit === undefined) {
           let claim: WalletSpendReservationClaimV1;
@@ -1137,7 +1137,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         if (saved && captured.status !== "indeterminate") return captured;
         // The payment is not signed again. The node gets nothing before the wallet records that sending
         // began, so at the deadline the wallet says if the order is unpaid.
-        const end = await holds.endAtDeadline(order);
+        const end = await holds.endAtDeadline(order, { tookHold: true });
         if (saved && end !== "ended") {
           // The state stays as open as it is before the deadline; only the code says that the deadline has passed.
           return end === "not-due" ? captured

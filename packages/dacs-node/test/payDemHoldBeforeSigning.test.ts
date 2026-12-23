@@ -323,6 +323,15 @@ describe("a DEM payment stored without a hold", { timeout: 60_000 }, () => {
     expect(subject.record).toEqual(PAID_ONCE);
   });
 
+  it("ends unpaid at the deadline when no worker had claimed it, and the wallet stores that end", async () => {
+    const subject = await storedWithoutHold(false);
+    subject.passDeadline();
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject(UNPAID);
+    expect(subject.hold()).toMatchObject({ stage: "released", evidenceHash: unpaidEvidence(subject) });
+    expect(subject.record).toEqual(NOTHING);
+  });
+
   it("stops for an operator at the deadline when a worker had claimed it, and is never called unpaid", async () => {
     const subject = await storedWithoutHold(true);
     await subject.pass();

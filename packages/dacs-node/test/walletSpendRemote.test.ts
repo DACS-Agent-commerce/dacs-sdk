@@ -1936,6 +1936,27 @@ it("refuses every step of a DEM hold stored without its preparation, and settles
   expect(await stored()).toMatchObject({ stage: "settled", actualDebits: debits });
 });
 
+it.each(["1", "2"] as const)("a V%s client believes not-held only about a payment that had taken a hold", async (version) => {
+  const dem: WalletSpendReservationV1 = { ...reservation(), phase: "pay-dem" };
+  const claim = { disposition: "not-invoked" as const, evidenceHash: payDemUnbegunHoldEvidenceHash(dem.reservationId, "unpaid") };
+  const local = version === "1" ? server() : await serverV2();
+  const input = {
+    policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(), allowInsecureLoopback: true,
+    fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const body = await (await local.handler(new Request(url, init))).json() as { result: unknown };
+      return Response.json({ ...body, result: "not-held" });
+    }) as typeof fetch,
+  };
+  const remote = "verificationKey" in local
+    ? await createDacsRemoteWalletSpendAuthorityV2({
+        ...input, authorityId: local.authorityId, epoch: local.epoch, witnessVerificationKey: local.verificationKey,
+      })
+    : await createDacsRemoteWalletSpendAuthorityV1(input);
+  await expect(remote.reconcile(dem, claim))
+    .rejects.toMatchObject({ reasonCode: "wallet-spend-authority-reconcile-invalid" });
+  await expect(remote.reconcile(dem, { ...claim, requiresHold: true })).resolves.toBe("not-held");
+});
+
 it("a remote authority without an expiry binder denies a window request and keeps its slot free", async () => {
   const local = await serverV2(() => 1_000, policy());
   const remote = await createDacsRemoteWalletSpendAuthorityV2({
