@@ -3,13 +3,14 @@
 // - makes a Listing the node loses, lets another transaction use its account number, publishes the Listing again and kills itself with
 //   SIGKILL at the mode's point (a key of CUTS); a publish that ends before that point exits with code 3; or
 // - `race`: opens the directory of a running seller without its state lock, which is what the journals must stand on their own, says
-//   `ready` to its parent, publishes the Listing once told to, and exits with code 0.
+//   `ready` to its parent, publishes the Listing at the next message, says `asked` while its approval is open and approves at the
+//   message after that, and exits with code 0.
 // It appends its trace's events and the publish's outcome, as one JSON line, to the log file given as the fourth argument.
 import { mock } from 'node:test';
 import { closeSync, fsyncSync, openSync, realpathSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { StatementSync } from 'node:sqlite';
-import { replayNode } from './seller-node-wallet-world.mjs';
+import { replayNode, settlingApproval } from './seller-node-wallet-world.mjs';
 import { lostWorld } from './lost-write-release-world.mjs';
 
 const { SELLER_STATE_LOCK_FILE } = await import('../../src/devnet-demo/seller-state-lock.mjs');
@@ -56,10 +57,14 @@ const CUTS = {
 const testContext = { after() {}, mock }, node = replayNode(stateFile);
 if (mode === 'race') {
   const lock = { path: join(realpathSync(directory), SELLER_STATE_LOCK_FILE), held: () => true, release() {} };
-  w = await lostWorld(testContext, { next: 'lands', directory, node, acquireLock: async () => lock, options: { journalMode: 'open' } });
-  const go = new Promise((resolve) => { process.once('message', resolve); });
-  process.send('ready');
-  await go;
+  const told = async (say) => {
+    const answer = new Promise((resolve) => { process.once('message', resolve); });
+    process.send(say);
+    await answer;
+  };
+  w = await lostWorld(testContext, { next: 'lands', directory, node, acquireLock: async () => lock, options: { journalMode: 'open' },
+    approve: settlingApproval({ gate: () => told('asked') }) });
+  await told('ready');
   log(await w.publish().then(({ status }) => status, (error) => error.code ?? error.message));
   process.exit(0);
 }

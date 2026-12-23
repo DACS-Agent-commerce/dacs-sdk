@@ -304,6 +304,14 @@ for(const method of ['read','readRetained'])test(`${method} releases a refused C
  assert.equal(isDeadRefusedCreate(await w.open()[method](w.input(JOBS[0]))),true,'a passive read then reads it released');assert.equal(searches,1);
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);assert.equal(w.artifactRow(JOBS[0]).stage,'rejected');
 });
+test('a wallet journal that fails during the proof fails the read and keeps no reason',async()=>{
+ const w=await refusedWorld(['refused']);
+ await w.publish(w.open(),JOBS[0]);w.use(1);
+ const {binding}=w.source,broken=Object.assign(new Error('TEST the wallet journal is closed'),{code:'journal-closed'});
+ w.source.binding=async query=>{if(query.consumedByHash)throw broken;return binding(query);};
+ await assert.rejects(w.open().readRetained(w.input(JOBS[0]),allowResend()),error=>error===broken||error.cause===broken);
+ assert.equal(await w.reason(),undefined);assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
+});
 test('a refused CREATE whose nonce is still free is not marked dead',async()=>{
  const w=await refusedWorld(['refused']);
  await w.publish(w.open(),JOBS[0]);

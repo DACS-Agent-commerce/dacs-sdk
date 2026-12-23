@@ -15,6 +15,7 @@ import { commandWorld } from './helpers/listing-publish-command-world.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
 
 const ROW_TIMEOUT_MS = 120_000, CHILD = new URL('./helpers/lost-write-release-child.mjs', import.meta.url);
 const STRANGER = `0x${'9'.repeat(64)}`;
@@ -191,8 +192,11 @@ test('a replaced write seen after all signs nothing', { timeout: 2 * ROW_TIMEOUT
     opened = () => show(open, lost);
     await assert.rejects(open.publish(), (error) => ['indeterminate', 'readback_unverified'].includes(error.code), name);
     assert.deepEqual([open.effects(), open.approvals()], [[1, 1], 2], `${name}: while the approval is open`);
-    // Once the node knows nothing of it again, the same link goes on with one more approval.
+    // The replacement is stored and unsigned now: publishing it again reads the lost write first and asks nothing while it shows.
     opened = null;
+    await assert.rejects(open.publish(), (error) => ['indeterminate', 'readback_unverified'].includes(error.code), name);
+    assert.deepEqual([open.effects(), open.approvals()], [[1, 1], 2], `${name}: before the stored replacement is asked for again`);
+    // Once the node knows nothing of it again, the same link goes on with one more approval.
     open.control.shown.clear();
     open.node.applied.delete(lost.hash);
     assert.equal((await open.publish()).status, 'present', name);
@@ -259,8 +263,15 @@ test('two processes release once and make one replacement', { timeout: ROW_TIMEO
     return run;
   });
   const exits = children.map(({ child }) => once(child, 'exit'));
-  await Promise.all(children.map(({ child, stderr }, index) => Promise.race([once(child, 'message'), exits[index].then(() => { throw new Error(`a child ended early: ${stderr}`); })])));
-  for (const { child } of children) child.send('go');
+  const both = (said) => Promise.all(children.map(async (run, index) => {
+    const [message] = await Promise.race([once(run.child, 'message'), exits[index]]);
+    assert.equal(message, said, run.stderr);
+  }));
+  // Both publish at once, and both wait with an open approval for the same replacement before either may sign.
+  for (const said of ['ready', 'asked']) {
+    await both(said);
+    for (const { child } of children) child.send('go on');
+  }
   for (const [index, exit] of exits.entries()) assert.deepEqual(await exit, [0, null], children[index].stderr);
   const outcomes = children.map(({ log }) => eventsIn(log).at(-1).outcome);
   assert.equal(children.reduce((sum, { log }) => sum + signaturesIn(log), 0), 1, `one new signature: ${outcomes.join(', ')}`);
@@ -290,7 +301,18 @@ test('a replacement that is lost too frees the wallet and is never replaced agai
   assert.deepEqual([w.effects(), (await w.intent()).hash], [[3, 3], hash]);
 });
 
-test('a write that may not be released holds the wallet and says so', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+test('a released write does not stand in the way of the resend of the next lost one', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t), lost = await w.lose();
+  w.spend();
+  assert.equal((await w.publishNext()).status, 'indeterminate', 'the next write is lost too');
+  const next = w.node.broadcasts.at(-1);
+  w.control.next = 'lands';
+  w.clock.time += GAP;
+  assert.equal((await w.publish()).status, 'present');
+  assert.deepEqual([w.effects(), w.node.broadcasts.map(({ hash }) => hash)], [[3, 4], [lost.hash, next.hash, next.hash, (await w.intent()).hash]]);
+});
+
+test('a write that may not be released holds the wallet and says so',{ timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose(), { journal } = w.world.session.transport;
   for (const [key, row] of await journal.entries()) {
     if (key.startsWith('eb/') || row?.hash !== lost.hash) continue;
@@ -322,7 +344,16 @@ test('a refused write whose number is free holds the next write before anything 
   }
 });
 
-test('listing publish releases a lost Listing and publishes it again only with a new approval', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+test('the history rows of a replacement count as used room of its own write', () => {
+  const key = 'demo/artifact/TEST', lost = 'a'.repeat(64), store = { maxRecords: 100_000, maxTotalBytes: 2 ** 30, maxValueBytes: 2 ** 20 };
+  const facts = journalRowFacts(key, { input: { artifactKind: 'Listing' }, hash: 'b'.repeat(64), supersedes: { hash: lost } });
+  const setAside = (operationId) => walletJournalReport({ transport: { ...store, rows: [{ key: 'eb/1', history: true, bytes: 100, facts: operationId }] },
+    artifacts: { ...store, rows: [{ key, bytes: 100, facts }] }, openOrders: [], artifactKinds: ['Listing'], freeDisk: 2 ** 40 }).stores.find(({ store: name }) => name === 'history').rowsSetAside;
+  assert.equal(setAside(`demo/replacement/${lost}`), setAside(key));
+  assert.equal(setAside('demo/artifact/TEST-another'), setAside(key) + 1);
+});
+
+test('listing publish releases a lost Listing and publishes it again only with a new approval',{ timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await commandWorld(t), control = losingNode(w), losing = w.node.reply;
   // The node lists no program while it holds no storage write.
   const holdsProgram = () => [...w.node.applied.values()].some((tx) => tx.content.type === 'storageProgram');
