@@ -1,0 +1,9 @@
+{
+  "name": "http-mcp",
+  "type": "module",
+  "dependencies": {
+    "@kynesyslabs/dacs": "^1.0.0",
+    "@kynesyslabs/dacs-client": "^1.0.0",
+    "shared": "1.0.0"
+  }
+}
