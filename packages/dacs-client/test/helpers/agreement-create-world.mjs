@@ -57,7 +57,7 @@ function scriptedNode() {
         content: { timestamp: BLOCK_SECONDS, ordered_transactions: created.map(({ hash }) => hash) }, validation_data: { TEST: 'single-node-observation', chainIdentity: IDENTITY } }),
     }[message];
     if (!response) throw new Error(`TEST unexpected node call ${message}`);
-    return reply({ result: 200, response: response() });
+    return reply({ result: 200, response: response(), require_reply: false, extra: null });
   };
   return node;
 }

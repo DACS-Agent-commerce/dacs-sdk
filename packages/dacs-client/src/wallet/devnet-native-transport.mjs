@@ -22,7 +22,7 @@ import { signerReservationKey } from './signer-reservation.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
-import { demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
@@ -478,6 +478,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const node = async (message, data, options) => {
     const answer = await raw({ method:'nodeCall', params:[{ message, data }] }, {}, options);
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
+    return answer.response;
+  };
+  const readStatus = async (hash, options) => {
+    const answer = await raw({ method:'nodeCall', params:[{ message:'getTransactionStatus', data:{ hash } }] }, {}, options);
+    if (decodeDemosUnknownTransactionStatus(answer) !== null) return { state:'unknown' };
+    if (answer?.result !== 200 || answer.response?.state === 'unknown') fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     return answer.response;
   };
   const reviewedReads = {};
@@ -1182,7 +1188,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
         const binding=await binder.recover(r.networkBinding);
         if(consumedByHash!==undefined){
-          const status=await node('getTransactionStatus',{hash:consumedByHash});
+          const status=await readStatus(consumedByHash);
           const tx=await node('getTxByHash',{hash:consumedByHash});
           const c=tx?.content;
           if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
@@ -1202,7 +1208,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(latest?.hash===hash)await retain(lane(address),failed);
           return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,consumedByHash};
         }
-        const status=await node('getTransactionStatus',{ hash });
+        const status=await readStatus(hash);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         if (storageWrite && status?.state==='failed') {
           const tx=await node('getTxByHash',{hash});
@@ -1597,7 +1603,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             let status;
             try {
               if (!sameContext(await context(),l.fence.context)) break;
-              status = await node('getTransactionStatus',{ hash:tx.hash });
+              status = await readStatus(tx.hash);
             } catch { break; }
             if (status?.state === 'included' && Number.isSafeInteger(status.blockNumber)) {
               step(tx,'inclusion','complete',started);
@@ -1673,10 +1679,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const retained=Boolean(issued?.hash===hash && issued.signedTransaction?.hash===hash && issued.signedTransaction.content?.type==='native' && issued.networkBinding);
     const reads=[]; let body, compared, nestedEnvelope=false;
     const refuseEnvelope=()=>fail('readback_unverified','the passive observation has an additional response envelope');
-    const read=(message,data)=>{ const answer=node(message,data,{signal}).then(value=>{
-      if(message!=='getTxByHash' && value && Object.hasOwn(value,'response')) { nestedEnvelope=true; refuseEnvelope(); }
-      return value;
-    }); reads.push(answer); return answer; };
+    const read=(message,data)=>{ const answer=(message==='getTransactionStatus'
+      ? raw({method:'nodeCall',params:[{message,data}]},{},{signal}).then(envelope=>{
+          if(decodeDemosUnknownTransactionStatus(envelope)!==null) return {state:'unknown'};
+          if(envelope?.result!==200) fail('upstream_unavailable','the pinned node did not return a usable observation');
+          if(envelope.response && Object.hasOwn(envelope.response,'response')) { nestedEnvelope=true; refuseEnvelope(); }
+          if(envelope.response?.state==='unknown') fail('upstream_unavailable','the pinned node did not return a usable observation');
+          return envelope.response;
+        })
+      : node(message,data,{signal}).then(value=>{
+          if(message!=='getTxByHash' && value && Object.hasOwn(value,'response')) { nestedEnvelope=true; refuseEnvelope(); }
+          return value;
+        })); reads.push(answer); return answer; };
     const client={ getTransactionStatus:(h)=>read('getTransactionStatus',{hash:h}), getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
       getTxByHash:async(h)=>{ const tx=await read('getTxByHash',{hash:h}); body=clone(tx); return tx; } };
     const result=await lockUnlessAborted(signal,'devnet/source-read/'+declaration.bindingId,()=>fenced(async()=>{
