@@ -298,7 +298,7 @@ describe("a DEM order that ends unpaid without a hold", () => {
       const store = createInMemoryWalletSpendStateStore();
       let scope = "";
       const transact: WalletSpendStateStore["transact"] = (name, action) => { scope = name; return store.transact(name, action); };
-      const world = wallet({ transact }, policy);
+      const world = wallet({ transact }, policy, { verifyOperatorApproval: async () => true });
       const authority = world.worker("worker");
       await prepare(authority, world);
       await expect(authority.inspect()).resolves.toMatchObject({ retainedReservations: 1 });
