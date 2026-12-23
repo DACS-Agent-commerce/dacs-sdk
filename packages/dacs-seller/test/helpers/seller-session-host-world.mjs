@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement,
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { T0, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import { T0, blockAfterPayments, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
 import { RECEIPT_FEE_CEILINGS, buyer } from './protocol-fixture.mjs';
 
@@ -644,6 +644,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   addresses = observeAddresses(node, payments.isPaymentRead);
   replies = replyChain(node);
   replies.add(payments.answer);
+  node.blockOf = blockAfterPayments;
   const participantImplementations = enrollment([buyer.claim]);
   let buyerWithdrawn = false;
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) });

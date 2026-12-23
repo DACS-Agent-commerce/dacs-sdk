@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, ed25519Sign,
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
-import { ENDPOINT, FIXTURE_MNEMONIC, T0, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
+import { ENDPOINT, FIXTURE_MNEMONIC, T0, blockAfterPayments, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
 import { listeningOnFreePort } from './cli-start-hooks.mjs';
@@ -160,6 +160,7 @@ function transferReads(node) {
     return jsonResponse(ok(message === 'getTransactionStatus' ? { state: 'included', blockNumber: transfer.blockNumber } : structuredClone(transfer)));
   };
   node.intercept = async (row) => answer(row) ?? answerOthers(row);
+  node.blockOf = blockAfterPayments;
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,

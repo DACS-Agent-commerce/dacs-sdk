@@ -496,6 +496,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ['seller', claim, checkpoint.seller, identityBundleHash(sellerBundle), sellerRecordVerifier(vetMode, claim, session.buyerBundle.presentedBy), SELLER_REQUIREMENT],
     ];
     const sessionRegistryPins = [];
+    // The session's saved steps are later than its Vet records, so a clock set back since then does not put those records in the future.
+    const notBeforeSession = () => Math.max(now(), session.lastUpdatedAt ?? 0);
     for (const [role, party, ref, bundleHash, verifier, requirement] of parties) {
       let record, receipt, verdict;
       try { record = await readAdmissionCapability(admission, 'resolveVetRecord', { jobId: session.jobId, role, party, ref }); } catch (error) { throw vetUnverified(`the ${role} Vet record cannot be resolved (${error?.code ?? 'error'})`, error); }
@@ -503,7 +505,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // against the exact requirement this profile invoked, binding its signed
       // requirementHash and result references; shape and signer alone would
       // accept a record the counterparty signed for another requirement.
-      const recordProblem = await vetRecordProblem(record, { ref, jobId: session.jobId, role, party, bundleHash, verifier, vetMode, invocation: { requirement, freshness: [], dealSpecific: [] }, now, sessionRegistryPins, presence: { bundle: role === 'buyer' ? session.buyerBundle : sellerBundle } });
+      const recordProblem = await vetRecordProblem(record, { ref, jobId: session.jobId, role, party, bundleHash, verifier, vetMode, invocation: { requirement, freshness: [], dealSpecific: [] }, now: notBeforeSession, sessionRegistryPins, presence: { bundle: role === 'buyer' ? session.buyerBundle : sellerBundle } });
       if (recordProblem) return `the ${role} ${recordProblem}`;
       try { receipt = await readAdmissionCapability(admission, 'readVetAnchorReceipt', { jobId: session.jobId, role, party, ref }); } catch (error) { throw vetUnverified(error?.code === 'ENOENT' ? `the ${role} Vet record has no SR-2 receipt` : `the ${role} Vet record SR-2 receipt cannot be read (${error?.code ?? 'error'})`, error); }
       // DACS-2 VPC-3: a record is relied on only at `accepted` or later.
@@ -1900,7 +1902,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // DeliveryEvidence publication is deferred (delivery-ready stops before it); these SDK callbacks hold.
       anchorEvidence: async () => ({ status: 'indeterminate', reason: 'delivery evidence publication is deferred' }),
       resolveEvidence: async () => ({ status: 'indeterminate', reason: 'delivery evidence publication is deferred' }),
-      nowMs: now,
+      // The session's last time can be a block's. A clock of this computer that is behind it holds no paid delivery back.
+      nowMs: () => Math.max(now(), session.lastUpdatedAt),
     };
     const durability = {
       store: fulfilmentStore,

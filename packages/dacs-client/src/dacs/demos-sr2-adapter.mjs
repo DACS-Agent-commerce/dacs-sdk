@@ -552,8 +552,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // artifact, its kind, delivery scope or content hash. Anything else that
   // depends on a node answer is `indeterminate`: a node answer that does not
   // authenticate or is missing or unconfirmed, another chain identity, block
-  // facts that differ from the receipt, an observation time before the
-  // containing block, a local fault, or any foreign error.
+  // facts that differ from the receipt, a local fault, or any foreign error.
   async function checkReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact), signedProjection }) {
     const unestablished = { verdict: 'indeterminate' };
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
@@ -568,11 +567,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
     if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
     if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
-    // No observation precedes the block that included the CREATE.
-    if (receipt.observedAt < record.demosEvidence.blockTimestamp) return unestablished;
     // observedAt is the original observation, not this reauthentication's
     // wall clock: only a copy's observation time changes. Every other field
-    // must match fresh inclusion/native facts.
+    // must match fresh inclusion/native facts. It is the reader's own clock,
+    // which can be behind the chain, so it is not compared with the block's time.
     const evidence = { ...record.demosEvidence, nativeRead: { ...record.demosEvidence.nativeRead, observedAt: receipt.observedAt } };
     if (!demosWriteEvidenceBindsReceiptContent(evidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
     // The rest of the receipt (block, proof hashes, nonce) is compared with

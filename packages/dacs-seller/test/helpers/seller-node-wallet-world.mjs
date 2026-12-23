@@ -70,6 +70,11 @@ async function withReviewedVersion(init, response) {
   return answer({ ...reply, response: { ...reply.response, nodeVersion: recordedNetworkInfo().nodeVersion } });
 }
 
+const WRITTEN_AFTER_PAYMENT = new Set(['SettlementEvidence', 'Deliverable']);
+/** The `blockOf` of a node whose payments have blocks of their own: the seller writes its evidence and its Deliverable after the payment, so
+ * their block is above every payment's. Every other write is in block 1. */
+export const blockAfterPayments = (tx) => (WRITTEN_AFTER_PAYMENT.has(tx.content.data[1]?.metadata?.artifactKind) ? 1000 : 1);
+
 /**
  * The client's scripted node, answering confirmTx as the serving node does and applying each broadcast, and getNetworkInfo with
  * the testnet node's recorded `nodeVersion`. `node.reply(row)`, when
