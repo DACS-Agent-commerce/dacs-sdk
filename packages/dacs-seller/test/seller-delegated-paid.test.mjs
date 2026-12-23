@@ -2,12 +2,13 @@
 // payments: readiness and the Listing window, a crash at either side of a payment's completion, the decorated payment answer, the
 // bundle routes and the buyer copy. Every effect is counted where it happens: the delegated key's signatures, the answer
 // signatures, the calls that reach the agent's Base methods, the node's transfers and CREATEs, and the command rows.
+import { WireError } from '@kynesyslabs/dacs/wire';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { canonicalize, finalityCommitmentAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { createRefusalDiagnostics, DIAGNOSTIC_LINES_WAITING_MAX, writeDiagnosticLine } from '../src/seller-diagnostics.mjs';
+import { createRefusalDiagnostics, refusalIdentity, DIAGNOSTIC_LINES_WAITING_MAX, writeDiagnosticLine } from '../src/seller-diagnostics.mjs';
 import { readSellerSessionState } from '../src/dacs/seller-transport-auth.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
@@ -385,6 +386,16 @@ test('a stderr that takes no line delays no refusal, and the line is written onc
   await new Promise(setImmediate);
   assert.equal(JSON.parse(stderr.lines[1]).status, 503);
   assert.deepEqual(stderr.lines.slice(2), Array.from({ length: DIAGNOSTIC_LINES_WAITING_MAX - 1 }, (_, at) => `TEST ${at + 1}\n`), 'the line that found no place is dropped');
+});
+
+test('a refusal line names every server-side refusal the wire can raise', () => {
+  const directory = new URL('../../../src/wire/', import.meta.url), raised = new Set();
+  for (const name of fs.readdirSync(directory).filter((file) => file.endsWith('.ts'))) {
+    for (const [, code] of fs.readFileSync(new URL(name, directory), 'utf8').matchAll(/(?:fail|WireError)\(\s*"([a-z0-9_]+)", 5\d\d/g)) raised.add(code);
+  }
+  assert.ok(raised.has('commitment_unverified') && raised.size > 40);
+  for (const code of raised) assert.deepEqual(refusalIdentity(new WireError(code, 503)), { code, class: 'WireError' });
+  assert.equal(refusalIdentity(new WireError('TEST_unlisted', 503)).code, 'seller_diagnostic_unknown');
 });
 
 test('refusal counts are separate by route and code, and causes stop at four', () => {
