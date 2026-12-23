@@ -906,9 +906,10 @@ must send the public `Host`, or it is answered 421.
   or delivery evidence only the guard switched off is recorded (`demo/recovery/<hash>`): KILL or a failed stop check delays that
   resend, and a later claim sends the same bytes once. A stop that comes after the resend's own RPC authentication uses up that one
   resend, and the CREATE is then only read back.
-  Removing KILL, restarting or switching the guard back on resumes nothing that is suspended: a suspended operation stays suspended, a withheld
-  CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
-  Only an explicit resume clears a suspension, at most once, and only for a CREATE that was signed and never sent:
+  Removing KILL, restarting or switching the guard back on resumes nothing by itself: a suspended operation stays suspended until an
+  explicit resume, or the one claim named below, clears it, a withheld CREATE included. Passive readback stays available; an
+  Agreement co-signature read or replay that observed a stop stays refused.
+  An explicit resume clears a suspension at most once, and only for a CREATE that was signed and never sent:
   - A suspended job CREATE resumes on the buyer's new explicit request, the public
     `protocolRecheck({ operationId, token, resumeSuspensionId })`, whose request carries the scoped resume proof this host's
     effect routes verify and use up once (below). Authentication, a retry, a timer or a restart clears nothing.
@@ -917,13 +918,16 @@ must send the public `Host`, or it is answered 421.
     unavailable in this host.
   - The suspension is cleared only after the node accepted the resent CREATE. A refused broadcast, or a 200 answer with a failed
     body or another hash, keeps it suspended, and the history of that send makes a second resume ineligible.
+  One suspension needs no explicit resume: a paid order's Deliverable or delivery evidence CREATE that stopped before its first
+  signature, and whose record says that nothing was signed. The buyer's next payment claim after the stop clears it, asks the
+  operator again where needed and signs once.
   Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
   Such suspensions, when recorded, stay: `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
-  `demo/recovery/`. So does any CREATE stopped before its first signature, except a paid order's payment evidence CREATE, which a
-  stop does not suspend. Leave `effects/suspensions/` as it is:
+  `demo/recovery/`. So does a CREATE stopped before its first signature, except a paid order's payment evidence, Deliverable and
+  delivery evidence CREATEs. Leave `effects/suspensions/` as it is:
   `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
-  job's Deliverable or delivery evidence CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
-  publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
+  job's CREATE whose resent broadcast the node refused, or that stopped after its signature and before the wallet kept the signed
+  bytes, stays suspended, and later publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
   paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
 - It fails closed on configuration. Top-level options other than `dataDirectory` and
   `buildCapabilities`, and a relative, shared or symlinked data directory, are refused before any

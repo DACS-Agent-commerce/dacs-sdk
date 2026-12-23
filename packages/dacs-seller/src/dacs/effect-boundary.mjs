@@ -165,12 +165,15 @@ function assertStage(stage) {
  * bigint; null refuses paid writes with fee_ceiling_required), `history` a createEffectHistory(), `clock`
  * `{ now(), after(ms, callback) -> cancel }` on a monotonic source. The kit guard is read at every check.
  * Throws TypeError for a missing or malformed input. An `op` is `{ operationId, lane, kind, paidWrite,
- * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf, resumesAfterStop }`: `kind` is 'native-transaction' (never sent twice in a
+ * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf, resumesAfterStop, resumesUnsigned }`: `kind` is 'native-transaction' (never sent twice in a
  * stage), 'seller-create' or 'wire-request' (retained bytes may be sent again by a new pass);
  * `approvalRef` null or `{ revision() }` (null once the hold is gone); `k1Rev` null or `{ expected, current() }`.
  * `suspensions` is a createOperationSuspensions(); `suspensionOf` is absent or one or two other operation ids.
  * `resumesAfterStop: true` marks a paid order's operation: a stop refuses it only while the stop lasts and is not recorded as its
  * suspension, so its next pass after the stop runs. The guard switched off is recorded for it as for any other operation.
+ * `resumesUnsigned: true` marks an operation that no record shows as signed: a stop of its pass is recorded with the mark
+ * `unsigned: true` unless that pass ran its last check before an effect, and its next pass clears a suspension with that mark before
+ * its work. A pass whose stop has the mark can no longer pass that check. The guard switched off never gets the mark.
  * A stop refusal (SUSPENSION_CAUSES; a stop-check timeout only at EB2) that a pass observes is recorded under the fence as the
  * operation's suspension before the refusal leaves, or logged once as `seller-suspension:` on stderr when it cannot be. Each
  * `withFence` pass refuses `seller_stopped` (503, cause 'operation_suspended') while its operation or a `suspensionOf` id is
@@ -268,8 +271,9 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   const handledStops = new WeakSet(), pendingStops = new Map();
   const logUnrecorded = (boundary, stopCause) => process.stderr.write(`seller-suspension: ${JSON.stringify(sellerDiagnostic('seller_suspension_unrecorded', { boundary, stopCause }))}\n`);
 
-  // The stop code on `error`'s cause chain to record for `op` at `boundary`, or null: none, the consult's own refusal, a timeout
-  // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
+  // The stop on `error`'s cause chain to record for `op` at `boundary`, `{ cause, guardOff }` (its code, and whether the chain names the
+  // guard switched off), or null: none, the consult's own refusal, a timeout of a check whose window other work had spent (all but
+  // EB2), an id the boundary refuses, or an error already handled.
   // A refusal that carries the host's graceful-close reason records no suspension. Nor does a stop answered by the check that
   // `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL), whichever way it is observed; a failed, timed-out
   // or invalid check, or a guard switched off, is recorded. An operation that resumes after a stop records only the guard switched off.
@@ -283,13 +287,14 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
       || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
     if (gracefulClose(stop.code)) return null;
     for (const link of chain) handledStops.add(link);
-    if (op.resumesAfterStop === true && !chain.some((link) => link.code === 'kit_operation_guard_off')) return null;
-    return stop.code;
+    const guardOff = chain.some((link) => link.code === 'kit_operation_guard_off');
+    return op.resumesAfterStop === true && !guardOff ? null : { cause: stop.code, guardOff };
   }
+  const provesUnsigned = (op, { guardOff }, reachedEffect) => op.resumesUnsigned === true && !guardOff && reachedEffect === false;
 
   // Writes a pending stop under the fence the caller holds; a failed write keeps the entry, logs once and rejects.
   async function writePending(operationId, entry) {
-    try { await suspensions.suspend({ operationId, cause: entry.cause, boundary: entry.boundary }); } catch (error) {
+    try { await suspensions.suspend({ operationId, cause: entry.cause, boundary: entry.boundary, unsigned: entry.unsigned }); } catch (error) {
       if (!entry.logged) { entry.logged = true; logUnrecorded(entry.boundary, entry.cause); }
       throw error;
     }
@@ -298,12 +303,13 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
 
   // Adds the operation's pending stop, or shares the one it has, and starts a drain unless one is running: it takes the fence
   // with no wait bound, in turn with the passes, and writes the entry; it never rejects. Logs at once and returns null at the bound.
-  function queuePendingStop({ operationId, cause, boundary }) {
+  // An entry two stops share keeps the mark only when both carry it.
+  function queuePendingStop({ operationId, cause, boundary, unsigned = false }) {
     let entry = pendingStops.get(operationId);
     if (entry === undefined) {
       if (pendingStops.size >= MAX_PENDING_STOPS) { logUnrecorded(boundary, cause); return null; }
-      pendingStops.set(operationId, entry = { cause, boundary, logged: false, attempted: null });
-    }
+      pendingStops.set(operationId, entry = { cause, boundary, unsigned, logged: false, attempted: null });
+    } else entry.unsigned &&= unsigned;
     entry.attempted ??= fence.acquire(Infinity).then(async (token) => {
       try { if (pendingStops.get(operationId) === entry) await writePending(operationId, entry); } catch { /* still pending: the next consult retries it */ } finally { entry.attempted = null; fence.release(token); }
     });
@@ -312,8 +318,8 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
 
   // EB1 and EB2 of a top-level pass, before the fence: the stop is pending at once and the refusal waits for its first write, at most the fence's wait.
   async function noteStopBeforeFence(op, boundary, error) {
-    const cause = op?.capability === undefined ? observedStop(op, boundary, error) : null;
-    const entry = cause === null ? null : queuePendingStop({ operationId: op.operationId, cause, boundary });
+    const seen = op?.capability === undefined ? observedStop(op, boundary, error) : null;
+    const entry = seen === null ? null : queuePendingStop({ operationId: op.operationId, cause: seen.cause, boundary, unsigned: provesUnsigned(op, seen, false) });
     if (entry === null) return;
     let cancel;
     await Promise.race([entry.attempted, new Promise((resolve) => { cancel = clock.after(EFFECT_FENCE_TIMEOUT_MS, resolve); })]);
@@ -323,12 +329,14 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   // A stop seen in a pass is written in place under the fence it holds, which is released only after the write settles. A failed
   // write (or a pass already released) leaves the stop pending for the drain and the next consult.
   function noteStop(op, boundary, error) {
-    const cause = observedStop(op, boundary, error), pass = passes.get(op.capability), stop = { operationId: op.operationId, cause, boundary };
-    if (cause === null) return Promise.resolve();
+    const seen = observedStop(op, boundary, error), pass = passes.get(op.capability);
+    if (seen === null) return Promise.resolve();
+    const stop = { operationId: op.operationId, cause: seen.cause, boundary, unsigned: provesUnsigned(op, seen, pass?.reachedEffect) };
+    if (stop.unsigned) pass.stoppedUnsigned = true;
     if (pass === undefined || pass.released) return Promise.resolve(void queuePendingStop(stop));
     const write = suspensions.suspend(stop).then(() => {}, () => {
       const entry = queuePendingStop(stop);
-      if (entry?.logged === false) { entry.logged = true; logUnrecorded(boundary, cause); }
+      if (entry?.logged === false) { entry.logged = true; logUnrecorded(boundary, stop.cause); }
     });
     pass.observing.add(write);
     return write;
@@ -337,7 +345,8 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   // Runs `check`; a stop it refuses with is recorded in place at `boundary` before the refusal leaves.
   const noting = async (op, boundary, check) => { try { return await check(); } catch (refusal) { await noteStop(op, boundary, refusal); throw refusal; } };
 
-  // Before a pass's work: the pending stops of its ids are written, then none of them may be suspended, full or unreadable. The one
+  // Before a pass's work: the pending stops of its ids are written, then none of them may be suspended, full or unreadable. A
+  // suspension of its own operation with the mark is cleared here when the operation resumes unsigned. The other
   // exception is a resume context naming the pass's own operation, whose lane is readable and under its bound: the seq of that
   // lane's suspended latest record is returned, for the clear after the pass. Otherwise resolves null.
   async function consultSuspensions(op, context) {
@@ -349,6 +358,7 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
         const latest = await suspensions.latest(id);
         if (latest?.seq >= MAX_SUSPENSION_RECORDS) return REFUSED;
         if (latest?.state !== 'suspended') continue;
+        if (index === 0 && op.resumesUnsigned === true && await suspensions.resumeIfLatest({ operationId: id, of: latest.seq, unsigned: true }) !== null) continue;
         if (index > 0 || context.operationId !== op.operationId) return REFUSED;
         resumable = latest.seq;
       }
@@ -403,7 +413,7 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   }
 
   // The synchronous tail of EB5r and EB8f (approval hold, connection, K1 revision, current authorization, the host's local
-  // admission): nothing awaits between it and the signer or the transmission.
+  // admission): nothing awaits between it and the signer or the transmission. A pass that got through it counts as possibly signed.
   function recheckNow(pass, op) {
     assertAdmitted();
     checkApproval(op, pass.approvalRevision);
@@ -411,6 +421,8 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
     if (op.k1Rev != null && op.k1Rev.current() !== op.k1Rev.expected) throw refuse('context_admission_closed', 'the K1 revision moved');
     assertCurrentAuthorization(pass.context);
     assertLocalEffectAdmission();
+    if (pass.stoppedUnsigned) throw refuse('seller_stopped', undefined, OPERATION_SUSPENDED, NOT_STOPPED_STATUS);
+    pass.reachedEffect = true;
   }
 
   function livePass(capability) {
@@ -430,7 +442,7 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
   async function hold(op, context, work, { approvalRevision = null, bind = false, consult = false } = {}) {
     if (op.capability !== undefined) { ownedPass(op); return work(op); }
     const token = await fence.acquire();
-    const pass = { operationId: op.operationId, lane: op.lane, generation, digest: null, approvalRevision, context, deadline: newWindow(), released: false, sealed: null, observing: new Set() };
+    const pass = { operationId: op.operationId, lane: op.lane, generation, digest: null, approvalRevision, context, deadline: newWindow(), released: false, reachedEffect: false, stoppedUnsigned: false, sealed: null, observing: new Set() };
     passes.set(token, pass);
     passWindows.set(token, () => (pass.released ? 0 : pass.deadline - clock.now()));
     try {

@@ -45,6 +45,8 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ART
 import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { UNSENT_RECOVERY_STAGE, createRetainedCreateRecovery, recoveryKeyOf } from './retained-create-recovery.mjs';
 import {
@@ -601,7 +603,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         try { current=currentAuthorization(); }
         catch(error) { throw Object.assign(new Error(`the job's authorization check failed after its approval (${String(error?.message??error).slice(0,160)}); the intent stays askable and nothing was signed or sent`,{cause:error}),{code:typeof error?.code==='string'?error.code:'not-authorized'}); }
         if(current!==true) fail('not-authorized','the job is no longer authorized for this write after its approval; the intent stays askable and nothing was signed or sent');
-        answer=await runCreate({operationId:keyFor(logicalAddress),lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval},
+        // A stop before the first signature of a paid order's Deliverable or delivery evidence does not end the order: with no signature
+        // the wallet kept under this operation, the pass clears the suspension that says the same. Any other CREATE, and one that was
+        // signed, stays suspended.
+        const operationId=keyFor(logicalAddress), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
+          &&!(await sourceCapability.journal.entries()).some(([key,row])=>key.startsWith('eb/')&&row?.operationId===operationId);
+        answer=await runCreate({operationId,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
           ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
       }
       if(answer?.error?.code===OPERATOR_CLOSING) {

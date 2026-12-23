@@ -1,5 +1,5 @@
 // A paid job's payments-route CREATE stopped by KILL: one signed and never sent resumes once on the buyer's explicit request after
-// restart, and one stopped before its signature has no retained candidate and stays suspended.
+// restart, and one stopped before its signature has no retained candidate and goes on with the buyer's next claim.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -84,7 +84,7 @@ test('with delivery evidence enabled, a stopped paid SettlementEvidence CREATE r
   await resumesOnce(t, 'SettlementEvidence', 62);
 });
 
-test('a paid Deliverable or enabled SettlementEvidence CREATE stopped before its first signature remains suspended without a retained candidate after KILL lifts and one restart; it signs and sends nothing, appends no resumed record, takes no new buyer hold and leaves the completed payment and allocation state explicit', RESUME_TEST, async (t) => {
+test('a paid Deliverable or enabled SettlementEvidence CREATE stopped before its first signature goes on once after KILL lifts and one restart: the next claim clears its suspension, signs once and sends once, and takes no new buyer hold or allocation', RESUME_TEST, async (t) => {
   let suffix = 70;
   for (const artifactKind of Object.keys(LANES)) {
     let r = null, armed = true;
@@ -111,12 +111,15 @@ test('a paid Deliverable or enabled SettlementEvidence CREATE stopped before its
     assert.equal(kept.holds.length, 1, `${artifactKind}: the job's one buyer hold is kept`);
     assert.ok(kept.allocations.length === 1 && kept.allocations[0].state === 'live', `${artifactKind}: the job's one allocation is live: ${JSON.stringify(kept.allocations)}`);
     const retry = await r.payment(jobId);
-    // With its Deliverable published, a job whose delivery evidence is not answers delivery-ready.
-    if (artifactKind === 'SettlementEvidence') assert.equal(retry.body?.delivery?.status, 'delivery-ready', `${artifactKind}: the job is not delivered`);
-    else assert.ok(retry.status !== 200 || retry.body?.status === 'held', `${artifactKind}: the paid job stays unresolved: ${JSON.stringify(retry.body)}`);
-    assert.deepEqual([r.effects(), r.broadcasts(jobId, address)], [before, []], `${artifactKind}: nothing was confirmed or broadcast`);
-    assert.deepEqual(holdState(r, jobId), kept, `${artifactKind}: the retry took no new hold, nonce or allocation`);
-    for (const { operationId } of suspended) assert.deepEqual(states(r.files.dataDirectory, operationId).map((record) => record.state), ['suspended'], `${artifactKind}: no resumed record`);
+    assert.deepEqual([retry.status, retry.body?.delivery?.status], [200, 'delivered'], `${artifactKind}: ${JSON.stringify(retry.body)}`);
+    // The delivery evidence CREATE follows the Deliverable's. Each signature is confirmed and sent, so one of each per CREATE is one signature.
+    const creates = artifactKind === 'Deliverable' ? 2 : 1;
+    assert.deepEqual(r.effects(), { confirmTx: before.confirmTx + creates, broadcastTx: before.broadcastTx + creates }, `${artifactKind}: each CREATE left is signed once and sent once`);
+    assert.equal(r.broadcasts(jobId, address).length, 1, `${artifactKind}: the stopped CREATE is sent once`);
+    assert.deepEqual(holdState(r, jobId), { holds: kept.holds, allocations: [{ ...kept.allocations[0], state: 'released' }], nonce: kept.nonce + creates },
+      `${artifactKind}: the retry took no new hold or allocation and one nonce per CREATE, and its delivery released the job's allocation`);
+    assert.equal(suspended.length, 1, `${artifactKind}: only this CREATE was suspended`);
+    assert.deepEqual(states(r.files.dataDirectory, suspended[0].operationId).map(({ state, unsigned }) => [state, unsigned]), [['suspended', true], ['resumed', true]], `${artifactKind}: cleared as unsigned`);
     assert.ok(JSON.stringify(r.snapshot().paid).includes(jobId), `${artifactKind}: the completed native payment stays recorded`);
   }
 });

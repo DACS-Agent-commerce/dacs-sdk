@@ -228,6 +228,7 @@ export const WEIGHTS = {
     "operator-custody-retained-sync.test.mjs": 1.9,
     "operator-inputs.test.mjs": 0.8,
     "paid-claim-after-stop.test.mjs": 281,
+    "paid-delivery-after-stop.test.mjs": 181,
     "paid-resend-after-stop.test.mjs": 41,
     "party-vet-store.test.mjs": 1.3,
     "passive-listing-reader.test.mjs": 0.6,
