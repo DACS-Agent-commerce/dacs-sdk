@@ -532,10 +532,76 @@ test('a request that expires during its recovery is refused before its attempt i
     }
     assert.ok(answers.refused.length > 0 && answers.taken.length > 0, route);
     for (const got of answers.refused) assert.deepEqual(got, [408, 'peer_expired', true], route);
-    // The last readings come after the expiry check that precedes the signature: that payment answer is signed.
-    const taken = route === 'payments' ? [[true, 408, 'peer_expired', false], [true, 200, undefined, true]] : [[false, 503, 'operation_uncertain', true]];
+    // The last readings are the check right before the key signs and those of the attempt's end: that payment answer is not sent either.
+    const taken = route === 'payments' ? [[true, 408, 'peer_expired', false]] : [[false, 503, 'operation_uncertain', true]];
     assert.deepEqual([...new Set(answers.taken.map((got) => JSON.stringify(got)))], taken.map((got) => JSON.stringify(got)), route);
   }
+});
+
+// Sends `request()` while `hold` keeps its answer's signature waiting, and lets the request's life end meanwhile. `hold.reached` settles once
+// the wait began. Returns the answer and the signatures the seller's key made for it.
+const outlivedWhileWaiting = async (w, hold, request) => {
+  const signatures = w.signing.calls, sent = request();
+  await hold.reached;
+  lapse(w, MAX_SIGNED_LIFETIME_MS + 1);
+  hold.release();
+  return { answer: await sent, signatures: w.signing.calls - signatures };
+};
+// Holds the answer fence as another job's CREATE does. The work before an answer's signature takes a few turns of the event loop.
+const holdFence = async (w) => {
+  const hold = {}, released = new Promise((resolve) => { hold.release = resolve; });
+  const op = { operationId: 'TEST-another-job', lane: 'job-TEST-another-job', kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null, pinVersion: w.buyerWire.binding.profile.pinVersion };
+  await new Promise((held, failed) => { w.effectBoundary.withFence(op, () => { held(); return released; }).catch(failed); });
+  hold.reached = (async () => { for (let turn = 0; turn < 200; turn++) await new Promise(setImmediate); })();
+  return hold;
+};
+const outcomeOf = (answer) => [answer.status, answer.body.error, answer.signed];
+test('a payment answer whose request expires while another job holds the fence is not signed: its outcome is stored, and the buyer\'s next request gets it', async t => {
+  for (const attempt of ['first', 'recovered', 'repeated']) {
+    const w = await continuingWorld(t), pay = () => w.request(PATHS.payments);
+    if (attempt === 'recovered') {
+      await leaveOpen(w, pay);
+      lapse(w);
+      w.agent.reconcileTransport = async ({ transport }) => { transport.claim(); await transport.settle({ disposition: 'present', status: 200, value: DELIVERED, settle: true }); };
+    }
+    if (attempt === 'repeated') assert.equal((await pay()).status, 200);
+    let credits = 0;
+    w.agent.credit = () => { credits++; };
+    const { answer, signatures } = await outlivedWhileWaiting(w, await holdFence(w), pay);
+    assert.deepEqual([outcomeOf(answer), signatures], [[408, 'peer_expired', false], 0], attempt);
+    assert.equal(operationOf(w, w.jobId, PATHS.payments).state, 'completed', `${attempt}: the outcome is stored`);
+    assert.equal(credits, attempt === 'repeated' ? 0 : 1, `${attempt}: the credit was checked before the outcome was stored`);
+    const next = await pay();
+    assert.deepEqual([next.status, next.body, next.signed, w.agent.calls.payments], [200, DELIVERED, true, 1], `${attempt}: the next request reads it`);
+    await w.verified(next);
+  }
+});
+
+test('a payment refusal whose request expires while the read-only role\'s check waits is not signed, and its attempt ends as it does for a live request', async t => {
+  for (const [code, retained, state] of [['rail_unavailable', false, 'ended'], ['TEST_UNLISTED', true, 'pending']]) {
+    const w = await continuingWorld(t);
+    w.agent.retains = retained;
+    w.agent.submitPayment = async () => { throw new SellerAgentError(code, 'TEST', 503); };
+    const { signer } = w.handle.wire, hold = {};
+    hold.reached = new Promise((resolve) => { hold.reach = resolve; });
+    const released = new Promise((resolve) => { hold.release = resolve; });
+    const readOnlyAnswerSigner = async (scope) => {
+      const role = await signer.readOnlyAnswerSigner(scope);
+      return { claim: role.claim, sign: async (bytes) => { hold.reach(); await released; return role.sign(bytes); } };
+    };
+    await w.withWire({ signer: { ...signer, readOnlyAnswerSigner } }, async () => {
+      const { answer, signatures } = await outlivedWhileWaiting(w, hold, () => w.request(PATHS.payments));
+      assert.deepEqual([outcomeOf(answer), signatures], [[408, 'peer_expired', false], 0], code);
+    });
+    assert.equal(operationOf(w, w.jobId, PATHS.payments).state, state, code);
+  }
+});
+
+test('a commitment answer that waits for the fence past its request\'s life is signed and stored', async t => {
+  const w = await continuingWorld(t);
+  const { answer, signatures } = await outlivedWhileWaiting(w, await holdFence(w), () => w.request(PATHS.commitments));
+  assert.deepEqual([outcomeOf(answer), signatures], [[200, undefined, true], 1]);
+  assert.equal(operationOf(w, w.jobId, PATHS.commitments).state, 'completed');
 });
 
 test('a reconciliation answer maps to the attempt: present completes, no-effect and progress end null, anything else stays open', async t => {

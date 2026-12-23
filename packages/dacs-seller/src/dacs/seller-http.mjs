@@ -454,13 +454,15 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       try { await pass(); } catch (error) { if (!written) await answerWithheld(error); }
     };
     // A payment's work can outlast its request. No answer is signed for a request that has expired since it was reserved: it is refused,
-    // unsigned, and the buyer's next request reads what the attempt left. A dispatched answer is signed by its command, which checks this.
+    // unsigned, and the buyer's next request reads what the attempt left. A dispatched answer is signed by its command, which checks this too.
     const outlived = () => path === PAYMENT_PATH && !(res instanceof DispatchedAnswer) && reservation !== undefined && request.expiresAt <= wire.now();
     const refuseOutlived = async () => {
       const refusal = JSON.stringify({ error: 'peer_expired', message: 'peer_expired' });
       return write(res, 408, await signedHeaders(408, refusal, null, true), refusal);
     };
-    const reply = (status, value, options) => (outlived() ? refuseOutlived() : send(res, status, value, request, options));
+    // An answer whose request expired while its signature waited is refused `peer_expired` by its signer: `refused()` stands in for it.
+    const unlessOutlived = async (signed, refused) => { try { return await signed; } catch (error) { if (path === PAYMENT_PATH && error?.code === 'peer_expired') return refused(); throw error; } };
+    const reply = (status, value, options) => (outlived() ? refuseOutlived() : unlessOutlived(send(res, status, value, request, options), refuseOutlived));
     const conclude = async (outcome, end, recheck = () => {}) => {
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       await revalidateFinalPayment(outcome);
@@ -468,20 +470,14 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       concluded = true;
       // A dispatched answer is not pointed here: its command decorates it.
       const text = auth.encode(JSON.stringify(outcome.value));
-      // The attempt of an expired payment request still ends with its outcome.
-      if (outlived()) {
-        if (outcome.status === 200) await creditHeld(request.jobId, res);
-        end(text);
-        delivered = true;
-        return refuseOutlived();
-      }
-      const sent = res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
-      const headers = await signedHeaders(outcome.status, sent, signerOf(res, request));
+      const expired = outlived(), sent = expired || res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
+      const headers = expired ? null : await unlessOutlived(signedHeaders(outcome.status, sent, signerOf(res, request)), () => null);
       if (outcome.status === 200) await creditHeld(request.jobId, res);
       // An answer that carries the co-signature is that signature's transmission: it is stored here, after its reservation check,
       // and written only by its answer pass (`transmitted`), as a repeat served from the cache and a state read are.
       const cosignature = outcome.status === 200 ? outcome.value?.[COSIGNATURE_ANSWER] : undefined;
-      if (cosignature === undefined) { end(text); delivered = true; write(res, outcome.status, headers, sent); return; }
+      // The attempt of an expired payment request still ends with its outcome; the answer, signed in time or not, is not sent.
+      if (headers === null || cosignature === undefined) { end(text); delivered = true; return headers === null || outlived() ? refuseOutlived() : write(res, outcome.status, headers, sent); }
       try { recheck(); } catch (error) { withheld = error; throw error; }
       end(text);
       delivered = true;

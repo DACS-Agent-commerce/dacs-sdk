@@ -2295,7 +2295,8 @@ half of what its request has left: with the payment's own answer, or with the si
 command waiting. Another command for the same transaction and payer gets the same answer until the payment is done, and then its
 stored result; another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
 again just then gets it too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
-has expired: it is refused 408 `peer_expired`, unsigned, and a new command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
+has expired, also when it expires while the answer waits for its signature: it is refused 408 `peer_expired`, unsigned, and a new
+command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
 
 A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
 seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's

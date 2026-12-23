@@ -283,8 +283,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
  *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
  *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused
- *   peer_expired (408) with nothing dispatched. No answer is signed for a payment request that has expired: a payment that outlasts
- *   its request is refused the same way, unsigned, goes on, and answers the buyer's next command.
+ *   peer_expired (408) with nothing dispatched. No answer is signed for a payment request that has expired, also when it expires while
+ *   the signature waits: the command is refused the same way, unsigned, the payment goes on, and it answers the buyer's next command.
  *   With `replayOnly` a payment command is the buyer's lookup of a payment it reported before, also after its session ended. It
  *   needs the stored command's own ID and body and passes every capability check but expiry (`requirePaymentReadback`). It resolves
  *   with the payment's stored final answer, whichever command brought it, with the row's stored refusal, or with `{ status: 'held',
@@ -344,7 +344,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx, resent = false) => {
     // No answer is signed for a payment request that has expired: a stored one is refused here before it is dispatched again, and one
-    // whose payment outlasted it after its dispatch. The payment's own attempt keeps the outcome for the buyer's next command.
+    // whose payment outlasted it after its dispatch; `signCommandAnswer` refuses the same way when it expires while the signature waits.
+    // The payment's own attempt keeps the outcome for the buyer's next command.
     const refuseExpired = () => { if (row.route === DACS_SELLER_HTTP_PATHS.payments && row.expiresAt <= now()) refuse('peer_expired', 408); };
     if (resent) refuseExpired();
     const envelope = JSON.parse(row.envelope);

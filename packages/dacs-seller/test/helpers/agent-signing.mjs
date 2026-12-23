@@ -31,15 +31,21 @@ const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal',
 /**
  * A read-only answer role over `signer`, in the shape of the key's `readOnlyAnswerSigner`: `({ purpose })` resolves a signer that
  * signs once. It refuses a purpose other than discovery, read-answer, payment-progress or refusal with a TypeError; it checks no binding.
+ * As the key's role, it asks a given `live` right before it signs: a throw, kept as the refusal's cause, or any answer but true refuses.
  */
 export function readOnlyRoleOf(signer) {
+  const assertLive = (live) => {
+    let answer;
+    try { answer = live(); } catch (cause) { throw new Error('TEST no longer live', { cause }); }
+    if (answer !== true) throw new Error('TEST no longer live');
+  };
   return async ({ purpose, live }) => {
     if (!READ_ONLY_PURPOSES.includes(purpose)) throw new TypeError(`TEST read-only role: purpose ${purpose}`);
     let used = false;
     return Object.freeze({ claim: signer.claim, async sign(bytes) {
       if (used) throw new TypeError('TEST read-only role: single use');
       used = true;
-      if (purpose === 'payment-progress' && !live()) throw new Error('TEST no longer live');
+      if (live !== undefined || purpose === 'payment-progress') assertLive(live);
       return signer.sign(bytes);
     } });
   };

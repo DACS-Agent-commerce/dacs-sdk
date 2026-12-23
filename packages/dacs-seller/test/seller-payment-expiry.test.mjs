@@ -14,6 +14,7 @@ import { fetchAsHost } from './helpers/listener-host.mjs';
 import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, HELD, HOLDS, IN_PROGRESS,
   LAST_MOMENT_MS, LOOKUP, lookUp, lookupState, ONE_OF_EACH, PAST_LEASE_MS, PAST_REQUEST_MS, PAYMENT_ANSWER_WAIT_MS, POINTS, refusalOf, SESSION_MS,
   workEnded } from './helpers/payment-expiry-world.mjs';
+import { effectBoundaryBinding } from '../src/dacs/effect-boundary.mjs';
 import { createNodeChainReaders } from '../src/devnet-demo/node-chain-readers.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 
@@ -378,6 +379,60 @@ for (const barrier of ['KILL', 'expired', 'credit']) {
       held.release();
     }
     await workEnded(w, 45_000);
+  });
+}
+
+test('a payment command whose request expires while another job holds the fence is refused unsigned, and the next command and a lookup get the stored receipt', HELD, async (t) => {
+  let boundary, release;
+  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { boundary = effectBoundary; } }), signatures = w.counts.responseSignatures;
+  const op = { operationId: 'TEST-another-job', lane: 'job-TEST-another-job', kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null, pinVersion: effectBoundaryBinding(boundary).profile.pinVersion };
+  const released = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  // The other job takes the fence once this payment is delivered; the payment's own CREATEs need it before that.
+  const taken = new Promise((held, failed) => {
+    atRead(w, POINTS['after the delivery and before the answer'](w), () => { boundary.withFence(op, () => { held(); return released; }).catch(failed); });
+  });
+  const sent = w.pay('first');
+  await taken;
+  await workEnded(w);
+  // The payment has ended with its outcome, and its command is on its way to the fence. Only the wall clock moves: the wait for the fence has a deadline of its own.
+  await new Promise((resolve) => { setTimeout(resolve, 250); });
+  w.native.setClock(w.native.clock() + PAST_REQUEST_MS);
+  release();
+  assertUnsigned(await sent, 408, 'peer_expired');
+  assert.deepEqual([w.counts.responseSignatures - signatures, w.rowOf('first').state, attempts(w)], [0, 'pending', [{ status: 200 }]], 'nothing was signed, and the outcome is stored');
+  await assertReceipt(w, await w.pay('second'), 'the next command:');
+  await assertReceipt(w, await lookUp(w, 'first'), 'the lookup:');
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+for (const [what, purpose] of [['an early payment answer', 'payment-progress'], ['a payment refusal', 'refusal']]) {
+  test(`${what} whose request expires while the read-only role's check waits is refused unsigned, and the next command is answered`, HELD, async (t) => {
+    const check = { waits: false };
+    check.reached = new Promise((resolve) => { check.reach = resolve; });
+    check.released = new Promise((resolve) => { check.release = resolve; });
+    t.after(() => check.release());
+    const w = await expiryWorld(t, { capabilities: (built) => ({ ...built, signer: { ...built.signer, readOnlyAnswerSigner: async (scope) => {
+      const role = await built.signer.readOnlyAnswerSigner(scope);
+      return { claim: role.claim, sign: async (bytes) => { if (check.waits && scope.purpose === purpose) { check.waits = false; check.reach(); await check.released; } return role.sign(bytes); } };
+    } } }) });
+    const refused = purpose === 'refusal', body = refused ? { ...w.body, txHash: '1'.repeat(64) } : w.body;
+    if (refused) await assertReceipt(w, await w.pay('paid'));
+    const held = refused ? null : w.holdObservation(), signatures = w.counts.responseSignatures;
+    check.waits = true;
+    const sent = w.pay('first', body);
+    if (!refused) { await held.reached; w.advance(PAYMENT_ANSWER_WAIT_MS); }
+    await check.reached;
+    w.advance(PAST_REQUEST_MS);
+    check.release();
+    assertUnsigned(await sent, 408, 'peer_expired');
+    assert.deepEqual([w.counts.responseSignatures - signatures, w.rowOf('first').state], [0, 'pending']);
+    held?.release();
+    await workEnded(w, 45_000);
+    const next = await w.pay('second', body);
+    if (refused) assert.deepEqual([next.status, refusalOf(next), next.peerHeader === null], [409, 'payment_already_recorded', false]);
+    else await assertReceipt(w, next);
+    assert.deepEqual(w.effects(), ONE_OF_EACH);
   });
 }
 
