@@ -533,7 +533,7 @@ async function finishesOnceApproved(w, { s, body }) {
   assert.equal(w.createsAt(evidence), 0, 'no delivery evidence without the approval');
   w.native.anchors.controls.approval = async () => {};
   const answer = await payWith(w, s, null, `TEST-payment-approved-${s.jobId}`, body), { delivery } = answer.json.result?.answer ?? {};
-  assert.deepEqual([answer.status, delivery?.status, delivery?.evidencePublication], [200, 'delivery-ready', undefined], answer.text);
+  assert.deepEqual([answer.status, delivery?.status, delivery?.evidencePublication], [200, 'delivered', 'native-read-back'], answer.text);
   await w.verifyPeer(answer.text, answer.peerHeader);
   assert.equal(w.createsAt(evidence), 1, 'the delivery evidence was written once');
 }
