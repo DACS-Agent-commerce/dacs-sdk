@@ -553,8 +553,15 @@ ends the attempt without an outcome, and the next request recovers at once, the
 agent reconciling first. A payment answer that says the payment is in progress,
 a `held` payment or evidence whose delivery is not done, ends its attempt the
 same way and is not stored: waiting for a transfer is not a crash, so it spends
-none of the 16 attempts below. A payment that kept nothing (`indeterminate`
-before the evidence checkpoint, or `rejected`) also ends without an outcome. An
+none of the 16 attempts below. An operator's answer is waited for in the same
+way. An ask of a payment claim ends about 3.5 minutes after the claim began; an
+order's first claim does not ask. The claim answers `held`, and a later claim
+asks again. While other paid orders wait, the order that has waited longest asks
+first; it keeps its place while its buyer claims at least every 5 minutes. A
+write approved near the end of its ask still signs, sends and waits for its
+inclusion, by default for up to 120 s; that can outlast the claim's lease and
+spend one attempt. A payment that kept nothing (`indeterminate` before the
+evidence checkpoint, or `rejected`) also ends without an outcome. An
 uncertain or open attempt stays open, as does any other answer or refusal while
 payment work is unfinished: a request inside its 300 s lease gets `seller_effect_pending`,
 and the first after it recovers, spending one of 16 attempts at each lapse; after
@@ -1109,12 +1116,13 @@ must send the public `Host`, or it is answered 421.
   last before the signature and before each transmission, so `publish` needs
   `operationClass` and `currentAuthorization` for every artifact kind. The
   operator's approval of a CREATE is taken before that pass, on the exact
-  request the wallet presents, while no wallet lane or fence is held, so a
-  manual `APPROVE` may take as long as the operator needs. The pass uses that
-  approval once, and only for a request with the same bytes; any other request
-  is refused `not-authorized` before it is signed. A fee or fork change between
-  the approval and the pass changes the bytes, so it is refused this way and
-  the next publication asks the operator again. Publications of one seller
+  request the wallet presents, while no wallet lane or fence is held, so no
+  other publication waits for a manual `APPROVE`. In a payment claim the ask
+  ends before the claim's attempt does, and the buyer's next claim asks again.
+  The pass uses that approval once, and only for a request with the same bytes;
+  any other request is refused `not-authorized` before it is signed. A fee or
+  fork change between the approval and the pass changes the bytes, so it is
+  refused this way and the next publication asks the operator again. Publications of one seller
   wallet are prepared one at a time, but no lock is held while the operator
   decides, so another `publish` for the same wallet is prepared and asked
   meanwhile. The first then takes its locks again and refuses
@@ -2032,7 +2040,8 @@ a terminal, it shows each such write there, one at a time, and only the line
 `APPROVE <hash>` typed after that write is shown approves it; any other line declines it.
 Run it in the foreground: the shell stops a background process that reads the terminal.
 Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
-undecided, with nothing signed, and the next start asks again.
+undecided, with nothing signed, and the next start asks again. A paid order's write that is not
+answered in time is also left undecided, and the buyer's next claim asks again.
 
 ### Testnet Listing admission
 

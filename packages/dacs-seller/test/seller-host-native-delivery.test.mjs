@@ -216,7 +216,9 @@ const report = (change = {}) => ({ agreement, settlementId }) => ({ reportVersio
 // the seller signer's next SettlementEvidence signature; `faults.deliverySubmit`: 'fail' refuses
 // before signing, 'land-lose-lock' lands the Deliverable and then the job's
 // seller-state lock row is lost, so nothing after it is recorded; 'sign-then-lose'
-// signs and keeps the CREATE, then fails before it is broadcast; 'refuse-broadcast' signs and keeps it and the node refuses it (see refusedCreates).
+// signs and keeps the CREATE, then fails before it is broadcast; 'refuse-broadcast' signs and keeps it and the node refuses it (see refusedCreates);
+// 'ask-unanswered' ends the operator's ask unanswered before anything is signed, 'sign-then-ask-unanswered' after the CREATE is signed
+// and kept, and 'refuse-then-ask-unanswered' after the node refused the signed CREATE.
 async function world(t, { guardedDelivery = true, deliveryJournal = false, buyerRequirement = null, agentTransform = null, deliverableProducer = null, schemaUrl = true, reconcile = true, projectionReader = true, sellerPresentation = null, deliverableExtension = {}, deliverySchemaVerifier = undefined, maxJobs = 10000, deliveryEvidenceEnabled = false, compatibilityObserver = true, idempotentArtifacts = true, omitExpectedSize = false, buyerAccessOptions = { openBuyerAccess: true }, contextSessionState = () => null, hostOptions = {}, deadlineSecAfterCommit } = {}) {
   // Armed by the 'reservation-before-work' cut: the next payment claim is reserved and then lost before any work, as by a process that
   // died there. The 'work-before-completion' cut loses the response of the claim whose work is done, so nothing completes it.
@@ -539,9 +541,13 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
       const fault = faults.deliverySubmit.shift();
       if (fault === 'fail') throw new Error('TEST delivery wallet refused before signing');
       if (fault === 'refuse') return { status: 'rejected', reason: 'TEST capability refused before signing' };
+      if (fault === 'ask-unanswered') return { status: 'indeterminate', reason: 'operator_closing: TEST the ask ended unanswered' };
+      if (fault === 'refuse-then-ask-unanswered') { refuseCreate(input.logicalAddress, input.report, 'Deliverable', input.deliveryBinding); return { status: 'indeterminate', reason: 'operator_closing: TEST the ask ended unanswered' }; }
       if (fault === 'refuse-broadcast') { refuseCreate(input.logicalAddress, input.report, 'Deliverable', input.deliveryBinding); return { status: 'indeterminate', reason: 'broadcast_rejected: TEST the node refused the broadcast' }; }
       // Signed and kept, then the answer is lost before anything is broadcast.
-      if (fault === 'sign-then-lose') { signedCreates.set(input.logicalAddress, node.create(sellerKey, { logicalAddress: input.logicalAddress, artifact: input.report, artifactKind: 'Deliverable', deliveryBinding: input.deliveryBinding }, { land: false })); throw new Error('TEST delivery wallet failed after signing'); }
+      if (['sign-then-lose', 'sign-then-ask-unanswered'].includes(fault)) signedCreates.set(input.logicalAddress, node.create(sellerKey, { logicalAddress: input.logicalAddress, artifact: input.report, artifactKind: 'Deliverable', deliveryBinding: input.deliveryBinding }, { land: false }));
+      if (fault === 'sign-then-lose') throw new Error('TEST delivery wallet failed after signing');
+      if (fault === 'sign-then-ask-unanswered') return { status: 'indeterminate', reason: 'operator_closing: TEST the ask ended unanswered' };
       writeOnce(input.logicalAddress, input.report, 'Deliverable', input.deliveryBinding);
       if (fault === 'land-lose-lock') loseJobLock(input.logicalAddress.slice('dacs4:deliverable:'.length));
       return { status: 'accepted', reconciliationId: signedCreates.get(input.logicalAddress).hash };
@@ -1624,6 +1630,24 @@ test('a Deliverable submission that fails before anything is signed does not str
     assert.equal(w.createsAt(deliverable), 1, 'exactly one CREATE');
     assert.equal((await p.claim(tx)).delivery?.status, 'delivery-ready');
     assert.equal(w.createsAt(deliverable), 1);
+  }
+});
+
+test('a Deliverable submission whose operator ask ended unanswered is progress only when the reader proves that nothing was signed', async (t) => {
+  const w = await world(t);
+  const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
+  w.faults.deliverySubmit.push('ask-unanswered');
+  const held = await p.claim(tx);
+  assert.deepEqual([held.status, held.delivery?.status], ['payment-evidenced', 'held'], shown(held));
+  assert.equal((await p.claim(tx)).delivery?.status, 'delivery-ready');
+  assert.deepEqual([w.effects.deliverySubmit, w.createsAt(deliverable)], [[deliverable, deliverable], 1], 'the next claim asks again');
+  // A signature may exist: the reader fails for the first CREATE, and answers for the second one without a proof.
+  for (const fault of ['sign-then-ask-unanswered', 'refuse-then-ask-unanswered']) {
+    const signed = await w.purchase(), signedTx = signed.pay(), address = `dacs4:deliverable:${signed.jobId}`;
+    w.faults.deliverySubmit.push(fault);
+    assert.equal((await signed.claim(signedTx)).error, 'seller_unavailable', `${fault}: the submission is ambiguous`);
+    await signed.claim(signedTx);
+    assert.deepEqual(w.effects.deliverySubmit.filter((submitted) => submitted === address), [address], `${fault}: it is not asked for again`);
   }
 });
 

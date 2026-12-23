@@ -15,7 +15,10 @@ import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/
 import { createDeliverableWalletJournal } from '../src/index.mjs';
 import { EXPLICIT_RESUME_SCOPE_HEADER } from '../src/dacs/explicit-resume.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { openApprovalChannel } from '../src/cli/approval-channel.mjs';
+import { currentCreateOperation } from '../src/devnet-demo/create-operation.mjs';
 import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
+import { privateDirectory, watched } from './helpers/approval-channel-world.mjs';
 import { commandRows } from './helpers/delegated-command-world.mjs';
 import { seamedSellerHost, transportPath, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
@@ -34,8 +37,9 @@ const declined = () => Object.assign(new Error('TEST the operator declined the s
 // signature and broadcast counts, and the payment admission the journal saw on each call, and runs `record.atSignatureApproval()`,
 // when set, while a signature approval is asked, `record.atSendApproval()`, when set, before a send approval asks its
 // authorization, and `record.afterBroadcast()`, when set, once the node has the broadcast CREATE. `path` is the journal's file. `withJournal(built)` gives a host start
-// the capability and the journal's resume; `reopen()` closes the journal so the next host start opens it again.
-function journalWallet(t, holder) {
+// the capability and the journal's resume; `reopen()` closes the journal so the next host start opens it again. The host writes delivery
+// evidence only when `deliveryEvidenceEnabled` is true.
+function journalWallet(t, holder, { deliveryEvidenceEnabled = false } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-delivery-journal-')));
   const grant = { send: 'declined' }, record = { steps: [], sign: 0, broadcast: 0, admissions: [] };
   let journal = null;
@@ -81,7 +85,7 @@ function journalWallet(t, holder) {
       reconcile: async (input) => { const read = await readBack(input); return read.status === 'present' ? { status: 'complete', reconciliationId: read.receipt.transactionRef.value, observedAt: read.receipt.observedAt } : read; },
       verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) => node().reader.verifyReceipt({ receipt, logicalAddress, artifact: report,
         expectedWriter: key().claim, artifactKind: 'Deliverable', deliveryBinding, receiptContentHash, signedProjection: signedProjection ?? await journal.readSignedProjection({ logicalAddress }) }) });
-    return { ...built, deliveryEvidenceEnabled: false, nativeDemDelivery, resumeDeliverableCreate: journal.resume };
+    return { ...built, deliveryEvidenceEnabled, nativeDemDelivery, resumeDeliverableCreate: journal.resume };
   };
   const reopen = () => { journal.close(); journal = null; };
   return { grant, record, withJournal, reopen, journal: () => journal, path: join(dir, 'deliverable.sqlite') };
@@ -89,8 +93,8 @@ function journalWallet(t, holder) {
 
 // The controlled delegated host: the real delegated host world, its Deliverable signed through the journal wallet above, whose
 // send approval starts declined. `scopeOf(jobId)` is the journal's resume scope of the job's Deliverable CREATE.
-async function controlledDelegatedPaymentWorld(t) {
-  const holder = { native: null }, wallet = journalWallet(t, holder);
+async function controlledDelegatedPaymentWorld(t, options) {
+  const holder = { native: null }, wallet = journalWallet(t, holder, options);
   const w = await paidDelegatedHostWorld(t, { capabilities: wallet.withJournal });
   holder.native = w.native;
   const scopeOf = (jobId) => wallet.journal().readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${jobId}`, jobId, expectedJournalId: wallet.journal().journalId });
@@ -477,6 +481,45 @@ test('the command mount rejects invalid resume headers before dispatch', async (
   // A repeated pointer on an ordinary route is refused the same way.
   const ordinary = await fetch(`${w.native.host().url}${PAYMENTS}`, { method: 'POST', headers: { 'content-type': 'application/json', ...header([scopeText(scope), scopeText(scope)]) }, body: '{}' });
   assert.deepEqual([ordinary.status, (await ordinary.json()).error], [400, 'duplicate_header']);
+});
+
+// Sends the explicit resume of a suspended payment and then the next payment command, with the delivery evidence CREATE answered by the
+// operator's approval channel, where an ask that opens stays unanswered: the clock moves on until it ends. Resolves with what each of
+// the two did: `{ status, evidence, asks, attempt }`, its status, the evidence publication it answered, the asks it opened and how its attempt ended.
+async function resumeWithSilentOperator(t, w, { s, body, scope }) {
+  let elapsed = 0, poll, opened = 0;
+  const channel = await openApprovalChannel({ dataDirectory: privateDirectory(t), signal: new AbortController().signal, clock: { wall: () => elapsed, monotonic: () => elapsed },
+    timer: { every: (ms, run) => { poll = run; return () => {}; } } });
+  t.after(() => channel.close());
+  w.native.anchors.controls.approval = async (request) => {
+    const asked = watched(channel.authorize({ approvalHash: sha256Hex(JSON.stringify(request)), operation: currentCreateOperation() }));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (!asked.settled) opened++;
+    while (!asked.settled) { elapsed += 10_000; w.advance(10_000); await poll(); }
+    await asked.done;
+    if (asked.error) throw asked.error;
+  };
+  w.wallet.grant.send = 'open';
+  const did = [];
+  for (const [requestId, pointed] of [['TEST-resume', scope], ['TEST-payment-next', null]]) {
+    const before = opened, answer = await payWith(w, s, pointed, `${requestId}-${s.jobId}`, body);
+    did.push({ status: answer.status, evidence: answer.json.result.answer.delivery?.evidencePublication, asks: opened - before, attempt: wireAttempts(w, s.jobId).at(-1) });
+  }
+  return did;
+}
+
+test('an explicit resume sends the withheld CREATE once, and the next payment command asks the operator for the new write', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t, { deliveryEvidenceEnabled: true }), payment = await suspendedPayment(w);
+  assert.deepEqual(await resumeWithSilentOperator(t, w, payment),
+    [{ status: 200, evidence: undefined, asks: 0, attempt: ENDED_WITH_NO_OUTCOME }, { status: 200, evidence: 'held-readback-only', asks: 1, attempt: ENDED_WITH_NO_OUTCOME }]);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
+});
+
+test('an explicit resume that finds its CREATE on the node leaves the ask for the new write to the next payment command', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t, { deliveryEvidenceEnabled: true }), payment = await suspendedPayment(w);
+  w.native.node.receive(JSON.stringify(await w.wallet.journal().readSignedProjection({ logicalAddress: `dacs4:deliverable:${payment.s.jobId}` })));
+  assert.deepEqual((await resumeWithSilentOperator(t, w, payment)).map(({ asks }) => asks), [0, 1]);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0]);
 });
 
 test('matching suspended payment resumes once while conflicting scopes make no effect', async (t) => {
