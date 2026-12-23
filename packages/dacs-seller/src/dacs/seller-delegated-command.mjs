@@ -57,9 +57,8 @@ const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
  * made the table, and `ofJob(jobId)` each one's `{ wireBody, envelope }` texts, the newest first. Read only. */
 export function keptPaymentCommands({ db }) {
   const path = DACS_SELLER_HTTP_PATHS.payments, from = 'FROM delegated_command_requests WHERE route = ? AND envelope IS NOT NULL';
-  const kept = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get() !== undefined;
   return Object.freeze({
-    jobs: () => (kept() ? db.prepare(`SELECT DISTINCT jobId ${from} ORDER BY jobId`).all(path).map(({ jobId }) => jobId) : []),
+    jobs: () => (hasCommands({ db }) ? db.prepare(`SELECT DISTINCT jobId ${from} ORDER BY jobId`).all(path).map(({ jobId }) => jobId) : []),
     ofJob: (jobId) => db.prepare(`SELECT wireBody, envelope ${from} AND jobId = ? ORDER BY expiresAt DESC`).all(path, jobId),
   });
 }
