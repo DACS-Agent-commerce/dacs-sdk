@@ -1910,7 +1910,8 @@ it("refuses every step of a DEM hold stored without its preparation, and settles
   expect(await stored()).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
   await store.transact(lineage, (state) => {
     if (state === null) throw new Error("expected a stored state");
-    const reservations = state.reservations.map(({ demPreparation: _preparation, ...row }) => row);
+    const reservations = structuredClone(state.reservations);
+    for (const row of reservations) delete row.demPreparation;
     return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
   });
   const before = await stored();

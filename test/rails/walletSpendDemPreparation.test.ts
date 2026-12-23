@@ -134,12 +134,15 @@ async function reserved({ authority }: Wallet, reservation = HOLD): Promise<Wall
 }
 
 const withoutPreparation = (row: WalletSpendStoredReservationV1): WalletSpendStoredReservationV1 => {
-  const { demPreparation: _preparation, ...earlier } = row;
+  const earlier = { ...row };
+  delete earlier.demPreparation;
   return earlier;
 };
 const releasedWith = (evidenceHash: string) =>
   (row: WalletSpendStoredReservationV1): WalletSpendStoredReservationV1 => {
-    const { owner: _owner, leaseExpiresAt: _lease, ...ended } = withoutPreparation(row);
+    const ended = withoutPreparation(row);
+    delete ended.owner;
+    delete ended.leaseExpiresAt;
     return { ...ended, stage: "released", evidenceHash };
   };
 

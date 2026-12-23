@@ -450,7 +450,8 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
       await expect(subject.rule.check(hold, claim)).resolves.toEqual({ accepted: false, reasonCode: HELD });
     });
 
-    const { demPreparation: _preparation, ...unrecordedRow } = reservedRow;
+    const unrecordedRow = { ...reservedRow };
+    delete unrecordedRow.demPreparation;
     it.each([
       { name: "reserved", stored: unrecordedRow },
       { name: "released for another try", stored: { ...unrecordedRow, stage: "released" as const, evidenceHash: neverBegun("retake").evidenceHash } },
