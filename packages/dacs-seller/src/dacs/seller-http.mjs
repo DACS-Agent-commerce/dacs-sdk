@@ -414,8 +414,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     contextStep: typeof context?.handleContext === 'function' && path === DACS_SELLER_HTTP_PATHS.context });
   // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
   // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
-  // `onReserved(request)` is told once the request's own attempt is reserved, before its work runs.
-  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, onReserved = () => {}, table }) => {
+  // `beforeReserve(request)` may refuse, by throwing, before anything is reserved; `onReserved(request)` is told once the attempt is, before its work runs.
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, beforeReserve = () => {}, onReserved = () => {}, table }) => {
     let request;
     let reservation;
     let body = admittedBody;
@@ -528,6 +528,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (path === PAYMENT_PATH) agent.assertAuthenticatedPayment?.();
       // A commitment whose projection text cannot be read is refused before anything is reserved.
       if (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH) commitmentBody(body);
+      beforeReserve(request);
       reservation = await auth.store.reserve(request);
       const readbackOnly = opened.readbackOnly();
       if (reservation.disposition === 'cached') {
@@ -606,11 +607,11 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry; the ordinary route keeps the direct one.
   const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
   // A payment command is answered inside its request's life, and its payment may go on after that (seller-payment-dispatch.mjs).
-  const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN });
+  const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, journal: wire.journal, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN, stopped: () => readStopPredicate(wire.stopped).stopped });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
-  const runBaseRoute = async ({ path, header, rawBody, body, onOpened }) => {
+  const runBaseRoute = async ({ path, header, rawBody, body, request, onOpened }) => {
     const options = { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes };
-    if (path === PAYMENT_PATH) return dispatchPayment(options);
+    if (path === PAYMENT_PATH) return dispatchPayment({ ...options, request });
     const answer = new DispatchedAnswer();
     await runRoute(answer, options);
     return answer;
