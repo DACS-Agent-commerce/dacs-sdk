@@ -101,7 +101,8 @@ import { SELLER_HTTP_MAX_SCOPES, createOrdinaryCompletionPort, createSellerHttpH
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
-import { createDelegatedCommand, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
+import { createDelegatedCommand, keptPaymentCommands, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
+import { createOpenPaymentPass } from './dacs/seller-open-payments.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
@@ -655,7 +656,6 @@ export async function startSellerHost(options) {
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
       knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
-    // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
     const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
@@ -684,9 +684,7 @@ export async function startSellerHost(options) {
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
       capabilityStore, commitOnSignature, newOrdersUntil });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
-    if (beforeListen !== undefined) {
-      await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
-    }
+    if (beforeListen !== undefined) await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
     // The state directories and the new transport database entry are durable
     // before listen permits an answer. SQLite's FULL synchronous mode syncs the
     // database file, not the directory entry naming it, so an answer sent before
@@ -714,6 +712,8 @@ export async function startSellerHost(options) {
     }
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, trackPaymentWork: contextWork.track, hostClosing: () => closeCalled || phases.phase() === 'closed', publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+    // Accepted payments that nobody asks about any more: finished one at a time, once the host listens and with every sweep.
+    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
@@ -732,12 +732,12 @@ export async function startSellerHost(options) {
     await startup.step('listen', listenOrRefuse(server, listenerPolicy));
     // An abort that arrived as the listen resolved: the abort branch below cleans up instead of returning a running host.
     if (startup.aborted()) throw new Error('startup aborted after listen');
-    // Unfinished context rows are swept again while the host runs, one sweep at a time, and the units of purchases whose session has ended
-    // or been abandoned are given back. A sweep that cannot finish a row records its cause on that row and a later sweep tries again, so a
-    // failed pass has nothing more to report here.
+    finishOpenPayments();
+    // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
       sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
         .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
+      finishOpenPayments();
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first

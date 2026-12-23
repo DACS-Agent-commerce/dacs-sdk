@@ -128,6 +128,7 @@ export {
   type CommitmentReceiptReader,
   type WireAnchoredCommitment,
 } from "./commitment.js";
+export { resumeAcceptedRequest, type AcceptedRequestResume } from "./accepted-request.js";
 export {
   MAX_EFFECT_ATTEMPTS,
   openWireRequestJournal,

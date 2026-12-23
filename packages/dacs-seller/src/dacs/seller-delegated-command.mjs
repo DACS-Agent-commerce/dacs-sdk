@@ -53,6 +53,17 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilit
 // The states of a row that holds a signed suspension, which a call under its own ID replays.
 const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
 
+/** The payment commands the store behind `handle` keeps with their signed request: `jobs()` lists their jobs, none before the first command
+ * made the table, and `ofJob(jobId)` each one's `{ wireBody, envelope }` texts, the newest first. Read only. */
+export function keptPaymentCommands({ db }) {
+  const path = DACS_SELLER_HTTP_PATHS.payments, from = 'FROM delegated_command_requests WHERE route = ? AND envelope IS NOT NULL';
+  const kept = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get() !== undefined;
+  return Object.freeze({
+    jobs: () => (kept() ? db.prepare(`SELECT DISTINCT jobId ${from} ORDER BY jobId`).all(path).map(({ jobId }) => jobId) : []),
+    ofJob: (jobId) => db.prepare(`SELECT wireBody, envelope ${from} AND jobId = ? ORDER BY expiresAt DESC`).all(path, jobId),
+  });
+}
+
 const badRequest = () => refuse('bad_request', 400);
 const scopeRefused = () => refuse('session_scope_refused', 403);
 const conflict = () => refuse('seller_session_request_conflict', 409);

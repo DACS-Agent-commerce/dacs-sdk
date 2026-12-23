@@ -416,7 +416,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
   // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
   // `beforeReserve(request)` may refuse, by throwing, before anything is reserved; `onReserved(request)` is told once the attempt is, before its work runs.
-  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, beforeReserve = () => {}, onReserved = () => {}, table }) => {
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, beforeReserve = () => {}, onReserved = () => {}, table, accepted = null }) => {
     let request;
     let reservation;
     let body = admittedBody;
@@ -496,7 +496,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     const finishWith = (outcome) => conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)), () => auth.store.assertPending(reservation));
     try {
       // Before the wire opens the request: the buyer's own signature (refused here before any authority read), then a scope for this request only.
-      bootstrapScope = wire.bootstrap?.enter(header);
+      if (accepted === null) bootstrapScope = wire.bootstrap?.enter(header);
       // The context step answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
       if (contextStep) {
         const answer = await context.handleContext({ rawBody, header, method, path, resumeHeader });
@@ -509,7 +509,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         const answer = await context.challengeOnWire(wire, { header, method, path, rawBody, body, onOpened: opening });
         return await send(res, 200, answer, request, { text: auth.encode(JSON.stringify(answer)) });
       }
-      const opened = await auth.open({ header, method, path, rawBody, body, onOpened: opening });
+      const opened = accepted === null ? await auth.open({ header, method, path, rawBody, body, onOpened: opening }) : (opening(accepted.request), auth.reopen(accepted, body));
       body = opened.body;
       // The one-use explicit resume of this request, made only for a route that can resume a CREATE; it verifies nothing until used.
       const admitResume = () => (resumeHeader !== null && resumeRouteKinds(path).length > 0
@@ -566,7 +566,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
           // The stored request keeps its body as received; the agent takes a commitment's projection text parsed.
           const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH ? commitmentBody(body) : body;
           await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume })
-            : asPaymentClaim(() => row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume })));
+            : asPaymentClaim(() => (accepted?.recover ?? row.recover)({ agent, request, body: agentBody, rawBody, transport, ...resume })));
         }
         if (delivered) return await transmitted();
         return await reply(503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' });
@@ -619,7 +619,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   };
   const delegated = delegatedCommands === null ? null
     : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
-  return async (req, res) => {
+  return Object.assign(async (req, res) => {
     let counted = false;
     try {
       if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
@@ -662,7 +662,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     } finally {
       if (counted) active--;
     }
-  };
+  // The seller's own attempt for a payment request it accepted before (seller-open-payments.mjs); its unsigned answer goes to nobody.
+  }, { finishAccepted: (accepted, rawBody, body) => runRoute(new DispatchedAnswer(), { path: PAYMENT_PATH, method: 'POST', header: null, rawBody, body, resumeHeader: null, onOpened: () => {}, table: commandRoutes, accepted }) });
 }
 
 export class SellerUnavailableError extends Error {

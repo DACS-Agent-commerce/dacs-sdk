@@ -8,11 +8,9 @@ import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { testRunCreate } from './helpers/agent-signing.mjs';
-import { lateSellerCreatePass } from '../src/devnet-demo/create-pass.mjs';
 import { commandOf } from './helpers/delegated-command-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
-import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, HELD, HOLDS, IN_PROGRESS,
+import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, fencedWorld, HELD, HOLDS, IN_PROGRESS,
   LAST_MOMENT_MS, LOOKUP, lookUp, lookupState, ONE_OF_EACH, PAST_LEASE_MS, PAST_REQUEST_MS, PAYMENT_ANSWER_WAIT_MS, POINTS, refusalOf, SESSION_MS,
   workEnded } from './helpers/payment-expiry-world.mjs';
 import { effectBoundaryBinding } from '../src/dacs/effect-boundary.mjs';
@@ -313,15 +311,6 @@ test('after the session ended another buyer, job, transaction or request is refu
   await w.verifyPeer(repeated.text, repeated.peerHeader);
   assert.deepEqual(lookupState(w), before, 'no lookup signed, sent, reserved or wrote anything');
 });
-
-
-// Use the host's own boundary for the fixture anchor, just as a wallet session does.
-async function fencedWorld(t, options = {}) {
-  let runCreate;
-  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); },
-    nativeOptions: { runCreate: lateSellerCreatePass(() => runCreate) }, ...options });
-  return { ...w, held: w.native.hold('deliverableBlock') };
-}
 
 test('a Deliverable waiting for a block holds the fence while payment commands get signed progress', HELD, async (t) => {
   const w = await fencedWorld(t), { held } = w;

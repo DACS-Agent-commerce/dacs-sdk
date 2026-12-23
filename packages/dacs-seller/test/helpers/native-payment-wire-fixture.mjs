@@ -613,6 +613,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),
+    /** Saves the job's payment work as an earlier version did, without `field`; the host starts again after it. */
+    workWithout: (p, field) => inDurableState((state) => state.withJob(p.jobId, (session) => { delete session.nativeEvidenceWork[field]; state.saveSession(session); })),
     /** Another payment phase of the job claims the transfer's settlement too, so the job loses its settlement credit. */
     withdrawCredit: (p) => inDurableState((state) => state.withJob(p.jobId, (session) =>
       state.bindSettlement(session.nativeEvidenceWork.intake.settlementId, p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex + 1 }))),
