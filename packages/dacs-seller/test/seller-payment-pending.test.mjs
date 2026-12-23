@@ -9,9 +9,12 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { commandOf } from './helpers/delegated-command-world.mjs';
 import { transportPath, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, expiryWorld, HELD, IN_PROGRESS, LOOKUP, lookUp, lookupState,
   ONE_OF_EACH, PAST_REQUEST_MS, SESSION_MS, workEnded } from './helpers/payment-expiry-world.mjs';
+import { buyer } from './helpers/protocol-fixture.mjs';
+import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 
 const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
@@ -149,6 +152,28 @@ test('a lookup after the session changes no stored row and no file', async (t) =
   assert.ok(Object.keys(before).some((key) => key.endsWith('#delegated_command_requests')));
   await assertReceipt(w, await lookUp(w, 'first'));
   assert.deepEqual(changedIn(before, everythingStored(w)), []);
+});
+
+test('a lookup on a store that never had a command is answered as for an unknown request and makes no table', async (t) => {
+  const w = await paidDelegatedHostWorld(t), s = await w.session();
+  const look = (session) => w.command(session, { route: PAYMENTS, requestId: 'TEST-payment-unknown', headers: LOOKUP,
+    payload: { jobId: session.jobId, txHash: 'a'.repeat(64), payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE } });
+  const schema = () => withDatabase(transportPath(w.native.dataDirectory), (db) => db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name').all().map((row) => ({ ...row })));
+  const hasCommands = () => schema().some(({ name }) => name === 'delegated_command_requests');
+  const before = schema(), stored = everythingStored(w);
+  assert.equal(hasCommands(), false);
+  const early = await look(s);
+  assertUnsigned(early, 503, 'operation_uncertain');
+  w.advance(SESSION_MS);
+  const late = await look(s);
+  assertUnsigned(late, 408, 'seller_session_expired');
+  assert.deepEqual(schema(), before);
+  assert.deepEqual(changedIn(stored, everythingStored(w)), []);
+  // The first command makes the table, and the same lookups are answered the same.
+  const next = await w.session();
+  assert.equal((await w.command(next, { route: DACS_SELLER_HTTP_PATHS.contextChallenge, requestId: 'TEST-first-command', payload: {} })).status, 200);
+  assert.equal(hasCommands(), true);
+  assert.deepEqual([await look(next), await look(s)], [early, late]);
 });
 
 // Sends a lookup with the given session and changes, and returns what an outsider sees of its answer.

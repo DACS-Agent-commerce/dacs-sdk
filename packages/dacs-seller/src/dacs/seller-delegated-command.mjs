@@ -213,6 +213,8 @@ const pointerMismatch = () => refuse('explicit_resume_mismatch', 409);
 const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicalize(ctx.explicitResumeScope));
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
+// Whether the store has the command table, which its first command makes.
+const hasCommands = (tx) => tx.db.prepare('SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'delegated_command_requests\'').get() !== undefined;
 // Inserts `row` as prepared unless a row of its key exists: one with the same body hash and pointer is returned, one with another body
 // is a conflict and one with another pointer a mismatch. A new row with a pointer is the buyer's explicit resume: in the same
 // transaction it holds every suspended payment row of the job with that scope and the same wire body, and with none it is refused
@@ -431,7 +433,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // command: the capability, the wallet delegation and the scope of this job, and the exact body stored under this request ID. The
   // answer is read from what the seller stored: the payment's final outcome, whichever command brought it, after its sources read
   // back the same; else that the payment is in progress. It accepts, reserves and dispatches nothing, signs no transaction and
-  // writes no row. It resolves as `command` does, with a null `peerHeader` when the mount has to sign the answer.
+  // writes no row and no table: a store that never had a command has none stored. It resolves as `command` does, with a null
+  // `peerHeader` when the mount has to sign the answer.
   const readPayment = async ({ body: sent, wire, agent }) => {
     const { capability, requestId, bodyHash, scope, delegation, body } = sent;
     const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
@@ -440,8 +443,10 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The live session the gate has just checked.
     const session = sessions.state(gate.jobId);
     if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
-    handle.registerSchema(SCHEMA_ID, SCHEMA);
-    const row = inStore((tx) => readCommand(tx, { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId }));
+    const row = inStore((tx) => {
+      tx.assertLease(hostLease);
+      return hasCommands(tx) ? readCommand(tx, { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId }) : null;
+    });
     if (row !== null && row.bodyHash !== bodyHash) conflict();
     const nothingStored = () => (session.expiresAt <= now() ? refuse('seller_session_expired', 408) : uncertain());
     if (row === null || row.envelope === null) nothingStored();
