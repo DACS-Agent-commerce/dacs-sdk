@@ -256,7 +256,7 @@ The passive stage read: `verifyDealPassive({ accountId, operationId, stage, sign
 
 `verify` marks a priced Listing `transactable: true` only when it has a fixed price in native DEM, is read from the approved DACS TP-1 testnet and passes every other check. The chain reader must be pinned to that testnet's genesis identity, and the RPC must report the same identity when the Listing is checked. The DEM rail comes from a steward-signed testnet record inside the package; no option, environment value or network reply changes it.
 
-On another network, with a reader that has no pinned identity, or when the identity read fails, a priced Listing gets `transactable: false`, and `createPurchaseService(...).prepare` with this verifier rejects `OperationError('listing_not_transactable')`. Nothing is created, signed or paid.
+When admission succeeds, `verify` returns `transactable: false` for a priced Listing if the reader is unpinned, its identity read fails, or the RPC reports a different genesis identity; a new `prepare` request that reaches this verdict rejects `OperationError('listing_not_transactable')` before creating, signing or paying anything. An idempotent replay can return its existing operation without rechecking the Listing.
 
 Active: `verify`
 
