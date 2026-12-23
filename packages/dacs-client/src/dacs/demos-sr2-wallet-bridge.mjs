@@ -20,6 +20,8 @@ import { bindRequestFeeCeiling, requestFeeCeilingOf, signedGasAndFeesOs } from '
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
+import { createEffectHistory, nativeWalletLaneKey } from '../wallet/effect-history.mjs';
+import { closeKeyCall } from '../wallet/paid-approval.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
@@ -42,6 +44,10 @@ const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, m
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
  */
 export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued']);
+
+// The wallet answers that mean it refused this write before its key was called. Only they start the proof that frees the wallet; every
+// other code, a missing answer and a thrown error leave the handoff issued.
+const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected']);
 
 // The seller-side SDK producer for this profile emits one exact pay-dem
 // success variant. SettlementEvidence has no artifactType, so its kind is
@@ -148,14 +154,14 @@ export function agreementRequestHash(createRequest) {
   return sha256Hex(canonicalize(createRequest));
 }
 
-/** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan. */
+/** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan, and whether the refused call itself retired it. */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
   const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   const requestHash = plan => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
     { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
   return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), hostRecord: readAgreementDelivery !== undefined,
-    recordNotIssued: plan => recordNotIssued(plan && requestHash(plan)) });
+    recordNotIssued: (plan, refused) => recordNotIssued(plan && requestHash(plan), refused) });
 }
 
 // Inject an atomic journal with async-compatible get(key), put(key,value),
@@ -303,7 +309,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     const permit = await permitFor(request, feeCeilingOs);
     const handoff = await adapter.takeStorageAnchorHandoff(target);
     if (canonicalize(sendRequest(network, input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved');
-    return { handoff, answer: await wallet.request(request, { paidApproval: permit }) };
+    return { handoff, permit, answer: await wallet.request(request, { paidApproval: permit }) };
   }
 
   async function anchor(raw, givenCeilingOs) {
@@ -325,9 +331,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     }
     const limited = { feeCeilingOs, refused: false };
     if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
-    let handoff, answer;
+    let handoff, permit, answer;
     try {
-      if (obtainPaidWritePermit) ({ handoff, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
+      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs));
       else {
         handoff = await adapter.takeStorageAnchorHandoff(target);
         const request = sendRequest(network, input, kind, handoff);
@@ -335,8 +341,10 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
         answer = feeCeilingOs === undefined ? await wallet.request(request) : await wallet.request(request, { feeCeilingOs });
       }
     } catch (error) { if (!limited.refused) throw error; } finally { limitedCreates.delete(input.logicalAddress); }
+    // Refused at the save: the CREATE is signed and the node has seen it, so the handoff stays issued.
     if (limited.refused) return result('rejected', { plan: handoff ?? plan, code: 'write-fee-cap' });
     if (!answer?.success) {
+      if (input.artifactKind === 'Agreement' && REFUSED_BEFORE_KEY_CODES.includes(answer?.error?.code)) handoff = await retireRefused(input, handoff, permit);
       // An unknown outcome remains unknown even when a fixture may have
       // applied it. An explicit later anchor/resume performs readback only.
       // A shutdown cut (OPERATOR_CLOSING) is no decision: nothing was signed,
@@ -356,19 +364,41 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, address); } catch (error) { return observationError(error, plan); }
   }
 
-  // Only for an explicit wallet denial already recorded by the caller. The
-  // adapter holds this wallet's lane lock (the same key the wallet journal
+  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. The signed bytes are recorded before
+  // the node sees them, in the journal of the source that sends them. Unreadable bytes count as signed; an unreadable history throws.
+  async function signedInHistory(plan, address) {
+    const lane = nativeWalletLaneKey(sourceCapability.pins, address), names = ({ content }) => content.to === plan.nativeAddress
+      || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
+    for (const source of new Set([journal, sourceCapability.journal])) {
+      const signed = (await createEffectHistory({ journal: source }).readLane({ lane })).filter((record) => record.state === 'signed' && record.kind !== 'native');
+      if (signed.some((record) => { try { return names(JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'))); } catch { return true; } })) return true;
+    }
+    return false;
+  }
+
+  // The adapter holds this wallet's lane lock (the same key the wallet journal
   // uses), so the lane is read here without re-entering it: any signed record
-  // naming this plan's address or nonce keeps the handoff fenced.
-  async function retireDenied(raw) {
-    const input = snapshot(raw);
+  // naming this plan's address or nonce keeps the handoff fenced. The key is
+  // closed first, so no permit of `holder`'s session signs behind these reads.
+  // A source that sends nothing itself proves nothing by an empty history.
+  async function retireHandoff(input, holder, refusedInCall) {
     const address = owner(input);
-    return adapter.retireDeniedHandoff({ logicalAddress: input.logicalAddress, writer: input.writer, walletAddress: address,
+    return adapter.retireDeniedHandoff({ logicalAddress: input.logicalAddress, writer: input.writer, walletAddress: address, refusedInCall,
       provesUnsigned: async (plan) => {
+        if (typeof sourceCapability.rpc !== 'function' || (holder !== undefined && !closeKeyCall(holder, plan.nativeAddress))) return false;
         const record = await journal.get(laneKey(address));
-        return !record || (record.approved?.logicalAddress !== plan.logicalAddress && record.nonce !== plan.nonce
-          && record.signedTransaction?.content?.nonce !== plan.nonce);
+        if (record && (record.approved?.logicalAddress === plan.logicalAddress || record.nonce === plan.nonce
+          || record.signedTransaction?.content?.nonce === plan.nonce)) return false;
+        return !await signedInHistory(plan, address);
       } });
+  }
+
+  // Only for an explicit wallet denial already recorded by the caller.
+  const retireDenied = async (raw) => retireHandoff(snapshot(raw), wallet.authorizePaidWrite, false);
+
+  // Frees the wallet in the call that saw the refusal. Without the whole proof the handoff stays issued, and the refusal is the answer.
+  async function retireRefused(input, handoff, permit) {
+    try { return { ...handoff, ...await retireHandoff(input, permit ?? wallet.authorizePaidWrite, true) }; } catch { return handoff; }
   }
 
   return { wallet, evidenceMode: mode, keepsFeeLimit, anchor, resume, retireDenied,
