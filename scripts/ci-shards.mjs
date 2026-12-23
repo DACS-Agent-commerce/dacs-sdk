@@ -196,6 +196,7 @@ export const WEIGHTS = {
     "listing-publish-stop.test.mjs": 3.2,
     "listing-stop-after-approval.test.mjs": 0.9,
     "listing-stop-in-recovery.test.mjs": 0.5,
+    "listing-storage-limit.test.mjs": 11,
     "mutant-helper-verdicts.test.mjs": 133,
     "native-delivery-read-bounds.test.mjs": 0.9,
     "native-payment-evidence-consumer.test.mjs": 1,

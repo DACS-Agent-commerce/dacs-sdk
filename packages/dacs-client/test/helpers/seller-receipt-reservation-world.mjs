@@ -39,10 +39,12 @@ export const osText = (value) => value.toString(10);
 
 /**
  * Builds the world. `priceOs`, `payFeeOs` and `anchorFeeOs` are the Agreement price and the buyer's configured ceilings;
- * `capOs` is the buyer's mandate cap. `receipt(agreementHash)` is the `sellerReceipt` member the seller signs into each
+ * `capOs` is the buyer's mandate cap; `feeCeilingOs` is the host's per-write fee ceiling, by default above the Agreement
+ * price plus the network fee, given to both factories. `receipt(agreementHash)` is the `sellerReceipt` member the seller signs into each
  * ordinary answer (return undefined to omit it). Returns the actions and the counted payment effects.
  */
 export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_OS, anchorFeeOs = ANCHOR_FEE_OS, capOs = MANDATE_CAP_OS,
+  feeCeilingOs = '50000000000', createFees = { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, storage = 1, gas = 1,
   receipt = (agreementHash) => ({ agreementHash, reservedMaximumOs: osText(EXACT_SUM_OS) }) } = {}) {
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, price: demText(priceOs) });
   const w = await wireWorld(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt });
@@ -65,7 +67,9 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   p.db.prepare('UPDATE operations SET expires_at = ?, handoff_expires_at = ? WHERE id = ?').run(WALL_CLOCK_EXPIRY, WALL_CLOCK_EXPIRY, p.op.id);
 
   // The buyer's verified Agreement CREATE as its wallet journal keeps it; the commit request carries these exact public bytes.
-  const createContent = { from: w.buyer.address, to: 'stor-agreement', data: ['storageProgram', { metadata: { logicalAddress: anchorAddress, artifactKind: 'Agreement' } }] };
+  const remove = (amount) => ({ type: 'balance', operation: 'remove', account: w.buyer.address, amount });
+  const createContent = { from: w.buyer.address, transaction_fee: createFees,
+    gcr_edits: [remove(storage), { type: 'storageProgram' }, remove(gas), { type: 'nonce', operation: 'add', amount: 1 }], to: 'stor-agreement', data: ['storageProgram', { metadata: { logicalAddress: anchorAddress, artifactKind: 'Agreement' } }] };
   const agreementCreate = { hash: sha256Hex(JSON.stringify(createContent)), content: createContent, signature: { type: 'ed25519', data: '00' } };
   const proof = { proofVersion: '1', chainIdentity: IDENTITY, writer: w.buyer.claim, operation: 'create', signedTransactionHash: demosSignedTransactionProofHash(agreementCreate),
     finalityProofHash: IDENTITY, nativeRead: { programName: logicalToStorageProgramName(anchorAddress), valueHash: IDENTITY, observedAt: 1 } };
@@ -74,7 +78,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     observationDisposition: 'established', observedAt: 1, blockRef: { id: IDENTITY, height: '1', timestamp: 1 }, evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
   const journal = { ...p.config.walletAgreement.journal, entries: async () => [['sr2/adapter/TEST-agreement', { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create',
     logicalAddress: anchorAddress, writer: w.buyer.claim, transactionHash: agreementCreate.hash, hash: made.agreementHash, authorizedTransaction: agreementCreate }]] };
-  const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal } };
+  const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal, bridgeFor: () => hooks.bridge } };
 
   const effects = { payloads: 0, guards: 0, signatures: 0, creates: 0, commitRequests: 0 };
   // The seller: the first commit command creates the commitment, every later one replays the stored answer. `drop`
@@ -98,8 +102,14 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     chain: { readCommitment: async ({ signedProjection }) => (++readback.reads, signedProjection === undefined && !readback.verifiesWithoutAnswer
       ? { status: 'indeterminate', reason: 'the original signed FinalityCommitment CREATE is not available yet; nothing is inferred from its absence', pointer: POINTER_MISSING }
       : { status: 'verified', ...made.summary, anchored: made.anchored, chainSignedCreate: signedProjection }) },
-    exchange: async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
-      agreementRef: { anchor: { kind: 'storage-program', locator: anchorAddress }, contentHash: made.agreementHash }, anchorReceipt } }),
+    async exchange({ anchorAdapter }) {
+      if (hooks.bridge) {
+        const result = await anchorAdapter.anchorAgreement({ logicalAddress: anchorAddress, agreementHash: made.agreementHash, artifact: made.agreement });
+        if (result.disposition !== 'submitted') return { ...result, stage: 'agreement-anchor' };
+      }
+      return { disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
+        agreementRef: { anchor: { kind: 'storage-program', locator: anchorAddress }, contentHash: made.agreementHash }, anchorReceipt } };
+    },
     // The seller's answer to one commit command, counted once per command.
     async answer(route) {
       if (route !== COMMIT_PATH) throw new TypeError(`TEST unexpected seller route ${route}`);
@@ -113,11 +123,9 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     },
   };
   // `networkFee` answers the chain's fee read: the OS a Pay debits beyond its price (gas and node fees).
-  const hooks = { beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS };
+  const hooks = { bridge: null, beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS };
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressNonce: async () => { await hooks.beforeNonce(); return HANDOFF_NONCE_FENCE; }, getTransactionFees: () => hooks.networkFee() };
-  // The host's per-write fee ceiling, above the Agreement price plus the network fee, given to both factories.
-  const feeCeilingOs = '50000000000';
   const verifier = { verify: async () => ({ transactable: true, contentHash: made.pin.contentHash, price: { amountOs: osText(priceOs) },
     payee: agreementTerms(made.agreement).payee, checks: [], evidence: { chainMode: 'TEST' } }) };
   let approvals = 0;
@@ -144,13 +152,14 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const counted = (result) => { if (result?.payload) effects.payloads++; return result; };
   const get = () => p.get();
   return {
-    w, p, made, seller, readback, effects, hooks, signedResponses, get,
+    w, p, made, seller, readback, effects, hooks, signedResponses, get, journal,
     get protocol() { return protocol; },
     get service() { return service; },
     /** Sends the buyer's signed Agreement on: the exchange anchors it and the seller is asked to commit. */
     commit: () => act(() => protocol.submitAgreement(get())),
     /** The buyer's explicit retry of the purchase's stored next step. */
     retry: () => act(() => protocol.recheck(get())),
+    cancel: () => act(() => service.cancel({ accountId: p.op.accountId, operationId: p.op.id })),
     approve: () => act(async () => counted(await service.approve({ operationId: p.op.id, token: token(), challengeId: 'TEST-challenge', signature: 'TEST-approval' }))),
     prepareHandoff: () => act(async () => counted(await service.prepareHandoff({ operationId: p.op.id, token: token() }))),
     /** Asks for the one-time wallet guard; the wallet signs the guard it is given. */

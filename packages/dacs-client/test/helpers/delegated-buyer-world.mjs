@@ -28,6 +28,7 @@ const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtoc
   OperationError, PAID_WRITE_FEE_CEILING_OS } = await import('../../src/index.mjs');
 const { createProtocolPurchases: createInternalProtocolPurchases, createSellerRequestRecords, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
 const { bindHostStop } = await import('../../src/host-stop.mjs');
+const { signedGasAndFeesOs } = await import('../../src/wallet/signed-write-fees.mjs');
 const { createSellerHttpsConnector } = await import('../../src/dacs/seller-https-connector.mjs');
 const { createNativePaymentEvidenceConsumer, createPurchaseChallenges } = await import('../../src/index.mjs');
 const { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -162,17 +163,19 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     if (canonicalize(kept) !== canonicalize(artifact)) throw new Error('TEST the seller keeps another Agreement than the buyer anchors');
   };
   // The buyer's CREATE binds the source as the shipped artifact anchor binds a CREATE.
-  const writeAgreement = async (id, wanted) => {
+  const writeAgreement = async (id, wanted, limitOs) => {
     await takeIn(id, wanted);
     await heldAnchor(wanted);
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
+    const cost = signedGasAndFeesOs(signed.content.transaction_fee);
+    if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
     node.apply(signed);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
       transactionHash: signed.hash, hash: wanted.receiptContentHash, authorizedTransaction: signed });
     return { status: 'native-read-visible', artifact: wanted.artifact, receipt: agreementReceipt(node, signed, wanted) };
   };
-  const anchored = async (id, wanted) => {
-    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted));
+  const anchored = async (id, wanted, limitOs) => {
+    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted, limitOs));
     return structuredClone(answers.get(wanted.logicalAddress));
   };
   // The armed hold of the next Agreement write: it waits after the seller's intake and before the node write, until released.
@@ -192,7 +195,8 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     const error = await hold.released;
     if (error !== undefined) throw error;
   };
-  const bridgeFor = (operation) => ({ anchor: (wanted) => anchored(operation.id, wanted), resume: (wanted) => anchored(operation.id, wanted),
+  // The bridge keeps the fee limit it is given: a CREATE that costs more is never applied to the node.
+  const bridgeFor = (operation) => ({ keepsFeeLimit: () => true, anchor: (wanted, limitOs) => anchored(operation.id, wanted, limitOs), resume: (wanted) => anchored(operation.id, wanted),
     verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') });
 
   const reader = source.chainReader();
@@ -414,7 +418,8 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     if (!anchored.has(logicalAddress)) anchored.set(logicalAddress, receipt);
     return { status: 'native-read-visible', artifact, receipt: anchored.get(logicalAddress) };
   };
-  const agreementWallet = { anchor: anchorVisible, resume: anchorVisible,
+  // It pays no fee, so it keeps every fee limit.
+  const agreementWallet = { keepsFeeLimit: () => true, anchor: anchorVisible, resume: anchorVisible,
     verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') };
   const chain = paidSide?.chain ?? { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };

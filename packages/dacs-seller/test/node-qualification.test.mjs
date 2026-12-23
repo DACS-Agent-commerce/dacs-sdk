@@ -335,7 +335,7 @@ test('an oversized, malformed or wrongly shaped evidence or build answer is refu
     assert.equal(refusal.details, 'node_build_unverified', label);
   }
   assert.equal(node.reads.filter((read) => read === 'getNetworkInfo').length, 0, 'no refused evidence reached the node version read');
-  for (const [label, response] of [['a null nodeVersion', { chainId: 1, nodeVersion: null }], ['a version list', { nodeVersion: ['0.9.9 RC'] }], ['a numeric version', { nodeVersion: { version: 1 } }],
+  for (const [label, response] of [['a null nodeVersion', { chainId: 1, nodeVersion: null }], ['a version list', { nodeVersion: [RECORDED_REVIEWED_BUILD.reportedVersion] }], ['a numeric version', { nodeVersion: { version: 1 } }],
     ['an overlong version', { nodeVersion: { version: 'v'.repeat(65) } }]]) {
     replyTo(node, 'getNetworkInfo', () => jsonResponse(ok(response)));
     assert.equal((await refusalOf(assertQualifiedDeployment({ phase: 'preflight', ...inputs }))).details, 'node_build_unverified', label);

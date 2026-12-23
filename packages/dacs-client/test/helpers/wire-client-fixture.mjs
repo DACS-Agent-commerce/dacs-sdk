@@ -121,7 +121,8 @@ export async function startWorld(t, { listing = {}, effectClock } = {}) {
 }
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
 // delegatedCommandsFor, when given, is the transport's delegated resolver: the purchase then sends seller commands through it.
-export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor } = {}) {
+// walletJournal: the paid purchase's wallet journal (default: an empty one that refuses every write).
+export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor, walletJournal } = {}) {
   const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
   const { createProtocolPurchases } = await import('../../src/index.mjs');
   let policies = 0;
@@ -147,7 +148,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../../src/devnet-demo/commitment-consumer.mjs');
     const { NATIVE_AGREEMENT_PAYMENT } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
     const { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
-    const journal = {
+    const journal = walletJournal ?? {
       get: async () => null, put: async () => {
         throw Error('unexpected wallet write');
       }, entries: async () => {
@@ -170,7 +171,8 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     });
     const authority = 'TEST-RUN-wire000000';
     config.nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
-    config.walletAgreement = { sourceCapability, rpcUrl: w.local.endpoint, journal, bridgeFor: () => ({}), network: 'testnet' };
+    // The stand-in bridge sends nothing, so no write of it can cost more than the limit.
+    config.walletAgreement = { sourceCapability, rpcUrl: w.local.endpoint, journal, bridgeFor: () => ({ keepsFeeLimit: () => true }), network: 'testnet' };
     config.nativeAgreementPayment = sourceCapability;
     config.nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: w.local.endpoint, sourceCapability });
     Object.assign(terms.protocol, {

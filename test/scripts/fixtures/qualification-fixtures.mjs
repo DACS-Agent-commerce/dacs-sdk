@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import { QUALIFIED_NODE_BUILDS } from "../../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { DEPLOYMENT_OBSERVED_AT } from "../../../packages/dacs-seller/test/helpers/recorded-testnet-node.mjs";
 import { encodeNodeQualificationRecord } from "../../../scripts/node-qualification-record.mjs";
 import { nodeEvidenceFs, PLUGIN_NAMES, resultFileName } from "../../../scripts/produce-qualification-manifest.mjs";
 import { REQUIRED_QUALIFICATION_RESULTS } from "../../../scripts/qualification-manifest.mjs";
@@ -75,7 +76,7 @@ export async function frozenSet({ model, root = "/work" } = {}) {
   const operations = REQUIRED_QUALIFICATION_RESULTS.filter((kind) => kind.startsWith("node-operation:")).map((kind) => kind.slice("node-operation:".length));
   writeFile(inputs.nodeRecordPath, encodeNodeQualificationRecord({ schema: "dacs-node-qualification-record/v1", version: build.reportedVersion,
     reviewedRebuildSha256: build.artifactSha256, chainIdentity: build.chainIdentity, liveProof: { kind: "live-node-qualification-observation/v1", authorityClass: "live",
-      commit: build.commit, qualifiedOperations: operations, evidenceDigest: digest("sha256", "live evidence"), evidenceObservedAt: 1795759768000, observedAt: 1795759828000 } }));
+      commit: build.commit, qualifiedOperations: operations, evidenceDigest: digest("sha256", "live evidence"), evidenceObservedAt: DEPLOYMENT_OBSERVED_AT, observedAt: DEPLOYMENT_OBSERVED_AT + 60_000 } }));
   const identities = await readFrozenIdentities(inputs, fs);
   const graphs = await qualificationGraphIdentities({ provenance: identities.provenance, receiptsDirectory, evidenceDirectory }, fs);
   const bindings = recordBindings(identities, graphs);

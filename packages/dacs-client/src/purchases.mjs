@@ -27,8 +27,11 @@
 // finalized commitment is read back, re-read it before approval and before
 // handoff, and continue after settled_verified with the seller's payment
 // claim, DACS-4 evidence, delivery and DACS-5 copies (operation.state.protocol).
-// All approval and payment handoffs, including legacy purchases without
-// terms.protocol, are held while the package's purchase-action admission is held.
+// prepare refuses a purchase without the Agreement mode, and a stored purchase
+// that is not a native Agreement purchase is never approved or handed out; one
+// whose payment was already handed out is only read back.
+// All approval and payment handoffs are held while the package's
+// purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
@@ -39,7 +42,7 @@ import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
 import { OutboundError } from './util/http.mjs';
-import { nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
+import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
 import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
@@ -49,9 +52,10 @@ import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLan
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
 import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
-import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, CREATE_STORAGE_RESERVE_OS } from './public-admission.mjs';
+import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
+import { purchaseShowsPayment } from './devnet-demo/issued-readback.mjs';
 
 // A wrapped protocol call that refuses admission never ran its original: it is no
 // protocol outcome, so the catches below neither record nor convert it.
@@ -112,7 +116,8 @@ export const OBSERVATION_LIMITS = Object.freeze({
 export const BLOCKS_PURCHASE = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'publication_handoff'];
 // An uncertain publication no longer blocks handoff, but still reserves its old nonce.
 const SUPERSESSION_STATES = [...BLOCKS_PURCHASE, 'publication_uncertain'];
-// The native payment states protocolRecheck recovers a payment from, and the source it records for a pointer it attaches.
+// The statuses of a payment handed out and not yet settled. protocolRecheck recovers a native one from them, with the source it
+// records for a pointer it attaches; a purchase of any other kind is only read back in them.
 const RECOVERABLE = new Set(['payment_handoff', 'payment_uncertain', 'broadcast_reported']);
 const RECOVERED_SOURCE = 'retained-native-journal';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; nothing was written or sent`);
@@ -125,6 +130,10 @@ export const PURCHASE_TERMINAL_STATUSES = TERMINAL;
 // purchase after settled_verified keeps its link only for the counter-signature.
 export const ACTIONABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']);
 const linkable = (operation) => ACTIONABLE.has(operation.status) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
+// Approval and handout need a native Agreement purchase; any other stored purchase is refused, whatever its status.
+function assertNativeAgreement(operation) {
+  if (!usesNativeAgreementPayment(operation)) throw new OperationError('agreement_required', 'this purchase was not prepared with the DACS Agreement mode, so it is not approved or paid; cancel it if it was never handed to a wallet, and prepare a new one with the Agreement mode');
+}
 const validIncludedAt = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 const demAmount = (os) => {
   const fraction = (os % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
@@ -134,9 +143,9 @@ const demAmount = (os) => {
 export const PURCHASE_STATUS_HELP = {
   agreement_pending: 'Open the approval link to review and sign the DACS Agreement with your wallet. Nothing is paid until the seller\'s finalized commitment is read back and you approve the payment.',
   agreement_rejected: 'The DACS Agreement was refused, could not be bound to these terms, or its commitment did not verify. Nothing was paid. Prepare a new purchase if you still want it.',
-  awaiting_approval: 'Open the approval link and approve the exact terms with your wallet.',
-  approved: 'Approved; the portal is preparing the wallet transaction (re-open the link to continue).',
-  payment_handoff: 'The exact transfer was handed to your wallet. Confirm it there; the portal reports the result.',
+  awaiting_approval: 'Open the approval link and approve the exact terms with your wallet. A purchase prepared without the Agreement mode is refused with agreement_required: cancel it and prepare a new one with that mode.',
+  approved: 'Approved; the portal is preparing the wallet transaction (re-open the link to continue). A purchase prepared without the Agreement mode is refused with agreement_required: cancel it and prepare a new one with that mode.',
+  payment_handoff: 'The exact transfer was handed to your wallet once. Confirm it there; the portal reports the result. It is only read back from now on and never handed out again.',
   broadcast_reported: 'Your wallet reported a transaction. Waiting for the configured Demos RPC node to report it included (call verify_deal).',
   payment_uncertain: 'The payment is unresolved. Retry is blocked; provide the transaction hash from your wallet history to verify_deal.',
   settled_verified: 'The configured Demos RPC node reports an included transfer matching the approved payer, payee, amount and reserved nonce slot. One node’s view only: not finality, not a purchase-specific receipt (a native DEM transfer carries no purchase commitment), and it does not trigger service fulfillment.',
@@ -147,6 +156,9 @@ export const PURCHASE_STATUS_HELP = {
   superseded: 'This wallet nonce slot was consumed by a transaction that settled another of your operations, so this purchase can never be paid. Nothing was charged for it.',
   cancelled: 'Cancelled while the buyer wallet nonce proved the payment slot was not consumed, or (a payment handed to a wallet, with the nonce-slot gate on) once another transaction took the slot. A later confirmed read of the old transfer can still settle it.',
 };
+
+// The next step once the wallet's report left a purchase at payment_handoff: its one handoff is used, so nothing is left to confirm.
+const HANDOFF_NOT_ISSUED_HELP = 'Your wallet did not make this payment, and no payment was sent. This purchase blocks your wallet\'s next purchase until it is cancelled (cancel_wallet_handoff). If you still want it, prepare a new purchase after that.';
 
 // A native payment with the settlement terms of a cancelled purchase's payment
 // is never offered for signing (prepareHandoffCore); the portal shows this.
@@ -238,7 +250,7 @@ function hasUniqueJobIdIndex(db) {
 // signs refuses first while purchase actions are held.
 // `stopped` is the host's synchronous stop check (host-stop.mjs): those actions also refuse while it answers stopped.
 // A service given a `protocol` must carry the function that protocol was built with; a service with none may carry its own.
-// `feeCeilingOs` is the host's per-write fee ceiling: each payment handoff, re-offer and cancel release is checked against it
+// `feeCeilingOs` is the host's ceiling for each write and the purchase total: each payment handoff and cancel release is checked against it
 // before it is saved or offered, and a missing or malformed ceiling refuses that write.
 export function createPurchaseService({ db, config, ops, coordinates, accounts, verifier, chain, challenges, protocol = null, now = () => Date.now(), logger = null, store, purposes, chainReadTimeoutMs = 8000, generateJobId = generateCanonicalJobId, stopped, feeCeilingOs }, diagnostic = () => false) {
   const hostStop = createHostStop(stopped);
@@ -293,14 +305,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
-  // Returns the network fee it read, or undefined when `mode` asks for no read.
-  async function assertBuyerFunds(wallet, price, mode) {
-    if (!mode) return undefined;
+  // Returns the network fee it read.
+  async function assertBuyerFunds(wallet, price) {
     let balance, fee;
     try {
-      [balance, fee] = await Promise.all([chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding }), chain.getTransactionFees()]);
+      [balance, fee] = await Promise.all([chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding }), chain.getTransactionFees({ refuseAdditionalFee: true })]);
       if (typeof balance !== 'bigint' || balance < 0n || typeof fee !== 'bigint' || fee < 0n) throw new Error('invalid funds read');
     } catch (error) {
+      if (error?.code === ADDITIONAL_FEE_UNSUPPORTED) throw new OperationError(ADDITIONAL_FEE_UNSUPPORTED, 'The network asks for an additional fee, which the buyer wallet does not pay. The purchase cannot start while it does; no seller write or wallet approval was requested.');
       // The refusal stays generic; the operator log keeps the cause (kind,
       // code and message only, with any hex address in the message elided).
       logger?.warn('buyer_funds_read_failed', { kind: error?.kind ?? null, errorCode: error?.code ?? null, message: String(error?.message ?? error).replace(/0x[0-9a-f]{8,}/gi, '0x…') });
@@ -308,7 +320,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     // The native wallet bounds CREATE artifacts at 24 KiB, charged per 10 KiB.
     // Reserve all three chunks before Vet supplies the Agreement's exact bytes.
-    const buyerFees = mode === OFFLINE_AGREEMENT_MODE ? 2n * fee + BigInt(CREATE_STORAGE_RESERVE_OS) : fee;
+    const buyerFees = expectedPurchaseChargeOs(fee);
     const required = BigInt(price.amountOs) + buyerFees;
     if (balance < required) throw buyerFundingError(new OperationError('buyer_balance_insufficient', `The buyer balance does not cover the purchase price plus buyer fees. Required ${demAmount(required)} DEM (${price.amount} DEM price + ${demAmount(buyerFees)} DEM buyer fee reserve); available ${demAmount(balance)} DEM. Fund the buyer wallet before continuing; no seller write or wallet approval was requested.`, { balanceOs: balance.toString(), priceOs: price.amountOs, buyerFeesOs: buyerFees.toString(), requiredOs: required.toString() }), { wallet, price, config, network: chain.network });
     return fee;
@@ -424,10 +436,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   async function prepare({ accountId, listingId, version, seller, idempotencyKey, walletAddress, protocol: mode }) {
     assertPurchaseOpen();
+    if (mode === undefined) throw new OperationError('agreement_required', `a purchase needs the DACS Agreement mode: call prepare with protocol '${OFFLINE_AGREEMENT_MODE}'; nothing was prepared`);
     const wallet = selectWallet(accountId, walletAddress);
     protocol?.assertBuyerAccess?.(wallet);
-    // A legacy request hashes exactly as before; a DACS request adds its mode.
-    const request = { listingId, version, seller, wallet, ...(mode ? { protocol: mode } : {}) };
+    const request = { listingId, version, seller, wallet, protocol: mode };
     // Idempotent replay first: the same key and request return the same
     // operation without re-verifying or being blocked by its own state.
     const existing = ops.findByKey(accountId, 'purchase', idempotencyKey);
@@ -438,8 +450,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const operation = expireIfNeeded(existing);
       return { operation, created: false, approvalUrl: linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null, verification: null };
     }
-    if (mode !== undefined && ![OFFLINE_AGREEMENT_MODE].includes(mode)) throw new OperationError('invalid_protocol', `unknown purchase protocol ${mode}`);
-    if (mode && !protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was prepared');
+    if (mode !== OFFLINE_AGREEMENT_MODE) throw new OperationError('invalid_protocol', `unknown purchase protocol ${mode}`);
+    if (!protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was prepared');
     assertNoUnresolved(wallet);
     assertPurchaseLimits(accountId, wallet, '', true);
     const verification = await verifier.verify({ listingId, version, seller });
@@ -448,9 +460,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     if (verification.payee === wallet) throw new OperationError('self_purchase', 'the buyer wallet is the seller wallet');
     const domain = await currentDomain();
-    const dacs = mode ? await protocol.prepareTerms({ verification, domain, mode }) : null;
-    await assertBuyerFunds(wallet, verification.price, mode);
-    const nonceFence = dacs ? await readAnchorNonceFence(wallet) : null;
+    const dacs = await protocol.prepareTerms({ verification, domain, mode });
+    await assertBuyerFunds(wallet, verification.price);
+    const nonceFence = await readAnchorNonceFence(wallet);
     const preparedAt = new Date(now()).toISOString();
     const approvalExpiresAt = new Date(now() + approvalTtlMs).toISOString();
     const terms = {
@@ -466,22 +478,22 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       preparedAt,
       approvalExpiresAt,
     };
-    // A protocol purchase's state starts with its anchor write record, built for the job id of each insert attempt.
+    // The protocol state starts with the anchor write record, built for the job id of each insert attempt.
     const protocolState = (jobId) => ({ ...dacs.state, anchorWrite: buildAnchorWrite({ network: domain.network, from: wallet, nonceFence, jobId }) });
     const createWith = (jobId) => {
-      const stored = dacs ? { ...terms, protocol: { ...dacs.terms, jobId } } : terms;
+      const stored = { ...terms, protocol: { ...dacs.terms, jobId } };
       return ops.createIdempotent({
         accountId,
         kind: 'purchase',
         idempotencyKey,
         request,
-        status: dacs ? 'agreement_pending' : 'awaiting_approval',
+        status: 'agreement_pending',
         subjectId: `${seller}/${listingId}/v${version}`,
         terms: stored,
         termsHash: contentHash(stored),
-        ...(dacs ? { jobId } : {}),
+        jobId,
         expiresAt: approvalExpiresAt,
-        state: { ...(config.sellerIdentities === 'on' ? { sellerDisplayName: verification.listing.seller.displayName?.slice(0, 200) } : {}), preparedVerification: { checks: verification.checks, evidence: verification.evidence }, ...(dacs ? { protocol: protocolState(jobId) } : {}) },
+        state: { ...(config.sellerIdentities === 'on' ? { sellerDisplayName: verification.listing.seller.displayName?.slice(0, 200) } : {}), preparedVerification: { checks: verification.checks, evidence: verification.evidence }, protocol: protocolState(jobId) },
       });
     };
     const { operation, created, handoffToken } = transaction(db, () => {
@@ -490,7 +502,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         assertNoUnresolved(wallet);
         assertPurchaseLimits(accountId, wallet, '', true);
       }
-      return dacs ? createReservingJobId(createWith) : createWith();
+      return createReservingJobId(createWith);
     });
     return { operation: expireIfNeeded(operation), created, approvalUrl: portalUrl(operation, handoffToken), verification };
   }
@@ -511,9 +523,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return found;
   }
 
-  const nextFor = (operation, chainMode) => diagnostic()
-    ? diagnosticPurchaseNext(operation)
-    : purchaseNext(operation, chainMode);
+  const nextFor = (operation, chainMode) => {
+    if (diagnostic()) return diagnosticPurchaseNext(operation);
+    const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
+    return neverPaid ? HANDOFF_NOT_ISSUED_HELP : purchaseNext(operation, chainMode);
+  };
   const protocolFor = operation => (diagnostic() ? diagnosticProtocolView : protocolView)(operation,
     { now, enabled: config.deliveryDeadlineWatch === 'on' });
 
@@ -632,6 +646,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertPurchaseOpen();
     let operation = portalOperation(operationId, token);
     assertAgreementPaymentHeld(operation);
+    assertNativeAgreement(operation);
     if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
     assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
@@ -659,7 +674,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // handoff gate below re-reads fresh before any payment. With
     // DACS_READBACK_CACHE=1 its Agreement read re-checks the current program
     // state but reuses this purchase's authenticated transaction and block.
-    if (operation.terms.protocol) await protocolGate(operation, 'pre-approval');
+    await protocolGate(operation, 'pre-approval');
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: approvalBinding(operation) });
   }
 
@@ -679,6 +694,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertPurchaseOpen();
     const operation = portalOperation(operationId, token);
     assertAgreementPaymentHeld(operation);
+    assertNativeAgreement(operation);
     if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     const expected = { ...approvalBinding(operation), address: operation.terms.buyer.wallet };
     transaction(db, () => {
@@ -690,57 +706,32 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return prepareHandoff({ operationId, token });
   }
 
+  // A payment is handed out once and then only read back: its payload is never returned again, whatever the wallet's nonce says.
+  function readbackOnly(operation) {
+    ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: coordinates.get(operation.id).payloadHash });
+    return { operation, payload: null, refused: 'native_payment_already_issued' };
+  }
+
   // Re-verify the listing and the bound network, fence the buyer nonce, and
-  // save coordinates BEFORE the payload leaves the server. Re-entry returns the
-  // same payload only while the nonce fence proves nothing was consumed and
-  // the configured RPC is still the bound network.
+  // save coordinates BEFORE the payload leaves the server, once per purchase.
   async function prepareHandoff({ operationId, token }) {
     assertPurchaseOpen();
     const operation = portalOperation(operationId, token);
-    if (usesNativeAgreementPayment(operation)) return protocol.withNativePaymentLane(operation, () => prepareHandoffCore({ operationId, token }));
-    return prepareHandoffCore({ operationId, token });
+    assertAgreementPaymentHeld(operation);
+    if (!usesNativeAgreementPayment(operation) && RECOVERABLE.has(operation.status)) return readbackOnly(operation);
+    assertNativeAgreement(operation);
+    return protocol.withNativePaymentLane(operation, () => prepareHandoffCore({ operationId, token }));
   }
   async function prepareHandoffCore({ operationId, token }) {
     let operation = portalOperation(operationId, token);
-    assertAgreementPaymentHeld(operation);
     const t = operation.terms;
-    if (operation.status === 'payment_handoff') {
-      const coords = coordinates.get(operation.id);
-      if (usesNativeAgreementPayment(operation)) {
-        ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: coords.payloadHash });
-        return { operation, payload: null, refused: 'native_payment_already_issued' };
-      }
-      try {
-        await assertBoundDomain(operation);
-      } catch (error) {
-        if (!(error instanceof OperationError)) throw error;
-        // Not re-issued; the status stays open because the old payload may still land.
-        ops.record(operation.id, 'handoff_refused', { reason: error.code });
-        return { operation, payload: null };
-      }
-      const nonce = await chain.getAddressNonce(t.buyer.wallet);
-      if (nonce === coords.nonceFence) {
-        // The host's fee ceiling is read again for the re-offered payload.
-        await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
-        if (t.protocol) {
-          try {
-            await protocolGate(operation, 'handoff-reissue');
-          } catch (error) {
-            if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
-            return { operation, payload: null, refused: error.code };
-          }
-        }
-        coordinates.countHandoff(operation.id);
-        ops.record(operation.id, 'handoff_reissued', { nonce });
-        return { operation, payload: coords.payload, expectedNonce: coords.expectedNonce };
-      }
-      operation = move(operation, 'payment_uncertain', { reason: 'buyer nonce advanced without a reported transaction', nonce, fence: coords.nonceFence });
-      return { operation, payload: null };
-    }
+    if (operation.status === 'payment_handoff') return readbackOnly(operation);
     if (operation.status !== 'approved') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     // A network fee over the host's ceiling saves, moves and offers nothing.
-    // A native payment's seller receipt is checked against this same fee read below.
+    // The seller receipt is checked against this same fee read below.
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
+    const limit = paymentFeeCeilingOs(operation, feeCeilingOs);
+    assertWithinFeeCeiling(limit, networkFeeOs);
     // Authoritative: always a fresh chain readback, never the preflight's.
     const recheck = await verifier.verify({ listingId: t.listing.listingId, version: t.listing.version, seller: t.seller.claim, purchaseId: operation.id, fresh: true });
     if (!recheck.transactable || recheck.contentHash !== t.listing.contentHash || recheck.price?.amountOs !== t.price.amountOs || recheck.payee !== t.seller.payee) {
@@ -757,24 +748,20 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // No handoff before a fresh independent commitment readback; the payload
     // below pays exactly the committed payee and amount (checked equal to the
     // prepared terms by the readback). Nothing was sent, so it stays approved.
-    if (t.protocol) {
-      try {
-        await protocolGate(operation, 'handoff');
-      } catch (error) {
-        if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
-        ops.record(operation.id, 'handoff_refused', { reason: error.code });
-        return { operation, payload: null, refused: error.code };
-      }
+    try {
+      await protocolGate(operation, 'handoff');
+    } catch (error) {
+      if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
+      ops.record(operation.id, 'handoff_refused', { reason: error.code });
+      return { operation, payload: null, refused: error.code };
     }
-    // A native payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
-    if (usesNativeAgreementPayment(operation)) {
-      try {
-        protocol.assertSellerReceiptReservation(operation, networkFeeOs);
-      } catch (error) {
-        if (!(error instanceof OperationError)) throw error;
-        ops.record(operation.id, 'handoff_refused', { reason: error.code });
-        return { operation, payload: null, refused: error.code };
-      }
+    // The payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
+    try {
+      protocol.assertSellerReceiptReservation(operation, networkFeeOs);
+    } catch (error) {
+      if (!(error instanceof OperationError)) throw error;
+      ops.record(operation.id, 'handoff_refused', { reason: error.code });
+      return { operation, payload: null, refused: error.code };
     }
     const nonceFence = await chain.getAddressNonce(t.buyer.wallet);
     const expectedNonce = nonceFence + 1;
@@ -794,7 +781,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // stays approved, to be cancelled and prepared again. The source's records
     // are read under this payer's workflow and payment-lane locks, which every
     // cancellation that writes them also holds.
-    if (usesNativeAgreementPayment(operation) && await protocol.nativePaymentTermsCancelled(operation, payload)) {
+    if (await protocol.nativePaymentTermsCancelled(operation, payload)) {
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
@@ -804,19 +791,25 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const existing = coordinates.get(operation.id);
       if (existing) return existing;
       // The row this transaction writes, not the snapshot checked above, must still carry a usable receipt.
-      if (usesNativeAgreementPayment(operation)) protocol.assertSellerReceiptReservation(ops.get(operation.accountId, operation.id), networkFeeOs);
+      protocol.assertSellerReceiptReservation(ops.get(operation.accountId, operation.id), networkFeeOs);
       assertNoUnresolved(t.buyer.wallet, operation.id);
       const consumed = coordinates.walletConsumedSenderNonce(t.buyer.wallet, t.network, expectedNonce)
         .find(({ operationId }) => sameDomain(ops.get(operation.accountId, operationId)?.terms.domain, t.domain));
       if (consumed) throw new OperationError('nonce_readback_unavailable', 'a verified payment consumed this nonce while handoff was being prepared; retry the handoff to read the current nonce', { operationId: consumed.operationId });
       const saved = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: t.network, from: t.buyer.wallet, nonceFence, expectedNonce, target: t.seller.payee, amountOs: t.price.amountOs, payload });
       issued = true;
-      // A native handoff also binds the seller commitment it was verified against, as saved, for later readback.
-      const witness = usesNativeAgreementPayment(operation) ? { sellerCommitmentWitness: sellerCommitmentWitness(ops.get(operation.accountId, operation.id).state.protocol.commitment) } : {};
-      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), ...witness } });
+      // The handoff also binds the seller commitment it was verified against, as saved, for later readback.
+      const witness = sellerCommitmentWitness(ops.get(operation.accountId, operation.id).state.protocol.commitment);
+      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
       return saved;
     });
-    return { operation: ops.get(operation.accountId, operation.id), payload: usesNativeAgreementPayment(operation) && !issued ? null : coords.payload, expectedNonce };
+    return { operation: ops.get(operation.accountId, operation.id), payload: issued ? coords.payload : null, expectedNonce,
+      ...(issued ? { paymentFeeCeilingOs: limit } : {}) };
+  }
+
+  // Whether the recovery lookup protocolRecheck uses proves that this handoff's signed bytes never left (decideWalletRelease).
+  async function noPaymentIssued(operation) {
+    try { return (await protocol.readIssuedPaymentForHandoff(operation)).status === 'none'; } catch { return false; }
   }
 
   // Wallet result from the portal. A hash is only a pointer for verification.
@@ -853,7 +846,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The wallet's error code (portal.js) is the page's word: recorded, and
       // never trusted alone.
       const code = typeof walletErrorCode === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(walletErrorCode) ? walletErrorCode : null;
-      ops.record(operation.id, 'wallet_error', { message: String(walletError).slice(0, 200), ...(code ? { code } : {}) });
+      ops.record(operation.id, 'wallet_error', { message: String(walletError).slice(0, 200), ...(code ? { code } : {}), ...(txHash ? { hashNamed: true } : {}) });
       if (usesNativeAgreementPayment(operation)) {
         // A cancellation with this handoff's settlement terms appeared after
         // the handoff (one before it is refused there): the operator's source
@@ -870,11 +863,25 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', gate: refused.refusal?.gate ?? null });
             return { operation, verification: null };
           }
+          // The buyer declined, or the payment stopped before its signed bytes were used: the purchase stays payment_handoff.
+          // That frees nothing: cancel decides again under the payer's lane lock, and the source then refuses the transfer for
+          // good. A purchase that moved on during the lookup, as when its hash arrived, is answered as it is now.
+          const neverLeft = await noPaymentIssued(operation);
+          operation = ops.get(operation.accountId, operation.id);
+          if (neverLeft && operation.status === 'payment_handoff') {
+            ops.record(operation.id, 'handoff_not_issued', { ...(code ? { code } : {}) });
+            return { operation, verification: { outcome: 'no_transaction_reported' } };
+          }
         }
         if (operation.status === 'payment_handoff') operation = move(operation, 'payment_uncertain', { reason: 'one-time native wallet delivery returned an error; readback only' });
         if (txHash) return continueProtocol(await attachHashAndVerify(operation, txHash, 'portal-wallet-error'));
       }
       return { operation, verification: null };
+    }
+    // The page says the wallet sent the payment, so a hash nobody can read still counts as one that was named (purchaseShowsPayment).
+    try { canonicalHash(txHash); } catch (error) {
+      if (txHash) ops.record(operation.id, 'wallet_hash_unreadable', { hashNamed: true });
+      throw error;
     }
     return continueProtocol(await attachHashAndVerify(operation, txHash, 'portal'));
   }
@@ -1679,9 +1686,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (operation.status === 'agreement_pending' && !operation.state.protocol.planned) {
       assertPurchaseLimits(operation.accountId, operation.terms.buyer.wallet, operation.id);
       await assertBoundDomain(operation);
-      const fee = await assertBuyerFunds(operation.terms.buyer.wallet, operation.terms.price, OFFLINE_AGREEMENT_MODE);
+      const fee = await assertBuyerFunds(operation.terms.buyer.wallet, operation.terms.price);
       // Both paid writes ahead, the Agreement CREATE and the payment, pay this network fee; it must fit the host's ceiling before the first is made.
       assertWithinFeeCeiling(feeCeilingOs, fee);
+      assertWithinFeeCeiling(feeCeilingOs, expectedPurchaseChargeOs(fee));
       const current = protocolOperation(operationId, token);
       if (current.status !== operation.status) throw new OperationError('invalid_state', `purchase is ${current.status}`);
       assertPurchaseLimits(current.accountId, current.terms.buyer.wallet, current.id);
@@ -1753,7 +1761,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function recoverFromRecords(operation, coords) {
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
-    const found = await protocol.readIssuedPaymentForHandoff(operation, coords);
+    const found = await protocol.readIssuedPaymentForHandoff(operation);
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
     if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
@@ -1846,23 +1854,27 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             }
           }
         }
-        // A wallet decline signs nothing. Cancel only a handoff whose bound
-        // chain nonce and retained source journal both prove nothing was sent;
-        // otherwise the native payment stays readback-only. The operator's
-        // source decides under the payer's lane lock and keeps the cancelled
-        // transfer durably, so it is never sent; once the source, in any
-        // process, has claimed it (a signature lease naming it, or later) the
-        // purchase is not cancelled: the wallet may be signing or sending it.
-        // The claim is asked first, with no network read (a live lease holds
-        // the source's connection), and again under the lock.
-        if (operation.status === 'payment_handoff' && typeof protocol?.cancelNativePayment === 'function') {
+        // Cancel only a handoff whose signed bytes provably never left the
+        // wallet's process (decideWalletRelease, asked by cancelNativePayment
+        // before the locks and under the payer's lane lock); otherwise the
+        // native payment stays readback-only. The operator's source then keeps
+        // the cancelled transfer durably, so it is never sent. Once the
+        // source, in any process, has claimed it (a signature lease naming it,
+        // or later) the purchase is not cancelled: the wallet may be signing or
+        // sending it. The claim is asked first, with no network read (a live
+        // lease holds the source's connection), and again under the lock.
+        // A purchase left uncertain by a wallet error or a cancel that met a
+        // live claim is decided the same way; one with a saved hash is not.
+        if (typeof protocol?.cancelNativePayment === 'function' && !coords.reportedTxHash) {
           let claimed = await protocol.nativePaymentClaimed(operation, coords);
           if (!claimed) {
             await assertBoundDomain(operation);
             const nonce = await chain.getAddressNonce(operation.terms.buyer.wallet);
-            const held = nonce === coords.nonceFence ? await protocol.cancelNativePayment(operation, coords) : { cancelled: false, claimed: null };
+            const held = await protocol.cancelNativePayment(operation, coords, nonce);
             if (held.cancelled) {
-              const ended = move(operation, 'cancelled', { reason: 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer', nonceFence: coords.nonceFence });
+              // A hash reported while the source decided keeps the purchase open; the source refuses its own send of it either way.
+              const ended = transaction(db, () => (purchaseShowsPayment(coordinates.get(operation.id), ops.history(operation.id)) ? ops.get(operation.accountId, operation.id)
+                : move(operation, 'cancelled', { reason: 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer', nonceFence: coords.nonceFence })));
               return { operation: ended, cancelled: ended.status === 'cancelled' };
             }
             claimed = held.claimed;
@@ -1895,6 +1907,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         message: slotTx ? `Not cancelled: ${operation.id} stays open and blocks this wallet's next purchase. Wallet transaction number ${coords.expectedNonce} is already ${slotTx}, so no release can be sent. On this network that transaction does not end the purchase; if the payment landed, call verify_deal with the payment's hash.`
           : `Not cancelled: nothing proves the payment was never sent, so ${operation.id} stays open and blocks this wallet's next purchase. Send the release transfer (wallet transaction number ${coords.expectedNonce}). Report its hash only after it has landed: ${slotProofEnabled ? 'call cancel again, or call verify_deal with it if this wallet signs with its own key alone' : 'on this network the landed release does not end the purchase by itself'}. If the payment landed instead, call verify_deal with the payment's hash.`,
       });
+      // The release uses the payment nonce, so it replaces the payment in the total.
       // The release transfer is a paid write: over the host's ceiling cancel refuses with the purchase left as it was.
       const release = async (reason) => {
         await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
