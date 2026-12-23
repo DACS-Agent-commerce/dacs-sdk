@@ -32,16 +32,17 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 5, client: 4, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 7, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
 export const DEFAULT_TEST_WEIGHT = 60;
 
 // The longest a shard is expected to take on a normal hosted runner. A shard job is cancelled at 45 minutes
-// (timeout-minutes in ci.yml) and a slow runner takes about 1.8 times as long as a normal one (see SPLIT_FILES), so
-// 25 minutes on a normal runner is about the most that still finishes on a slow one.
-export const SHARD_BUDGET_MINUTES = 25;
+// (timeout-minutes in ci.yml). A slow runner takes about 1.8 times as long as a normal one (see SPLIT_FILES), and on
+// 23 December 2026 a node 22 seller shard that normally takes 23 minutes was cancelled at 45, so 20 minutes on a normal
+// runner leaves room for a slow one.
+export const SHARD_BUDGET_MINUTES = 20;
 
 // Suites in which every file has a recorded weight, because the default would stand in for a file that takes minutes.
 const WEIGHTS_REQUIRED = ["seller"];
@@ -49,10 +50,12 @@ const WEIGHTS_REQUIRED = ["seller"];
 // Files whose tests are spread over the shards one by one.
 // - seller: seller-host-native-delivery runs 236 tests (its own and the host-job capacity cases it imports) in about
 //   19 minutes on a normal hosted runner and about 35 on a slow one, more than a whole shard should take.
-export const SPLIT_FILES = { seller: ["seller-host-native-delivery.test.mjs"], client: [], unit: [] };
+//   seller-delivery-resume runs 15 tests in about 15 minutes on node 22; its longest test alone takes about 5.
+export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller-host-native-delivery.test.mjs"], client: [], unit: [] };
 
-// Seconds per file on a normal hosted runner. The weights only balance the shards; a missing or stale entry never drops
-// a file (see check).
+// Seconds per file on a normal hosted runner with node 22. Both Node legs use the same split, and node 24 runs the seller
+// suite faster, so the node 22 times are the ones that must fit. The weights only balance the shards; a missing or stale
+// entry never drops a file (see check).
 // - client: the time between consecutive "[client-tests] <file>" lines in a client shard job's log, mean of seven runs
 //   of 23 December 2026.
 // - seller: from node 22 seller jobs of the two-shard layout. Files of the old shard 1: the sum of their tests'
@@ -62,8 +65,8 @@ export const SPLIT_FILES = { seller: ["seller-host-native-delivery.test.mjs"], c
 //   a test machine with two test processes running at a time, divided by 5.5. That is the ratio of the same timings of seven
 //   weighted files (payment-recovery, commitment-recovery, route-recovery-table, wire-effect-restart,
 //   wire-effect-routes, vet-orchestrator-consumers, seller-lifecycle-gates) to their weights above; with it, the file list
-//   that was once seller-1 comes to 27 minutes, where a normal run took 28. seller-delivery-resume (about 10 minutes),
-//   seller-effect-paths (about 3) and seller-commitment-resume (about 2) are the longest of them.
+//   that was once seller-1 comes to 27 minutes, where a normal run took 28. seller-effect-paths (about 3 minutes)
+//   and seller-commitment-resume (about 2) are the longest of them.
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
@@ -281,7 +284,6 @@ export const WEIGHTS = {
     "seller-delegated-signature-commitment.test.mjs": 49,
     "seller-delegated-replay.test.mjs": 20,
     "seller-deliverable-pointer.test.mjs": 15.2,
-    "seller-delivery-resume.test.mjs": 616.2,
     "seller-durable-signatures.test.mjs": 2.5,
     "seller-effect-paths.test.mjs": 172.6,
     "seller-explicit-resume.test.mjs": 4.7,
@@ -712,6 +714,24 @@ export const WEIGHTS = {
 // Seconds per test of each file in SPLIT_FILES, from the duration_ms per test in CI job logs. A test with no entry gets
 // DEFAULT_TEST_WEIGHT.
 export const TEST_WEIGHTS = {
+  // Mean duration_ms of each test over nine green node 22 seller jobs of 23 December 2026, in registration order.
+  "seller-delivery-resume.test.mjs": {
+    "with delivery evidence enabled, a re-hold-withheld Deliverable and SettlementEvidence each reach their payments hook only through an authorized explicit recovery, broadcast the identical retained transaction once and return a present readback; ordinary recovery never registers a resume": 13.6,
+    "with a withheld Deliverable, and separately with withheld delivery SettlementEvidence, an ordinary freshly authenticated payments request or recovery answers exactly HTTP 503 seller_stopped with cause explicit_resume_required, classed suspended, and leaves the payments attempt open; startup reconciliation and sweeps, signed state and discovery reads, another job's request and a request field naming the capability give their own answers and make zero registrations or transmissions; the request-field proof is ignored": 28,
+    "for a withheld Deliverable and delivery SettlementEvidence, a lane-hook action minted by the real wire verifier with a signed agreementHash different from the retained delivery binding or verified session/evidence binding refuses explicit_resume_mismatch before registration, consumes the proof and sends nothing; a matching re-hold route recovery reaches the job-resume pass context and broadcasts the retained transaction once": 17.6,
+    "a payments resume whose proof the buyer signed for another Agreement than the job's is refused over the real host, for a withheld Deliverable and for withheld delivery SettlementEvidence: explicit_resume_mismatch before the proof is used, nothing registered or sent; a proof for the job's own Agreement then broadcasts the retained transaction once": 17.9,
+    "a payments resume of a withheld Deliverable or delivery SettlementEvidence is not reached when the job's stored work has changed since the CREATE was withheld (another recorded Agreement hash or an Agreement that no longer hashes to it): after restart the buyer's request and its proof answer without being used, nothing is registered, confirmed or broadcast, and the retained CREATE is unchanged": 31,
+    "for a withheld Deliverable, keep the authenticated retained input and approved request unchanged but change the current work so nativeDeliveryBinding has a different payloadHash with the same agreementHash; the anchor compares the full bindings, refuses explicit_resume_mismatch before registration, consumes the proof and broadcasts nothing; an unchanged binding passes": 16,
+    "an explicit resume of a withheld Deliverable is sent only by the delivery runner's fenced submission reconciliation: its read-only delivery reconciliation sends nothing, so the submission's durable outcome is recorded before any delivery reconciliation record, and the identical retained transaction is broadcast once": 10.7,
+    "in manual approval mode, an explicit payments resume of a withheld Deliverable, and separately of withheld delivery SettlementEvidence, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes": 29.2,
+    "for a withheld Deliverable, alter the recorded approved request's CREATE fields or debit while keeping its ledger hash valid; step 5b refuses approval_bytes_mismatch before registration, consumes the proof and broadcasts nothing; the matching approval passes": 17.3,
+    "for Deliverable and delivery SettlementEvidence, while the CREATE is withheld a new seller CREATE is refused indeterminate; after one authorized re-hold resume, a repeat, a fresh-proof retry after refusal and two concurrent explicit recoveries register and broadcast no second transaction and make no new signature": 36.1,
+    "with delivery evidence enabled, withhold a real Deliverable and SettlementEvidence, introduce a second admissible claim for the settlement in both orders before and after registration and after restart: settlement_collision on credit read, operation_uncertain to the buyer, zero broadcasts and no new evidence or delivery": 219.5,
+    "for Deliverable and SettlementEvidence, a stale or replaced fulfilment-fence owner or generation before the hook, an expired fence there, and an expiry at the final check refuse before registration or send nothing after it; an unchanged re-hold control broadcasts once": 309.2,
+    "a payments resume killed between the durable claim and the registration leaves the proof consumed: replay registers nothing; a new explicit invocation with a fresh proof resumes the still-eligible Deliverable": 42.4,
+    "with default host settings, a payments request carrying a fresh proof for a job whose only unsent evidence CREATE is the payment-evidence leg registers nothing with the reopen, leaves the proof unconsumed and answers as the same request without the header": 33.5,
+    "a first payments request carrying a proof for a job that holds no withheld CREATE delivers as the same request without the header, with the proof unused": 53.6,
+  },
   // Mean duration_ms of each test over two node 22 seller jobs on normal runners, in registration order.
   "seller-host-native-delivery.test.mjs": {
     "the shipped host admits a new job after paid work retires (restart=false)": 2.6,
