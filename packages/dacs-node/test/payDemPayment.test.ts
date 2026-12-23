@@ -1330,9 +1330,22 @@ describe("native DEM buyer payment track", () => {
     instrumentPaymentDatabase(database, events);
     let confirms = 0;
     let broadcasts = 0;
+    const authority = createAccountingTestWalletSpendAuthorityV1({
+      wallet: PAYER_WALLET,
+      chainId: "demos",
+      asset: "DEM",
+      maximumConcurrentEffects: 1,
+    });
     const innerRail: PayDemRail = {
       address: PAYER,
       async settle(input) {
+        // Another payment takes the hold after the wallet was found free for this one.
+        const blocker = await authority.reserve({
+          ...recoveryReservation(),
+          reservationId: "pay-dem:existing-wallet-effect",
+          jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7F",
+        });
+        expect(blocker.status).toBe("reserved");
         await input.journalPreparedTransfer!({
           txHash: TX_HASH,
           nonce: 8,
@@ -1351,18 +1364,6 @@ describe("native DEM buyer payment track", () => {
       },
     };
     const generated = await composedGeneratedRail(directory, innerRail, events);
-    const authority = createAccountingTestWalletSpendAuthorityV1({
-      wallet: PAYER_WALLET,
-      chainId: "demos",
-      asset: "DEM",
-      maximumConcurrentEffects: 1,
-    });
-    const blocker = await authority.reserve({
-      ...recoveryReservation(),
-      reservationId: "pay-dem:existing-wallet-effect",
-      jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7F",
-    });
-    expect(blocker.status).toBe("reserved");
     const walletSpendAuthority = observeWalletEffectBegin(authority, events);
     const payment = createDacsPayDemBuyerPaymentTrackV1({
       walletSpendAuthority,
@@ -1666,7 +1667,7 @@ describe("native DEM buyer payment track", () => {
     await coordinator.runPending({ limit: 2 });
     expect(broadcasts).toBe(0);
     expect((await coordinator.getOrderStatus(secondJobId))?.tracks.payment).toMatchObject({
-      state: "operator-action",
+      state: "pending-retry",
       reasonCode: "wallet-spend-concurrency-limit",
     });
     expect(authenticateRecovery).not.toHaveBeenCalled();
@@ -1687,7 +1688,7 @@ describe("native DEM buyer payment track", () => {
       expectedRevision: 1,
       expectedActiveEffects: 1,
       expectedPreparationCalls: 1,
-      expectedSecondState: "operator-action",
+      expectedSecondState: "pending-retry",
     },
   ])("$name", async ({
     sdkDefaultRail,
