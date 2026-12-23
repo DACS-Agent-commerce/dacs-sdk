@@ -885,7 +885,7 @@ refuses `deployment_unqualified`, and a seller that is still running writes noth
 also none that is already paid. Installing a release with a newer record is the only way on; the orders are kept until then.
 
 So the seller stops taking new orders while there is still time to finish the open ones: from the Listing's order deadline
-(`deadlineSecAfterCommit`) plus 26 hours before the record ends. A new order is then refused `seller_not_ready` (503) before
+(`deadlineSecAfterCommit`) plus 26 hours and ten minutes before the record ends. A new order is then refused `seller_not_ready` (503) before
 anything is signed, and readiness gives `deployment_record_ending`. Open orders go on. A Listing whose deadline is so long
 that no order fits takes none.
 

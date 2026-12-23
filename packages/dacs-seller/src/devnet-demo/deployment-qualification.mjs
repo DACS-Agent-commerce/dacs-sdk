@@ -8,6 +8,7 @@ import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslab
 import { tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { isDevnetDemoTransport, isQualificationObserverSource } from '../dacs/devnet-source.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
+import { GENERATED_AT_SKEW_MS } from '../dacs/seller-proposal-time.mjs';
 import { OperationError } from '../operations.mjs';
 import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { deploymentEvidenceProblem, verifyDeploymentRecord } from './deployment-record-verifier.mjs';
@@ -126,15 +127,15 @@ async function boundedRead(read, signal, limits, what) {
 
 /**
  * Resolves the last time (ms) at which a seller may take a new order whose deadline is `deadlineSecAfterCommit` seconds away, so that
- * the deployment evidence is still within its 30 days once the order's deadline and ORDER_COMPLETION_MARGIN_MS have passed; 0 when no
- * order fits. Reads `readDeploymentEvidence({signal})` once, within 10 s. Rejects deployment_unqualified, or the read's deadline error.
+ * the deployment evidence is still within its 30 days once the order's deadline and ORDER_COMPLETION_MARGIN_MS have passed, also for a
+ * buyer whose clock is as far ahead as the seller accepts; 0 when no order fits. Reads `readDeploymentEvidence({signal})` once, within 10 s. Rejects deployment_unqualified, or the read's deadline error.
  */
 export async function lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit }) {
   const evidence = await resolveWithDeadline(({ signal }) => boundedRead(() => readDeploymentEvidence({ signal }), signal, EVIDENCE_LIMITS, 'deployment evidence'),
     { timeoutMs: QUALIFICATION_DEADLINE_MS });
   const problem = deploymentEvidenceProblem(evidence);
   if (problem) unverified(problem);
-  return Math.max(0, evidence.observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS - ORDER_COMPLETION_MARGIN_MS - deadlineSecAfterCommit * 1000);
+  return Math.max(0, evidence.observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS - ORDER_COMPLETION_MARGIN_MS - GENERATED_AT_SKEW_MS - deadlineSecAfterCommit * 1000);
 }
 
 // The reviewed build the evidence names, for the bound endpoint and chain, with exactly the native write operations, current on `clock`.

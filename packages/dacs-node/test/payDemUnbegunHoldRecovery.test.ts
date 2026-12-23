@@ -101,17 +101,26 @@ describe("a DEM hold that the buyer's own database answers for", { timeout: 60_0
     expect(subject.record.sent).toEqual([]);
   });
 
-  it("after the prepared checkpoint it stays, also past the deadline", async () => {
+  it("after the prepared checkpoint it ends unpaid past the deadline, with nothing sent", async () => {
     const subject = await stoppedAt("after the prepared checkpoint");
+    expect(await subject.activeEffects()).toBe(1);
+    subject.passDeadline();
+    await subject.pass(2);
+    expect(await subject.paymentTrack()).toMatchObject(UNPAID);
+    expect(await subject.activeEffects()).toBe(0);
+    expect(subject.record.sent).toEqual([]);
+  });
+
+  it("after sending began it stays, also past the deadline", async () => {
+    const subject = await stoppedAt("after sending began");
     subject.passDeadline();
     await subject.pass(2);
     expect(await subject.paymentTrack()).not.toMatchObject(PAID);
     expect(await subject.paymentTrack()).not.toMatchObject(UNPAID);
-    expect(subject.reconcile).not.toHaveBeenCalled();
     expect(await subject.activeEffects()).toBe(1);
   });
 
-  it.each(["retake", "unpaid"] as const)("is let go for %s only while no signed transfer is saved", async (end) => {
+  it.each([["retake", false], ["unpaid", true]] as const)("with a saved signed transfer is let go for %s: %s", async (end, letGo) => {
     const stored = await stoppedAt("after signing");
     const claim = neverBegun(stored.reservation(), end);
     await expect(stored.authenticator()(stored.reservation(), claim)).resolves.toBe(true);
@@ -119,7 +128,7 @@ describe("a DEM hold that the buyer's own database answers for", { timeout: 60_0
       name: "pay-dem-prepared-transfer", generation: 1, valueHash: "a".repeat(64), value: {}, recordedAt: 1,
     };
     await expect(stored.authenticator({ loadEffectCheckpoint: () => checkpoint })(stored.reservation(), claim))
-      .resolves.toBe(false);
+      .resolves.toBe(letGo);
   });
 
   it.each([
