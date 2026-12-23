@@ -654,9 +654,9 @@ export async function startSellerHost(options) {
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
+      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
     // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
-    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess }), ...contextRoute };
+    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
@@ -682,7 +682,7 @@ export async function startSellerHost(options) {
     const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
     const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore, commitOnSignature });
+      capabilityStore, commitOnSignature, newOrdersUntil });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
