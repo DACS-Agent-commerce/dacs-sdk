@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
+import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
 
 const PAID_JSON_MAX_DEPTH = 64;
@@ -19,20 +20,6 @@ const REFUSALS = Object.freeze({
   paid_approval_stale: 'the chain height changed during approval, prepare and approve a new preview',
   paid_approval_mismatch: 'the paid write differs from the content approved for this wallet view; nothing was signed or sent',
 });
-
-// Per permit and per view's `authorizePaidWrite`: the CREATE addresses its session has called the key for, and those it closed.
-const keyCalls = new WeakMap();
-/**
- * closeKeyCall(holder, address) closes the key for the CREATE at `address` in the session that made `holder`, a permit or a view's
- * `authorizePaidWrite`: no permit of that session, used or not, signs it afterwards. Returns false and closes nothing for any other
- * holder, and when the key was already called for that address.
- */
-export function closeKeyCall(holder, address) {
-  const calls = keyCalls.get(holder);
-  if (!calls || calls.called.has(address)) return false;
-  calls.closed.add(address);
-  return true;
-}
 
 const fail = (code, message) => { throw new OperationError(code, message); };
 const refuseJson = () => fail('invalid_params', 'a paid write is bounded plain JSON: no undefined, symbol, function, accessor, hole, cycle, non-plain container or non-NFC string');
@@ -168,7 +155,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
-    keyCalls.set(permit, calls);
+    recordKeyCalls(permit, calls);
     return permit;
   }
   // The checks before the provider is entered. A refusal here leaves the permit authorized for its own unchanged request.
@@ -197,7 +184,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     viewFor(anchorJournal, send) {
       const viewToken = Object.freeze({});
       const authorizePaidWrite = (prepared, approvedContent) => authorize(viewToken, prepared, approvedContent);
-      keyCalls.set(authorizePaidWrite, calls);
+      recordKeyCalls(authorizePaidWrite, calls);
       return {
         preparePaidWrite: (request, options) => prepare(viewToken, anchorJournal, request, options),
         authorizePaidWrite,

@@ -368,6 +368,32 @@ probe('README required schema table exactly matches the exported schema', [], t 
   assert.deepEqual(documented, expected);
   for (const [, name] of expected) covered.add(name);
 });
+probe('README delegated approval reader: each answer over the saved row, the session\'s own binding, and the refusals of a wrong input and of a store without the column',
+  ['createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})', '{readBeginState, read}', 'readBeginState', 'read', 'db', 'binding', '{current: true}', '{current: false, code}',
+    'approval_missing', 'approval_terminal', 'approval_withdrawn', 'approval_unreadable', "TypeError('approval_reader_invalid')", 'withdrawn_at', 'schema_migration_required'], t => {
+  const { db } = database(t), store = client.createSqlitePurchaseStore(), deadline = new Date(NOW + 3600000).toISOString();
+  db.prepare('INSERT INTO accounts(id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
+  const makeOps = () => client.createPurchaseOperations({ db, store, handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now: () => NOW }), ops = makeOps();
+  const { operation } = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', termsHash: HASH, expiresAt: deadline,
+    terms: { approvalExpiresAt: deadline, buyer: { wallet: PAYER }, price: { amountOs: '1' } } });
+  const session = { binding: {} }, inputs = { db, accountId: 'TEST-buyer', purchaseId: operation.id, binding: session.binding }, reader = client.createDelegatedPurchaseApprovalReader(inputs);
+  const both = () => [reader.readBeginState(operation.id), reader.read(operation.id)], closed = code => ({ current: false, code });
+  const save = (column, value) => db.prepare(`UPDATE operations SET ${column}=? WHERE id=?`).run(value, operation.id);
+  assert.deepEqual(both(), Array(2).fill(closed('approval_missing')));
+  save('state', JSON.stringify({ protocol: { sessionBegin: { approvalSnapshot: {} }, sessionDelegation: { payload: {}, signature: 'TEST' } } }));
+  assert.deepEqual(reader.readBeginState(operation.id), { current: true });
+  assert.equal(reader.read(operation.id).binding, session.binding);
+  for (const [column, value, code] of [['expires_at', 'TEST', 'approval_unreadable'], ['status', 'cancelled', 'approval_terminal'], ['withdrawn_at', deadline, 'approval_withdrawn']]) {
+    save(column, value);
+    assert.deepEqual(both(), Array(2).fill(closed(code)));
+  }
+  assert.throws(() => client.createDelegatedPurchaseApprovalReader({ ...inputs, now: Date.now }), { name: 'TypeError', message: 'approval_reader_invalid' });
+  db.exec('ALTER TABLE operations DROP COLUMN withdrawn_at');
+  db.exec(client.PURCHASE_STATE_SCHEMA);
+  for (const build of [makeOps, () => client.createDelegatedPurchaseApprovalReader(inputs)]) assert.throws(build, /no such column/);
+  assert.throws(() => client.createPurchaseService({ db, ops, store, admission, purposes: { APPROVE_PURCHASE: 'TEST-APPROVE' }, config: {}, stopped: () => false, feeCeilingOs: '1', chain: { getTransactionFees() {} } }),
+    { code: 'schema_migration_required' });
+});
 probe('README buyer host inputs: option refusals in order, approve, the local readers, the session policy and the fixed values',
   ['createBuyerHostInputs({db, ops, selection: {listingId}, publicOrigin, feeCeilingOs, stopped, approval, enrollment})', 'approve(request)', 'approval(request)', 'approval',
     'stopped()', 'true', 'sign', 'listings.isRegistered(sellerClaim)', 'purchases.findByJobId(jobId)', 'ops.get', 'participantImplementations.entriesFor(claim)', 'enrollment',
