@@ -68,7 +68,10 @@ With a maximum set, a signed transfer whose debit cannot be read is refused befo
 the save.
 
 Until the node's record shows that transfer as executed or failed, no rail of the
-process signs another transfer for the same payer and node URL. The next `settle`
+process signs another transfer for the same payer and node URL. The rail reads the
+record only once the node gives the transfer's status as included. When the status
+itself says failed, the record is not read and the payer stays held until the
+process restarts. The next `settle`
 looks the transfer up first and, without a clear result, throws a transient error
 that names the hash; nothing is signed. The rail keeps this in memory only. After
 a restart it is not known, so a direct caller must check its own journal before it

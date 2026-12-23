@@ -125,12 +125,15 @@ type Stop = (typeof STOPS)[number]["stop"] | typeof INSIDE_THE_SAVE;
 interface Signed { hash: string; content: Record<string, unknown> }
 type ConfirmAnswer = (signed: Signed) => Promise<unknown>;
 
+/** The fee a wallet signs into each write; a write under a ceiling must show one. */
+const SIGNED_FEE = { network_fee: FEE_OS, rpc_fee: "0", additional_fee: "0" };
+
 const confirmed: ConfirmAnswer = async (signed) => ({
   response: {
     data: {
       valid: true,
       transaction: signed,
-      gas_operation: { fees: { network_fee: FEE_OS, rpc_fee: "0", additional_fee: "0" } },
+      gas_operation: { fees: SIGNED_FEE },
     },
   },
 });
@@ -218,6 +221,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
         to,
         amount: amount.toString(),
         nonce: node.accountNonce() + 1,
+        transaction_fee: SIGNED_FEE,
         data: ["native", { nativeOperation: "send", args: [to, amount.toString()] }],
         gcr_edits: [
           { ...edit, operation: "remove", account: WALLET, amount: amount.toString() },
@@ -233,6 +237,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
       read: async (address: string) => this.process.node.program(address),
       sign: async (payload: { storageAddress: string }, options: { nonce: number }) => this.process.node.sign({
         type: "storageProgram", from: WALLET, to: payload.storageAddress, nonce: options.nonce,
+        transaction_fee: SIGNED_FEE,
         data: ["storageProgram", payload],
       }),
     };

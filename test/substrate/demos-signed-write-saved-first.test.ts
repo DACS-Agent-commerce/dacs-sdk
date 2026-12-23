@@ -302,6 +302,28 @@ async function expectWalletHeld(world: World, names: RegExp) {
   expect(world.node).toMatchObject({ confirms, broadcasts });
 }
 
+/** The first process writes `record-one` and ends at `stop`, after its row is saved. */
+async function stopAfterSave(
+  journal: (typeof JOURNALS)[number],
+  write: (typeof WRITES)[number]["write"],
+  { stop, signed, confirms, broadcasts }: (typeof STOPS)[number],
+) {
+  const world = await openWorld(journal);
+  const first = await startProcess(world, stop);
+  void write(first.adapter, "record-one").catch(() => undefined);
+  await first.stopped;
+  await first.kill();
+  expect(world.node.signed).toHaveLength(signed);
+  expect(world.node).toMatchObject({ confirms, broadcasts });
+  expect(await world.rows()).toMatchObject([{
+    logicalName: "record-one",
+    txRef: "tx-1",
+    nonce: 1,
+    signedTransaction: expect.stringContaining("tx-1"),
+  }]);
+  return world;
+}
+
 const stages = async (world: World) =>
   (await world.rows()).map(({ logicalName, txRef, stage }) => [logicalName, txRef, stage]);
 
@@ -334,23 +356,18 @@ describe.each(JOURNALS.flatMap((journal) => WRITES.map((write) => ({ ...journal,
     );
 
     it.each(STOPS.filter(({ saved }) => saved))(
-      "stopped $stop: held until found as executed, never signed again",
-      async ({ stop, signed, confirms, broadcasts }) => {
-        const world = await openWorld(journal);
-        const first = await startProcess(world, stop);
-        void write(first.adapter, "record-one").catch(() => undefined);
-        await first.stopped;
-        await first.kill();
-        expect(world.node.signed).toHaveLength(signed);
-        expect(world.node).toMatchObject({ confirms, broadcasts });
-        expect(await world.rows()).toMatchObject([{
-          logicalName: "record-one",
-          txRef: "tx-1",
-          nonce: 1,
-          signedTransaction: expect.stringContaining("tx-1"),
-        }]);
-
+      "stopped $stop: held, and nothing is signed or sent",
+      async (step) => {
+        const world = await stopAfterSave(journal, write, step);
         await expectWalletHeld(world, /tx-1/);
+      },
+    );
+
+    it.each(STOPS.filter(({ saved }) => saved))(
+      "stopped $stop: found as executed, never signed again, and the wallet goes on",
+      async (step) => {
+        const world = await stopAfterSave(journal, write, step);
+        const { confirms, broadcasts } = step;
 
         world.node.executeSigned();
         const later = await startProcess(world);
