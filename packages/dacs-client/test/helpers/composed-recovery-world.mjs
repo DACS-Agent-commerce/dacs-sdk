@@ -51,7 +51,7 @@ const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/
 const { FIXTURE_ENDPOINT } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { fetchAsHost } = await import('../../../dacs-seller/test/helpers/listener-host.mjs');
 const { anchorFixture, signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor-isolated-fixture.mjs');
-const { hostAuthority } = await import('../../../dacs-seller/test/helpers/kit-wallet-session.mjs');
+const { hostAuthority, testWalletSession } = await import('../../../dacs-seller/test/helpers/kit-wallet-session.mjs');
 const { integrityRoleOf, readOnlyRoleOf } = await import('../../../dacs-seller/test/helpers/agent-signing.mjs');
 const kit = {
   ...await import('../../../dacs-seller/src/dacs/listing.mjs'),
@@ -511,6 +511,7 @@ function sellerMembers(world, f, { artifactAnchor, wallet, signer }) {
   const schemaUrl = listing.offering.deliverable.schemaUrl;
   return {
     signer, now: world.clock, ...hostAuthority([buyer.claim, world.otherBuyer.claim]), artifactAnchor,
+    ...(world.journalRoom ? { walletSession: testWalletSession({ finalize: async (input) => ({ input, journalRoom: world.journalRoom(), close: async () => {} }) }).walletSession } : {}),
     agreementAnchor: { source: agreementSource, readAgreement },
     readCommitmentReceipt: Object.assign(async (commitment) => artifactAnchor.verifyReceipt({ logicalAddress: commitment.anchorReceipt.logicalAddress, artifact: commitment.record,
       artifactKind: 'FinalityCommitmentRecord', receipt: commitment.anchorReceipt,
@@ -531,8 +532,9 @@ function sellerMembers(world, f, { artifactAnchor, wallet, signer }) {
 /**
  * Builds the composed world for test `t`, with commitment on signature on both sides or neither. See the members below; every
  * process restart is in process, over the same files, and every file and server is closed and removed when `t` ends.
+ * `journalRoom()`, when given, answers the wallet journals' room the seller's session has from its next start.
  */
-export async function composedWorld(t, { commitOnSignature }) {
+export async function composedWorld(t, { commitOnSignature, journalRoom = null }) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   if (commitOnSignature) withCommitmentOnSignature(t);
@@ -542,7 +544,7 @@ export async function composedWorld(t, { commitOnSignature }) {
   let time = NOW;
   const hooks = { proofReads: [], kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [] };
   const world = {
-    commitOnSignature, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
+    commitOnSignature, journalRoom, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
     proofReads: hooks.proofReads, signatureCommitments: new Map(), kinds: hooks.kinds, stateHandlerCalls: hooks.stateHandlerCalls,
     counts: { buyerTransferSignatures: 0, sellerEvidenceSignatures: 0, challengesIssued: 0, sellerContributionSignatures: new Map() },
     clock: () => time,
