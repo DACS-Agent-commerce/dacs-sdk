@@ -190,7 +190,7 @@ test('read-only Listing subpath exports exactly its factory and its error', asyn
 
 test('durable journal subpath exports exactly its factory, error, format, version and the wallet-lane view', async () => {
   const journal = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
-  assert.deepEqual(Object.keys(journal).sort(), ['DURABLE_WALLET_JOURNAL_FORMAT', 'DURABLE_WALLET_JOURNAL_VERSION', 'DurableWalletJournalError', 'openDurableWalletJournal', 'createWalletLaneView', 'walletLane', 'walletLaneKey'].sort());
+  assert.deepEqual(Object.keys(journal).sort(), ['DURABLE_WALLET_JOURNAL_FORMAT', 'DURABLE_WALLET_JOURNAL_VERSION', 'DurableWalletJournalError', 'openDurableWalletJournal', 'readDurableWalletJournalUsage', 'createWalletLaneView', 'walletLane', 'walletLaneKey'].sort());
   for (const name of ['createWalletLaneView', 'walletLane', 'walletLaneKey']) assert.equal(typeof journal[name], 'function');
   assert.equal(typeof journal.openDurableWalletJournal, 'function');
   assert.equal(typeof journal.DurableWalletJournalError, 'function');
