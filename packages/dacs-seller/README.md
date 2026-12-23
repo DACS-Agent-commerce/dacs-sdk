@@ -755,19 +755,16 @@ journals that no signed CREATE for this address can land. A missing name-index
 entry, an RPC failure, or a copied/serialized proof is insufficient. A retained
 attempt from an older version without this marker is conservatively treated as
 already asked. Read-only recovery never initiates publication, even with proof.
-The same holds for a CREATE the node refused: its read stays `rejected`, and once
-the account nonce has passed it and the readback finds it absent the read returns
+The same holds for a CREATE the node refused or lost: once an active read has
+proven that another transaction used its nonce (see
+[A write the node lost](#a-write-the-node-lost)), the read returns
 the object made by `deadRefusedCreate(reason)` (`isDeadRefusedCreate`, same module;
 `mayPublishAgain` accepts either proof). The seller then publishes the Deliverable,
 the delivery evidence (when publication is on) or the commitment again, once,
 through the same authorization check as the first send, and the anchor records
-the replacement (`supersedes`), so it is never replaced again. If the refused
-bytes were sent again first, the resend may be what took the nonce: a replacement
-then also needs the complete-index rule of the wallet journal's `fate()`. The
-nonce read answers `{ nonce, blockHeight }` and the absent readback reports
-`checkedThroughBlock`, which must reach that height; any other answer stays
-`indeterminate` and signs nothing. The nonce there is a safe integer, not a
-numeric string. The replacement may differ from the refused intent only in the
+the replacement (`supersedes`), so it is never replaced again. Without that proof
+the read stays `rejected` or `indeterminate` and signs nothing. The nonce there is
+a safe integer, not a numeric string. The replacement may differ from the lost intent only in the
 fields the seller stamps again on each attempt (the commitment's `createdAt`, and
 the signature over it); any other difference stays a `conflict`, as does a
 different artifact for the address while the refused CREATE is still live or
@@ -998,7 +995,8 @@ must send the public `Host`, or it is answered 421.
   Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
   Such suspensions, when recorded, stay: `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
   `demo/recovery/`. So does a CREATE stopped before its first signature, except a paid order's payment evidence, Deliverable and
-  delivery evidence CREATEs. Leave `effects/suspensions/` as it is:
+  delivery evidence CREATEs. The CREATE that replaces a released one is suspended as `demo/replacement/<hash of the released one>`,
+  by the same rules. Leave `effects/suspensions/` as it is:
   `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
   job's CREATE whose resent broadcast the node refused, or that stopped after its signature and before the wallet kept the signed
   bytes, stays suspended, and later publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
@@ -2069,7 +2067,8 @@ check cannot show that nothing was sent: a rerun then goes by what may have
 reached the node, as described below. A `KILL` entry is
 different: it is recorded as the operation's suspension, which stays after `KILL`
 is removed and follows the suspension rules above. A stop that lands after the
-CREATE was sent is reported the same way. A rerun never signs a second CREATE.
+CREATE was sent is reported the same way. A rerun signs a second CREATE only when
+another transaction used the first one's account number, and asks for its approval.
 When a send may have reached the node, it reads the Listing back and, if the node
 does not have it, sends the same signed bytes again once they are due (see
 [A write the node lost](#a-write-the-node-lost)). When nothing may have reached
@@ -2154,6 +2153,14 @@ must be the next one, and the node must confirm the same bytes at the same fee. 
 sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: it is sent again
 at most once.
 
+If another transaction of the wallet used the write's account number, the write can never land and is not
+sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
+the chain that it is in a block, that the wallet signed it and that it used this number, and the node must
+clearly not know the lost write. The seller saves this first; then the wallet is free. The record is signed
+again once, at a new account number and with a new approval: an order's record on the order's next request,
+a Listing only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without
+the full proof the wallet stays held and `reason` says why; no command skips the proof.
+
 `dacs-seller status` shows the write in its last section:
 
 ```text
@@ -2175,6 +2182,11 @@ the last try ended:
 | `saved_before_resend_rule` | the stored write does not say when it was sent, so its bytes are never sent again | look the write up by its hash; the wallet is free once it is on the chain |
 | `withheld_before_send` | the write was stopped at the last check before it was sent; its bytes are not sent again automatically | for a Listing that can still be dispatched, run `dacs-seller listing publish` again; for a paid order, resume it through the buyer's explicit resume once the stop is cleared; if a later confirmation also failed, the wallet stays held |
 | `stopped_before_send` | the write stopped after the wallet recorded it as started and before the transport recorded a send; its bytes are not sent again automatically | the wallet stays held by this unsent write |
+| `number_used_other_not_found` | the account number is used, but the wallet's history does not clearly show by what | wait, the node's index may be late; if an explorer shows no transaction of yours with this number, someone else may have the key |
+| `write_seen_in_history` | the account number is used by the write itself | wait; it landed |
+| `number_used_proof_refused` | another transaction with this number was found, but its proof is not complete | wait; if it stays, report both hashes |
+| `number_used_read_failed` | the node gave no usable answer for the account number, the history or the proof | wait, then run the command again |
+| `release_not_allowed` | the number is used, but the stored write does not say when it was sent, or is of a kind that is never released | look the write up by its hash |
 
 `wallet: free` means that neither the transport journal nor the wallet's own row in the artifact journal holds a
 write that blocks the next write (a write observed on the chain, or a failed write whose execution on the chain is
