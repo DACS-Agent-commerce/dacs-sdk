@@ -24,9 +24,9 @@ const clean = join(workspace, "clean");
 const remove = (path: string) => rmSync(path, { recursive: true, force: true });
 afterAll(() => remove(workspace));
 
-function run(args: string[], timeout = deadline) {
+function run(args: string[], timeout = deadline, env = process.env) {
   const child = spawnSync(process.execPath, args, {
-    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: maxOutput,
+    cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: maxOutput,
   });
   if (child.error) {
     if (child.signal === "SIGKILL") assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
@@ -400,6 +400,15 @@ test("History rejects a retained lane that differs from the binding", () => {
     statement: 'candidate.retained.laneKey = "other";', patch: { retained: { laneKey: "other", hash: issued } } });
 }, deadline);
 
+for (const number of [1, 2, 3, 4, 5, 6]) {
+  test("Crash case group " + number + " passes", () => {
+    assert.equal(groups.length, 6);
+    const rows = groupReport(number - 1).testResults[0]?.assertionResults;
+    assert.deepEqual(rows?.map(row => row.title).sort(), [...groups[number - 1] ?? []].sort());
+    assert(rows.every(row => row.status === "passed"));
+  }, deadline);
+}
+
 test("Conflicting evidence cannot grant permission", () => {
   const { input } = evidence(match);
   const original = JSON.parse(input.journalExport);
@@ -467,15 +476,34 @@ const schedulePin = "90e428b3bf13b93cd8f33d15dea13d38337683331e281629c40d60fd12c
 const scheduleDigest = sha(readFileSync("test/transition/crash/schedules.json"));
 type Assertion = { ancestorTitles: string[]; title: string; status: string };
 type Report = { success: boolean; testResults: { name: string; status: string; assertionResults: Assertion[] }[] };
-let report: Report | undefined;
-function freshReport() {
-  if (report) return report;
-  const path = join(workspace, "cuts.json");
-  const child = run(["node_modules/vitest/vitest.mjs", "run", cutsFile, "--reporter=json", "--outputFile.json=" + path]);
+// Each group of crash cases runs in its own child with its own time limit, so one slow case cannot use up the time of all 43.
+const groups = Array.from({ length: Math.ceil(schedules.length / 8) }, (_, index) => schedules.slice(index * 8, index * 8 + 8).map(row => row.id));
+const parts = new Map<number, Report>();
+// With CI set, the crash file fails unless all 43 cases start in one process. Here each group checks its own cases instead.
+const groupEnv = { ...process.env };
+delete groupEnv.CI;
+function groupReport(index: number) {
+  const known = parts.get(index), group = groups[index];
+  if (known) return known;
+  assert(group);
+  const path = join(workspace, "cuts-" + index + ".json");
+  const child = run(["node_modules/vitest/vitest.mjs", "run", cutsFile, "--testNamePattern=" + group.join("|"),
+    "--reporter=json", "--outputFile.json=" + path], deadline, groupEnv);
   assert.equal(child.status, 0, child.stderr + child.stdout);
-  const parsed: Report = JSON.parse(read(path));
-  report = parsed;
+  const parsed: Report = JSON.parse(read(path)), [suite] = parsed.testResults;
+  assert(suite && parsed.testResults.length === 1 && suite.assertionResults.length === schedules.length);
+  suite.assertionResults = suite.assertionResults.filter(row => group.includes(row.title));
+  parts.set(index, parsed);
   return parsed;
+}
+
+function freshReport(): Report {
+  const all = groups.map((_, index) => groupReport(index)), suites = all.flatMap(part => part.testResults);
+  assert(suites.every(suite => suite.name === suites[0]?.name));
+  return { success: all.every(part => part.success), testResults: [{
+    name: suites[0]?.name ?? "", status: suites.every(suite => suite.status === "passed") ? "passed" : "failed",
+    assertionResults: suites.flatMap(suite => suite.assertionResults),
+  }] };
 }
 
 function crashes(input = freshReport()) {
