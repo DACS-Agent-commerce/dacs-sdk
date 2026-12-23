@@ -14,7 +14,7 @@ import { admissionFixture } from "../helpers/release-admission-fixture.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const registryDouble = join(repoRoot, "test/scripts/fixtures/registry-double.mjs");
-export const PLANNED = "0.1.0-alpha.1";
+export const PLANNED = "0.1.0-alpha.2";
 export const CORE = "@kynesyslabs/dacs";
 export const HOST = "@kynesyslabs/dacs-node";
 export const CLIENT = "@kynesyslabs/dacs-client";
