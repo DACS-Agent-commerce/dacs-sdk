@@ -48,6 +48,7 @@ import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesysla
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { UNSENT_RECOVERY_STAGE, createRetainedCreateRecovery, recoveryKeyOf } from './retained-create-recovery.mjs';
+import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow } from './wallet-lane-hold.mjs';
 import {
   DEVNET_AGREEMENT_PROFILE,
   DEVNET_DEMO_ARTIFACT_KIND,
@@ -129,11 +130,9 @@ function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FU
 // nonce reservations. Index historical evidence once, never inside a row loop.
 function publicationSnapshot(sourceRows,walletRows) {
   const addresses=new Set(), projections=new Map(), addressHashes=new Map();
-  const lane=tx=>JSON.stringify([tx?.content?.from,tx?.content?.nonce,tx?.content?.data?.[1]?.metadata?.logicalAddress]);
   // A replacement intent names the dead CREATE it supersedes: that CREATE no
   // longer counts for its address and its lane is released like a refused one.
-  const superseded=new Map(walletRows.filter(([,row])=>HASH.test(row?.supersedes?.hash ?? '')).map(([,row])=>[row.supersedes.hash,row.supersedes.transaction]));
-  const rejected=new Set([...walletRows.filter(([,row])=>broadcastRejected(row)).map(([,row])=>lane(row.transaction)),...[...superseded.values()].map(lane)]);
+  const {superseded,rejected}=artifactRowSuppression(walletRows);
   for(const [key,row] of [...sourceRows,...walletRows.filter(([key])=>key.startsWith('demo/wallet/'))]) {
     if(superseded.has(row?.hash)) continue;
     const tx=row?.signedTransaction, address=tx?.content?.data?.[1]?.metadata?.logicalAddress;
@@ -160,7 +159,7 @@ function publicationSnapshot(sourceRows,walletRows) {
     const address=row?.transaction?.content?.data?.[1]?.metadata?.logicalAddress;
     return row?.signedTransaction || row?.hash || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
   });
-  return {classify,live,addresses,addressHashes,sourceRows,walletRows,superseded:new Set(superseded.keys()),rejected:row=>row.included!==true&&row.stage!=='observed'&&row.stage!=='verified'&&rejected.has(lane(row.signedTransaction ?? row.transaction)),projection:hash=>{const text=projections.get(hash);return text?JSON.parse(text):null;}};
+  return {classify,live,addresses,addressHashes,sourceRows,walletRows,superseded,rejected,projection:hash=>{const text=projections.get(hash);return text?JSON.parse(text):null;}};
 }
 function deliveryBindingValid(value,artifact,logicalAddress,hash) {
   return value?.version==='1' && value.profile==='dacs-native-delivery-publication/v1' && value.jobId===artifact.jobId
@@ -307,7 +306,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // exception closed-access-resend, below): no caller check applies.
   const laneResend={resend:true,authorizeResend:()=>true};
   async function reconcilePriorSourceLane() {
-    const pending=(await liveSourceRows()).map(([,value])=>value).filter((value)=>value?.signedTransaction?.content?.from===owner&&value.stage!=='observed');
+    const pending=blockingSourceRows(await sourceCapability.journal.entries(),await journal.entries(),{owner,includeProvenOnChainFailure:true}).map(([,value])=>value);
     const hashes=new Set(pending.map((value)=>value.hash).filter((value)=>typeof value==='string'&&value.length>0));
     if(hashes.size>1) fail('indeterminate','more than one retained seller source transaction requires readback');
     if(hashes.size===1){
@@ -337,7 +336,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         if(retained.hash&&retained.hash!==value.hash) fail('indeterminate','the retained artifact intent names another signed CREATE');
         if(!retained.signedTransaction) await journal.put(artifactKey,{...retained,hash:value.hash,signedTransaction:projection});
       });
-      if(value.stage!=='broadcast-started') continue;
+      if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
       const refused=state.rejected(value);
       const observed=await observeSource(value.hash,projection,undefined,{...laneResend,resend:!refused||await refusedCreateMayResend(value.hash,projection)});
       if(observed.disposition!=='included'&&!(refused&&observed.disposition==='absent')) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed)}`);

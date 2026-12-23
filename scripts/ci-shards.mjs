@@ -390,6 +390,7 @@ export const WEIGHTS = {
     "wallet-journal-room-commands.test.mjs": 5.5,
     "wallet-journal-room-host.test.mjs": 26.8,
     "wallet-journal-room.test.mjs": 30.2,
+    "wallet-lane-hold.test.mjs": 0.5,
     "wallet-recovery-docs.test.mjs": 0.9,
     "wire-commitment-recovery.test.mjs": 4.8,
     "wire-discovery-and-reads.test.mjs": 5.6,
