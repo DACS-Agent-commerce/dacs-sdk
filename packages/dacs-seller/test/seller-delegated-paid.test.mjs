@@ -412,3 +412,16 @@ test('refusal counts are separate by route and code, and causes stop at four', (
   now++;
   assert.equal(report(PAYMENTS, 500, error).omitted, 2);
 });
+
+test('a refusal line is written again at once after the clock was set back, with what was left out before', () => {
+  let now = 1_000_000;
+  const report = createRefusalDiagnostics(new Set([PAYMENTS]), () => now), error = Object.assign(new Error(), { code: 'tp1_fence_timeout' });
+  assert.equal(report(PAYMENTS, 500, error).omitted, 0);
+  assert.equal(report(PAYMENTS, 500, error), null, 'the same time is the same period');
+  now -= 600_000;
+  assert.equal(report(PAYMENTS, 500, error)?.omitted, 1, 'an earlier time is a new period');
+  now += 9_999;
+  assert.equal(report(PAYMENTS, 500, error), null, 'which also lasts ten seconds');
+  now += 1;
+  assert.equal(report(PAYMENTS, 500, error).omitted, 1);
+});

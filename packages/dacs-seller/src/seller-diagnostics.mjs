@@ -147,7 +147,7 @@ export function refusalIdentity(error) {
     class: ERROR_CLASSES.has(name) ? name : null };
 }
 
-/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. */
+/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. A clock set back starts a new period. */
 export function createRefusalDiagnostics(paths, now) {
   const recent = new Map();
   return (path, status, error) => {
@@ -159,7 +159,7 @@ export function createRefusalDiagnostics(paths, now) {
     }
     const first = errors.shift() ?? { code: null, class: null };
     const key = JSON.stringify([route, first.code]), last = recent.get(key), at = now();
-    if (last && at - last.at < 10_000) { last.omitted++; return null; }
+    if (last && at >= last.at && at - last.at < 10_000) { last.omitted++; return null; }
     recent.set(key, { at, omitted: 0 });
     return { route, status, ...first, causes: errors, omitted: last?.omitted ?? 0 };
   };
