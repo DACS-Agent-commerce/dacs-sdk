@@ -1007,6 +1007,7 @@ describe("verifySellerPaymentIntake", () => {
     { status: "failed", blockNumber: 7 }, { status: "pending", blockNumber: 7 },
     { status: "unavailable", code: "other" }, { status: "unavailable", code: null }, { status: "pending", code: "amount-unreadable" },
     { status: "invalid", code: "amount-unreadable" }, { status: "failed", code: "amount-unreadable" },
+    { status: "unavailable", code: "amount-unreadable" }, { status: "unavailable", payer: "aa".repeat(32), payee: "bb".repeat(32) },
   ])("answers an invalid result for the Demos observation %j", async (observation) => {
     const ctx = makeContext("pay-dem");
     ctx.demosObservation = observation as never;
@@ -1024,9 +1025,19 @@ describe("verifySellerPaymentIntake", () => {
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
       disposition: "indeterminate", fulfilment: "none", reason: "demos-unavailable",
     });
-    ctx.demosObservation = { status: "unavailable", code: "amount-unreadable" };
+    ctx.demosObservation = { status: "unavailable", code: "amount-unreadable", payer: "aa".repeat(32), payee: "bb".repeat(32) };
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
       disposition: "indeterminate", fulfilment: "none", reason: "demos-amount-unreadable",
+    });
+  });
+
+  it.each([
+    ["payer", "cc".repeat(32), "bb".repeat(32)], ["payee", "aa".repeat(32), "cc".repeat(32)], ["payer (no account address)", "nobody", "bb".repeat(32)],
+  ])("rejects a transfer with an unreadable amount and another %s than this order's", async (_account, payer, payee) => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "unavailable", code: "amount-unreadable", payer, payee };
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "rejected", fulfilment: "none", reason: "demos-transfer-party-or-identity-mismatch",
     });
   });
 

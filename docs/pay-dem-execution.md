@@ -331,9 +331,10 @@ The default observer reads the amount from the native send itself
 whole number of DEM. Two readable amounts that do not agree make the observation
 `invalid`. A number in the send does not say whether it counts OS or DEM, so it
 proves no payment: the observation is `unavailable` with code
-`amount-unreadable`, as it is when either amount is missing or malformed. Seller
-intake then answers `indeterminate` with reason `demos-amount-unreadable`, and a
-later read of the same transfer is judged on its own. The seller package keeps
+`amount-unreadable`, the `payer` and the `payee`, as it is when either amount is
+missing or malformed. Seller intake then answers `indeterminate` with reason
+`demos-amount-unreadable`, or rejects the transfer when either account is not the
+order's, and a later read of the same transfer is judged on its own. The seller package keeps
 such a payment for its operator; see "Payments to check" in its README.
 
 The default observer does not require `gcr_edits`. On seller intake, the seller

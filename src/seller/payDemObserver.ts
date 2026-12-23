@@ -221,12 +221,8 @@ function invalid(reason: string, blockNumber?: number): DemosTransferObservation
 }
 
 /** A fact the node left out, or gave in a form that cannot be read, says nothing about the transfer. */
-function unreadable(fact: string, code?: "amount-unreadable"): DemosTransferObservation {
-  return {
-    status: "unavailable",
-    reason: `the node gives no readable ${fact} for the transfer`,
-    ...(code === undefined ? {} : { code }),
-  };
+function unreadable(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the node gives no readable ${fact} for the transfer` };
 }
 
 /**
@@ -385,7 +381,8 @@ export async function observePayDemTransferCore(
   if (native.nativeOperation !== "send") {
     return invalid("native transaction is not a send operation", statusBlockNumber);
   }
-  if (!Array.isArray(native.args) || native.args.length !== 2) {
+  // A send without its second argument states no amount, which the amount rule below answers.
+  if (!Array.isArray(native.args) || (native.args.length !== 1 && native.args.length !== 2)) {
     return unreadable("native operation");
   }
 
@@ -412,7 +409,15 @@ export async function observePayDemTransferCore(
   }
 
   const amount = readNativeSendAmount(content.amount, native.args[1]);
-  if (amount.status === "unreadable") return unreadable("amount", "amount-unreadable");
+  if (amount.status === "unreadable") {
+    return {
+      status: "unavailable",
+      reason: "the node gives no readable amount for the transfer",
+      code: "amount-unreadable",
+      payer,
+      payee,
+    };
+  }
   if (amount.status === "inconsistent") {
     return invalid("native transfer amounts are inconsistent", statusBlockNumber);
   }
@@ -433,8 +438,8 @@ export async function observePayDemTransferCore(
     ? confirmedEditDebitOs(transaction, {
       payer,
       payee,
-      amountOs: BigInt(amountOs),
-      postFork: typeof native.args[1] === "string",
+      amountOs: BigInt(amount.amountOs),
+      postFork: true,
     })
     : null;
   return {

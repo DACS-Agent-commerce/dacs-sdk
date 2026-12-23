@@ -138,6 +138,8 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       status: "unavailable",
       reason: "the node gives no readable amount for the transfer",
       code: "amount-unreadable",
+      payer: PAYER,
+      payee: PAYEE,
     });
   });
 
@@ -160,8 +162,31 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
         status: "unavailable",
         reason: "the node gives no readable amount for the transfer",
         code: "amount-unreadable",
+        payer: PAYER,
+        payee: PAYEE,
       });
     }
+  });
+
+  it("names the accounts of a send that states no amount at all", async () => {
+    const fixture = includedFixture();
+    (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args: [`0x${PAYEE}`] }];
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "unavailable",
+      reason: "the node gives no readable amount for the transfer",
+      code: "amount-unreadable",
+      payer: PAYER,
+      payee: PAYEE,
+    });
+  });
+
+  it.each([[[]], [[`0x${PAYEE}`, "2398", "1"]]])("gives a send with the arguments %j no amount code", async (args) => {
+    const fixture = includedFixture();
+    (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args }];
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "unavailable",
+      reason: "the node gives no readable native operation for the transfer",
+    });
   });
 
   it("accepts the observed post-fork numeric projection as OS when the payload and confirmed block establish it", async () => {
