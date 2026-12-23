@@ -13,6 +13,7 @@
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
 import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
+import { createRefusalDiagnostics } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -316,15 +317,14 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     throw new TypeError('sessionRoutes must be { handlers: { [path]: handler } }');
   }
   if (delegatedCommands !== null && wire.requireDelegation !== true) throw new TypeError('delegatedCommands needs a wire context made with requireDelegation: true');
-  // With `publicSignedCreates`, a successful commit or payment answer (the
-  // only answers the buyer takes pointers from) is offered to the callback,
-  // `(jobId, answer, path)`, which may add the seller's current verified
-  // signed CREATEs for its job, also to an answer replayed from the effect
-  // cache. Only the sent text carries them; the stored answer is unchanged. A
-  // record the callback does not find is left out, and so is an entry that
-  // would make the answer too large to send. A callback that throws (the
-  // seller's store cannot be read) refuses the answer with
-  // `signed_create_unavailable`. Other routes are sent as they are.
+  const diagnostic = createRefusalDiagnostics(new Set([...Object.values(DACS_SELLER_HTTP_PATHS), DELEGATED_COMMANDS_PATH, ...Object.keys(sessionRoutes?.handlers ?? {})]), now);
+  const report = (res, status, error) => {
+    if (status < 500 || res instanceof DispatchedAnswer || res.headersSent || res.destroyed) return;
+    try {
+      const line = diagnostic(res.req?.url, status, error);
+      if (line) process.stderr.write(JSON.stringify(line) + '\n');
+    } catch { /* Diagnostics cannot change the HTTP answer. */ }
+  };
   const pointed = async (status, text, jobId, path) => {
     if (!publicSignedCreates || status !== 200 || !POINTED_ROUTES.has(path)) return text;
     const answer = JSON.parse(text);
@@ -357,13 +357,11 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     res.end(text);
   };
   // What a request whose own answer cannot be sent gets: 503 operation_uncertain, unsigned, never a definite refusal.
-  const writeUncertain = (res) => {
+  const writeUncertain = (res, error) => {
+    report(res, 503, error);
     if (!res.headersSent && !res.destroyed) { res.writeHead(503, { 'content-type': 'application/json', connection: 'close' }); res.end('{"error":"operation_uncertain"}'); }
   };
-  // An answer that carries the Agreement co-signature is written only inside its answer pass, by the pass's last synchronous
-  // check: the response must still be open and, unless the signature's earlier transmission was already acknowledged (this
-  // send is then a readback of it), the request's context session must not have ended. The answer may already be stored
-  // then; a refusal leaves it stored, unacknowledged and unwritten, and only the refusal is sent.
+  // The co-signature pass checks the connection and (except acknowledged readback) the session before writing.
   const assertAnswerable = (res, request) => ({ readback = false } = {}) => {
     if (res.destroyed || res.writableEnded) throw new SellerTransportError('response_closed', 503);
     if (!readback) auth.store.assertSession(request);
@@ -385,16 +383,17 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   };
   // Sends one answer: signed, then for a 200 the credit check, then written. An answer that carries the Agreement
   // co-signature is written inside its answer pass (`cosignature`), right after the pass's checks; a refusal writes nothing.
-  const send = async (res, status, body, request, { close = false, text = JSON.stringify(body), cosignature } = {}) => {
+  const send = async (res, status, body, request, { close = false, text = JSON.stringify(body), cosignature, error } = {}) => {
     const headers = await signedHeaders(status, text, signerOf(res, request), close);
     if (status === 200 && request) await creditHeld(request.jobId, res);
+    if (!request) report(res, status, error);
     if (cosignature === undefined) write(res, status, headers, text);
     else await writeThroughPass(res, request, cosignature, () => write(res, status, headers, text));
   };
   // An unsigned refusal: a SellerTransportError's or WireError's own status and code, anything else 503 operation_uncertain.
   const refuseUnsigned = (res, error, options) => {
     const known = error instanceof SellerTransportError || error instanceof WireError;
-    return send(res, known ? error.status : 503, known ? { error: error.code, message: error.message } : UNCERTAIN, null, options);
+    return send(res, known ? error.status : 503, known ? { error: error.code, message: error.message } : UNCERTAIN, null, { ...options, error });
   };
   // The public routes carry no response envelope (the discovery document is signed as a document); only a GET with no body is served.
   const servePublic = async (req, res) => {
@@ -415,7 +414,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
     } catch (error) {
       const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
-      await send(res, refusal.status, { error: refusal.code, message: refusal.message }, null);
+      await refuseUnsigned(res, refusal);
     } finally {
       res.off('close', abortOnClose);
     }
@@ -610,11 +609,11 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         try { return await finishWith(outcome); } catch { if (delivered) return; ({ status, value: answer } = { status: 503, value: UNCERTAIN }); }
       }
       const close = status === 408 || status === 413;
-      try { return await reply(status, answer, { close }); } catch {
+      try { return await reply(status, answer, { close, error }); } catch (failure) {
         // A refusal before any effect that cannot be signed still goes out as itself, unsigned: its cause is never lost.
-        try { if (refusal && beforeEffect && request) return await send(res, status, answer, null, { close }); } catch { /* the 503 below */ }
+        try { if (refusal && beforeEffect && request) return await send(res, status, answer, null, { close, error }); } catch { /* the 503 below */ }
         // A failed seller signer or journal cannot turn into a definite refusal.
-        writeUncertain(res);
+        writeUncertain(res, failure);
       }
     } finally {
       bootstrapScope?.end();
@@ -673,7 +672,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
       // A request refused before its route ran was never opened: its refusal goes out unsigned.
-      try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
+      try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch (failure) { writeUncertain(res, failure); }
     } finally {
       if (counted) active--;
     }

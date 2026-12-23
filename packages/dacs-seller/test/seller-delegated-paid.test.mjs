@@ -6,6 +6,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, finalityCommitmentAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { createRefusalDiagnostics } from '../src/seller-diagnostics.mjs';
+import { readSellerSessionState } from '../src/dacs/seller-transport-auth.mjs';
+import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
@@ -333,4 +336,42 @@ test('a command that is neither held nor answered fails the wait with a named me
   await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, new Promise(() => {}), 'it was held', 20), /timed out after 20 ms waiting for it was held/);
   await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, Promise.resolve(), 'it was held', 20), /answered before it was held/);
   assert.equal(await heldBefore({ reached: Promise.resolve('held') }, new Promise(() => {}), 'it was held', 20), 'held');
+});
+
+
+test('an unsigned command failure reports only its route, bounded identities and package frame', async (t) => {
+  const w = await paidDelegatedHostWorld(t), s = await paidReady(w);
+  const marker = 'private-test-marker', lines = [];
+  const held = w.holdAfterCompletion();
+  const sent = w.command(s, { route: PAYMENTS, requestId: 'TEST-report', payload: await w.payload(s, PAYMENTS) });
+  await heldBefore(held, sent, 'completed');
+  const capture = t.mock.method(process.stderr, 'write', (line) => { lines.push(line); return true; });
+  try {
+    try { readSellerSessionState(() => { throw Object.assign(new TypeError(marker), { code: 'EIO' }); }); }
+    catch (error) { error.message = marker; held.release(error); }
+    const answer = await sent;
+    assert.equal(answer.status, 503);
+    assert.equal(answer.peerHeader, null);
+  } finally { capture.mock.restore(); }
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes(marker));
+  const result = JSON.parse(lines[0]);
+  assert.ok(result.frame.line > 0);
+  assert.deepEqual(result, { route: DELEGATED_COMMANDS_PATH, status: 503, class: 'SellerTransportError', code: 'session_admission_unavailable',
+    causes: [{ class: 'TypeError', code: 'EIO' }], frame: { function: 'readSellerSessionState', file: 'dacs/seller-transport-auth.mjs', line: result.frame.line }, omitted: 0 });
+});
+
+test('refusal counts are separate by route and code, and causes stop at four', () => {
+  let now = 0;
+  const report = createRefusalDiagnostics(new Set([PAYMENTS, COMMITMENTS]), () => now);
+  const error = Object.assign(new Error(), { code: 'tp1_fence_timeout' });
+  error.cause = error;
+  assert.equal(report(PAYMENTS, 500, error).causes.length, 4);
+  assert.equal(report(PAYMENTS, 500, error), null);
+  now = 9999;
+  assert.equal(report(PAYMENTS, 503, error), null);
+  assert.equal(report(COMMITMENTS, 500, error).omitted, 0);
+  assert.equal(report(PAYMENTS, 500, new Error()).omitted, 0);
+  now++;
+  assert.equal(report(PAYMENTS, 500, error).omitted, 2);
 });

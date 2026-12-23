@@ -63,6 +63,7 @@ import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs'
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from '../../src/dacs/seller-context-continuation.mjs';
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute } from '../../src/dacs/seller-context-route.mjs';
+import { createRefusalDiagnostics } from '../../src/seller-diagnostics.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
 import { createHostReadiness } from '../../src/readiness.mjs';
 import { wireJournalState } from '../../src/journal-directory-state.mjs';
@@ -195,6 +196,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#createWireSellerContextRoute', (w) => w.context.route],
     ['src/dacs/seller-context-route.mjs#createSellerContextRoute', (w) => createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true })],
     ['src/dacs/seller-context-route.mjs#createSellerContextRecords', (w) => createSellerContextRecords({ listing: w.context.listing, admission: () => null, contextOutcome: () => null })],
+    ['src/seller-diagnostics.mjs#createRefusalDiagnostics', () => createRefusalDiagnostics(new Set(), () => 0)],
     ['src/kill-switch.mjs#createStopCheck', () => createStopCheck('/TEST-missing-data-directory')],
     ['src/readiness.mjs#createHostReadiness', () => createHostReadiness(Object.fromEntries(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending',
       'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],

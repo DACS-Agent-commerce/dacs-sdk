@@ -110,3 +110,59 @@ export function sellerDiagnostic(code, context) {
   if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];
   return diagnostic;
 }
+
+// An unsigned refusal can wrap an arbitrary exception. Keep only known codes and error classes,
+// never the error's name, detail, message or an unrecognised property supplied by the caller.
+const REFUSAL_CODES = new Set(['operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
+  'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
+  'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
+  'seller_endpoint_proof_unavailable', 'peer_reconciliation_conflict', 'response_closed', 'eb_send_in_flight',
+  'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);
+const ERROR_CLASSES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'WireError',
+  'SellerTransportError', 'SellerKeyError', 'OperationError', 'DacsError', 'SqliteError', 'SubstrateError']);
+const stackGetter = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
+const PACKAGE_SOURCE = new URL('./', import.meta.url).href;
+const own = (object, key) => object && !nodeTypes.isProxy(object) ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
+function refusalIdentity(error) {
+  const code = own(error, 'code'), name = own(own(Object.getPrototypeOf(error), 'constructor'), 'name');
+  return { code: code === undefined ? null : REFUSAL_CODES.has(code) ? code : sellerDiagnostic(code).code,
+    class: ERROR_CLASSES.has(name) ? name : null };
+}
+
+// Ignore the entire message (including any embedded lines that look like frames) and all absolute paths.
+function packageFrame(error) {
+  if (!nodeTypes.isNativeError(error)) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(error, 'stack');
+  if (descriptor?.get !== stackGetter || ['name', 'message'].some((key) => Object.getOwnPropertyDescriptor(error, key)?.get)) return null;
+  const message = own(error, 'message'), stack = error.stack;
+  if (typeof stack !== 'string') return null;
+  const start = typeof message === 'string' && message ? stack.indexOf(message) + message.length : 0;
+  for (const line of stack.slice(start).split('\n').slice(1)) {
+    const [prefix, location] = line.split(PACKAGE_SOURCE);
+    if (!location) continue;
+    const frame = /^    at (?:async )?(?:([\w.$<>]+) \()?$/.exec(prefix);
+    const source = /^([\w/-]+\.mjs)(?:\?[\w-]+)?:(\d+):\d+\)?$/.exec(location);
+    if (frame && source) return { function: frame[1] ?? null, file: source[1], line: Number(source[2]) };
+  }
+  return null;
+}
+
+/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. */
+export function createRefusalDiagnostics(paths, now) {
+  const recent = new Map();
+  return (path, status, error) => {
+    const route = paths.has(path) ? path : null;
+    const errors = [];
+    let frame = null;
+    for (let i = 0; i <= 4 && error && typeof error === 'object' && !nodeTypes.isProxy(error); i++) {
+      errors.push(refusalIdentity(error));
+      frame ??= packageFrame(error);
+      error = own(error, 'cause');
+    }
+    const first = errors.shift() ?? { code: null, class: null };
+    const key = JSON.stringify([route, first.code]), last = recent.get(key), at = now();
+    if (last && at - last.at < 10_000) { last.omitted++; return null; }
+    recent.set(key, { at, omitted: 0 });
+    return { route, status, ...first, causes: errors, frame, omitted: last?.omitted ?? 0 };
+  };
+}
