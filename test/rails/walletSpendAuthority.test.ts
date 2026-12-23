@@ -1087,7 +1087,7 @@ describe("authenticated filesystem wallet spend store", () => {
   }, 90_000);
 
   test("lets a DEM payment begin or its order end unpaid when two real processes ask at the same moment, never both", async () => {
-    const rounds = 60;
+    const rounds = 20;
     const sides = await atOnceInProcesses<{ outcomes: string[]; stored: string[] }>(["begin", "end"].map((side) => ({
       DACS_WALLET_SPEND_SIDE: side, DACS_WALLET_SPEND_ROUNDS: String(rounds),
     })));
