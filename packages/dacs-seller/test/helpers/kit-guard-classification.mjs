@@ -111,6 +111,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck'] },
   // A payment's private admission only runs the work it is given, under a context the journal reads.
   'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
+  // The turns of payment claims at the operator only run the work they are given.
+  'src/dacs/payment-ask-turns.mjs': { effect: {}, pure: ['askInTurn', 'createPaymentAskTurns', 'keptBytesAskWindow'] },
   'src/dacs/payment-evidence-pass.mjs': { effect: { createPaymentEvidencePass: ['paymentEvidence.approveAhead', 'paymentEvidence.signCreate', 'paymentEvidence.approveSendAhead', 'paymentEvidence.broadcast'] }, pure: [] },
   'src/dacs/process-lease.mjs': { effect: {  }, pure: ['ProcessLeaseError', 'leaseFile', 'leaseHolderState', 'leaseState', 'takeLease'] },
   'src/dacs/public-signed-creates.mjs': { effect: {  }, pure: ['publicSignedCreatesFor'] },
@@ -172,7 +174,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
   // The operation scope only carries the caller's checks; running them signs and sends nothing.
-  'src/devnet-demo/create-operation.mjs': { effect: {}, pure: ['currentCreateOperation', 'runAheadApproval', 'runAheadOperation', 'runCreateOperation'] },
+  'src/devnet-demo/create-operation.mjs': { effect: {}, pure: ['currentCreateOperation', 'runAheadApproval', 'runAheadOperation', 'runCreateOperation', 'runWithAskLimit'] },
   'src/devnet-demo/create-pass.mjs': { effect: { createSellerCreatePass: ['effectBoundary'], lateSellerCreatePass: ['effectBoundary'] }, pure: ['currentAuthorizationFor', 'isSellerCreatePass'] },
   'src/devnet-demo/deliverable.mjs': { effect: {  }, pure: ['createDevnetPurchasedReportProducer', 'isDevnetPurchasedReport'] },
   // Node qualification reads the host's deployment evidence, the packaged signed record and the node; it signs and sends nothing.
@@ -398,6 +400,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },
+  'src/dacs/payment-ask-turns.mjs#createPaymentAskTurns': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/context-work-registry.mjs#createContextWorkRegistry': { role: [], effect: {}, pure: ['drain', 'stop', 'track'] },
   'src/dacs/host-ownership.mjs#createHostOwnership': { role: [], effect: {}, pure: ['adopt', 'bindAdmissionBuyerLookup', 'bindSellerSessions', 'lease', 'release', 'settled', 'track', 'trackedCount'] },
   'src/dacs/compensation-proof.mjs#createContextEffectEvidence': { role: [], effect: {}, pure: ['()'] },

@@ -1,0 +1,93 @@
+// A paid order's Deliverable CREATE that the node accepted and then lost: the claim that sent it sends the same bytes once more. A stop
+// that meets that resend only delays it: once KILL is removed, the buyer's next claim makes it.
+import assert from 'node:assert/strict';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+
+const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
+const { jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
+const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
+const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
+
+const TEST = { timeout: 300_000 };
+const UNAVAILABLE = { result: 503, response: 'TEST-unavailable', require_reply: false, extra: null };
+const NOT_YET_KNOWN = { result: 200, response: { state: 'unknown' }, require_reply: false, extra: '' };
+const NOT_FOUND = { result: 400, response: 'error', require_reply: false, extra: null };
+const FIRST_BLOCK = { result: 200, response: { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, require_reply: false, extra: '' };
+
+// Where a stop can meet the resend, each as the node request it comes with, counted from the first send: the second status read is the
+// claim's readback, the first transaction read is the resend pass's own, and the first network read after the confirmation comes with the
+// resend already authenticated.
+const BEFORE_THE_PASS = ['getTransactionStatus', 2], IN_THE_PASS = ['getTxByHash', 1], AT_THE_CONFIRMATION = ['confirmTx', 1], AFTER_THE_AUTHENTICATION = ['getNetworkInfo', 1];
+
+// Pays a new order whose Deliverable CREATE the node accepts and loses: it knows nothing of that CREATE until the same bytes come again,
+// and applies those. `stop()` runs once, at the `count`-th `name` for it. `claim()` is the buyer's next claim, past the lease.
+async function stoppedResend(t, [name, count], stop) {
+  const r = await resumeHostWorld(t), moments = claimMoments(r), jobId = resumeJob(1), address = deliverableAddress(jobId), seen = {};
+  let hash = null, lost = false, stopped = false;
+  const meet = (event) => {
+    seen[event] = (seen[event] ?? 0) + 1;
+    if (event === name && seen[event] === count) { stopped = true; stop(r); }
+  };
+  const reply = (row) => {
+    const call = row.body?.params?.[0], sent = call?.extra === 'broadcastTx' ? call.data?.response?.data?.transaction : undefined;
+    if (hash === null && sent?.content?.data?.[1]?.metadata?.logicalAddress === address) { hash = sent.hash; lost = true; return jsonResponse(ok({ hash })); }
+    if (sent?.hash === hash) lost = false;
+    if (!lost) return undefined;
+    if (call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(FIRST_BLOCK);
+    if (call?.message === 'getNetworkInfo' && seen.confirmTx > 0) meet('getNetworkInfo');
+    if (call?.data?.hash !== hash) return undefined;
+    const request = call.extra ?? call.message;
+    meet(request);
+    if (request === 'getTransactionStatus') return jsonResponse(seen[request] === 1 ? UNAVAILABLE : NOT_YET_KNOWN);
+    return request === 'getTxByHash' ? jsonResponse(NOT_FOUND) : undefined;
+  };
+  r.world.addReply(reply);
+  const refused = await r.pay(jobId), sends = () => r.broadcasts(jobId, address);
+  assert.ok(stopped, brief(refused));
+  assert.equal(sends().length, 1, 'nothing is sent again after the stop');
+  return { r, sends,
+    claim: () => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId); },
+    recoveries: async () => (await suspensionState(r.files.dataDirectory)).filter(({ operationId }) => operationId === `demo/recovery/${hash}`).map(({ state, cause }) => [state, cause]),
+    async restart() { await moments.restart(); r.world.addReply(reply); } };
+}
+const killFile = (r) => join(r.files.dataDirectory, 'KILL');
+
+for (const [title, moment, restart] of [
+  ['before its pass', BEFORE_THE_PASS, true],
+  ['inside its pass, before its first request', IN_THE_PASS, true],
+  ['at its confirmation, before its send', AT_THE_CONFIRMATION, false],
+]) {
+  test(`KILL that meets the resend of a paid order's lost Deliverable ${title} delays it, and once KILL is removed the same bytes are sent once more`, TEST, async (t) => {
+    const w = await stoppedResend(t, moment, (r) => writeFileSync(killFile(r), ''));
+    assert.deepEqual(await w.recoveries(), []);
+    rmSync(killFile(w.r));
+    if (restart) await w.restart();
+    const answer = await w.claim();
+    assert.equal(answer.body?.delivery?.status, 'delivered', brief(answer));
+    const [first, second, ...more] = w.sends();
+    assert.deepEqual([second, more], [first, []], 'the same signed bytes, once more');
+  });
+}
+
+test('KILL after the resend of a paid order\'s lost Deliverable is authenticated leaves that one resend used: nothing is sent, also once KILL is removed', TEST, async (t) => {
+  const w = await stoppedResend(t, AFTER_THE_AUTHENTICATION, (r) => writeFileSync(killFile(r), ''));
+  rmSync(killFile(w.r));
+  const answer = await w.claim();
+  assert.notEqual(answer.body?.delivery?.status, 'delivered', brief(answer));
+  assert.equal(w.sends().length, 1);
+});
+
+test('the operation guard switched off before the resend of a paid order\'s lost Deliverable suspends that resend, which stays suspended once the guard is on again', TEST, async (t) => {
+  t.after(() => setGuard('testnet-tp1'));
+  const w = await stoppedResend(t, BEFORE_THE_PASS, () => setGuard('off'));
+  setGuard('testnet-tp1');
+  assert.deepEqual(await w.recoveries(), [['suspended', 'kit_operation_guard_off']]);
+  const answer = await w.claim();
+  assert.notEqual(answer.body?.delivery?.status, 'delivered', brief(answer));
+  assert.equal(w.sends().length, 1);
+});

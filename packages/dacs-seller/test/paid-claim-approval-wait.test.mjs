@@ -1,0 +1,218 @@
+// Paid orders whose operator does not answer in time, over the shipped host and the real approval channel. An order's first claim asks
+// nothing; each later claim asks until about 90 seconds before its attempt's lease ends and then answers `held`. That spends none of the
+// 16 attempts, no order keeps another one from its ask, and an order approved in the end is signed once and sent once.
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+
+const { DACS_SELLER_HTTP_PATHS: PATHS, inspectWireOperation, openWireRequestJournal } = await import('@kynesyslabs/dacs/wire');
+const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
+const { jsonResponse, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+// After the host world, which puts the client's purchase admission under the test's control before the kit loads it.
+const { privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
+const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
+const { approvalIdOfName, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
+const { publishFileExclusive } = await import('../src/devnet-demo/durable-file.mjs');
+const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+
+const TEST = { timeout: 1_200_000 };
+const ATTEMPT_LIMIT = 16;
+const LEASE_MS = 300_000;
+const STEP_MS = 10_000;
+// The start of the logical address of each record a paid order's claim writes, in the order it writes them.
+const RECORDS = [['payment evidence', (jobId) => `dacs4:payment:${jobId}:`], ['Deliverable', deliverableAddress], ['delivery evidence', deliveryEvidenceAddress]];
+const EVIDENCE = RECORDS[0][1];
+
+// The run that delivers an order renews its one-minute lease with a timer of this length, which real time drives. Here it follows the
+// test's clock `now`: `renew()` runs each such timer that is due and resolves once the run has set its next one. The timer functions are
+// replaced by hand, because a mock of the test runner keeps every call and a claim makes very many.
+const RENEW_EVERY_MS = 20_000;
+function leaseRenewals(t, now) {
+  const timers = new Map(), { setTimeout: start, clearTimeout: stop } = globalThis;
+  globalThis.setTimeout = (run, ms, ...args) => {
+    const handle = start(run, ms, ...args);
+    if (ms === RENEW_EVERY_MS) timers.set(handle, { run, due: now() + ms });
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => { timers.delete(handle); stop(handle); };
+  t.after(() => Object.assign(globalThis, { setTimeout: start, clearTimeout: stop }));
+  return async () => {
+    for (const [handle, { run, due }] of [...timers].filter(([, timer]) => timer.due <= now())) {
+      clearTimeout(handle);
+      const others = timers.size;
+      run();
+      await until(() => timers.size > others, 'the renewed lease');
+    }
+  };
+}
+
+/**
+ * The resume world with the operator's approval channel. `decide(address)` says how the operator answers the ask for the CREATE at
+ * `address` as it opens: 'approve' (the default), 'decline', or null for no answer. While an unanswered ask is open, `wait()` runs before
+ * each poll of the channel; by default it moves the clock on. `asks(address)` is the time of each ask that opened for an address starting
+ * with `address`. `claim(jobId, options)` is the buyer's next claim, past the lease. `spent(jobId)` is how many of its attempts the order
+ * used up. `restart()` closes the channel, restarts the host and opens a new channel.
+ */
+async function approvalWorld(t) {
+  const directory = privateDirectory(t), paths = approvalPaths(directory), lifecycle = new AbortController(), opened = [];
+  const now = () => w.r?.clock.now() ?? T0, renew = leaseRenewals(t, now);
+  const w = { r: null, moments: null, decide: () => 'approve', wait: async () => { w.r.clock.advance(STEP_MS); await renew(); } };
+  let channel, poll;
+  const openChannel = async () => {
+    channel = await openApprovalChannel({ dataDirectory: directory, signal: lifecycle.signal, clock: { wall: now, monotonic: now },
+      timer: { every: (ms, run) => { poll = run; return () => {}; } } });
+  };
+  const publishDecision = async (approvalHash, decision) => {
+    const pending = () => readdirSync(paths.pending).filter(approvalIdOfName).map((name) => JSON.parse(readFileSync(join(paths.pending, name), 'utf8')));
+    const { approvalId } = await until(() => pending().find((ask) => ask.approvalHash === approvalHash), 'the published ask');
+    await publishFileExclusive(join(paths.decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash, decision, decidedAt: now() })));
+  };
+  const operator = async (record) => {
+    const address = record.request.content.logicalAddress, asked = watched(channel.authorize(record));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (!asked.settled) {
+      opened.push({ address, at: now() });
+      const decision = w.decide(address);
+      if (decision !== null) await publishDecision(record.approvalHash, decision);
+      while (!asked.settled) { if (decision === null) await w.wait(); await poll(); }
+    }
+    await asked.done;
+    if (asked.error) throw asked.error;
+    return asked.value;
+  };
+  await openChannel();
+  t.after(() => lifecycle.abort());
+  const r = await resumeHostWorld(t, { operator }), moments = claimMoments(r);
+  return Object.assign(w, { r, moments,
+    asks: (address) => opened.filter((ask) => ask.address.startsWith(address)).map(({ at }) => at),
+    claim: (jobId, options) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId, options); },
+    spent: (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
+      { seller: r.world.signer.claim, jobId, path: PATHS.payments }).superseded,
+    restart: async () => { await channel.close(); await moments.restart(); await openChannel(); } });
+}
+// A new paid order after its first claim, whose CREATEs at `unanswered` the operator does not answer.
+async function unansweredOrder(w, suffix, unanswered = EVIDENCE) {
+  const jobId = resumeJob(suffix);
+  w.decide = (address) => (address.startsWith(unanswered(jobId)) ? null : 'approve');
+  await w.r.pay(jobId);
+  return jobId;
+}
+
+test('an order\'s first claim answers `held` without asking the operator, and the next claim asks at once', TEST, async (t) => {
+  const w = await approvalWorld(t), jobId = resumeJob(1);
+  w.decide = (address) => (address.startsWith(EVIDENCE(jobId)) ? null : 'approve');
+  const first = await w.r.pay(jobId);
+  assert.deepEqual([first.status, first.body.status, w.asks(EVIDENCE(jobId))], [200, 'held', []], brief(first));
+  w.decide = () => 'approve';
+  w.moments.assertDelivered(jobId, await w.r.payment(jobId));
+});
+
+for (const [index, [record, addressOf]] of RECORDS.entries()) {
+  test(`a paid order whose ${record} ask stays unanswered in more claims than there are attempts, with one restart, is delivered once after it is approved`, TEST, async (t) => {
+    const w = await approvalWorld(t), jobId = await unansweredOrder(w, 10 + index, addressOf);
+    for (let claims = 1; claims <= ATTEMPT_LIMIT + 1; claims += 1) {
+      if (claims === ATTEMPT_LIMIT / 2) await w.restart();
+      const held = await w.claim(jobId);
+      assert.deepEqual([held.status, held.body.delivery?.status === 'delivered', w.asks(addressOf(jobId)).length, w.spent(jobId)], [200, false, claims, 0], `claim ${claims}: ${brief(held)}`);
+    }
+    w.decide = () => 'approve';
+    w.moments.assertDelivered(jobId, await w.claim(jobId));
+  });
+}
+
+test('two paid orders, neither answered: the one that claims every minute is asked within ten minutes while the other one claims again at once', TEST, async (t) => {
+  const w = await approvalWorld(t), { clock, payment } = w.r, CLAIM_EVERY_MS = 60_000, BOUND_MS = 606_000;
+  const eager = await unansweredOrder(w, 20), patient = await unansweredOrder(w, 21);
+  w.decide = () => null;
+  clock.advance(AFTER_LEASE_MS);
+  const asked = () => w.asks(EVIDENCE(patient)).filter((at) => at >= start).at(0);
+  let start = clock.now(), due = start, claiming = false;
+  const patientClaims = async () => {
+    if (claiming || clock.now() < due) return;
+    claiming = true;
+    due = clock.now() + CLAIM_EVERY_MS;
+    await payment(patient);
+    claiming = false;
+  };
+  w.wait = async () => { clock.advance(STEP_MS); await patientClaims(); };
+  while (asked() === undefined && clock.now() - start <= BOUND_MS) {
+    await payment(eager);
+    clock.advance(STEP_MS);
+    await patientClaims();
+  }
+  assert.ok(w.asks(EVIDENCE(eager)).some((at) => at >= start), 'the eager order was asked too');
+  assert.ok(asked() - start <= BOUND_MS, `the patient order's ask opened after ${(asked() - start) / 1000} s`);
+});
+
+test('an explicit resume whose ask stays unanswered more often than there are attempts sends nothing, and the same signed CREATE is sent once after it is approved', TEST, async (t) => {
+  const w = await approvalWorld(t), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
+  await r.pay(jobId, { withhold: address });
+  const withheld = await r.withholding(jobId, () => w.claim(jobId), address);
+  assert.equal(withheld.body.cause, 'explicit_resume_required', brief(withheld));
+  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address), resume = () => w.claim(jobId, { resume: { ...scope }, address });
+  const before = w.asks(address).length;
+  // The withheld claim left its attempt open, as every withheld CREATE does; that one is spent, and no other.
+  const WITHHELD = 1;
+  w.decide = () => null;
+  for (let resumes = 1; resumes <= ATTEMPT_LIMIT + 1; resumes += 1) {
+    const refused = await resume();
+    assert.deepEqual([refused.status, refused.body.error, w.asks(address).length - before, r.broadcasts(jobId, address), w.spent(jobId)], [503, 'seller_stopped', resumes, [], WITHHELD], `resume ${resumes}: ${brief(refused)}`);
+  }
+  w.decide = () => 'approve';
+  const sent = await resume();
+  assert.equal(sent.status, 200, brief(sent));
+  assert.deepEqual([r.broadcasts(jobId, address), (await r.signatures(jobId, address)).resumed], [[kept], 1], 'the kept CREATE, signed once, is sent once');
+});
+
+test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
+  const w = await approvalWorld(t), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
+  await r.pay(jobId, { withhold: address });
+  await r.withholding(jobId, () => w.claim(jobId), address);
+  const scope = await r.scope(jobId, address), before = w.asks(address).length, wait = w.wait;
+  let asked = null;
+  w.wait = async () => {
+    w.wait = wait;
+    await r.payment(jobId, { resume: { ...scope }, address });
+    asked = w.asks(address).length - before;
+    await wait();
+  };
+  const held = await w.claim(other);
+  assert.deepEqual([held.status, asked], [200, 1], brief(held));
+});
+
+test('a clean close while a paid order\'s ask is open spends at most one attempt, and the first claim after the restart asks again', TEST, async (t) => {
+  const w = await approvalWorld(t), jobId = await unansweredOrder(w, 40), before = w.asks(EVIDENCE(jobId)).length;
+  let restarted = null;
+  w.wait = () => { restarted ??= w.restart(); };
+  await w.claim(jobId).catch(() => {});
+  await restarted;
+  assert.equal(w.asks(EVIDENCE(jobId)).length, before + 1, 'the close ended the open ask');
+  w.decide = () => 'approve';
+  const delivered = await w.claim(jobId);
+  assert.equal(w.asks(EVIDENCE(jobId)).length, before + 2);
+  w.moments.assertDelivered(jobId, delivered);
+});
+
+test('a declined payment evidence CREATE leaves a paid order `held`, and the next claim asks again', TEST, async (t) => {
+  const w = await approvalWorld(t), jobId = await unansweredOrder(w, 50), before = w.asks(EVIDENCE(jobId)).length;
+  w.decide = () => 'decline';
+  const declined = await w.claim(jobId);
+  assert.deepEqual([declined.status, declined.body.status, w.asks(EVIDENCE(jobId)).length], [200, 'held', before + 1], brief(declined));
+  w.decide = () => 'approve';
+  w.moments.assertDelivered(jobId, await w.claim(jobId));
+});
+
+test('a paid order whose claims really fail as often as there are attempts ends in seller_effect_unresolved', TEST, async (t) => {
+  const w = await approvalWorld(t), jobId = resumeJob(60);
+  for (let claims = 1; claims <= ATTEMPT_LIMIT; claims += 1) {
+    const from = w.moments.log().length, claimed = () => w.moments.log().slice(from).some(({ event }) => event.startsWith('pay:'));
+    const restore = w.r.world.addReply(() => (claimed() ? jsonResponse({ result: 500, response: 'TEST the node does not answer', require_reply: false, extra: null }) : undefined));
+    const failed = await (claims === 1 ? w.r.pay(jobId) : w.claim(jobId));
+    restore();
+    assert.equal(failed.status, 503, `claim ${claims}: ${brief(failed)}`);
+  }
+  const last = await w.claim(jobId);
+  assert.deepEqual([last.status, last.body.error], [500, 'seller_effect_unresolved'], brief(last));
+});

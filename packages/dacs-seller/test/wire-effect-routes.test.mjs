@@ -16,6 +16,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, inspectWireOperation } from '@kynesysl
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerHttpHandler, endWireAttempt } from '../src/dacs/seller-http.mjs';
+import { refuseResume } from '../src/dacs/explicit-resume.mjs';
 import { SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { BUYER, JOB, JOB2, PIN, SELLER, T0, accountingFixture, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
@@ -556,6 +557,17 @@ test('every no-effect code and a plain Error on commitments and payments keep th
     assert.equal(next.body.error === 'seller_effect_pending', !listed || retained, 'a null end recovers at once; an open attempt, and one with retained payment work, is pending');
   }
 });
+
+for (const [cause, pending] of [['approval_ask_expired', false], ['operation_closed', false], ['approval_required', true], ['resume_in_progress', true]]) {
+  test(`a payment's resume refused with ${cause} ${pending ? 'stays open until its lease ends' : 'ends its attempt, and the next request recovers at once'}`, async t => {
+    const w = await continuingWorld(t);
+    w.agent.retains = true;
+    w.agent.submitPayment = async () => { throw refuseResume(Object.assign(new Error('TEST'), { code: cause })); };
+    const answered = await w.request(PATHS.payments);
+    assert.deepEqual({ status: answered.status, error: answered.body.error, cause: answered.body.cause }, { status: 503, error: 'seller_stopped', cause });
+    assert.equal((await w.request(PATHS.payments)).body.error === 'seller_effect_pending', pending);
+  });
+}
 
 test('an agent result the wire refuses as an outcome is not completed and answers signed 503 operation_uncertain; later recovery remains possible', async t => {
   const twoByte = { pad: 'é'.repeat(262144) };
