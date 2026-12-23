@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, signWireResponse } from '@kynesyslabs/dacs/wire';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
@@ -653,6 +654,29 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     const after = reads();
     await p.call('protocolRecheck');
     assert.deepEqual([reads(), w.sent(COMMANDS).length], [after, sends]);
+    await assertReceiptByAct(w, p, id);
+  });
+
+  await t.test('a broadcast resume whose answer was lost is read back from a node that returns a transaction in its own form, and not once a value of it differs', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p), node = w.native.node;
+    w.gate(PAYMENTS, 'lose-answer');
+    await act(p, id);
+    const [[, head]] = resumeEntries(w, p), { hash } = head.explicitResumeScope, sends = w.sent(COMMANDS).length;
+    // Nonce and timestamp as text, the amount and fees as numbers, and no network or chain identity.
+    const served = ({ content, signature, blockNumber, status }) => nodeTransactionAnswer({ hash, content, signature }, { blockNumber, ...(status ? { status } : {}) });
+    const forms = [], serve = (change) => { node.script.transferRead = (read, record, message) => {
+      if (read !== hash || message !== 'getTxByHash') return record;
+      forms.push(change(served(record)));
+      return forms.at(-1);
+    }; };
+    serve((answer) => ({ ...answer, content: { ...answer.content, timestamp: String(Number(answer.content.timestamp) + 1) } }));
+    await p.call('protocolRecheck');
+    assert.deepEqual([forms.length > 0, resumeEntries(w, p)[0][1].resumeReadback], [true, undefined], 'another timestamp is not the signed CREATE');
+    serve((answer) => answer);
+    await p.call('protocolRecheck');
+    const { content } = forms.at(-1);
+    assert.deepEqual([typeof content.nonce, typeof content.timestamp, Object.hasOwn(content, 'network'), Object.hasOwn(content, 'chainIdentity')], ['string', 'string', false, false]);
+    assert.deepEqual([resumeEntries(w, p)[0][1].resumeReadback, suspensionOf(w, p)?.id, w.sent(COMMANDS).length, deliverablesOn(w).length], ['included', id, sends, 1]);
     await assertReceiptByAct(w, p, id);
   });
 
