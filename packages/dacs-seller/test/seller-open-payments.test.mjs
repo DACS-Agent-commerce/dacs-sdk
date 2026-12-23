@@ -5,11 +5,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
   PAYMENT_ANSWER_WAIT_MS, POINTS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
+import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 
-const { setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
+const { KitOperationGuardError, setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
 const LONG = Object.freeze({ timeout: 600_000 });
 // Longer than the lease the delivery is recorded under.
 const PAST_DELIVERY_LEASE_MS = 60_001;
@@ -276,18 +278,38 @@ test('a KILL file that is there before the sweep keeps the seller from starting'
   assertStillOpen(w);
 });
 
+// The entries the guard refuses from here on, in order, read as each refusal is built.
+function refusedEntries(t) {
+  const entries = [];
+  Object.defineProperty(KitOperationGuardError.prototype, 'entry', { configurable: true, set(value) {
+    entries.push(value);
+    Object.defineProperty(this, 'entry', { value, writable: true, enumerable: true, configurable: true });
+  } });
+  t.after(() => { delete KitOperationGuardError.prototype.entry; });
+  return entries;
+}
+function reservations(w) {
+  const db = new Database(transportPath(w.native.dataDirectory), { readonly: true });
+  try { return db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all(); } finally { db.close(); }
+}
+
 test('while the kit operation guard refuses, the seller\'s own finish stores, signs and sends nothing', LONG, async (t) => {
-  const w = await stoppedWorld(t);
+  const w = await stoppedWorld(t), refused = refusedEntries(t);
   w.advance(PAST_LEASE_MS);
-  const kept = () => [w.effects(), attempts(w), w.counts.evidenceSignatures, w.counts.responseSignatures, w.counts.journalRows, w.agent().durableSessionOf(w.s.jobId)], before = structuredClone(kept());
+  const kept = () => [w.effects(), attempts(w), w.counts.evidenceSignatures, w.counts.responseSignatures, w.counts.journalRows, reservations(w), w.agent().durableSessionOf(w.s.jobId)],
+    before = structuredClone(kept());
   setGuard('off');
   try {
     await sweepLooks(w);
+    await until('the guard refuses the first run', () => refused.length === 1);
     // A sweep looks again only when the run before it has ended.
     w.advance(PAST_LEASE_MS);
     await sweepLooks(w);
+    await until('the guard refuses the second run', () => refused.length === 2);
+    await pause(100);
   } finally { setGuard('testnet-tp1'); }
   assert.deepEqual(w.seen.problems.slice(0, 2), [null, null], 'only the guard is in the way');
+  assert.deepEqual(refused, ['reserveCoordinated', 'reserveCoordinated'], 'each run reached the guard, and it refused the reservation');
   assert.deepEqual([w.seen.runs, kept()], [0, before]);
   w.advance(PAST_LEASE_MS);
   await sweepFinishes(w);

@@ -321,11 +321,13 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // The hold signs and sends nothing: revision() reads it, release() and finish() settle an approval the pass did not use.
   'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['finish', 'release', 'revision'] },
   // The handler function also carries finishAccepted, which runs the same payment route and reaches the same guards: reserveCoordinated
-  // and reserveAccounted before anything is stored, then effectBoundary. A function's own members are not listed here, so
-  // seller-open-payments.test.mjs runs it while the guard refuses.
+  // before anything is stored, then effectBoundary. A function's own members are not listed here, so seller-open-payments.test.mjs
+  // runs it while the guard refuses.
   'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   // It runs the handler's own payment route over a payment the seller accepted, so it reaches what that route reaches.
   'src/dacs/seller-open-payments.mjs#createOpenPaymentPass': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
+  // Its `anchor` is a view of the operator's own anchor, not a plain object; that anchor's guards are its own row's.
+  'src/bounded-artifact-reads.mjs#boundedArtifactReads': { role: [], effect: {}, pure: ['drain'] },
   // The kept payment commands are only read.
   'src/dacs/seller-delegated-command.mjs#keptPaymentCommands': { role: [], effect: {}, pure: ['jobs', 'ofJob'] },
   // It runs the handler's own payment route and answer writer, so it reaches what the handler reaches.
@@ -566,4 +568,4 @@ export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryCon
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
   'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',
-  'sellerSessionStore', 'sellerCapabilityStore']);
+  'sellerSessionStore', 'sellerCapabilityStore', 'keptPaymentCommands', 'boundedArtifactReads']);

@@ -100,6 +100,7 @@ import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
 import { createPrivateDirectory } from '../../src/private-directory.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
+import { boundedArtifactReads } from '../../src/bounded-artifact-reads.mjs';
 import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
 import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
 import { createTestnetAdmission } from '../../src/cli/testnet-admission.mjs';
@@ -190,6 +191,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-http.mjs#createSellerHttpHandler', (w) => w.context.handler],
     ['src/dacs/seller-payment-dispatch.mjs#createPaymentDispatch', () => createPaymentDispatch({ agent: {}, now: () => 0, trackWork: (start) => start(), runRoute: async () => {}, send: async () => {}, uncertain: {} })],
     ['src/dacs/seller-open-payments.mjs#createOpenPaymentPass', () => createOpenPaymentPass({ agent: {}, wire: {}, commands: {}, finishAccepted: async () => {}, trackWork: (start) => start() })],
+    ['src/bounded-artifact-reads.mjs#boundedArtifactReads', () => boundedArtifactReads({}, { signal: new AbortController().signal, timeoutMs: 1 })],
     ['src/dacs/seller-delegated-command.mjs#keptPaymentCommands', () => keptPaymentCommands({ db: {} })],
     ['src/dacs/seller-http.mjs#createCompletedOutcomeReader', (w) => createCompletedOutcomeReader({ journal: w.context.wire.journal, seller: seller.claim })],
     ['src/dacs/seller-http.mjs#createOrdinaryCompletionPort', (w) => createOrdinaryCompletionPort({ journal: w.context.wire.journal, store: w.context.store, capacity: w.context.capacity })],
