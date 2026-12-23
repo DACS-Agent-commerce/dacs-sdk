@@ -190,8 +190,9 @@ export function createDevnetDemoArtifactAnchor(options) {
 // answers stopped, a read stays readback only and starts no resend; a TypeError without it.
 // options.qualify: node qualification ({phase}) before publish and recovery; the effect gate checks again inside each pass.
 // options.reconcileApprovals: the policy ledger reconciler, given a read-only inclusion check for each retained CREATE request.
+// options.journalRoom: the wallet journals' room (createWalletJournalRoom), asked before a publication's intent is stored and its approval asked; none when absent.
 // options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
-function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null},ports={}) {
+function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null,journalRoom=null},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
   if(typeof runCreate!=='function') throw new TypeError('runCreate from createSellerCreatePass is required');
@@ -562,6 +563,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         const allowed=await authorize();
         if(allowed!==true) fail('not-authorized',`the caller withdrew this write (${typeof allowed==='string'?allowed.slice(0,160):'no answer'}); no intent was stored and nothing was sent`);
       }
+      // Asked with nothing awaited before the intent is stored, so the room it found is still there.
+      journalRoom?.checkPublication({operationId:keyFor(logicalAddress),artifactKind,jobId});
       await journal.put(keyFor(logicalAddress),intent);
       // Recheck after durable intent publication too: an older host writer
       // bypassing the shared-lane contract must not race a known reservation.

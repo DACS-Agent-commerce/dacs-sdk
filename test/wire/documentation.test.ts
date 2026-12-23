@@ -217,13 +217,13 @@ describe("TP-1 declaration, register and plain page", () => {
     }
   });
 
-  it("the declaration states the 18 DEM per paid write testnet fee ceiling as a cap on the network fee only and matches the client's exported value", () => {
+  it("the declaration states the 18 DEM testnet ceiling for a whole purchase and each paid write and matches the client's exported value", () => {
     const exported = /export const PAID_WRITE_FEE_CEILING_OS = '(\d+)';/.exec(read("packages/dacs-client/src/index.mjs"))?.[1];
     expect(exported).toBe("18000000000");
     const dem = BigInt(exported ?? "0") / 1_000_000_000n;
     const declaration = read(DECLARATION);
-    expect(declaration).toContain(`| Fee ceiling | ${dem} DEM per paid write on testnet (a cap, not a charge) |`);
-    expect(declaration).toContain("The cap applies to the network transaction fee only. The item price and the CREATE storage reserve are not part of it.");
+    expect(declaration).toContain(`| Fee ceiling | ${dem} DEM for everything a buyer pays on top of the price in one purchase, and for any one paid write, on testnet (a cap, not a charge) |`);
+    expect(declaration).toContain("The cap covers network, RPC and additional fees, the SDK's gas and the Agreement storage. The item price is not part of it.");
     expect(declaration).not.toMatch(/charged to every buyer|fee every buyer pays/i);
   });
 
@@ -256,7 +256,7 @@ describe("TP-1 declaration, register and plain page", () => {
     expect(tableRow(read(DECLARATION), "G8").split(" | ")[1]).toBe("external security review: on hold");
   });
 
-  it("the client fee guard and its public-path tests limit the network fee only", () => {
+  it("the client fee guard and its public-path tests keep the item price outside the ceiling", () => {
     const tests = "packages/dacs-client/test/fee-ceiling.test.mjs";
     expect(declares(root, tests, "the exported ceiling passes a network fee of exactly 18 DEM and refuses one OS more, whatever the price")).toBe(true);
     expect(declares(root, tests, "a payment handoff whose price is above the ceiling proceeds when the network fee is equal to the ceiling")).toBe(true);

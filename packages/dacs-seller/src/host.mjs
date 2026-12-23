@@ -558,7 +558,7 @@ export async function startSellerHost(options) {
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState });
+    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState, journalRoom: session.journalRoom });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
