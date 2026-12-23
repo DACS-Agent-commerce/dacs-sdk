@@ -2088,20 +2088,20 @@ during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
 would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
 the Listing's text in seller.json and run the command again),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
-detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
+detail, `broadcast-not-accepted`, `not-sent`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,
 `listing_evidence_invalid` and `deployment_unqualified`. `listing_publication_unresolved`
 with no detail or with `broadcast-not-accepted` means that the CREATE may have reached
 the node: run the same command again, ten minutes after the first run and then at longer
 gaps. It reads the Listing back and sends the same bytes again when they are due. Do not
 publish under a new `listingId` meanwhile: the new Listing would wait behind the first
-one. If the command keeps refusing and `dacs-seller status` shows `wallet: free` while the
-seller runs, the wallet holds no such CREATE and never sends it: investigate, then publish
-with a new `listingId`. A CREATE held with `outcome_unknown` may also have reached the node: investigate it,
+one. Detail `not-sent` means that the command ended before the wallet sent the CREATE. The
+command prints `This Listing was not sent, and no later run sends it.`, and the wallet is
+free: publish with a new `listingId`. A CREATE held with `outcome_unknown` may also have reached the node: investigate it,
 then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
-have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. Detail `retained-signature` is a presentation or
+have reached the node without a usable answer, so a rerun sends nothing for it.
+The command prints the same sentence: publish with a new `listingId`. Detail `retained-signature` is a presentation or
 Listing signature that was held back after it was made while a CREATE is already
 stored, one that no longer matches its stored step, or a signature record that
 cannot be read: the outcome is unknown, so do not publish again; read the Listing

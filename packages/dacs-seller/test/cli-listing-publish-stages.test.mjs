@@ -320,9 +320,12 @@ async function dispatch(argv, options = {}) {
   const status = await main(argv, { stdout, stderr, identity: fixtureIdentity, ...options });
   return { status, stdout: stdout.text, stderr: stderr.text };
 }
+// What the command prints for a Listing that was not sent and that no later run sends.
+const NOT_SENT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
 /** Runs `w`'s command: `{ stdout, error }`. */
 async function runCommand(w, options) {
-  try { return { stdout: await w.run(options), error: null }; } catch (error) { return { stdout: '', error }; }
+  const stdout = sink();
+  try { await w.run({ ...options, stdout }); return { stdout: stdout.text, error: null }; } catch (error) { return { stdout: stdout.text, error }; }
 }
 /** The logical address of the Listing `w`'s stored draft and Listing signature make. */
 async function storedLogicalAddress(w) {
@@ -652,7 +655,7 @@ test('listing publish sends a lost Listing again when it is due, with no new sig
     const [first] = structuredClone(w.node.broadcasts), asked = w.asked.length, sentBy = Date.now();
     offset = 9 * MINUTE;
     const early = await runCommand(w);
-    assert.equal(early.error?.code, 'listing_publication_unresolved', lost);
+    assert.deepEqual([early.error?.code, early.stdout], ['listing_publication_unresolved', ''], `${lost}: a CREATE that was sent is not called unsent`);
     const messages = [];
     for (let error = early.error; error instanceof Error; error = error.cause) messages.push(error.message);
     const due = messages.map((message) => /its same bytes may be sent again after (\S+Z)/.exec(message)).find((match) => match !== null);
@@ -788,8 +791,9 @@ test('a crash after the fresh confirmation of a retained dispatch and its broadc
   assert.equal(states.filter((state) => state === 'confirm-acknowledged').length, 2, String(states));
   assert.equal(states.at(-1), 'dispatch-started', String(states));
   assert.deepEqual(chainSends(w), { confirms: 2, broadcasts: 0 });
-  const { error } = await runCommand(w);
-  assert.equal(error?.code, 'listing_publication_unresolved', 'a possible broadcast is never reported unsent');
+  const { error, stdout } = await runCommand(w);
+  assert.deepEqual([error?.code, error?.detail], ['listing_publication_unresolved', 'not-sent'], 'the wallet saves a send before the bytes leave, and it holds none');
+  assert.equal(stdout, NOT_SENT, 'the seller reads that it was not sent and what to do');
   assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: 2, broadcasts: 0 }, 'the rerun only read back');
   assert.deepEqual(retainedEvidence(w), evidence, 'every stage file and kit record is kept');
 });
@@ -810,8 +814,8 @@ test('a lost confirmation answer, a refused or byte-different confirmation answe
     const sent = effectsOf(w), evidence = retainedEvidence(w);
     assert.equal(sent.broadcasts, 0, `${label}: nothing was broadcast`);
     for (let run = 0; run < 2; run += 1) {
-      const { error } = await runCommand(w);
-      assert.deepEqual({ code: error?.code, detail: error?.detail }, { code: 'listing_publication_unresolved', detail }, `${label}: ${states.join(' ')}`);
+      const { error, stdout } = await runCommand(w);
+      assert.deepEqual({ code: error?.code, detail: error?.detail, stdout }, { code: 'listing_publication_unresolved', detail, stdout: NOT_SENT }, `${label}: ${states.join(' ')}`);
       assert.deepEqual(effectsOf(w), sent, `${label}: nothing was confirmed or broadcast again`);
       assert.deepEqual(retainedEvidence(w), evidence, label);
       assert.deepEqual(statesOf(await createHistory(w)), states, `${label}: every record was kept`);

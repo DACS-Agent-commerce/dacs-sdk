@@ -37,6 +37,10 @@ const NEW_LISTING_VALIDITY_MS = 30 * 24 * 3600_000;
 // A seller's discovery document names at most this many Listing pins.
 const MAX_RETAINED_LISTING_PINS = 32;
 const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
+// The details of listing_publication_unresolved after which this Listing's CREATE was not sent and no later run sends it, and what
+// the command then prints.
+const NOT_SENT_DETAILS = new Set(['not-sent', 'confirmation-unknown', 'confirmation-not-usable']);
+const NOT_SENT_TEXT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -147,7 +151,8 @@ function stopOr(error, refusal) {
 // Reads the Listing back for a retained CREATE whose send may have reached the node. When the node has nothing at the CREATE's
 // address, the wallet reads its kept CREATE back itself and sends the same bytes again if they are due; it signs nothing. Throws
 // listing_publication_unresolved (`broadcast-not-accepted` when the node's answer to the send did not prove acceptance) with the
-// refusal as cause, which names the time of the next try, or seller_stopped.
+// refusal as cause, which names the time of the next try, detail `not-sent` when the wallet holds no send of the CREATE, or
+// seller_stopped.
 async function readBackRetained({ reader, dataDirectory }, effects, { listing, logicalAddress, history }) {
   const unresolved = (cause) => listingRefusal('listing_publication_unresolved', { cause, ...(history.submission === 'not-accepted' ? { detail: 'broadcast-not-accepted' } : {}) });
   const readBack = () => authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: publicProjection(history.signed.tx) });
@@ -157,9 +162,12 @@ async function readBackRetained({ reader, dataDirectory }, effects, { listing, l
   try {
     earlyPublicationRunning(dataDirectory);
     const { status, reason } = await effects.sendAgainIfDue(logicalAddress);
-    if (status !== 'present') throw new Error(reason);
+    if (status !== 'present') {
+      if (!await effects.keptForSend(history.signed.tx.hash)) throw listingRefusal('listing_publication_unresolved', { detail: 'not-sent', cause: new Error(reason) });
+      throw new Error(reason);
+    }
     return await readBack();
-  } catch (error) { throw stopOr(error, unresolved(error)); }
+  } catch (error) { throw stopOr(error, error?.detail === 'not-sent' ? error : unresolved(error)); }
 }
 
 // Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
@@ -296,7 +304,8 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
- * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
+ * (detail history-unavailable, broadcast-not-accepted, not-sent, confirmation-unknown or confirmation-not-usable; the last three
+ * after it wrote to `stdout` that the Listing was not sent and needs a new listingId),
  * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped, seller_wallet_journal_full (nothing was
  * signed for the CREATE; a rerun asks again), seller_not_ready, listing_durability_failed and eb_history_unavailable.
  */
@@ -319,6 +328,9 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings });
+  } catch (error) {
+    if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) stdout.write(NOT_SENT_TEXT);
+    throw error;
   } finally {
     // A close that throws skips the release: the lock stays until this process exits.
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
