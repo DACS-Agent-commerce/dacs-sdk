@@ -8,9 +8,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -80,6 +81,17 @@ function rewriteConfig(world, change) {
 
 // seller.json with every operator field set and no enrollment attestation key.
 const withoutEnrollmentPin = (config) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'enrollmentAttestationKey'));
+
+// A loopback port another server holds until the test ends, as when another process took it after seller.json named it.
+async function takenPort(t) {
+  const server = createServer().listen({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+// A seller.json change that names `port` for the listener.
+const listeningAt = (port) => (config) => ({ ...config, listener: { ...config.listener, port } });
 
 /** Runs `dacs-seller start` through main in this process over `world`: `{ status, stdout, stderr }`. */
 async function dispatchStart(t, world, { identity = fixtureIdentity } = {}) {
@@ -402,6 +414,16 @@ test('start composes the host from seller.json with every required capability an
   assert.equal(existsSync(lockPath(world)), false, 'the stop released the lock');
 });
 
+test('two sellers started side by side each listen on a port of their own after another server took the port their seller.json names (through the bin)', CHILD_TEST, async (t) => {
+  const taken = await takenPort(t), options = { config: listeningAt(taken) };
+  const worlds = [await startChildWorld(t, options), await startChildWorld(t, options)];
+  const children = worlds.map((world) => runStartChild(world)), hosts = await Promise.all(children.map((child) => child.host()));
+  const ports = hosts.map((host) => Number(new URL(host.url).port));
+  assert.equal(new Set([taken, ...ports]).size, 3, `three ports: ${taken} is held by another server, the sellers listen on ${ports.join(' and ')}`);
+  for (const child of children) child.signal('SIGTERM');
+  assert.deepEqual(await Promise.all(children.map((child) => child.exited)), [EXITED_CLEANLY, EXITED_CLEANLY]);
+});
+
 test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
   await child.host();
@@ -698,7 +720,7 @@ async function settlementCollision(t, { changes = [] } = {}) {
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
 
   const next = runStartChild(world, { kit });
-  await next.host();
+  jobs.moveTo(await next.host());
   assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
   const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
   assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');

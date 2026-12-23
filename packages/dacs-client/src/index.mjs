@@ -79,6 +79,8 @@ export { StaleProtocolCheck } from './dacs/protocol-purchases.mjs';
 export { SellerRefusedError, SellerUnavailableError, SellerTlsUnusableError } from './dacs/seller-http.mjs';
 /** DemosSr2BridgeError(code,message) returns an Error for refused wallet bridge input or state; construction neither signs nor submits. */
 export { DemosSr2BridgeError } from './dacs/demos-sr2-wallet-bridge.mjs';
+/** agreementRequestHash(createRequest) returns the lowercase SHA-256 hex of the create request's canonical JSON, the `requestHash` a host saves and answers from `readAgreementDelivery`. Pass the create request, `params[0]` of the `sendTransaction` call the wallet was given, not the whole call: the whole call, or a value that is not an object, throws TypeError. It reads and writes nothing. */
+export { agreementRequestHash } from './dacs/demos-sr2-wallet-bridge.mjs';
 /** DemosSr2Error(code,message) returns an Error for SR-2 admission/readback failures; construction performs no network or storage work. */
 export { DemosSr2Error } from './dacs/demos-sr2-adapter.mjs';
 /** NetworkBindingError(code,message) returns an Error for a refused network binding; construction performs no reads, writes or binding admission. */
