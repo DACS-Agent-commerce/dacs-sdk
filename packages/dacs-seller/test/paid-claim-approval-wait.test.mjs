@@ -52,8 +52,9 @@ function leaseRenewals(t, now) {
  * The resume world with the operator's approval channel. `decide(address)` says how the operator answers the ask for the CREATE at
  * `address` as it opens: 'approve' (the default), 'decline', or null for no answer. While an unanswered ask is open, `wait()` runs before
  * each poll of the channel; by default it moves the clock on. `asks(address)` is the time of each ask that opened for an address starting
- * with `address`. `claim(jobId, options)` is the buyer's next claim, past the lease. `spent(jobId)` is how many of its attempts the order
- * used up. `restart()` closes the channel, restarts the host and opens a new channel.
+ * with `address`. `claim(jobId, options)` is the buyer's next claim, past the lease. `operation(jobId)` is the order's payment operation
+ * as the wire journal reports it, and `spent(jobId)` how many of its attempts the order used up. `restart()` closes the channel, restarts
+ * the host and opens a new channel.
  */
 async function approvalWorld(t) {
   const directory = privateDirectory(t), paths = approvalPaths(directory), lifecycle = new AbortController(), opened = [];
@@ -85,11 +86,12 @@ async function approvalWorld(t) {
   await openChannel();
   t.after(() => lifecycle.abort());
   const r = await resumeHostWorld(t, { operator }), moments = claimMoments(r);
+  const operation = (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
+    { seller: r.world.signer.claim, jobId, path: PATHS.payments });
   return Object.assign(w, { r, moments,
     asks: (address) => opened.filter((ask) => ask.address.startsWith(address)).map(({ at }) => at),
     claim: (jobId, options) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId, options); },
-    spent: (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
-      { seller: r.world.signer.claim, jobId, path: PATHS.payments }).superseded,
+    operation, spent: (jobId) => operation(jobId).superseded,
     restart: async () => { await channel.close(); await moments.restart(); await openChannel(); } });
 }
 // A new paid order after its first claim, whose CREATEs at `unanswered` the operator does not answer.
@@ -207,12 +209,14 @@ test('a declined payment evidence CREATE leaves a paid order `held`, and the nex
 test('a paid order whose claims really fail as often as there are attempts ends in seller_effect_unresolved', TEST, async (t) => {
   const w = await approvalWorld(t), jobId = resumeJob(60);
   for (let claims = 1; claims <= ATTEMPT_LIMIT; claims += 1) {
-    const from = w.moments.log().length, claimed = () => w.moments.log().slice(from).some(({ event }) => event.startsWith('pay:'));
+    const from = w.moments.log().length, attempt = claims - 1;
+    // The node fails only once this claim holds its own attempt: a read of the claim before may end after that claim's answer.
+    const claimed = () => w.moments.log().slice(from).some(({ event }) => event.startsWith('pay:')) && w.operation(jobId).attempt === attempt;
     const restore = w.r.world.addReply(() => (claimed() ? jsonResponse({ result: 500, response: 'TEST the node does not answer', require_reply: false, extra: null }) : undefined));
-    const failed = await (claims === 1 ? w.r.pay(jobId) : w.claim(jobId));
+    const failed = await (claims === 1 ? w.r.pay(jobId) : w.claim(jobId)), { state, attempt: latest } = w.operation(jobId);
     restore();
-    assert.equal(failed.status, 503, `claim ${claims}: ${brief(failed)}`);
+    assert.deepEqual([failed.status, state, latest], [503, 'pending', attempt], `claim ${claims}: ${brief(failed)}`);
   }
   const last = await w.claim(jobId);
-  assert.deepEqual([last.status, last.body.error], [500, 'seller_effect_unresolved'], brief(last));
+  assert.deepEqual([last.status, last.body.error, w.spent(jobId)], [500, 'seller_effect_unresolved', ATTEMPT_LIMIT], brief(last));
 });
