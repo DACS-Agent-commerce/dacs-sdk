@@ -235,7 +235,11 @@ function sendWallet(t, holder, approval, sourceBinding) {
   t.after(() => { journal?.close(); rmSync(dir, { recursive: true, force: true }); });
   const node = () => holder.native.node, key = () => holder.native.sellerKey;
   const signedDeliverable = ({ logicalAddress, artifact, artifactKind, deliveryBinding }) => {
-    const { content } = node().create(key(), { logicalAddress, artifact, artifactKind }, sourceBinding);
+    const { content: { gcr_edits: edits, ...members } } = node().create(key(), { logicalAddress, artifact, artifactKind }, sourceBinding);
+    // The seller's wallet signs sorted members, then the edits, with the amount and the fees as text.
+    const { network_fee: networkFee, rpc_fee: rpcFee, additional_fee: additionalFee } = members.transaction_fee, signed = { ...members, amount: String(members.amount),
+      transaction_fee: { ...members.transaction_fee, network_fee: String(networkFee), rpc_fee: String(rpcFee), additional_fee: String(additionalFee) } };
+    const content = { ...Object.fromEntries(Object.keys(signed).sort().map((member) => [member, signed[member]])), gcr_edits: edits };
     content.data[1].metadata.deliveryBinding = structuredClone(deliveryBinding);
     content.gcr_edits[1].context.data = { variables: structuredClone(content.data[1]), metadata: structuredClone(content.data[1].metadata) };
     const hash = sha256Hex(JSON.stringify(content));
