@@ -14,6 +14,7 @@ import { fetchAsHost } from './helpers/listener-host.mjs';
 import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, HELD, HOLDS, IN_PROGRESS,
   LAST_MOMENT_MS, LOOKUP, lookUp, lookupState, ONE_OF_EACH, PAST_LEASE_MS, PAST_REQUEST_MS, PAYMENT_ANSWER_WAIT_MS, POINTS, refusalOf, SESSION_MS,
   workEnded } from './helpers/payment-expiry-world.mjs';
+import { createNodeChainReaders } from '../src/devnet-demo/node-chain-readers.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 
 const { proposals: PROPOSALS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
@@ -291,10 +292,10 @@ test('after the session ended another buyer, job, transaction or request is refu
 
 
 // Use the host's own boundary for the fixture anchor, just as a wallet session does.
-async function fencedWorld(t) {
+async function fencedWorld(t, options = {}) {
   let runCreate;
   const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); },
-    nativeOptions: { runCreate: lateSellerCreatePass(() => runCreate) } });
+    nativeOptions: { runCreate: lateSellerCreatePass(() => runCreate) }, ...options });
   return { ...w, held: w.native.hold('deliverableBlock') };
 }
 
@@ -325,6 +326,34 @@ test('a Deliverable waiting for a block holds the fence while payment commands g
     const remaining = 20_100 - (performance.now() - start);
     if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
   } finally { held.release(); }
+  await workEnded(w, 45_000);
+  await assertReceipt(w, await w.pay('finished'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+// The shipped commitment reader, over an anchor whose fenced check waits while the delivery holds the connection and then stays open,
+// as the seller's source does. Its passive check does not wait (node-chain-readers.test.mjs shows both on the real anchor).
+test('a question that starts while the Deliverable waits for its block is answered signed progress, never 503', HELD, async (t) => {
+  let delivering = false;
+  const checks = [];
+  const w = await fencedWorld(t, { capabilities: (built) => {
+    const anchor = { verifyReceipt: async ({ artifact, receipt, passive = false }) => {
+      if (delivering) checks.push(passive);
+      if (delivering && !passive) { await new Promise((resolve) => { setTimeout(resolve, 200); }); return 'indeterminate'; }
+      return built.readCommitmentReceipt({ record: artifact, anchorReceipt: receipt });
+    } };
+    const { readCommitmentReceipt } = createNodeChainReaders({ claim: () => w.native.listing.seller.identity.presentedBy, chain: () => ({ anchor }) });
+    return { ...built, readCommitmentReceipt: Object.assign(async (anchored) => readCommitmentReceipt(anchored), { chainIdentity: built.readCommitmentReceipt.chainIdentity }) };
+  } }), { held } = w;
+  const sent = w.pay('first');
+  try {
+    await Promise.race([held.reached, sent.then((answer) => assert.fail(`no Deliverable pass: ${answer.status} ${refusalOf(answer)}`))]);
+    delivering = true;
+    for (let question = 0; question < 3; question++) await assertInProgress(w, await w.pay(`during-${question}`), `question ${question}:`);
+    assert.ok(checks.length > 0 && checks.every(Boolean), 'each check of the commitment was passive');
+    w.advance(PAYMENT_ANSWER_WAIT_MS);
+    await assertInProgress(w, await sent, 'the first question:');
+  } finally { delivering = false; held.release(); }
   await workEnded(w, 45_000);
   await assertReceipt(w, await w.pay('finished'));
   assert.deepEqual(w.effects(), ONE_OF_EACH);

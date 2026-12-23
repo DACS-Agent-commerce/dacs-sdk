@@ -146,11 +146,12 @@ export function createNodeChainReaders(inputs) {
     return chain();
   };
 
-  // The wire's commitment receipt reader: the bound anchor's fresh check of the anchored record's receipt.
+  // The wire's commitment receipt reader: the bound anchor's fresh check of the anchored record's receipt. Every signed answer needs it,
+  // so it is passive: it does not wait for the connection fence, which a delivery holds until its CREATE is in a block.
   async function readCommitmentReceipt(anchored) {
     const { anchor } = bound();
     const verdict = await anchor.verifyReceipt({ logicalAddress: anchored.anchorReceipt.logicalAddress, artifact: anchored.record,
-      artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true });
+      artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true, passive: true });
     return VET_VERDICTS.includes(verdict) ? verdict : 'indeterminate';
   }
   Object.defineProperty(readCommitmentReceipt, 'chainIdentity', { value: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, enumerable: true });

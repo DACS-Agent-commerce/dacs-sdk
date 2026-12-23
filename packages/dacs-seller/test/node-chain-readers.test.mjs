@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, finalization, jsonResponse, ok, privateDataDirectory, T0 } from './helpers/seller-node-wallet-world.mjs';
-import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment, FINALITY_COMMITMENT_SEPARATOR, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 const { walletSessionWorld, LISTING_PIN } = await import('./helpers/seller-wallet-session-world.mjs');
@@ -17,6 +17,7 @@ const { productionObserveIdentity, registeredSource, resign, sellerWalletWorld }
 const { confirmedNativeTransferNode } = await import('./helpers/confirmed-native-transfer-fixture.mjs');
 const { createNodeChainReaders, createReadOnlyDemosSr2Journal, revocationProofAnswers } = await import('../src/devnet-demo/node-chain-readers.mjs');
 const { createDemosSr2Adapter } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
 const { agreementTerms } = await import('../src/dacs/purchase-protocol.mjs');
 const { isBoundedCallTimeout } = await import('../src/dacs/bounded-call.mjs');
 const { createSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
@@ -235,7 +236,7 @@ test('an anchor verdict valid answers valid through a fresh verifyReceipt call t
   const world = scriptedChain();
   assert.equal(await world.readers().readCommitmentReceipt(ANCHORED, CHAIN), 'valid');
   assert.deepEqual(world.calls, [['verifyReceipt', { logicalAddress: ANCHORED.anchorReceipt.logicalAddress, artifact: ANCHORED.record, artifactKind: 'FinalityCommitmentRecord',
-    receipt: ANCHORED.anchorReceipt, fresh: true }]]);
+    receipt: ANCHORED.anchorReceipt, fresh: true, passive: true }]]);
 });
 
 test('invalid and indeterminate pass through, any other verdict answers indeterminate, no retained CREATE answers indeterminate after authorizeJob, and a thrown anchor read keeps its cause and is never valid', async () => {
@@ -252,6 +253,76 @@ test('invalid and indeterminate pass through, any other verdict answers indeterm
   const failure = Object.assign(new Error('TEST buyer access closed'), { code: 'TEST_access_closed' });
   world.verdict = failure;
   assert.equal(await refusalOf(readers.readCommitmentReceipt(ANCHORED, CHAIN)), failure);
+});
+
+// A finalized port that published its own signed commitment CREATE through its artifact anchor, and the anchored record the wire reads back.
+async function commitmentWorld(t) {
+  const jobId = fx.agreement.jobId, logicalAddress = `dacs3:commit:${jobId}`;
+  const world = await finalizedPort(t, { buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (job) => (job === jobId ? buyer.address : null) }) });
+  const { claim, signBytes } = world.signer;
+  const record = await signComponentArtifact({ finalityCommitmentVersion: '1', jobId, agreementHash: AGREEMENT_HASH, listingRef: { ...LISTING_PIN }, parties: [buyer.claim, claim],
+    pattern: 'fixed-price', createdAt: T0 }, FINALITY_COMMITMENT_SEPARATOR, { signer: claim, algorithm: 'ed25519', sign: signBytes });
+  const published = await world.port.artifactAnchor.publish({ logicalAddress, artifact: record, artifactKind: 'FinalityCommitmentRecord', authorize: () => true, operationClass: 'job-create', currentAuthorization: () => true });
+  assert.equal(published.status, 'present', JSON.stringify(published));
+  const anchored = { record, anchorReceipt: published.receipt };
+  return Object.assign(world, { anchored, txHash: published.receipt.transactionRef.value, read: (changed = anchored) => world.port.readCommitmentReceipt(changed, CHAIN) });
+}
+// Holds the port's own connection as a delivery CREATE does while it waits for its block; resolves the function that ends the wait.
+async function heldDelivery(port) {
+  let reached, release;
+  const entered = new Promise((resolve) => { reached = resolve; }), held = new Promise((resolve) => { release = resolve; });
+  const pass = port.runCreate({ operationId: 'TEST-delivery', lane: 'TEST-delivery', operationClass: 'job-create', currentAuthorization: () => true }, async () => { reached(); await held; return 'TEST-delivered'; });
+  await Promise.race([entered, pass]);
+  return async () => { release(); return pass; };
+}
+const WAITED = 'waited for the delivery';
+const soon = (work) => Promise.race([work, new Promise((resolve) => { setTimeout(() => resolve(WAITED), 3000).unref(); })]);
+
+test('a question that starts while a delivery waits for its block has its commitment checked at once, without the connection the delivery holds', async (t) => {
+  const w = await commitmentWorld(t);
+  assert.equal(await w.read(), 'valid', 'with nothing held');
+  const delivered = await heldDelivery(w.port), broadcasts = w.node.broadcasts.length;
+  try {
+    for (let question = 0; question < 3; question++) assert.equal(await soon(w.read()), 'valid');
+    assert.equal(w.node.broadcasts.length, broadcasts, 'the check sends nothing');
+  } finally { assert.equal(await delivered(), 'TEST-delivered', 'the delivery kept its connection'); }
+});
+
+// The passive check refuses what the check over the source refuses, with the same verdict.
+test('the commitment check without the connection gives the same verdict as the one with it, for a good record and for each changed one', async (t) => {
+  const w = await commitmentWorld(t), { record, anchorReceipt } = w.anchored, applied = w.node.applied.get(w.txHash);
+  const fenced = (changed) => w.port.artifactAnchor.verifyReceipt({ logicalAddress: changed.anchorReceipt.logicalAddress, artifact: changed.record, artifactKind: 'FinalityCommitmentRecord', receipt: changed.anchorReceipt, fresh: true });
+  const answered = (message, change) => (row) => {
+    if (row.body?.params?.[0]?.message !== message || (message === 'getBlockByNumber' && row.body.params[0].data?.blockNumber !== anchorReceipt.blockHeight)) return undefined;
+    return change();
+  };
+  const rows = [
+    ['the good record', 'valid', {}],
+    ['another record', 'invalid', { anchored: { anchorReceipt, record: { ...record, agreementHash: 'b'.repeat(64) } } }],
+    ['another content hash in the receipt', 'invalid', { anchored: { record, anchorReceipt: { ...anchorReceipt, contentHash: 'b'.repeat(64) } } }],
+    ['a transaction this seller never signed', 'indeterminate', { anchored: { record, anchorReceipt: { ...anchorReceipt, transactionRef: { ...anchorReceipt.transactionRef, value: 'b'.repeat(64) } } } }],
+    ['a transaction the node does not know', 'indeterminate', { reply: answered('getTxByHash', () => jsonResponse(ok(null))) }],
+    ['a transaction not confirmed yet', 'indeterminate', { reply: answered('getTxByHash', () => jsonResponse(ok({ ...structuredClone(applied), status: 'pending' }))) }],
+    ['a node that does not answer', 'indeterminate', { reply: answered('getTxByHash', () => new Response('{}', { status: 503, headers: { 'content-type': 'application/json' } })) }],
+    ['another chain', null, { reply: (row) => (row.body?.params?.[0]?.message === 'getBlockByNumber' && row.body.params[0].data?.blockNumber === 0
+      ? jsonResponse(ok({ number: 0, status: 'confirmed', hash: 'b'.repeat(64), content: {} })) : undefined) }],
+  ];
+  for (const [label, expected, { anchored = w.anchored, reply = null }] of rows) {
+    w.node.reply = reply;
+    const verdicts = [await w.read(anchored), await fenced(anchored)];
+    w.node.reply = null;
+    assert.equal(verdicts[0], verdicts[1], `${label}: the same verdict`);
+    if (expected === null) assert.notEqual(verdicts[0], 'valid', label); else assert.equal(verdicts[0], expected, label);
+  }
+  assert.equal(await w.read(), 'valid', 'and good again');
+});
+
+test('a commitment this seller wrote over another connection binding is refused with and without the connection', async (t) => {
+  const w = await commitmentWorld(t), anchored = w.anchored;
+  w.options = { ...w.options, transportAuthority: 'TEST-other-authority' };
+  await w.restart();
+  assert.notEqual(await w.port.artifactAnchor.verifyReceipt({ logicalAddress: anchored.anchorReceipt.logicalAddress, artifact: anchored.record, artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true }), 'valid');
+  assert.equal(await w.port.readCommitmentReceipt(anchored, CHAIN), 'invalid');
 });
 
 test('sessionAdmission has exactly the six methods, is frozen, and sessionAdmissionConfig accepts it', () => {
