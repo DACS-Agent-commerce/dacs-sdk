@@ -6,10 +6,15 @@
 // node served over HTTPS (helpers/cli-start-child.mjs), and drive its buyer from this process.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
@@ -76,6 +81,17 @@ function rewriteConfig(world, change) {
 
 // seller.json with every operator field set and no enrollment attestation key.
 const withoutEnrollmentPin = (config) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'enrollmentAttestationKey'));
+
+// A loopback port another server holds until the test ends, as when another process took it after seller.json named it.
+async function takenPort(t) {
+  const server = createServer().listen({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+// A seller.json change that names `port` for the listener.
+const listeningAt = (port) => (config) => ({ ...config, listener: { ...config.listener, port } });
 
 /** Runs `dacs-seller start` through main in this process over `world`: `{ status, stdout, stderr }`. */
 async function dispatchStart(t, world, { identity = fixtureIdentity } = {}) {
@@ -187,6 +203,8 @@ test('start refuses an unsupported runtime before any file opens', async (t) => 
 test('every startup failure logs only the closed diagnostic projection', async (t) => {
   const world = await purchaseWorld(t);
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE), reserved = join(world.dataDirectory, 'seller-wallet.sqlite');
+  const notPem = join(world.dataDirectory, '..', 'TEST-not-a-certificate.pem');
+  writeFileSync(notPem, 'TEST\n');
   const failures = [
     ['incomplete seller.json', () => rewriteConfig(world, withoutEnrollmentPin), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
     ['another data directory', () => rewriteConfig(world, (config) => ({ ...config, dataDirectory: `${config.dataDirectory}-other`, keyPath: join(`${config.dataDirectory}-other`, SELLER_KEY_FILE) })),
@@ -197,6 +215,8 @@ test('every startup failure logs only the closed diagnostic projection', async (
       { code: 'deployment_unqualified', detail: 'node_build_unverified' }],
     ['missing key', () => renameSync(keyFile, `${keyFile}.moved`), { code: 'seller_key_unavailable' }],
     ['wallet journal that no port opens', () => writeFileSync(reserved, ''), { code: 'seller_capability_unavailable', capability: 'walletSession' }],
+    ['certificate and key that are no pair', () => rewriteConfig(world, (config) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port: config.listener.port, certificatePath: notPem, privateKeyPath: notPem } })),
+      { code: 'listener_invalid' }],
   ];
   const restore = () => {
     writeConfig(world.dataDirectory, world.config);
@@ -218,6 +238,20 @@ test('every startup failure logs only the closed diagnostic projection', async (
     assert.ok(!stderr.includes(FIXTURE_MNEMONIC.split(' ')[0]) && !stderr.includes('PRIVATE KEY'), `${label}: no key material`);
     assert.deepEqual(listenerCounts(), counts, `${label}: start's signal handlers were removed`);
   }
+});
+
+test('a start on a port in use exits 1 with listener_unavailable and address-in-use, signs and sends nothing and releases the lock; a start on a free port then serves', async (t) => {
+  const world = await purchaseWorld(t, { config: listeningAt(await takenPort(t)) });
+  const effects = () => ({ signatures: world.signatures.length, broadcasts: world.node.broadcasts.length }), before = effects();
+  startEvidence.keepConfiguredPort = true;
+  let refused;
+  try { refused = await dispatchStart(t, world); } finally { startEvidence.keepConfiguredPort = false; }
+  assert.deepEqual(refused, { status: 1, stdout: '', stderr: '{"code":"listener_unavailable","reason":"address-in-use"}\n' });
+  assert.deepEqual(effects(), before, 'nothing was signed or sent');
+  assert.equal(existsSync(lockPath(world)), false, 'the state lock is released');
+  const run = await runStartOver(t, world);
+  assert.equal(await routeStatus(run.host, '/ready'), 200, 'the refused start left nothing that stops the next one');
+  assert.deepEqual(await run.stop(), { error: null });
 });
 
 test('a seller.json naming another data directory is refused before the lock is taken', async (t) => {
@@ -396,6 +430,16 @@ test('start composes the host from seller.json with every required capability an
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
   assert.equal(existsSync(lockPath(world)), false, 'the stop released the lock');
+});
+
+test('two sellers started side by side each listen on a port of their own after another server took the port their seller.json names (through the bin)', CHILD_TEST, async (t) => {
+  const taken = await takenPort(t), options = { config: listeningAt(taken) };
+  const worlds = [await startChildWorld(t, options), await startChildWorld(t, options)];
+  const children = worlds.map((world) => runStartChild(world)), hosts = await Promise.all(children.map((child) => child.host()));
+  const ports = hosts.map((host) => Number(new URL(host.url).port));
+  assert.equal(new Set([taken, ...ports]).size, 3, `three ports: ${taken} is held by another server, the sellers listen on ${ports.join(' and ')}`);
+  for (const child of children) child.signal('SIGTERM');
+  assert.deepEqual(await Promise.all(children.map((child) => child.exited)), [EXITED_CLEANLY, EXITED_CLEANLY]);
 });
 
 test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
@@ -694,7 +738,7 @@ async function settlementCollision(t, { changes = [] } = {}) {
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
 
   const next = runStartChild(world, { kit });
-  await next.host();
+  jobs.moveTo(await next.host());
   assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
   const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
   assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');
@@ -759,3 +803,238 @@ test('a signature that returns after the gate closed at shutdown, including a ga
   await Promise.all(['evidence-signature', 'final-stop-check'].map((hold) => signatureAtClosedGate(t, hold)));
 });
 
+
+// Drive runStartChild with a controlled process. Only the synchronous spawn is replaced.
+// The file, snapshots, waiters, exit listener and test cleanup belong to runStartChild.
+function recordWorld(t) {
+  const kit = mkdtempSync(join(tmpdir(), 'TEST-start-records-')), checks = [];
+  t.after(() => rmSync(kit, { recursive: true, force: true }));
+  const world = { kit, dataDirectory: join(kit, 'seller'), https: {}, t: { after: (check) => checks.push(check) } };
+  const cleanup = async () => { for (const check of checks.splice(0)) await check(); };
+  t.after(cleanup);
+  return { world, cleanup };
+}
+
+function recordWriter({ world }) {
+  const writer = new EventEmitter(), finish = (code = 0, signal = null) => writer.emit('exit', code, signal);
+  writer.stdout = new PassThrough();
+  writer.stderr = new PassThrough();
+  writer.kill = (signal) => finish(null, signal);
+  let file;
+  const spawn = childProcess.spawn;
+  childProcess.spawn = (_command, _args, { env }) => {
+    file = JSON.parse(env.DACS_SELLER_TEST_START_CHILD).recordFile;
+    return writer;
+  };
+  syncBuiltinESMExports();
+  try {
+    const child = runStartChild(world, { nowMs: 0 });
+    return { child, writer, file, append: (part) => appendFileSync(file, part), finish };
+  } finally {
+    childProcess.spawn = spawn;
+    syncBuiltinESMExports();
+  }
+}
+
+const firstRow = '{"event":"read","text":"first"}\n';
+const readRow = { event: 'read', text: 'first' };
+
+test('start child records keep a split character and a parseable tail pending until LF', async (t) => {
+  const { child, append, finish } = recordWriter(recordWorld(t));
+  const next = Buffer.from('{"event":"read","text":"café"}'), split = next.indexOf('é') + 1;
+  append(firstRow + '{"event":"other"}\n');
+  append(next.subarray(0, split));
+  assert.deepEqual(child.records(), [readRow, { event: 'other' }]);
+  assert.deepEqual(await child.recorded('read'), readRow);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const second = child.recorded('read', 2);
+  append(next.subarray(split));
+  t.mock.timers.runAll();
+  assert.deepEqual(await child.recorded('read'), readRow);
+  assert.equal(await Promise.race([second, 'pending']), 'pending');
+  assert.deepEqual(child.recordsOf('read'), [readRow]);
+  append('\n' + firstRow + '{"event":');
+  t.mock.timers.runAll();
+  const complete = { event: 'read', text: 'café' };
+  assert.deepEqual(await second, complete);
+  assert.deepEqual(child.recordsOf('read'), [readRow, complete, readRow]);
+  const fourth = child.recorded('read', 4);
+  append('"read"}\n');
+  finish();
+  await child.exited;
+  t.mock.timers.runAll();
+  assert.deepEqual(await fourth, { event: 'read' });
+});
+
+test('start child records preserve clean exit outcomes and empty histories', async (t) => {
+  const scope = recordWorld(t), empty = recordWriter(scope), refused = recordWriter(scope);
+  assert.deepEqual(empty.child.records(), []);
+  empty.finish();
+  assert.deepEqual(await empty.child.exited, EXITED_CLEANLY);
+  assert.equal(await empty.child.recorded('missing'), undefined);
+  refused.append(firstRow);
+  assert.deepEqual(refused.child.records(), [readRow]);
+  refused.finish(1);
+  assert.deepEqual(await refused.child.exited, { code: 1, signal: null });
+  assert.equal(await refused.child.recorded('read', 2), undefined);
+  await scope.cleanup();
+});
+
+test('start child records reject malformed complete lines before filtering', async (t) => {
+  for (const bad of ['{\n' + firstRow, firstRow + ' \n', firstRow + 'bad\n{', Buffer.from([34, 255, 34, 10])]) {
+    const scope = recordWorld(t), { child, append, finish } = recordWriter(scope);
+    append(bad);
+    let failure;
+    assert.throws(() => child.recordsOf('read'), (error) => {
+      failure = error;
+      return /live.*line/.test(error.message) && (error.cause instanceof SyntaxError || error.cause instanceof TypeError);
+    });
+    await assert.rejects(child.recorded('missing'), (error) => error === failure);
+    finish(1);
+    await assert.rejects(child.exited, (error) => error === failure);
+    await assert.rejects(scope.cleanup(), (error) => error === failure);
+  }
+});
+
+test('start child records retain a losing poll failure after a clean final read', async (t) => {
+  const scope = recordWorld(t), { child, file, append, finish } = recordWriter(scope);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waiting = child.recorded('read');
+  assert.equal(await Promise.race([waiting, 'response']), 'response');
+  append('broken\n');
+  t.mock.timers.runAll();
+  await assert.rejects(waiting, /live.*line 1/);
+  writeFileSync(file, firstRow);
+  finish();
+  await assert.rejects(scope.cleanup(), /live.*line 1/);
+});
+
+test('start child records fail if the file disappears', async (t) => {
+  const scope = recordWorld(t), { child, file, append, finish } = recordWriter(scope);
+  append(firstRow);
+  assert.deepEqual(await child.recorded('read'), readRow);
+  rmSync(file);
+  finish();
+  const missing = (error) => /final.*line 1/.test(error.message) && error.cause?.code === 'ENOENT' && error.cause.path === file;
+  await assert.rejects(child.exited, missing);
+  await assert.rejects(scope.cleanup(), missing);
+});
+
+test('start child records reject bad final bytes on every exit path', async (t) => {
+  for (const [tail, code, signal, problem] of [
+    ['{"event":', 0, null, /final.*unterminated/],
+    ['{"event":"read"}', 1, null, /final.*unterminated/],
+    [' ', null, 'SIGKILL', /final.*unterminated/],
+    ['bad\n', 1, null, /final.*line 2/],
+    [Buffer.from([34, 195, 34, 10]), 0, null, /final.*line 2/],
+  ]) {
+    const scope = recordWorld(t), { child, append, finish } = recordWriter(scope);
+    append(firstRow);
+    assert.deepEqual(await child.recorded('read'), readRow);
+    append(tail);
+    finish(code, signal);
+    await assert.rejects(child.exited, { message: problem, outcome: { code, signal } });
+    await assert.rejects(child.recorded('read'), problem);
+    assert.throws(child.records, problem);
+    await assert.rejects(scope.cleanup(), problem);
+  }
+});
+
+test('start child records keep holder, refusal and restart histories separate', async (t) => {
+  const scope = recordWorld(t), holder = recordWriter(scope), contender = recordWriter(scope);
+  holder.append('{"event":"commitmentRead"');
+  assert.deepEqual(holder.child.records(), []);
+  contender.finish(1);
+  assert.deepEqual(await contender.child.exited, { code: 1, signal: null });
+  holder.append(',"read":"old"}\n');
+  holder.finish(null, 'SIGKILL');
+  assert.deepEqual(await holder.child.exited, { code: null, signal: 'SIGKILL' });
+  const next = recordWriter(scope);
+  next.append('{"event":"commitmentRead","read":"new"}\n');
+  next.finish();
+  await next.child.exited;
+  await scope.cleanup();
+  holder.child.records()[0].read = 'changed';
+  assert.equal(holder.child.recordsOf('commitmentRead')[0].read, 'old');
+  assert.equal(next.child.recordsOf('commitmentRead')[0].read, 'new');
+});
+
+test('start child records check every abandoned writer outside the expected failure', async (t) => {
+  const scope = recordWorld(t), one = recordWriter(scope);
+  let cleaned = false;
+  scope.world.t.after(() => { cleaned = true; });
+  const two = recordWriter(scope);
+  one.append(firstRow);
+  assert.deepEqual(one.child.records(), [readRow]);
+  await assert.rejects(async () => { throw new Error('expected assertion'); }, /^Error: expected assertion$/);
+  one.append('true');
+  two.append('bad\n');
+  await assert.rejects(scope.cleanup(), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.match(error.errors[0].message, /final.*unterminated/);
+    assert.match(error.errors[1].message, /final.*line 1/);
+    return true;
+  });
+  assert.ok(cleaned, 'a record failure must not skip the next world’s cleanup');
+  assert.equal(existsSync(one.file) || existsSync(two.file), false);
+});
+
+test('start child records reject a spawn failure without waiting for exit', async (t) => {
+  const scope = recordWorld(t), { child, writer } = recordWriter(scope);
+  const failure = new Error('spawn failed');
+  writer.emit('error', failure);
+  await assert.rejects(child.exited, (error) => error === failure);
+  await assert.rejects(scope.cleanup(), (error) => error === failure);
+});
+
+// A small command on the same real pseudo-terminal. It writes one more line on stop.
+async function terminalWriter(scope) {
+  const { world } = scope, command = join(world.kit, 'writer.cjs');
+  writeFileSync(command, `#!${process.execPath}
+const { appendFileSync } = require('node:fs');
+const { recordFile } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
+const record = (event) => appendFileSync(recordFile, JSON.stringify({ event, pid: process.pid }) + '\\n');
+process.on('SIGTERM', () => { record('late'); process.exit(0); });
+process.stdin.once('data', () => {
+  appendFileSync(recordFile, '{"event":"pending"}');
+  console.log('fragment written');
+});
+record('terminal');
+console.log('started');
+`, { mode: 0o700 });
+  const executable = process.execPath;
+  let child;
+  try {
+    process.execPath = command;
+    child = runStartChild(world, { terminal: true, nowMs: 0 });
+  } finally { process.execPath = executable; }
+  await child.stdout.written(/started/);
+  assert.match(child.stdout.text, /started/);
+  return child;
+}
+
+test('start child records include the terminal writer’s last append', async (t) => {
+  const child = await terminalWriter(recordWorld(t)), { pid } = await child.recorded('terminal');
+  assert.notEqual(child.pid, pid);
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.deepEqual(child.records(), [{ event: 'terminal', pid }, { event: 'late', pid }]);
+});
+
+test('start child records withhold valid JSON and reject it on forced terminal cleanup without LF', async (t) => {
+  const scope = recordWorld(t), child = await terminalWriter(scope);
+  child.type('write\n');
+  await child.stdout.written(/fragment written/);
+  assert.match(child.stdout.text, /fragment written/);
+  assert.deepEqual(child.recordsOf('pending'), []);
+  await assert.rejects(scope.cleanup(), /final.*unterminated/);
+  await assert.rejects(child.exited, /final.*unterminated/);
+});
+
+test('start child records fail on early terminal wrapper loss', async (t) => {
+  const scope = recordWorld(t), child = await terminalWriter(scope);
+  process.kill(child.pid, 'SIGKILL');
+  await assert.rejects(child.exited, /terminal.*unverified/);
+  await assert.rejects(scope.cleanup(), /terminal.*unverified/);
+});

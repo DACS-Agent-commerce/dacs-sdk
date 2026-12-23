@@ -464,9 +464,10 @@ export function projectCciSupplementarySignals(
       policy,
       "CCI supplementary freshness policy",
     );
-  } catch {
+  } catch (cause) {
     throw new DacsError("CCI supplementary freshness policy is malformed", {
       code: "identity.cci_freshness_policy_invalid",
+      cause,
     });
   }
   if (

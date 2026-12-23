@@ -19,7 +19,7 @@ function retainPresentationOutcomes(wallet){
  wallet.reconcilePresentationSignature=async request=>slot(request.reservation).outcome;
 }
 const cases=[['publish','result'],['readRetained','result'],['verifyReceipt','verdict'],['readRetained','bytes']];
-for(const [boundary,mode] of cases)for(const failure of mode==='verdict'?['indeterminate']:['indeterminate','journal-busy','journal-capacity'])for(const fresh of [false,true])test(`${boundary} ${mode} ${failure} retries exact buyer record (${fresh?'restart':'same provider'})`,async()=>{
+for(const [boundary,mode] of cases)for(const failure of mode==='verdict'?['indeterminate']:['indeterminate','journal-busy','journal-capacity',...(boundary==='publish'?['seller_wallet_journal_full']:[])])for(const fresh of [false,true])test(`${boundary} ${mode} ${failure} retries exact buyer record (${fresh?'restart':'same provider'})`,async()=>{
  const f=productionFixture(),original=f.anchor[boundary],read=f.anchor.readRetained,verify=f.anchor.verifyReceipt;let held=true,bytes=false;
  if(mode==='bytes')f.anchor.verifyReceipt=async input=>{const out=await verify(input);bytes=true;return out;};
  if(boundary==='publish')f.anchor.readRetained=async input=>held&&f.local.rows.has(address)?{status:'indeterminate'}:read(input);

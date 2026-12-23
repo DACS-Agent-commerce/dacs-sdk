@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { api, ok, world, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
+import { agreementInput, readableNode } from './helpers/agreement-bridge-world.mjs';
 import { createAuthorityFixture } from './fixtures/tp1-authority-reader.mjs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 const { JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
@@ -80,13 +81,14 @@ const purchaseOf = (source, address) => ({ id: 'TEST-purchase', status: 'paying'
   domain: { mode: 'public-chain-read', chainIdentity: source.pins.chainIdentity },
   protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: source.transportBinding } } });
 
-// The protocol over `source`, with the seller and signing sides left as stand-ins the callbacks below never reach.
-function protocolOver(w, source) {
+// The protocol over `source`, with the seller and signing sides left as stand-ins the callbacks below never reach. `stored` is the
+// coordinates row of its one purchase, and `signedLane` the relay reader.
+function protocolOver(w, source, { stored, signedLane } = {}) {
   const commitment = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-keyless-source' });
-  return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
+  return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [], get: () => stored }, ops: { history: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
     listingVerifier: { verify() { throw new Error('TEST-not-used'); } }, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: source.pins.network, rpcUrl: source.pins.endpoint, journal: w.journal(), bridgeFor: () => ({}) },
-      nativeSellerCommitment: commitment, nativeAgreementPayment: source } });
+      nativeSellerCommitment: commitment, nativeAgreementPayment: source, ...(signedLane ? { signedLane } : {}) } });
 }
 
 test('a keyless purchase source has exactly the members the purchase flow reads and passes only the Agreement transport check', async t => {
@@ -102,6 +104,21 @@ test('a keyless purchase source has exactly the members the purchase flow reads 
   for (const isOther of [isDevnetSettlementTransport, isDevnetDeliveryTransport, isDevnetDemoTransport]) assert.equal(isOther(source), false);
   assert.equal(source.journal, w.journal(), 'the passed journal reference');
   for (const name of ['rpc', 'walletBinding', 'recoverStorageWrite', 'reserveRpcAuth', 'actionsAdmitted', 'profile', 'withWalletNonceLock']) assert.equal(source[name], undefined, name);
+});
+
+test('a wallet refusal seen through a keyless purchase source keeps the handoff issued, and seen through the keyed one it does not', async t => {
+  for (const [keyless, stage] of [[true, 'handoff-issued'], [false, 'denied-unsigned']]) {
+    const { w, open } = await sourceWorld(t), input = await agreementInput(w), source = keyless ? await open() : w.session.transport;
+    readableNode(w.node, source.pins.chainIdentity);
+    const bridge = createDemosSr2WalletBridge({ rpcUrl: source.pins.endpoint, network: source.pins.network, journal: w.journal(), sourceCapability: source, fetchImpl: w.node.fetch,
+      walletFactory: () => ({ ...w.session.wallet, request: async () => ({ success: false, error: { code: 'user_rejected' } }) }) });
+    const { status, code } = await bridge.anchor(input);
+    assert.deepEqual([status, code], ['rejected', 'user_rejected']);
+    const plans = (await w.journal().entries()).filter(([key]) => key.startsWith('sr2/adapter/')).map(([, plan]) => plan.stage);
+    assert.deepEqual(plans, [stage]);
+    // Such a source sends nothing itself, so its empty history says nothing about another sender.
+    if (keyless) await assert.rejects(bridge.retireDenied(input), isCode('authorization-required'));
+  }
 });
 
 test("the purchase flow's readers accept a keyless purchase source and read every member as the keyed source answers it", async t => {
@@ -147,12 +164,17 @@ test("the purchase flow's readers accept a keyless purchase source and read ever
   assert.equal(await protocol.nativePaymentSuperseded(purchase, { expectedNonce: 1, reportedTxHash: hash, observation: { slotConsumed: true, txHash: hash } }), true);
   const failed = { observation: { txStatus: 'failed', txHash: hash }, reportedTxHash: hash, nonceFence: 1, payload, expectedNonce: 1 };
   assert.deepEqual(await outcome(protocol.nativePaymentFailed(purchase, failed)), await outcome(keyedProtocol.nativePaymentFailed(purchase, failed)));
+  // This source does not send, so its empty history alone cancels nothing: the relay that sends must answer that nothing was signed.
   const unclaimed = prepared(address, 2), rows = JSON.stringify(await w.journal().entries());
+  const stored = { from: address, payload: unclaimed, expectedNonce: 2, nonceFence: 1 };
+  assert.deepEqual(await protocolOver(w, source, { stored }).cancelNativePayment(purchase, stored, 1), { cancelled: false, claimed: null });
+  assert.equal(await protocol.nativePaymentTermsCancelled(purchase, unclaimed), false);
+  const relayed = protocolOver(w, source, { stored, signedLane: () => 'unsigned' });
   setPurchaseAdmission('held');
-  await assert.rejects(protocol.cancelNativePayment(purchase, { payload: unclaimed, expectedNonce: 2 }), isCode('profile_not_admitted'));
+  await assert.rejects(relayed.cancelNativePayment(purchase, stored, 1), isCode('profile_not_admitted'));
   assert.equal(JSON.stringify(await w.journal().entries()), rows, 'a held cancel writes nothing');
   setPurchaseAdmission('testnet-tp1');
-  assert.deepEqual(await protocol.cancelNativePayment(purchase, { payload: unclaimed, expectedNonce: 2 }), { cancelled: true, claimed: null });
+  assert.deepEqual(await relayed.cancelNativePayment(purchase, stored, 1), { cancelled: true, claimed: null });
   assert.equal(await protocol.nativePaymentTermsCancelled(purchase, unclaimed), true);
   assert.deepEqual(posts(w), sent, 'the node saw only the keyed confirm and broadcast');
 });
@@ -331,11 +353,13 @@ test('a keyless purchase source cancels a prepared transfer once through the lan
   assert.equal((await cancelledEntries(w, address)).length, 1);
   assert.deepEqual(await source.cancelNativeTransfer(request), { cancelled: true, claimed: null }, 'a repeated cancel answers the same');
   assert.equal((await cancelledEntries(w, address)).length, 2, 'each admitted call appends under the lane lock');
-  // Two calls at once: the second waits for the lane lock, so their writes never interleave.
+  // Two calls at once: the lane lock lets one run at a time and promises no order. Either may go first; the other starts only after it has ended.
   const order = [];
-  const timed = label => ({ ...request, unissued: async () => { order.push(`${label}-start`); await new Promise(resolve => setImmediate(resolve)); order.push(`${label}-end`); return true; } });
-  await Promise.all([source.cancelNativeTransfer(timed('first')), source.cancelNativeTransfer(timed('second'))]);
-  assert.deepEqual(order, ['first-start', 'first-end', 'second-start', 'second-end']);
+  const timed = label => ({ ...request, unissued: async () => { order.push(`${label}-start`); await new Promise(resolve => setTimeout(resolve, 50)); order.push(`${label}-end`); return true; } });
+  const answers = await Promise.all([source.cancelNativeTransfer(timed('first')), source.cancelNativeTransfer(timed('second'))]);
+  assert.deepEqual(answers, [{ cancelled: true, claimed: null }, { cancelled: true, claimed: null }]);
+  const turns = order[0] === 'first-start' ? ['first', 'second'] : ['second', 'first'];
+  assert.deepEqual(order, turns.flatMap(label => [`${label}-start`, `${label}-end`]), 'the two cancels never overlap');
   assert.equal((await cancelledEntries(w, address)).length, 4);
   const claimedAnswer = await source.cancelNativeTransfer({ ...request, payload: w.request.params[0] });
   assert.equal(claimedAnswer.cancelled, false);

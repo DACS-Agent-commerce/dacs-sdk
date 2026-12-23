@@ -73,7 +73,19 @@ export async function installPaidWorldSeams({ mock }) {
   const factory = await import(approval);
   mock.module(approval, { namedExports: { ...factory, createPaidApprovedWalletFactory(options) {
     seams.walletTransport = options.session.transport;
-    const paid = factory.createPaidApprovedWalletFactory(options);
+    const { session } = options;
+    seams.passLimits = [];
+    const paid = factory.createPaidApprovedWalletFactory({ ...options, session: { ...session,
+      effectPass(input) { seams.passLimits.push(input.feeCeilingOs); return session.effectPass(input); },
+      walletFactory(input) {
+        const view = session.walletFactory(input);
+        return { ...view, preparePaidWrite(request, limit) {
+          if (request.params[0].artifactKind === 'Agreement') seams.beforeCreatePreview?.();
+          else seams.beforePaymentPreview?.();
+          return view.preparePaidWrite(request, limit);
+        } };
+      },
+    } });
     if (!seams.refused) return paid;
     const refusal = options.approval.approvedWalletFactory(options);
     return (args) => args?.anchorJournal ? paid(args) : refusal(args);

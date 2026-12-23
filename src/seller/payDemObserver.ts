@@ -149,6 +149,11 @@ function positiveIntegerString(value: string): string | null {
   }
 }
 
+/** Whether `value` is an amount as a node writes it: a safe whole number, or a whole number as text. */
+function isAmount(value: unknown): boolean {
+  return typeof value === "string" ? INTEGER_RE.test(value) : safeUint(value) !== null;
+}
+
 /**
  * Reconcile the transaction projection with the native-send payload without
  * guessing across the Demos denomination fork.
@@ -224,8 +229,13 @@ export interface PayDemSellerObserverConfig {
   fetchImpl?: typeof fetch;
 }
 
-function invalid(reason: string): DemosTransferObservation {
-  return { status: "invalid", reason };
+function invalid(reason: string, blockNumber?: number): DemosTransferObservation {
+  return { status: "invalid", reason, ...(blockNumber === undefined ? {} : { blockNumber }) };
+}
+
+/** A fact the node left out, or gave in a form that cannot be read, says nothing about the transfer. */
+function unreadable(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the node gives no readable ${fact} for the transfer` };
 }
 
 /**
@@ -338,79 +348,91 @@ export async function observePayDemTransferCore(
     return { status: "unavailable", reason: "included transaction facts are unavailable" };
   }
   if (!isRecord(transaction) || !isRecord(transaction.content)) {
-    return invalid("included transaction body is malformed");
+    return unreadable("transaction body");
   }
   if (!isRecord(block) || !isRecord(block.content)) {
-    return invalid("inclusion block is malformed");
+    return unreadable("inclusion block");
   }
 
-  if (canonicalTxHash(transaction.hash) !== requestedHash) {
+  const transactionHash = canonicalTxHash(transaction.hash);
+  if (transactionHash === null) return unreadable("transaction hash");
+  if (transactionHash !== requestedHash) {
     return invalid("transaction hash does not match the requested hash");
   }
-  if (typeof transaction.status !== "string" ||
-      !INCLUDED_TRANSACTION_BODY_STATES.has(transaction.status.toLowerCase())) {
+  if (typeof transaction.status !== "string") return unreadable("transaction state");
+  if (!INCLUDED_TRANSACTION_BODY_STATES.has(transaction.status.toLowerCase())) {
     return invalid("transaction body does not represent included finality");
   }
   const transactionBlockNumber = safeUint(transaction.blockNumber);
+  if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
     return invalid("transaction and status block numbers do not match");
   }
   const blockNumber = safeUint(block.number);
+  if (blockNumber === null || typeof block.status !== "string") return unreadable("inclusion block");
   if (blockNumber !== statusBlockNumber || block.status !== "confirmed") {
     return invalid("transaction is not present in the expected confirmed block");
   }
-  if (!Array.isArray(block.content.ordered_transactions) ||
-      !block.content.ordered_transactions.some(
-        (value) => canonicalTxHash(value) === requestedHash,
-      )) {
+  if (!Array.isArray(block.content.ordered_transactions)) return unreadable("block transaction list");
+  if (!block.content.ordered_transactions.some(
+    (value) => canonicalTxHash(value) === requestedHash,
+  )) {
     return invalid("confirmed block does not contain the transaction hash");
   }
 
   const content = transaction.content;
-  if (content.type !== "native" || !Array.isArray(content.data) ||
-      content.data.length !== 2 || content.data[0] !== "native" ||
-      !isRecord(content.data[1])) {
-    return invalid("transaction is not a native DEM transfer");
+  if (typeof content.type !== "string") return unreadable("transaction type");
+  if (content.type !== "native") {
+    return invalid("transaction is not a native DEM transfer", statusBlockNumber);
+  }
+  if (!Array.isArray(content.data) || content.data.length !== 2 ||
+      content.data[0] !== "native" || !isRecord(content.data[1]) ||
+      typeof content.data[1].nativeOperation !== "string") {
+    return unreadable("native operation");
   }
   const native = content.data[1];
-  if (native.nativeOperation !== "send" || !Array.isArray(native.args) ||
-      native.args.length !== 2) {
-    return invalid("native transaction is not a send operation");
+  if (native.nativeOperation !== "send") {
+    return invalid("native transaction is not a send operation", statusBlockNumber);
+  }
+  if (!Array.isArray(native.args) || native.args.length !== 2) {
+    return unreadable("native operation");
   }
 
   // Demos applies the account nonce, native debit and gas edits to the
   // ed25519 owner address. `content.from` is the active signing key and can
-  // legitimately differ under alternate/dual-signing modes. Prefer the owner
-  // field whenever it is present; a malformed present owner fails closed
-  // instead of silently falling back to a different signer identity.
-  const payerSource = content.from_ed25519_address === undefined
-    ? content.from
-    : content.from_ed25519_address;
-  const payer = typeof payerSource === "string"
-    ? normalizeDemosNativeAddress(payerSource)
+  // legitimately differ under alternate/dual-signing modes, so it never
+  // stands in for the owner field. Without a readable owner the answer says
+  // nothing about who paid, so the transfer stays unknown.
+  const payer = typeof content.from_ed25519_address === "string"
+    ? normalizeDemosNativeAddress(content.from_ed25519_address)
     : null;
+  if (payer === null) {
+    return unreadable("payer account");
+  }
   const payee = typeof content.to === "string"
     ? normalizeDemosNativeAddress(content.to)
     : null;
   const payloadPayee = typeof native.args[0] === "string"
     ? normalizeDemosNativeAddress(native.args[0])
     : null;
-  if (!payer || !payee || !payloadPayee || payloadPayee !== payee) {
-    return invalid("native transfer parties are malformed or inconsistent");
+  if (!payee || !payloadPayee) return unreadable("payee account");
+  if (payloadPayee !== payee) {
+    return invalid("native transfer parties are inconsistent", statusBlockNumber);
   }
 
+  if (!isAmount(content.amount) || !isAmount(native.args[1])) return unreadable("amount");
   const amountOs = transactionAmountToOs(content.amount, native.args[1]);
   if (!amountOs) {
-    return invalid("native transfer amounts are malformed or inconsistent");
+    return invalid("native transfer amounts are inconsistent", statusBlockNumber);
   }
   const includedAt = blockTimestampToMilliseconds(block.content.timestamp);
   if (includedAt === null) {
-    return invalid("confirmed block timestamp is malformed");
+    return unreadable("block timestamp");
   }
 
   const nonce = recordNonce(content.nonce);
   if (transaction.status === "confirmed" && nonce === null) {
-    return invalid("confirmed transaction has no valid signed nonce");
+    return unreadable("signed nonce");
   }
 
   return {

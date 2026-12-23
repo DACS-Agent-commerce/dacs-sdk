@@ -630,14 +630,14 @@ const MEMBER_TABLE = {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
     active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
-      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionBeginAccept',
+      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'retireUnsentAgreementPlan', 'runningPlan', 'sessionBeginAccept',
       'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
     value: ['actionsAdmitted', 'agreementContextCapabilityAvailable', 'agreementContextConfigured', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
   service: {
     passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],
     active: ['agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
-      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult'],
+      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'retireUnsentAgreementPlan'],
     value: ['actionsAdmitted'],
   },
 };

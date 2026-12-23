@@ -395,19 +395,20 @@ describe("Demos write outcome from recorded testnet answers", () => {
     await lease.release();
   });
 
-  it("ends the same-block loser failed although its status reads included", async () => {
+  it("keeps the same-block loser and blocks the wallet although its status reads included", async () => {
     const { writes, rounds } = sameBlock;
     const { adapter, broadcast } = await scriptedAdapter({ reads: [rounds.B1.A, rounds.B40.A] });
     const lease = await journalledTransfer(writes.A);
 
-    expect(await reconcile(adapter, lease)).toBeUndefined();
+    const error = expectUnresolved(await reconcile(adapter, lease), writes.A);
+    expect(error.message).toContain("recorded as failed");
 
-    expect(stages(lease)).toEqual(["canonical-failed"]);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
     expect(broadcast).not.toHaveBeenCalled();
     await lease.release();
   });
 
-  it("never returns success for an included write whose row then reads failed", async () => {
+  it("keeps an included transfer whose row then reads failed and blocks the wallet", async () => {
     const { writes, rounds } = sameBlock;
     const { adapter, reads } = await scriptedAdapter({
       // Included before the row is readable, as the nonce and status can lead
@@ -419,9 +420,10 @@ describe("Demos write outcome from recorded testnet answers", () => {
     });
     const lease = await journalledTransfer(writes.A);
 
-    expect(await reconcile(adapter, lease)).toBeUndefined();
+    const error = expectUnresolved(await reconcile(adapter, lease), writes.A);
+    expect(error.message).toContain("recorded as failed");
 
-    expect(stages(lease)).toEqual(["canonical-failed"]);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
     expect(reads.filter((read) => read === "getTxByHash")).toHaveLength(2);
     await lease.release();
   });
@@ -486,7 +488,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     await lease.release();
   });
 
-  it("a transport failure then a failed row ends failed", async () => {
+  it("a transport failure then a failed row keeps the transfer and blocks the wallet", async () => {
     const { writes, rounds } = sameBlock;
     const { adapter, broadcast } = await scriptedAdapter({
       reads: [
@@ -496,9 +498,10 @@ describe("Demos write outcome from recorded testnet answers", () => {
     });
     const lease = await journalledTransfer(writes.A);
 
-    expect(await reconcile(adapter, lease)).toBeUndefined();
+    const error = expectUnresolved(await reconcile(adapter, lease), writes.A);
+    expect(error.message).toContain("recorded as failed");
 
-    expect(stages(lease)).toEqual(["canonical-failed"]);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
     expect(broadcast).not.toHaveBeenCalled();
     await lease.release();
   });

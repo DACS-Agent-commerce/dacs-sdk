@@ -101,7 +101,7 @@ export function createDemosPublicChainReader({ rpcUrl, network, pinnedIdentity, 
     },
     readStorageProgram: (locator) => pinnedRead(undefined, () => reader.readStorageProgram(locator)),
     getAddressBalance: (address, options) => pinnedRead(undefined, () => reader.getAddressBalance(address, options)),
-    getTransactionFees: () => pinnedRead(undefined, () => reader.getTransactionFees()),
+    getTransactionFees: (options) => pinnedRead(undefined, () => reader.getTransactionFees(options)),
     networkIdentity: (options) => observePinnedIdentity(options?.signal),
     getAddressNonce: (address) => pinnedRead(undefined, () => reader.getAddressNonce(address)),
     observePurchaseTransfer: (hash, options) => pinnedRead(options?.signal, async () => {

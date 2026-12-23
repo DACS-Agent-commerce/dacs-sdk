@@ -332,7 +332,7 @@ test('the paid wallet forwards its passive members to one lazy view, sign and co
   w.spy.viewWrap = (real) => ({ ...real, request: async (request, ...rest) => { seen.push(request.method); return real.request(request, ...rest); } });
   let wrapperApproves = 0;
   const wallet = w.factory({ approval: { ...w.approval, approve: () => { wrapperApproves += 1; return false; } } })();
-  assert.deepEqual(Object.keys(wallet).sort(), ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
+  assert.deepEqual(Object.keys(wallet).sort(), ['enforcesFeeCeiling', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
   assert.equal(w.views.length, 0, 'no view before first use');
   assert.equal(wallet.getPublicAccount().address, w.session.wallet.getPublicAccount().address);
   assert.deepEqual(wallet.getWriteProfile(), w.session.wallet.getWriteProfile());
@@ -354,6 +354,13 @@ test('the paid wallet forwards its passive members to one lazy view, sign and co
   wallet.lock();
   assert.equal(wallet.isLocked(), true);
   assert.equal(w.views.length, 1);
+
+  // A limit that was handed over but cannot be read never falls back to the wallet's own ceiling.
+  for (const feeCeilingOs of [undefined, null, '0', '1.5', 9000000000]) {
+    const w3 = await paidWorld(t);
+    refusedWith(await w3.factory()().request(w3.native(), { agreedAmountOs: PRICE_OS, feeCeilingOs }), 'paid_approval_unavailable');
+    assert.deepEqual([w3.views.length, w3.approveCalls.length, w3.node.broadcasts.length], [0, 0, 0], String(feeCeilingOs));
+  }
 
   // An invalid-input wallet refuses a paid request before any view and still forwards sign with one prompt.
   const w2 = await paidWorld(t), invalid = w2.factory({ ceilingOs: undefined })();
@@ -397,4 +404,54 @@ test('a paid native transfer signs only exactly the agreed amount: another amoun
   w.node.intercept = () => { throw new Error('TEST-chain-read-failed'); };
   refusedWith(await wallet.request(w.native(plusOs(PRICE_OS, 1)), { agreedAmountOs: PRICE_OS }), 'paid_amount_mismatch');
   w.node.intercept = null;
+});
+
+test('the payment is signed and sent only within the limit its handoff carried', async (t) => {
+  // The node quotes whole DEM. Moving the limit down one OS puts the same finalized debit one OS over.
+  for (const feeCeilingOs of ['9000000000', '8999999999']) {
+    const w = await paidWorld(t), calls = [];
+    w.spy.viewWrap = recordingView(calls);
+    w.node.intercept = (row) => messageOf(row) === 'getNetworkParameters' ? jsonAnswer({ networkFee: 7, rpcFee: 1, additionalFee: 0 }) : null;
+    const before = w.marks();
+    const sent = await w.factory()().request(w.native(), { agreedAmountOs: PRICE_OS, feeCeilingOs });
+    if (feeCeilingOs === '9000000000') {
+      assert.equal(sent.success, true, JSON.stringify(sent));
+      assert.equal(w.marks().signed, before.signed + 1);
+      assert.equal(w.marks().broadcasts, before.broadcasts + 1);
+    } else {
+      refusedWith(sent, 'write-fee-cap');
+      assert.deepEqual(w.marks(), before);
+    }
+    const [, authorize, request] = calls;
+    assert.equal(authorize.content.content.feeCeilingOs, feeCeilingOs);
+    assert.equal(request.option.paidApproval, authorize.permit);
+    assert.equal(w.passes[0].feeCeilingOs, feeCeilingOs);
+  }
+});
+
+test('the CREATE pass allows its full gas and fee budget with storage already reserved and refuses a higher fee', async (t) => {
+  for (const networkFee of [1, 2]) {
+    const w = await paidWorld(t), calls = [];
+    w.spy.viewWrap = recordingView(calls);
+    const raw = (await agreementRequest(w, { complete: true, jobId: '01M5YKPJG0248H248H248H24AH' })).params[0];
+    w.node.intercept = (row) => {
+      if (messageOf(row) === 'searchStoragePrograms') return jsonAnswer([]);
+      if (messageOf(row) === 'getNetworkParameters') return jsonAnswer({ networkFee, rpcFee: 0, additionalFee: 0 });
+      return null;
+    };
+    const bridge = createDemosSr2WalletBridge({ rpcUrl: w.owner.local.endpoint, network: w.session.wallet.getWriteProfile().network,
+      journal: w.journal, sourceCapability: w.session.transport, fetchImpl: w.node.fetch, now: w.clock.now, walletFactory: w.factory() });
+    const before = w.marks();
+    const result = await bridge.anchor({ writer: raw.owner, artifactKind: 'Agreement', logicalAddress: raw.logicalAddress,
+      artifact: raw.transaction.content.data[1].data }, '2000000000');
+    assert.equal(calls[1].content.content.feeCeilingOs, '2000000000');
+    assert.equal(w.passes[0].feeCeilingOs, '2000000000');
+    if (networkFee === 1) {
+      assert.equal(w.marks().signed, before.signed + 1);
+      assert.equal(w.marks().broadcasts, before.broadcasts + 1);
+    } else {
+      assert.equal(result.code, 'write-fee-cap');
+      assert.deepEqual(w.marks(), before);
+    }
+  }
 });
