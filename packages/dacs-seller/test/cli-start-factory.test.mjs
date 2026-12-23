@@ -39,7 +39,8 @@ const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign, stillOpenBeforePayment } = await import('../src/devnet-demo/operator-approval.mjs');
 const { ledgerWorld } = await import('./helpers/seller-node-wallet-ledger-world.mjs');
 const { ENDPOINT, jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
-const { shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
+const { fetchAsHost } = await import('./helpers/listener-host.mjs');
+const { shippedBuildEvidence, shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
 const { railSteward } = await import('./helpers/rail-authority-fixture.mjs');
 const { entryFor } = await import('./helpers/enrollment-signing.mjs');
 const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KEY, startWorld } = await import('./helpers/cli-start-world.mjs');
@@ -454,6 +455,19 @@ test('start\'s Listing confirmation goes through the production passive reader o
   }
   replace = null;
   await withHost(world, async (host) => assert.equal(host.phase(), 'running', 'the unchanged answer confirms the Listing and the host serves'));
+});
+
+test('start takes new orders only while the deployment record outlasts the Listing\'s order deadline and 26 hours', async (t) => {
+  const world = await publishedWorld(t), { deadlineSecAfterCommit } = world.config.listing;
+  const needed = deadlineSecAfterCommit * 1000 + 26 * 3_600_000, authority = new URL(world.config.publicOrigin).host;
+  for (const [label, left, expected] of [['an hour more than that left', needed + 3_600_000, []], ['an hour less than that left', needed - 3_600_000, ['deployment_record_ending']]]) {
+    const observedAt = Date.now() + left - 30 * 86_400_000;
+    const changes = { readDeploymentEvidence: async () => shippedBuildEvidence({ endpoint: ENDPOINT, observedAt }) };
+    await withHost(world, async (host) => {
+      const { ready, causes } = await (await fetchAsHost({ authority })(`${host.url}/ready`)).json();
+      assert.deepEqual([ready, causes], [expected.length === 0, expected], label);
+    }, changes);
+  }
 });
 
 test('start refuses a stage 5 and chain Listing whose component signature is missing, malformed, by another signer or cryptographically invalid, inside an authentically signed CREATE whose receipt authenticates, in the factory\'s shared confirmation before the anchors, journals and agent are built, so the agent\'s own later validation is never reached; the valid control serves', async (t) => {

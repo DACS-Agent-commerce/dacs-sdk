@@ -15,7 +15,7 @@ const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
 const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
 const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
-  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'commitOnSignature', 'afterFinalize']);
+  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'commitOnSignature', 'newOrdersUntil', 'afterFinalize']);
 // The session capabilities an `afterFinalize` hook supplies; beside the production wallet session it also supplies nativeDemDelivery,
 // which that session's anchor backs.
 const SESSION_CAPABILITIES = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
@@ -73,6 +73,16 @@ export function admitCapabilityNames(capabilities, { productionPort }) {
   const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => !fromHook.includes(key) && capabilities[key] == null);
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
   return capabilities;
+}
+
+/**
+ * Returns the last time (ms) at which the host takes a new purchase: `value`, or Infinity when the factory's result names none.
+ * Throws a TypeError for anything but a non-negative safe integer.
+ */
+export function newOrdersUntilOption(value) {
+  if (value === undefined) return Infinity;
+  if (!Number.isSafeInteger(value) || value < 0) throw new TypeError('newOrdersUntil must be a time in epoch milliseconds');
+  return value;
 }
 
 /**

@@ -72,7 +72,7 @@ const CONTEXT_VALUES = Object.freeze({
   fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
   proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
-  capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
+  capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'deploymentRecord', 'railAuthority', 'agreementAnchor',
     'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
   // The step a backup failed at, its bounded cause, and why its output was refused or the host could not listen.
   step: ['mkdir', 'copy', 'sqlite-backup', 'sqlite-close', 'chmod', 'file-sync', 'hash', 'dir-sync', 'manifest', 'rename', 'output-sync',

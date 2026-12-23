@@ -3,7 +3,7 @@
 
 // The closed causes, in the fixed order `current()` reports them.
 const CAUSES = Object.freeze(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch',
-  'kit_capacity_drain', 'kit_operation_guard_off']);
+  'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off']);
 
 // Whether a provider holds its cause: only an answer of exactly `false` lets it go. A throw or any other value holds it, so an
 // unknown answer is "not ready".
@@ -16,7 +16,7 @@ function holds(providers, cause) {
 /**
  * The host's readiness over `providers`: one synchronous function per cause, keyed by the cause (`draining`, `kill_present`,
  * `journal_unavailable`, `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain`,
- * `kit_operation_guard_off`), each answering `false` while its cause does not hold. Returns a frozen `{ current() }`: each call asks
+ * `deployment_record_ending`, `kit_operation_guard_off`), each answering `false` while its cause does not hold. Returns a frozen `{ current() }`: each call asks
  * every provider again and returns a frozen `{ ready, causes }`, where `causes` is the frozen list of the causes that hold, in that
  * order, and `ready` is true only when it is empty. `current()` never throws; it keeps nothing between calls and writes nothing.
  */

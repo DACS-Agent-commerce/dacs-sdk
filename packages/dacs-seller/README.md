@@ -346,6 +346,7 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // { mode: 'tls', host: <IP address>, port, publicOrigin, tls: { cert, key } };
                          // publicOrigin is the Listing's seller.publicEndpoint, byte for byte (see "Listener modes")
   now,                   // optional () -> epoch milliseconds; default Date.now
+  newOrdersUntil,        // optional epoch milliseconds: the last time a new purchase is taken; none by default
   observeDemosTransfer, // optional compatibility option; native intake uses nativePaymentEvidence's observer
   afterPaymentObservation, // optional async ({ jobId, txHash, observation }), default none: a payment claim waits
                          // for it after its transfer observation and before its settlement claim; one that
@@ -858,6 +859,8 @@ these causes holds:
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
   records of one more order. `doctor` shows which journal is short.
+- `deployment_record_ending`: the time is past the factory's `newOrdersUntil`. `start` sets it from the deployment record
+  the package carries, see [The deployment record's 30 days](#the-deployment-records-30-days).
 - `kit_operation_guard_off`: the operation guard was switched off after the host started.
 
 While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host
@@ -874,6 +877,21 @@ Once the requests in progress have settled, `close()` closes the host's effect g
 requests and closes the effect gate at once, before it waits for discovery or for any request. The host's effect boundary and its wallet check that gate last before every signature and
 transmission, so from then on each effect is refused `seller_stopped` with `reason` `'host-closed'`. That refusal records
 no suspension, and a send it stopped before the request went out is recorded withheld, not unknown.
+
+### The deployment record's 30 days
+
+The seller writes on chain only while the package's deployment record is at most 30 days old. After that `start`
+refuses `deployment_unqualified`, and a seller that is still running writes nothing more on chain: it can deliver no order,
+also none that is already paid. Installing a release with a newer record is the only way on; the orders are kept until then.
+
+So the seller stops taking new orders while there is still time to finish the open ones: from the Listing's order deadline
+(`deadlineSecAfterCommit`) plus 26 hours before the record ends. A new order is then refused `seller_not_ready` (503) before
+anything is signed, and readiness gives `deployment_record_ending`. Open orders go on. A Listing whose deadline is so long
+that no order fits takes none.
+
+`doctor` passes its `node-qualification` check with `deployment_record_near_expiry` and `daysLeft` from seven days before the
+end, and `dacs-seller status` always shows when the record ends. Once it has ended, `status` says that paid orders are kept and wait
+for the update, and that buyers do not pay again. Install the newer release before new orders stop, on the same data directory, and run `start` again.
 
 ### Room in the wallet journals
 
@@ -2065,7 +2083,8 @@ back first. A new Listing is published with the testnet records the
 package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
 steward and the deployment record. Each must match its digest file and the release's pins.
 Once the deployment record is more than 30 days old, publishing a new Listing refuses
-`deployment_unqualified` until a release carries a newer record.
+`deployment_unqualified` until a release carries a newer record, and so do `start` and every delivery, see
+[The deployment record's 30 days](#the-deployment-records-30-days).
 
 A Listing never takes the room kept for open orders (see [Room in the wallet journals](#room-in-the-wallet-journals)). Without room
 for the Listing and one resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the

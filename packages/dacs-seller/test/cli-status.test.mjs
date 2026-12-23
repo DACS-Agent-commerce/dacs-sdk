@@ -51,11 +51,16 @@ const suspensionsRoot = (dataDirectory) => join(dataDirectory, 'effects', 'suspe
 const suspend = (dataDirectory, operationId) => createOperationSuspensions({ dataDirectory, now: Date.now }).suspend({ operationId, cause: 'seller_stopped', boundary: 'EB2' });
 const suspensionRow = (operationId) => `  ${operationId} suspended cause=seller_stopped boundary=EB2 acknowledged=yes`;
 
-/** Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines }`. */
+const RECORD_LINE = /^(?:deployment-record: | {2}Paid orders )/;
+/**
+ * Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines, record }`. `record` is the deployment
+ * record's section, which depends on the date, and `lines` every other line.
+ */
 async function status(dataDirectory) {
   const stdout = sink(), stderr = sink();
   const code = await main(['status', '--data-dir', dataDirectory], { stdout, stderr });
-  return { status: code, stdout: stdout.text, stderr: stderr.text, lines: stdout.text.split('\n').filter((line) => line !== '') };
+  const all = stdout.text.split('\n').filter((line) => line !== '');
+  return { status: code, stdout: stdout.text, stderr: stderr.text, lines: all.filter((line) => !RECORD_LINE.test(line)), record: all.filter((line) => RECORD_LINE.test(line)) };
 }
 
 /** A private parent and its data directory, made by init unless `init` is false: `{ parent, dataDirectory }`. */
@@ -131,7 +136,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
 test('status opens every store read-only and creates no file, before init too', async (t) => {
   const { parent, dataDirectory } = await seller(t, { init: false });
   const before = snapshotTree(parent);
-  assert.deepEqual(await status(dataDirectory), { status: 1, stdout: '', stderr: '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n', lines: [] });
+  assert.deepEqual(await status(dataDirectory), { status: 1, stdout: '', stderr: '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n', lines: [], record: [] });
   assert.deepEqual(snapshotTree(parent), before, 'no data directory was created');
 
   await runInit({ dataDirectory, identity: identityDouble(), stdout: sink() });
@@ -339,6 +344,19 @@ test('status shows the suspensions section unreadable, with no rows, when a susp
 const paymentsDirectory = (dataDirectory) => join(dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY);
 const jobIdAt = (index) => `01K${String(index).padStart(23, '0')}`;
 const txHashAt = (index) => createHash('sha256').update(`TEST-transfer-${index}`).digest('hex');
+test('status shows when the deployment record ends, and after it that paid orders are kept until the seller is updated and nobody pays again', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const { payload } = JSON.parse(readFileSync(new URL('../vectors/testnet-records/deployment-record.json', import.meta.url), 'utf8'));
+  const end = payload.observedAt + 30 * 86_400_000, ends = new Date(end).toISOString();
+  let now = end;
+  t.mock.method(Date, 'now', () => now);
+  assert.deepEqual((await status(dataDirectory)).record, [`deployment-record: ok ends=${ends}`]);
+  now = end + 1;
+  const { status: code, record } = await status(dataDirectory);
+  assert.deepEqual([code, record], [0, [`deployment-record: ended ends=${ends}`,
+    "  Paid orders that are not delivered yet are kept and wait for this seller's update. Install the newer release and run start again. Buyers do not pay again."]]);
+});
+
 const paymentsOf = (run) => run.lines.slice(run.lines.findIndex((line) => line.startsWith('payments-to-check: ')));
 
 test('status lists the payments to check oldest first with their order, transfer, code and ages, and only reads them', async (t) => {

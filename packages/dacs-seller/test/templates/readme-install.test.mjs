@@ -37,7 +37,7 @@ const PUBLIC_ORIGIN = 'https://seller.example.invalid';
 const TEST_TIMEOUT_MS = 600_000;
 const PRIVATE_FILE_MODE = 0o600;
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
-const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'approvals', 'payments-to-check'];
+const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'deployment-record', 'approvals', 'payments-to-check'];
 // Installed commands run with no fixture loader: only PATH and TMPDIR, so no loader import, network trap or extra CA.
 const NO_FIXTURE_LOADER = Object.freeze({ env: Object.freeze({}) });
 
