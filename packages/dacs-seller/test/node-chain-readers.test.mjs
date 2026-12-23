@@ -3,7 +3,7 @@
 // port over the client's scripted TP-1 node, and the revocation rows the live SR-2 adapter over the seller wallet's real source.
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, finalization, jsonResponse, ok, privateDataDirectory, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment, FINALITY_COMMITMENT_SEPARATOR, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
@@ -315,6 +315,21 @@ test('the commitment check without the connection gives the same verdict as the 
     if (expected === null) assert.notEqual(verdicts[0], 'valid', label); else assert.equal(verdicts[0], expected, label);
   }
   assert.equal(await w.read(), 'valid', 'and good again');
+});
+
+test('a commitment check the node leaves open says why in the operator\'s log, once in ten seconds, without the node\'s words', async (t) => {
+  const w = await commitmentWorld(t), lines = [], { write } = fs, marker = 'private-test-marker';
+  t.mock.method(fs, 'write', (fd, ...rest) => { if (fd !== 2) return write.call(fs, fd, ...rest); lines.push(rest[0]); setImmediate(rest[1]); });
+  assert.equal(await w.read(), 'valid');
+  assert.deepEqual(lines, [], 'a good check writes nothing');
+  w.node.reply = (row) => (row.body?.params?.[0]?.message === 'getTxByHash' ? new Response(marker, { status: 503 }) : undefined);
+  for (let read = 0; read < 2; read++) assert.equal(await w.read(), 'indeterminate');
+  w.node.reply = null;
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes(marker) && !lines[0].includes(w.txHash), 'no node text and no record');
+  const { route, status, code, class: name, causes } = JSON.parse(lines[0]);
+  assert.deepEqual([route, status, code, name], ['commitment-receipt-read', null, 'indeterminate', 'DemosSr2Error']);
+  assert.ok(causes.length > 0 && causes.every((cause) => cause.code !== 'seller_diagnostic_unknown'), lines[0]);
 });
 
 test('a commitment this seller wrote over another connection binding is refused with and without the connection', async (t) => {

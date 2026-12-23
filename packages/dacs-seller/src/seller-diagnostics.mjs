@@ -114,13 +114,30 @@ export function sellerDiagnostic(code, context) {
 
 // An unsigned refusal can wrap an arbitrary exception. Keep only known codes and error classes,
 // never the error's name, detail, message or an unrecognised property supplied by the caller.
-const REFUSAL_CODES = new Set(['operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
+// Every 5xx refusal of the wire (src/wire), so a line names what the seller could not do.
+const WIRE_REFUSAL_CODES = [
+  'body_too_large', 'commitment_reader_chain_mismatch', 'commitment_reader_invalid', 'commitment_reader_required', 'commitment_unverified',
+  'continuation_agreement_invalid', 'continuation_capability_invalid', 'continuation_commitment_invalid', 'continuation_listing_invalid',
+  'continuation_phase_unsupported', 'discovery_capabilities_unsupported', 'discovery_endpoint_mismatch', 'discovery_expired', 'discovery_invalid',
+  'discovery_listing_missing', 'discovery_signature_invalid', 'discovery_signer_wrong', 'discovery_too_large', 'endpoint_proof_mismatch',
+  'endpoint_proof_required', 'explicit_resume_ledger_failed', 'explicit_resume_ledger_full', 'listing_eligibility_mismatch',
+  'listing_eligibility_required', 'listing_unsupported', 'outgoing_body_rejected', 'peer_delegation_invalid', 'peer_envelope_invalid',
+  'peer_envelope_too_large', 'peer_request_unverified', 'peer_response_too_large', 'peer_signature_invalid', 'peer_signer_wrong',
+  'response_json_rejected', 'seller_commitment_required', 'seller_configuration_invalid', 'seller_effect_conflict', 'seller_effect_pending',
+  'seller_effect_superseded', 'seller_effect_unresolved', 'seller_not_ready', 'seller_readiness_required', 'seller_replay_guard_invalid',
+  'seller_replay_guard_required', 'seller_retained_agreement_required', 'tp1_authority_required', 'tp1_binding_required',
+  'tp1_connection_unverified', 'tp1_identity_fixture', 'tp1_identity_pin_missing', 'tp1_identity_record_invalid', 'tp1_identity_record_missing',
+  'tp1_identity_refused', 'tp1_identity_unapproved', 'tp1_local_binding_changed', 'tp1_local_binding_invalid', 'tp1_participant_profile_mismatch',
+  'tp1_profile_missing', 'wire_input_invalid', 'wire_route_requires_preagreement',
+];
+const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
   'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
   'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
   'seller_endpoint_proof_unavailable', 'peer_reconciliation_conflict', 'response_closed', 'eb_send_in_flight',
+  'tp1_authority_timeout', 'upstream_unavailable', 'transport_closed', 'transport_mismatch', 'connection_changed', 'connection_in_use', 'invalid-chain',
   'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);
 const ERROR_CLASSES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'WireError',
-  'SellerTransportError', 'SellerKeyError', 'OperationError', 'DacsError', 'SqliteError', 'SubstrateError']);
+  'SellerTransportError', 'SellerKeyError', 'OperationError', 'DacsError', 'SqliteError', 'SubstrateError', 'DemosSr2Error', 'OutboundError', 'DOMException']);
 const own = (object, key) => object && !nodeTypes.isProxy(object) ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
 /** What an operator's line may say of `error`: its code, or `seller_diagnostic_unknown` for one that is not known, and its class, each null when it has none. */
 export function refusalIdentity(error) {

@@ -242,11 +242,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     fetchImpl:passiveSource.fetchImpl,observeIdentity:passiveSource.observeIdentity,now});
   // The passive reader accepts any writer's record on the approved chain. This keeps the two checks the source makes for the seller's
   // own CREATE: it names this source's exact binding, and the connection is that binding's, unchanged, from before the read to after it.
-  async function passiveVerdict(request) {
+  async function passiveVerdict(request,options) {
     const declared=sourceCapability.transportBinding,connection=()=>canonicalize(passiveSource.currentLocal()),before=passiveSource.currentLocal(),held=canonicalize(before);
     if(before.endpoint!==declared.endpoint||before.transportAuthority!==declared.transportAuthority) return 'invalid';
     if(canonicalize(request.signedProjection.content.data[1].metadata.networkBinding ?? null)!==canonicalize(declared)) return 'invalid';
-    const verdict=await passiveReader.verifyReceipt(request);
+    const verdict=await passiveReader.verifyReceipt(request,options);
     return verdict==='valid'&&connection()!==held?'indeterminate':verdict;
   }
   const signRpc=Object.hasOwn(ports,'signRpc')?ports.signRpc:storageWriteRpcSigner(signer,claim);
@@ -770,7 +770,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:projection.hash,signature:projection.signature.data})
       && receipt.transactionRef.value===projection.hash;
   };
-  async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false}) {
+  async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false},{onIndeterminate}={}) {
     // The request itself is checked first, with no read: this anchor's writer,
     // an artifact of a kind it publishes in that writer's signed shape, and a
     // receipt naming a transaction hash.
@@ -789,7 +789,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const cacheable=cachedKinds.has(artifactKind),cacheKey=cacheScope(input,projection,receipt);
     if(cacheable&&!fresh&&immutable.get(cacheKey)){await sourceCapability.observeBinding();return 'valid';}
     const request={receipt,logicalAddress,artifact,expectedWriter:writer,artifactKind,...(deliveryBinding?{deliveryBinding}:{}),receiptContentHash:contentHash(artifact),signedProjection:projection};
-    const verdict=await (passive&&passiveReader?passiveVerdict(request):reader.verifyReceipt(request));
+    const verdict=await (passive&&passiveReader?passiveVerdict(request,{onIndeterminate}):reader.verifyReceipt(request,{onIndeterminate}));
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }

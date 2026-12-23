@@ -506,9 +506,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * the same reauthentication as `recheck`. The artifact's content hash uses
    * its kind's signed scope unless `receiptContentHash` is given. Returns
    * 'valid', 'invalid', or 'indeterminate' when the chain could not be observed;
-   * never throws.
+   * never throws. `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection }) {
+  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection }, { onIndeterminate } = {}) {
     try {
       return await boundedRead(async () => {
         const hash = receiptContentHash === undefined ? artifactContentHash(artifact, artifactKind) : receiptContentHash;
@@ -521,7 +521,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {
-      return error?.code === 'indeterminate' ? 'indeterminate' : 'invalid';
+      if (error?.code !== 'indeterminate') return 'invalid';
+      onIndeterminate?.(error);
+      return 'indeterminate';
     }
   }
 
