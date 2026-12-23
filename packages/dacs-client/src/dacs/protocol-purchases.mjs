@@ -446,7 +446,8 @@ function readApproval(read, id, fields) {
   return answer;
 }
 
-function approvalDate(value) {
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
   const ms = Date.parse(value);
   if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) throw unreadable(value);
   return ms;
@@ -962,10 +963,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     assertSellerDeclaration(holder.get());
     return delegatedClientOf(holder, checkedDelegatedEndpoint(holder.get())).client;
   }
-  function delegatedClientOf(holder, { endpoint, approval }) {
+  // Every delegated request reads the buyer's approval, so both reader methods must be there before the wallet signs the first message.
+  function assertApprovalReader({ approval }) {
     if (typeof approval?.readBeginState !== 'function' || typeof approval.read !== 'function') {
       throw new OperationError('seller_agent_unavailable', 'the seller session requires a buyer approval reader');
     }
+  }
+  function delegatedClientOf(holder, { endpoint, approval }) {
+    assertApprovalReader({ approval });
     const records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readBeginState: approval.readBeginState });
     function assertNotStopped(path, route) {
       records.assertNotStopped(path);
@@ -1684,6 +1689,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   function sessionBeginRequestOnce(operation, address) {
     const p = requireDelegatedSession(operation);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
+    assertApprovalReader(checkedDelegatedEndpoint(operation));
     if (p.sessionBegin) {
       approvalBaseline(p);
       return { operation, message: p.sessionBegin.buyerProofMessage };

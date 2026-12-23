@@ -20,7 +20,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
   'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'keyFailure', 'renderDoctorReport', 'runDoctor'] },
   // The doctor's transport store reports open the store read-only and write, sign and send nothing.
-  'src/cli/doctor-reports.mjs': { effect: {}, pure: ['readAdmissionCleanupReport', 'readSellerCapacityReport'] },
+  'src/cli/doctor-reports.mjs': { effect: {}, pure: ['readAdmissionCleanupReport', 'readOpenOrders', 'readSellerCapacityReport'] },
   // The Listing check reads stage records and the chain through the passive reader; the running checks read the public origin.
   'src/cli/doctor-listing-check.mjs': { effect: {}, pure: ['checkPublishedListing'] },
   'src/cli/doctor-result.mjs': { effect: {}, pure: ['certificateDaysLeft', 'checkResult', 'failedCheck'] },
@@ -195,6 +195,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
+  // The wallet journals' room reads stored rows and free disk space and answers or refuses; it signs, sends and stores nothing.
+  'src/devnet-demo/wallet-journal-room.mjs': { effect: {  }, pure: ['createWalletJournalRoom', 'freeDiskBytes', 'journalRowFacts', 'walletJournalReport'] },
   // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
   'src/devnet-demo/terminal-approval-prompt.mjs': { effect: {  }, pure: ['askTerminalApproval', 'terminalApprovalAvailable'] },
   // The testnet Listing admission reads the node and appends to its own log; it signs and sends nothing, and its answer is no
@@ -251,7 +253,8 @@ const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
 const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock', 'binding'];
 const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
   'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
-const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'entries', 'get', 'inspectLocks', 'put', 'releaseAbandonedLock', 'withOwnedOrAcquiredLane', 'withWalletLock'];
+const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'entries', 'get', 'inspectLocks', 'put', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
+const JOURNAL_ROOM = ['bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
 const EVIDENCE_JOURNAL_KEY = 'src/dacs/payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal';
 const EVIDENCE_CONSUMER_KEY = 'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer';
 const EVIDENCE_PASS_KEY = 'src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass';
@@ -264,7 +267,7 @@ const evidenceEffects = (guardPrefix, memberPrefix = '') => Object.fromEntries(E
 // facade's member name (`sourceCapability` on the wallet). Its wallet factory and passes sign only through the client's effect gate.
 const nodeWalletRow = (transport, extraPure = []) => ({ role: [],
   effect: Object.fromEntries([['walletFactory', CLIENT_HOLD], ['effectPass', CLIENT_HOLD], ['runInEffectPass', CLIENT_HOLD], ...prefixed(transport, TRANSPORT_ACTIVE).map((name) => [name, CLIENT_HOLD])]),
-  pure: ['close', 'readBalance', ...extraPure, ...prefixed('artifactJournal', LOCAL_JOURNAL), ...prefixed('observer', ['observe', 'provenance', 'readNodeInfo']), ...prefixed(transport, TRANSPORT_PASSIVE)] });
+  pure: ['close', 'readBalance', ...extraPure, ...prefixed('artifactJournal', LOCAL_JOURNAL), ...prefixed('journalRoom', JOURNAL_ROOM), ...prefixed('observer', ['observe', 'provenance', 'readNodeInfo']), ...prefixed(transport, TRANSPORT_PASSIVE)] });
 // The wallet hands out the client's payment-evidence adapter, guarded at each effect call; the finalized session hands out instead
 // its own journal over the session's passes, the consumer anchoring through it, and endApprovalWaits, which only aborts a signal.
 // The wallet's qualify is the node qualification read the effect gate and the anchor's preflights run. Its withheldReopen, for the
@@ -347,6 +350,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity': { role: [], effect: { terminalSession: ['terminalSession'] },
     pure: ['allocateWithin', 'allocationWithin', 'allotment', 'capacityReport', 'classify', 'fitsNewPurchase', 'flushTerminalObservations', 'recordExhaustion', 'releaseAllWithin',
       'releaseTerminalAllocations', 'retainedAllocated', 'returnRouteSlotWithin'] },
+  'src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom': { role: [], effect: {}, pure: JOURNAL_ROOM },
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
   'src/dacs/accounting-reconciliation.mjs#createAccountingReconciler': { role: [], effect: {}, pure: ['reconcileStartup'] },
   'src/dacs/seller-challenge-ledger.mjs#createSellerChallengeLedger': { role: [], effect: { issue: ['issue'] }, pure: LEDGER_LOCAL },

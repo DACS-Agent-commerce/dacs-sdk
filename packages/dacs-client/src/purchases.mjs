@@ -269,6 +269,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   if (!operationColumns.some(column => column.name === 'job_id') || !hasUniqueJobIdIndex(db)) {
     throw new OperationError('schema_migration_required', 'Migrate operations to include job_id with its unique index before constructing the purchase service.');
   }
+  if (!operationColumns.some(column => column.name === 'withdrawn_at')) {
+    throw new OperationError('schema_migration_required', 'operations has no withdrawn_at column; construct the purchase service over a database created with the current PURCHASE_STATE_SCHEMA.');
+  }
   const handoffPurchase = createPortalCapability({ db, ops, now });
   const insertApproval = db.prepare(`INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);

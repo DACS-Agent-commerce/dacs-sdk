@@ -49,7 +49,7 @@ const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
 const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
-  'listing', 'readiness', 'served-certificate', 'signed-discovery'];
+  'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
 const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
@@ -112,6 +112,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
     'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
+    runtimeSupported(process.version) ? 'NOT-APPLICABLE-YET journals_not_initialized' : 'NOT-RUN runtime_unsupported',
     'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
@@ -130,7 +131,7 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
   assert.equal(run.check('balance').status, 'PASS');
   assert.equal(run.passed, runtimeSupported(process.version));
   if (run.passed) assert.equal(doctorExitCode(run.passed), 0);
-  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
+  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'].includes(check.name)));
 });
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
@@ -534,7 +535,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
       assert.equal(shown(run.check('seller-key')), 'PASS', 'the key check reads its fixed path');
-      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
+      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map(() => 'NOT-RUN config_unavailable'));
       assert.deepEqual(node.calls, []);
     });
   }
@@ -646,7 +647,7 @@ test('doctor shows bounded cleanup, capacity and suspension results after TLS an
   assert.deepEqual(run.context.localReadinessCauses.map((item) => item.kind), ['cleanup', 'allocation', 'suspension']);
   assert.ok(Object.isFrozen(run.context.localReadinessCauses) && run.context.localReadinessCauses.every(Object.isFrozen));
   assert.doesNotMatch(run.output, STORED_TEXT);
-  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}served-certificate: /, 'the rows sit under the readiness line, before the running checks');
+  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}wallet-journals: [^\n]*\nserved-certificate: /, 'the rows sit under the readiness line, before the wallet journals and the running checks');
 });
 
 test('doctor reads transport reports before and after init with zero signatures, writes and locks', async (t) => {
