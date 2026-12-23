@@ -8,7 +8,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 // Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
-import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
+import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, executedAnswer, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
@@ -119,9 +119,9 @@ test('each independently altered receipt time, block, native address, transactio
   });
   await t.test('an executed transaction from another writer at the adapter', async () => {
     const forged = signedCreate(r.node.record, { writer: BUYER });
-    r.node.facts.tx = { ...forged, hash: r.node.projection.hash, status: 'confirmed', blockNumber: 7 };
+    r.node.facts.tx = executedAnswer({ ...forged, hash: r.node.projection.hash });
     r.node.trace.length = 0;
-    try { assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate'); } finally { r.node.facts.tx = { ...structuredClone(r.node.projection), status: 'confirmed', blockNumber: 7 }; }
+    try { assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate'); } finally { r.node.facts.tx = executedAnswer(r.node.projection); }
     assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash']);
   });
 });
@@ -260,13 +260,13 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
     artifact: offered.record, expectedWriter: SELLER.claim, artifactKind: 'FinalityCommitmentRecord', signedProjection: projection });
   const node = await commitmentFixtureNode({ record }), offered = await node.offer();
   await t.test('an unrelated transaction the node returns', async () => {
-    node.facts.tx = { ...signedCreate(await signedRecord({ createdAt: 9 })), status: 'confirmed', blockNumber: 7 };
-    try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
+    node.facts.tx = executedAnswer(signedCreate(await signedRecord({ createdAt: 9 })));
+    try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = executedAnswer(node.projection); }
   });
   await t.test('an invalid signature', async () => {
     const forged = { ...structuredClone(node.projection), signature: { type: 'ed25519', data: `0x${'00'.repeat(64)}` } };
-    node.facts.tx = { ...forged, status: 'confirmed', blockNumber: 7 };
-    try { assert.deepEqual(await checkOf(node, offered, forged), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
+    node.facts.tx = executedAnswer(forged);
+    try { assert.deepEqual(await checkOf(node, offered, forged), { verdict: 'indeterminate' }); } finally { node.facts.tx = executedAnswer(node.projection); }
   });
   await t.test('a hash that is not of the signed bytes', async () => {
     const changed = { ...structuredClone(node.projection), content: { ...structuredClone(node.projection.content), amount: 1 } };

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
 /** Fixed millisecond clock for the ledger and its readers. */
 export const WORLD_TIME = 2100000000000;
@@ -63,8 +64,7 @@ export function scriptedNode() {
       const address = new URL(url).pathname.split('/storage-program/')[1];
       const created = [...node.applied.values()].find(tx => tx.content.to === address && tx.content.data?.[0] === 'storageProgram');
       if (!created) return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
-      const operation = created.content.data[1];
-      answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
+      answer = nodeStorageAnswer(created);
     } else if (body.method === 'nodeCall') {
       const { message, data } = call;
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
@@ -75,7 +75,7 @@ export function scriptedNode() {
       else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: blocks.get(data.hash).blockNumber } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: blocks.get(data.hash).blockNumber }) : { result: 400, response: 'error' };
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(nodeTransactionAnswer(node.applied.get(data.hash), { blockNumber: blocks.get(data.hash).blockNumber })) : { result: 400, response: 'error' };
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));

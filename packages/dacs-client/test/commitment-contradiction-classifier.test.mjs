@@ -49,8 +49,12 @@ test('commitmentContradicted: only a literal true mark counts', () => {
   }
 });
 
+// The node's transaction answer in the form the CREATE was signed in.
+const signedForm = (created) => ({ ...structuredClone(created), status: 'confirmed', blockNumber: 7 });
+
 // The wallet bridge over a scripted TEST node that holds the seller's signed payment evidence CREATE. `seedPlan`
-// retains the verified adapter plan for it, as after the CREATE read back once; `wallet.requests` counts sends.
+// retains the verified adapter plan for it, as after the CREATE read back once; `wallet.requests` counts sends. A retained
+// plan holds no signed transaction, so the node then gives richer answers: the signed form, and a program that names its CREATE.
 async function bridgeWorld({ seedPlan }) {
   const { ARTIFACT_SEPARATORS, canonicalize, contentHash, paymentEvidenceAddress, sha256Hex, signComponentArtifact } = await import('@kynesyslabs/dacs');
   const { FIRST_OBSERVATION_MS, commitmentFixtureNode, PINS, signedCreate, writerFromSeed } = await import('./helpers/commitment-fixture-node.mjs');
@@ -66,6 +70,8 @@ async function bridgeWorld({ seedPlan }) {
   const journal = { get: async (key) => structuredClone(entries.get(key)), put: async (key, value) => { entries.set(key, structuredClone(value)); },
     entries: async () => [...entries].map(([key, value]) => [key, structuredClone(value)]), withWalletLock: (_key, work) => work() };
   if (seedPlan) {
+    node.facts.tx = signedForm(created);
+    Object.assign(node.facts.native, { createdByTx: created.hash, interactionTxs: [created.hash] });
     const scope = canonicalize([new URL(PINS.endpoint).origin, PINS.chainIdentity, node.sourceCapability.transportBinding.bindingId]);
     const planId = sha256Hex(canonicalize([scope, seller.claim, logicalAddress]));
     entries.set(`sr2/adapter/${planId}`, { scope, planId, logicalAddress, writer: seller.claim, owner: seller.owner, envelopeHash: sha256Hex(canonicalize(artifact)), hash: contentHash(artifact),
@@ -91,12 +97,12 @@ test('bridge `planned` and `resume` keep an invalid signature or hash, unrelated
   });
   const w = await bridgeWorld({ seedPlan: true }), retained = w.snapshot();
   assert.equal((await w.bridge.resume(w.input)).status, 'native-read-visible', 'the retained plan reads back');
-  const restore = () => { w.node.facts.tx = { ...structuredClone(w.created), status: 'confirmed', blockNumber: 7 }; };
+  const restore = () => { w.node.facts.tx = signedForm(w.created); };
   const other = { hash: 'b'.repeat(64) };
   const cases = [
     ['an invalid signature', () => { w.node.facts.tx.signature = { type: 'ed25519', data: `0x${'00'.repeat(64)}` }; }],
     ['a hash that is not of the executed bytes', () => { w.node.facts.tx.content = { ...w.node.facts.tx.content, amount: 1 }; }],
-    ['an unrelated node transaction', () => { w.node.facts.native.createdByTx = other.hash; w.node.facts.native.interactionTxs = [other.hash]; w.node.facts.tx = { ...w.node.facts.tx, hash: other.hash }; }],
+    ['an unrelated node transaction that a richer program answer also names', () => { w.node.facts.native.createdByTx = other.hash; w.node.facts.native.interactionTxs = [other.hash]; w.node.facts.tx = { ...w.node.facts.tx, hash: other.hash }; }],
     ['a missing block', () => { w.node.facts.block = null; }],
     ['an unconfirmed block', () => { w.node.facts.block.status = 'pending'; }],
     ['a foreign error', () => { w.node.fail('getBlockByNumber', new TypeError('TEST foreign')); }],

@@ -102,12 +102,12 @@ async function assertReadBack(node, writes) {
   for (const signed of writes) {
     assert.equal((await nodeCall(node, 'getTransactionStatus', { hash: signed.hash })).response.state, 'included');
     const read = (await nodeCall(node, 'getTxByHash', { hash: signed.hash })).response;
-    assert.deepEqual({ hash: read.hash, from: read.content.from, nonce: read.content.nonce, type: read.content.type },
+    assert.deepEqual({ hash: read.hash, from: read.content.from, nonce: Number(read.content.nonce), type: read.content.type },
       { hash: signed.hash, from: signed.content.from, nonce: signed.content.nonce, type: signed.content.type });
     if (signed.content.type !== 'storageProgram') continue;
     const program = await httpsJson(`${node.rpcUrl}storage-program/${signed.content.to}`, { ca: node.ca });
-    assert.deepEqual({ owner: program.owner, createdByTx: program.createdByTx, data: program.data },
-      { owner: signed.content.from, createdByTx: signed.hash, data: signed.content.data[1].data });
+    assert.deepEqual({ owner: program.owner, storageAddress: program.storageAddress, data: program.data },
+      { owner: signed.content.from, storageAddress: signed.content.to, data: signed.content.data[1].data });
   }
 }
 
@@ -148,7 +148,7 @@ test('the shared installed node gives each signer its own next nonce and keeps o
     if (index === 0) {
       assert.deepEqual(node.snapshot().hashes, [signed.hash], 'the first write is the only entry');
       const read = (await nodeCall(node, 'getTxByHash', { hash: signed.hash })).response;
-      assert.deepEqual({ from: read.content.from, nonce: read.content.nonce }, { from: buyer.address, nonce: 1 });
+      assert.deepEqual({ from: read.content.from, nonce: Number(read.content.nonce) }, { from: buyer.address, nonce: 1 });
     }
     assert.deepEqual(await lanes(node, buyer, seller), lanesAfter[index], `after write ${index + 1} each signer reads its own nonce`);
   }
@@ -157,7 +157,7 @@ test('the shared installed node gives each signer its own next nonce and keeps o
   assert.deepEqual(node.snapshot().creates.map((create) => create.artifactKind), [KINDS.buyer, KINDS.sellerA, KINDS.sellerB]);
   await assertReadBack(node, writes);
   const payment = (await nodeCall(node, 'getTxByHash', { hash: writes[2].hash })).response;
-  assert.deepEqual({ type: payment.content.type, from: payment.content.from, nonce: payment.content.nonce }, { type: 'native', from: buyer.address, nonce: 2 });
+  assert.deepEqual({ type: payment.content.type, from: payment.content.from, nonce: Number(payment.content.nonce) }, { type: 'native', from: buyer.address, nonce: 2 });
 
   const resent = await write(node, writes[2]);
   assert.equal(resent.result, 400, 'a copy with the buyer\'s used nonce is refused');

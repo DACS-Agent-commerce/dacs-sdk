@@ -315,6 +315,12 @@ export {
   type DemosAnchorReceiptProof,
   type DemosPortableAnchorReceiptInput,
 } from "./substrate/demosWriteEvidence.js";
+export {
+  rebuildDemosSignedTransaction,
+  withSignedReferenceBlock,
+  type DemosReferenceBlockInput,
+  type DemosSignedTransactionInput,
+} from "./substrate/demosSignedContent.js";
 // Pure error value: exporting this directly does not eagerly load demosdk.
 export { AnchorWaitError } from "./substrate/AnchorWaitError.js";
 export { DemosChainIdentityError } from "./substrate/demosChainIdentity.js";

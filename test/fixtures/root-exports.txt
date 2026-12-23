@@ -322,6 +322,8 @@ type DemosHistoryClient
 type DemosNativeClient
 type DemosNativeTransferJournalBinding
 type DemosPortableAnchorReceiptInput
+type DemosReferenceBlockInput
+type DemosSignedTransactionInput
 type DemosTransferObservation
 type DemosTransferResult
 type DemosWriteEvidence
@@ -1790,6 +1792,7 @@ value readCompositeVerificationRecord
 value readListingArtifact
 value readPartyVetNativeCciTlsnEvidence
 value readPrivateFile
+value rebuildDemosSignedTransaction
 value recoverRatingPhaseHandoff
 value recoverSessionRecipePin
 value recoverSessionRecipeRegistrySnapshot
@@ -1911,6 +1914,7 @@ value verifyX402ReceiptClaim
 value vetCore
 value vetPhaseFailureClass
 value withRecoveredAttempts
+value withSignedReferenceBlock
 value x402BuyerSettlementAuthenticationHash
 value x402BuyerSettlementKey
 value x402BuyerUnsignedIntentHash

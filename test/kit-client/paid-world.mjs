@@ -15,7 +15,6 @@ import { readSellerSessionKey, runSessionKey } from '../../packages/dacs-seller/
 import { summaryFor } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { sellerAgentCalls, sessionBuilds } from '../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs';
 import { purchaseWorld } from '../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs';
-import { serveStorageProgram } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
 import { entryFor } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { T0, jsonResponse, ok } from '../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs';
@@ -59,14 +58,7 @@ function answerBuyerReads(world) {
       const owned = [...node.applied.values()].filter((tx) => tx.content.from === data.address);
       return jsonResponse(ok(Math.max(0, ...owned.map((tx) => tx.content.nonce))));
     }
-    const response = await prior(row);
-    const tx = row.body?.params[0]?.extra === 'broadcastTx' && data.response.data.transaction;
-    if (tx && node.applied.has(tx.hash) && tx.content.type === 'storageProgram') {
-      const { programName, data, metadata } = tx.content.data[1];
-      serveStorageProgram(node, { success: true, storageAddress: tx.content.to, owner: tx.content.from, programName,
-        data, metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] });
-    }
-    return response;
+    return prior(row);
   };
 }
 

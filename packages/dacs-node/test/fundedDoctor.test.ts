@@ -624,7 +624,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
         if (entry === undefined) {
           throw Object.assign(new Error("not found"), { response: { status: 404 } });
         }
-        const [hash, { payload }] = entry;
+        const [, { payload }] = entry;
         return {
           success: true,
           storageAddress: address,
@@ -632,9 +632,6 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
           programName: payload.programName,
           data: payload.data,
           metadata: payload.metadata,
-          createdByTx: hash,
-          lastModifiedByTx: hash,
-          interactionTxs: [hash],
         } as never;
       },
     );

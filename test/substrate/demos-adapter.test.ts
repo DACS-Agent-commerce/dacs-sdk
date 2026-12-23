@@ -895,8 +895,6 @@ describe("DemosAdapter", () => {
       programName: name,
       data: value,
       metadata: { logicalAddress: "dacs1:seller:svc:v1" },
-      createdByTx: "tx-create",
-      interactionTxs: ["tx-create"],
     } as never);
     const sign = vi.spyOn(adapter.raw.storagePrograms, "sign").mockImplementation(
       async (payload: unknown) => {
@@ -1004,8 +1002,6 @@ describe("DemosAdapter", () => {
           owner,
           programName: name,
           data: winner,
-          createdByTx: "tx-winner",
-          interactionTxs: ["tx-winner"],
         }) as never,
       );
       vi.spyOn(adapter.raw, "getAddressNonce").mockResolvedValue(1);

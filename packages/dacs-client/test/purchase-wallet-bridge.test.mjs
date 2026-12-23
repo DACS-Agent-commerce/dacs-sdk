@@ -15,6 +15,7 @@ import { hostDelivery } from './helpers/host-delivery.mjs';
 import { agreementRequest, ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { resolve } from './helpers/stored-request-flow-loader.mjs';
+import { nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // The purchase-admission test hook (installed by the fixtures above) must see every src module, so these load after it.
 registerHooks({ resolve });
@@ -42,7 +43,7 @@ const reply = body => new Response(JSON.stringify(body), { headers: { 'content-t
 const isDeeplyFrozen = value => value === null || typeof value !== 'object' || (Object.isFrozen(value) && Object.values(value).every(isDeeplyFrozen));
 
 // The scripted node plus what a full native readback needs: the name index, the block's validation data and the
-// program's creating transaction. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
+// created program. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
 function readableNode(node, chainIdentity) {
   const control = { unavailable: false, networkFee: undefined };
   node.intercept = async row => {
@@ -50,8 +51,7 @@ function readableNode(node, chainIdentity) {
     if (row.body === null) {
       const address = new URL(row.url).pathname.split('/storage-program/')[1], tx = created.find(c => c.content.to === address);
       if (!tx) return undefined;
-      const op = tx.content.data[1];
-      return reply({ success: true, data: op.data, owner: tx.content.from, programName: op.programName, storageAddress: address, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] });
+      return reply(nodeStorageAnswer(tx));
     }
     const { message, data } = row.body.params[0];
     if (message === 'getTxByHash' && control.unavailable) throw new Error('TEST-node-unavailable');

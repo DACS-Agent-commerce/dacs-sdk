@@ -7,6 +7,7 @@ import https from 'node:https';
 import { join } from 'node:path';
 import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeHistoryPage } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { replayNode } from './seller-node-wallet-world.mjs';
 import { LOOPBACK } from './doctor-running-world.mjs';
 import { createTestCertificateAuthority } from './public-tls-harness.mjs';
@@ -14,7 +15,7 @@ import { NOW } from './protocol-fixture.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 // Loaded after the node world above installs the client's purchase-hold hook, as every module that reaches the client must be.
-const { readbackFixture } = await import('./sr2-readback-fixture.mjs');
+const { publishedCreate } = await import('./listing-publish-world.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
 const { createPassiveListingReader } = await import('../../src/devnet-demo/passive-listing-reader.mjs');
 const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
@@ -25,33 +26,16 @@ const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 const NODE_HOST = 'rpc.example.test';
 const SESSION_NONCE = 'ab'.repeat(16);
 const PUBLISHED_STAGE = 5;
-// The seller's own connection as its CREATE records it; a reader compares only the network, chain identity and pin version.
-const SELLER_BINDING = Object.freeze({ network: RECORD.network, chainIdentity: RECORD.chainIdentity, pinVersion: RECORD.pinVersion,
-  endpoint: 'https://seller-node.example.invalid/', transportAuthority: 'dacs-seller-tp1-node' });
 
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const reply = (response) => json({ result: 200, response, require_reply: false, extra: null });
 const callOf = (init) => (init?.body === undefined ? null : JSON.parse(init.body).params?.[0] ?? null);
 
-/** `signed` as the seller's genuinely signed CREATE a TP-1 node holds once confirmed, with the rows and blocks that serve it. */
-function publishedCreate(signed, identity) {
-  const logicalAddress = listingAddress(signed.seller.identity.presentedBy, signed.listingId, signed.listingVersion);
-  const f = readbackFixture({ logicalAddress, artifact: signed, artifactKind: 'Listing' });
-  Object.assign(f.signed.content, { network: RECORD.network, chainIdentity: RECORD.chainIdentity });
-  f.signed.content.data[1].metadata.networkBinding = { ...SELLER_BINDING };
-  f.signed.hash = sha256Hex(JSON.stringify(f.signed.content));
-  f.signed.signature.data = `0x${identity.signBytes(Buffer.from(f.signed.hash)).toString('hex')}`;
-  const tx = { ...structuredClone(f.signed), status: 'confirmed', blockNumber: 1 };
-  const native = { ...f.native, metadata: structuredClone(f.signed.content.data[1].metadata), createdByTx: f.signed.hash, interactionTxs: [f.signed.hash] };
-  const block = { number: 1, status: 'confirmed', hash: sha256Hex('TEST directory hint block one'),
-    content: { previousHash: RECORD.chainIdentity, timestamp: NOW / 1000, ordered_transactions: [f.signed.hash] }, validation_data: { signers: ['TEST-validator'] } };
-  return { logicalAddress, projection: structuredClone(f.signed), tx, native, block, rows: f.rows, networkInfo: f.networkInfo };
-}
-
 // The node's answer to one read, holding `held` (a publishedCreate) or nothing.
 function answerRead(call, pathname, held) {
   if (call === null) return held && pathname === `/storage-program/${held.native.storageAddress}` ? json(held.native) : json({}, 404);
   if (call.message === 'getBlockByNumber') return reply(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: RECORD.chainIdentity, content: {} } : held?.block ?? null);
+  if (call.message === 'getTransactionHistory') return reply(nodeHistoryPage(call.data.address === held?.native.owner ? held.history : [], call.data));
   const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: held?.rows ?? [], getNetworkInfo: held?.networkInfo ?? null,
     getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
   if (!Object.hasOwn(answers, call.message)) throw new Error(`TEST-unscripted-node-read:${call.message}`);
@@ -85,7 +69,7 @@ export async function makeSignedDirectoryHintListing({ identity, listing }) {
   const draft = buildListingDraft({ ...listing.listing, identityBundle, publicEndpoint: listing.publicOrigin, listingVersion: 1, notBefore: NOW - 60_000,
     notAfter: NOW + 7 * 24 * 3600_000 });
   const signed = attachListingSignature(draft, identity.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
-  const created = publishedCreate(signed, identity);
+  const created = publishedCreate(signed);
   const fetchImpl = async (url, init) => answerRead(callOf(init), new URL(url).pathname, created);
   const { receipt } = await readReceipt({ endpoint: 'https://rpc.example.invalid/', fetchImpl }, signed);
   return { listing: signed, signedCreate: created.projection, claim: identity.claim,
@@ -171,7 +155,7 @@ export async function startDirectoryHintCliFixtureNode({ directory, stateFile, i
     caFile: authority.caFile,
     async holdListing() {
       signed = await makeSignedDirectoryHintListing({ identity, listing: config });
-      held = publishedCreate(signed.listing, identity);
+      held = publishedCreate(signed.listing);
       return signed;
     },
     async seedStage5({ origin = 'adopted', listing: held = signed } = {}) {
@@ -182,7 +166,7 @@ export async function startDirectoryHintCliFixtureNode({ directory, stateFile, i
       await publishListingStage(directory, config.listing.listingId, PUBLISHED_STAGE, { origin, listing: stored,
         logicalAddress: listingAddress(stored.seller.identity.presentedBy, stored.listingId, stored.listingVersion),
         listingVersion: stored.listingVersion, reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef },
-        signedProjection: origin === 'adopted' ? null : signedCreate, contentHash: contentHash(stored), observedAt: receipt.observedAt });
+        signedProjection: signedCreate, contentHash: contentHash(stored), observedAt: receipt.observedAt });
     },
     armPublication({ stopAfter = null } = {}) {
       chain = replayNode(stateFile);

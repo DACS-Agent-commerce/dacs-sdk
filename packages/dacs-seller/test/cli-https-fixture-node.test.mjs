@@ -46,9 +46,10 @@ const INSTALLED_TEST_TIMEOUT_MS = 600_000;
 const OTHER_GENESIS = sha256Hex('TEST another chain');
 // What the installed `listing publish` reads to adopt a held Listing: the history scan's chain check (the identity call's 404,
 // then the genesis block), its prefix page and the candidate program; then the passive reader's genesis check, exact-name
-// search, storage program, CREATE transaction, node build and the block that includes the CREATE.
+// search and storage program, the owner's storage history (its page, the end and the head again), the CREATE transaction it is
+// rebuilt from and the program again; then the CREATE transaction, node build and the block that includes the CREATE.
 const ADOPTION_READS = ['getChainIdentity', 'getBlockByNumber', 'searchStoragePrograms', 'GET /storage-program/', 'getBlockByNumber', 'searchStoragePrograms',
-  'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
 
 // The prepared seller consumer, outside the repository and current for these sources.
 function preparedConsumer() {
@@ -145,8 +146,8 @@ test('the HTTPS fixture holds the signed Listing CREATE and passes the passive a
   assert.deepEqual(readNames(accepted.reads), ADOPTION_READS);
   assert.equal(after.publication.length, 1);
   const [stage] = after.publication;
-  assert.deepEqual({ stage: stage.stage, origin: stage.origin, listing: canonicalize(stage.listing), signedProjection: stage.signedProjection },
-    { stage: 5, origin: 'adopted', listing: canonicalize(world.listing), signedProjection: null });
+  assert.deepEqual({ stage: stage.stage, origin: stage.origin, listing: canonicalize(stage.listing) }, { stage: 5, origin: 'adopted', listing: canonicalize(world.listing) });
+  assert.equal(sha256Hex(JSON.stringify(stage.signedProjection.content)), stage.reference.transactionRef.value, 'the stage keeps the signed CREATE that proved the Listing');
   assert.deepEqual([after.keyStat.mode, after.configStat.mode, after.directoryStat.mode], [0o600, 0o600, 0o700]);
   assert.equal(trusted.node.chainWrites(), 0, 'adoption writes nothing to the chain');
 

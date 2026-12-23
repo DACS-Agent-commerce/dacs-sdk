@@ -23,6 +23,7 @@ const { record, ownLocal, shared } = await import('./helpers/chain-identity-fixt
 const { queuedOwner } = await import('./helpers/queued-owner.mjs');
 const { deferred, jsonResponse, MIB, ok, sizedReply } = await import('./helpers/source-read-world.mjs');
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
+const { nodeStorageAnswer, nodeTransactionAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
 
 // Reuse the retained, signed public CREATE unchanged. The counterparty's
 // endpoint is in its signed metadata; each reader owns a different endpoint.
@@ -30,8 +31,7 @@ const f = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', 
 function adapterAt(t, endpoint, pinChange = {}) {
   const pins = { ...f.pins, endpoint, transportAuthority: 'TEST-independent-reader', ...pinChange };
   const context = { network: pins.network, endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-reader-connection' };
-  const tx = { ...structuredClone(f.valid), status: 'confirmed', blockNumber: 7 }, op = tx.content.data[1];
-  const native = { success: true, storageAddress: op.storageAddress, owner: f.owner, programName: op.programName, data: op.data, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] };
+  const tx = nodeTransactionAnswer(f.valid, { blockNumber: 7 }), op = tx.content.data[1], native = nodeStorageAnswer(f.valid);
   const block = { number: 7, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: 1790000010, ordered_transactions: [tx.hash] }, validation_data: { TEST: 'single-node-observation', chainIdentity: pins.chainIdentity } };
   const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected: pins, now: () => 1790000020000,
     journal: { get: async () => null, put: async () => assert.fail('unexpected write'), entries: async () => [], withWalletLock: (_key, work) => work() },

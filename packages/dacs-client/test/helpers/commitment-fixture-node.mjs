@@ -11,6 +11,7 @@ import {
 import { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../src/wallet/devnet-native-transport.mjs';
 import { deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../../src/dacs/demos-sr2-adapter.mjs';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 
 export const PINS = Object.freeze({ network: 'testnet', chainIdentity: 'f'.repeat(64), pinVersion: 'TEST-offered', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-offered-owner' });
@@ -60,6 +61,9 @@ export function signedCreate(artifact, { messageFor = (hash) => hash, writer = S
 
 const reply = (value) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
 
+/** The node's `getTxByHash` answer for the signed CREATE `signed`, included in the node's block. */
+export const executedAnswer = (signed) => nodeTransactionAnswer(signed, { blockNumber: 7 });
+
 /**
  * The node world. `facts` holds the node's current answers (native, tx, block, networkInfo), each changeable by a test.
  * `failures` maps a read name ('binding', 'storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber') to the
@@ -77,11 +81,9 @@ export async function commitmentFixtureNode({ record: given, projection: givenPr
   const record = given ?? await signedRecord(), projection = givenProjection ?? signedCreate(record);
   const observedAt = stored ? STORED_OBSERVATION_MS : FIRST_OBSERVATION_MS;
   const address = stored ? finalityCommitmentAddress(record.jobId) : COMMITMENT_ADDRESS, writerClaim = stored ? record.signature.signer : SELLER.claim;
-  const op = projection.content.data[1];
   const facts = {
-    native: { success: true, storageAddress: op.storageAddress, owner: projection.content.from, programName: op.programName, data: structuredClone(op.data),
-      metadata: structuredClone(op.metadata), createdByTx: projection.hash, interactionTxs: [projection.hash] },
-    tx: { ...structuredClone(projection), status: 'confirmed', blockNumber: 7 },
+    native: nodeStorageAnswer(projection),
+    tx: executedAnswer(projection),
     block: { number: 7, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: stored ? STORED_BLOCK_SECONDS : BLOCK_SECONDS, ordered_transactions: [projection.hash] },
       validation_data: { TEST: 'single-node-observation', chainIdentity: pins.chainIdentity } },
     networkInfo: structuredClone(INACTIVE_DOMAIN),
