@@ -70,6 +70,7 @@ import { wireJournalState } from '../../src/journal-directory-state.mjs';
 import { createPublicRoutes } from '../../src/public-routes.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
+import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
@@ -186,6 +187,7 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-http.mjs#createSellerAgentClient', () => createSellerAgentClient({ url: 'http://127.0.0.1:1', commitOnSignature: true })],
     ['src/dacs/seller-http.mjs#createSellerHttpHandler', (w) => w.context.handler],
+    ['src/dacs/seller-payment-dispatch.mjs#createPaymentDispatch', () => createPaymentDispatch({ agent: {}, now: () => 0, trackWork: (start) => start(), runRoute: async () => {}, send: async () => {}, uncertain: {} })],
     ['src/dacs/seller-http.mjs#createCompletedOutcomeReader', (w) => createCompletedOutcomeReader({ journal: w.context.wire.journal, seller: seller.claim })],
     ['src/dacs/seller-http.mjs#createOrdinaryCompletionPort', (w) => createOrdinaryCompletionPort({ journal: w.context.wire.journal, store: w.context.store, capacity: w.context.capacity })],
     ['src/dacs/answer-signers.mjs#createAnswerSigners', () => createAnswerSigners({ roles: { ...signer, readOnlyAnswerSigner: readOnlyRoleOf(signer) }, effectBoundary: testEffectBoundary().effectBoundary,
