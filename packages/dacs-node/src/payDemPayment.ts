@@ -890,6 +890,19 @@ export function createDacsPayDemBuyerPaymentTrackV1(
     },
   });
 
+  /** With the SDK's own rail, takes the hold of a payment that no worker has claimed; `execute` gets its permit. */
+  const holdBeforeClaim = async (
+    input: unknown, { fence }: Readonly<FixedPricePayDemTrackOperationInput>, deadlineSeen = false,
+  ): Promise<void> => {
+    if (holds === undefined) return;
+    const payment = capturePaymentInput(input);
+    const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+    if (wallet === null) {
+      throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
+    }
+    await holds.holdBeforeClaim(holdOrder(payment, wallet, fence.idempotencyKey), fence, deadlineSeen);
+  };
+
   const readChain = async (
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
     fence: Readonly<DacsLiveEffectFenceV1>,
@@ -945,18 +958,12 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           authority.phaseIndex,
         ),
       });
-      if (holds === undefined) {
-        await requireFreeDemWallet(walletSpendAuthority);
-        return payment;
-      }
-      const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
-      if (wallet === null) {
-        throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
-      }
-      await holds.holdBeforeStoring(
-        holdOrder(payment, wallet, operation.fence.idempotencyKey), operation.fence, deadlineSeen);
+      if (holds === undefined) await requireFreeDemWallet(walletSpendAuthority);
+      await holdBeforeClaim(payment, operation, deadlineSeen);
       return payment;
     },
+    // The permit of the worker that stored this payment ended with that worker.
+    beforeFirstClaim: (input, operation) => holdBeforeClaim(input, operation),
     adapter: {
       async execute({ input, fence }) {
         const payment = capturePaymentInput(input);
@@ -988,8 +995,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         if (permit === undefined) {
           let claim: WalletSpendReservationClaimV1;
           try {
-            claim = await (holds === undefined
-              ? walletSpendAuthority.reserve(reservation) : holds.take(reservation));
+            claim = await walletSpendAuthority.reserve(reservation);
           } catch {
             return control("pay-dem-wallet-reservation-unavailable");
           }

@@ -32,7 +32,7 @@ const neverBegun = (reservation: Readonly<WalletSpendReservationV1>, end: "retak
   evidenceHash: payDemUnbegunHoldEvidenceHash(reservation.reservationId, end),
 });
 
-/** The permit of a hold taken before the payment is stored; any other answer decides the purchase. */
+/** The permit of a hold taken before the payment is claimed; any other answer decides the purchase. */
 function requirePermit(
   claim: WalletSpendReservationClaimV1,
   { reservationId }: Readonly<WalletSpendReservationV1>,
@@ -62,14 +62,15 @@ function requirePermit(
 
 /**
  * The wallet holds of payments signed by the SDK's own rail. A hold is taken before anything of the payment
- * is stored or signed. It is ended without a payment only as never begun, and only the wallet authority
+ * is stored or signed, and again for a stored payment whose worker stopped before it claimed the payment.
+ * It is ended without a payment only as never begun, and only the wallet authority
  * decides that: it refuses while the lease runs, once the payment began, and when a record cannot be read.
  */
 export function createPayDemWalletHolds(
   database: DacsNodeSqliteDatabase,
   authority: Readonly<Pick<WalletSpendAuthorityV1, "reserve" | "reconcile" | "requireDemPreparation">>,
 ) {
-  /** Permits on their way from the step that stores the payment to the step that signs it. */
+  /** Permits on their way from the step before the payment's claim to the step that signs it. */
   const carried = new Map<string, WalletSpendPermitV1>();
 
   /**
@@ -115,11 +116,10 @@ export function createPayDemWalletHolds(
   }
 
   return Object.freeze({
-    take,
     endAtDeadline,
 
-    /** Holds the wallet for a payment that is not stored yet, or throws what the purchase does instead. */
-    async holdBeforeStoring(
+    /** Holds the wallet for a payment that no worker has claimed, or throws what the purchase does instead. */
+    async holdBeforeClaim(
       order: Readonly<PayDemHoldOrderV1>,
       fence: Readonly<{ assertCurrent(): Promise<void> }>,
       deadlineSeen: boolean,
@@ -146,7 +146,7 @@ export function createPayDemWalletHolds(
       carried.set(order.reservation.reservationId, requirePermit(claim, order.reservation));
     },
 
-    /** Hands over the permit taken before the payment was stored, once. */
+    /** Hands over the permit taken before the payment was claimed, once. */
     carriedPermit(reservationId: string): WalletSpendPermitV1 | undefined {
       const permit = carried.get(reservationId);
       carried.delete(reservationId);

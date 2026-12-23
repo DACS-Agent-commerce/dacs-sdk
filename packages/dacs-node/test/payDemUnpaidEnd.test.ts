@@ -99,6 +99,15 @@ describe("a wallet that answers not-held without storing the end", () => {
     expect(subject.record).toEqual(NOTHING);
   });
 
+  it("leaves an order open whose deadline passes between its hold and its signature", async () => {
+    const subject = await answersNotHeld();
+    const resume = await subject.startUntil("after the hold");
+    subject.passDeadline();
+    await resume();
+    expect(await subject.paymentTrack()).toMatchObject(HOLD_UNCLEAR);
+    expect(subject.record).toEqual(NOTHING);
+  });
+
   it("leaves an order open whose payment is stored and not claimed", async () => {
     const subject = await answersNotHeld();
     await subject.startUntil("before the hold");

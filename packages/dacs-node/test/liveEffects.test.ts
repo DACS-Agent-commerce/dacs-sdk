@@ -360,6 +360,72 @@ describe("durable live irreversible-effect track", () => {
     });
   });
 
+  describe("taking up an effect with beforeFirstClaim", () => {
+    const INPUT: EffectInput = { jobId: JOB_ID, amount: "1" };
+    const DONE: EffectResult = { reference: "evm:payment:taken-up", authenticationHash: "6".repeat(64) };
+
+    /** A track over an effect whose input is stored, or not, as an earlier worker left it. */
+    async function takingUp(stored: boolean, adapter: Partial<DacsLiveEffectAdapterV1<EffectInput, EffectResult>> = {}) {
+      const opened = await database();
+      if (stored) {
+        opened.putEffectIntent({
+          kind: "payment", effectId: EFFECT_ID, bindingHash: LOCAL_BINDING_HASH, input: INPUT,
+          idempotencyKey: EFFECT_ID, jobId: JOB_ID,
+        });
+      }
+      const calls = {
+        buildInput: vi.fn(async () => INPUT),
+        beforeFirstClaim: vi.fn(async () => undefined),
+        execute: vi.fn(async () => DONE),
+      };
+      const operation = createDacsLiveEffectTrackV1<EffectInput, EffectResult>({
+        database: opened, kind: "payment", role: "buyer", track: "payment", workerId: "effect-worker", retryDelayMs: 1,
+        buildInput: calls.buildInput, beforeFirstClaim: calls.beforeFirstClaim,
+        adapter: { execute: calls.execute, reconcile: vi.fn(), ...adapter },
+        projectResult: (result) => result,
+      });
+      return { opened, calls, run: () => operation(operationInput()) };
+    }
+    const claimedBefore = (opened: DacsNodeSqliteDatabase) => opened.claimEffect({
+      kind: "payment", effectId: EFFECT_ID, bindingHash: LOCAL_BINDING_HASH, owner: "stopped-worker", leaseDurationMs: 1,
+    });
+    const afterLease = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+    it("asks before a stored input is claimed for the first time, and leaves it unclaimed when refused", async () => {
+      const { opened, calls, run } = await takingUp(true);
+      calls.beforeFirstClaim.mockRejectedValueOnce(new DacsLiveEffectInputControlError("pending-retry", "hold-still-runs"));
+      await expect(run()).resolves.toMatchObject({ status: "pending-retry", reasonCode: "hold-still-runs" });
+      expect(opened.loadEffect("payment", EFFECT_ID)).toMatchObject({ state: "intent", generation: 0 });
+      expect(calls.execute).not.toHaveBeenCalled();
+
+      await expect(run()).resolves.toMatchObject({ status: "final", reference: DONE.reference });
+      expect(calls.beforeFirstClaim).toHaveBeenCalledTimes(2);
+      expect(calls.beforeFirstClaim).toHaveBeenLastCalledWith(INPUT, expect.objectContaining({ order: order() }));
+      expect(calls.buildInput).not.toHaveBeenCalled();
+      expect(calls.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask for an input that this worker has just built", async () => {
+      const { calls, run } = await takingUp(false);
+      await expect(run()).resolves.toMatchObject({ status: "final" });
+      expect(calls.buildInput).toHaveBeenCalledTimes(1);
+      expect(calls.beforeFirstClaim).not.toHaveBeenCalled();
+    });
+
+    it("does not ask once a worker claimed the effect, also when its absence is proven later", async () => {
+      const { opened, calls, run } = await takingUp(true, {
+        reconcile: async () => ({ status: "absent", absenceProofHash: "2".repeat(64) }),
+      });
+      claimedBefore(opened);
+      await afterLease();
+      await expect(run()).resolves.toMatchObject({ reasonCode: "effect-authoritatively-absent" });
+      expect(calls.execute).not.toHaveBeenCalled();
+      await afterLease();
+      await expect(run()).resolves.toMatchObject({ status: "final" });
+      expect(calls.beforeFirstClaim).not.toHaveBeenCalled();
+    });
+  });
+
   it("reconciles an ambiguous execute and never repeats it", async () => {
     const opened = await database();
     const execute = vi.fn(async () => {
