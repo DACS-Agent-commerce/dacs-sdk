@@ -2,10 +2,11 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
 // reported explicitly so the model (and user) can see exactly what held.
-import { canonicalize, contentHash, isSignedListing, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
+import { canonicalize, contentHash, isSignedListing, validateListing, purchaseSupport, purchaseRailResolution, DEM_RAIL_RECORD, SDK_PROVENANCE } from './listing.mjs';
 import { addressForClaim, normalizeDemosAddress } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 export { checkCatalogObservation } from './listing-read-only.mjs';
 
@@ -23,6 +24,18 @@ export class NotConfiguredError extends Error {
     super(`${dependency} is not configured on this server`);
     this.code = 'not_configured';
     this.dependency = dependency;
+  }
+}
+
+// The purchase rail is for the approved testnet only: the reader must be pinned to its genesis and the RPC must report that genesis now.
+// Another network, an unpinned reader and a failed identity read all keep the held rail, so the Standard reader refuses as it did before.
+async function readsApprovedTestnet(chain) {
+  const { chainIdentity } = TP1_APPROVED_IDENTITY_RECORD;
+  if (chain.pinnedIdentity !== chainIdentity) return false;
+  try {
+    return (await chain.networkIdentity()).identity === chainIdentity;
+  } catch {
+    return false;
   }
 }
 
@@ -92,6 +105,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
         const marker = await chain.readStorageProgram(anchor.locator);
         return marker.status === 'found' ? marker.data : null;
       },
+      loadRailResolution: await readsApprovedTestnet(chain) ? purchaseRailResolution(DEM_RAIL_RECORD) : undefined,
     });
     add('standard-reader-verified', standard.disposition === 'verified', `${standard.disposition} at step ${standard.step}: ${standard.reason}`);
     const support = purchaseSupport(listing);
