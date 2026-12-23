@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, assertFeeCeiling, checked, event, launchDriver, refusal,
-  restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
+import { HIGHEST_FEE_DEM, assertCheckedPurchase, assertCompletedPurchase, assertEnrollmentIdentity, assertFeeCeiling, checked, event, launchDriver,
+  refusal, restartDriver, runComposeBuyerCase } from "./fixtures/qualification-driver-launch.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { installCandidateConsumers } from "../../scripts/qualification-candidate.mjs";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
@@ -214,17 +214,66 @@ caseTest("the purchase runner requires the verified Listing and all nine argumen
   }
 });
 
-for (const fee of [18, 19]) caseTest("both purchase factories apply the fee ceiling at " + fee + " DEM", async t => {
+for (const fee of [HIGHEST_FEE_DEM, HIGHEST_FEE_DEM + 1]) caseTest("the fee ceiling covers the whole purchase at a fee of " + fee + " DEM per write", async t => {
   const w = await setup(t, { trace: true });
   await assertFeeCeiling(w, fee);
-  if (fee === 19) {
+  if (fee > HIGHEST_FEE_DEM) {
     assert.deepEqual(w.checkpoint(), noWrites);
     assert.equal(w.asked().filter(paid).length, 0);
   }
 });
 
-caseTest("both paid writes reach the fee ceiling with numeric fee evidence", async t => {
-  await assertFeeCeiling(await setup(t, { trace: true, feeForm: "numbers" }), 18);
+caseTest("both paid writes pass at the highest fee with numeric fee evidence", async t => {
+  await assertFeeCeiling(await setup(t, { trace: true, feeForm: "numbers" }), HIGHEST_FEE_DEM);
+});
+
+caseTest("a purchase does not start while the node asks for an additional fee", async t => {
+  const w = await setup(t);
+  // Without the additional fee this quote is within the ceiling.
+  w.node.fees = { networkFee: 1, rpcFee: 1, additionalFee: 1 };
+  refusal(await w.run(), "additional_fee_unsupported");
+  assert.deepEqual(w.node.feeQuotes.purchase, w.node.fees);
+  assert.deepEqual(w.checkpoint(), noWrites);
+  assert.equal(w.asked().filter(paid).length, 0);
+});
+
+caseTest("the Agreement CREATE is approved and sent with the limit the purchase gave it", async t => {
+  const w = await setup(t);
+  await w.run();
+  const [create] = w.asked().filter(paid);
+  // The 18 DEM ceiling less the storage reserve of 3 DEM and the payment's fee of 3 DEM.
+  assert.equal(create?.content.feeCeilingOs, "12000000000");
+  assert.equal(w.checkpoint().agreements, 1);
+  assert.equal((await (await setup(t)).direct("agreement:approve")).code, "sent");
+});
+
+caseTest("the payment is approved and sent with the limit the purchase gave it", async t => {
+  const w = await setup(t);
+  await completed(await w.run());
+  const [, payment] = w.asked().filter(paid);
+  // The 18 DEM ceiling less the signed CREATE's cost: a fee of 3 DEM and 1 DEM of storage.
+  assert.equal(payment.content.feeCeilingOs, "14000000000");
+  assert.equal((await (await setup(t)).direct("payment:approve")).code, "sent");
+});
+
+caseTest("a permit is sent with its own limit while another permit has a different one", async t => {
+  for (const site of ["payment", "agreement"]) {
+    for (const mode of ["two-views", "two-writes"]) {
+      const result = await (await setup(t)).direct(site + ":" + mode);
+      assert.equal(result.code, "sent", site + ":" + mode);
+      assert.equal(result.questions, 2);
+      assert.equal(result.signatures, 1);
+      assert.equal(result.broadcasts, 1);
+    }
+  }
+});
+
+caseTest("a paid write without a usable limit is refused before the wallet is asked", async t => {
+  for (const site of ["payment", "agreement"]) {
+    const result = await (await setup(t)).direct(site + ":no-limit");
+    assert.equal(result.code, "refused");
+    for (const name of ["questions", "signatures", "confirms", "broadcasts"]) assert.equal(result[name], 0, name);
+  }
 });
 
 caseTest("declining the paid write leaves both readers and the wallet unable to send", async t => {
@@ -666,7 +715,9 @@ caseTest("one stop flag preserves the first operation id and stops cleanly befor
 
 caseTest("an error before a stop keeps its failure code when the stop arrives during cleanup", async t => {
   const omitted = ["createBuyerProtocolInputs({ hostInputs, ", "createBuyerProtocolInputs({ "];
-  const stop = 'await new Promise(done => { process.once("SIGTERM", () => setImmediate(done)); process.kill(process.pid, "SIGTERM"); }); ';
+  // A signal listener does not keep the process alive, so a timer holds it until the signal arrives.
+  const stop = 'await new Promise(done => { const held = setInterval(() => {}, 1000); ' +
+    'process.once("SIGTERM", () => setImmediate(() => { clearInterval(held); done(); })); process.kill(process.pid, "SIGTERM"); }); ';
   const cleanup = "await close().catch(() => {});", inputs = "const inputs = await createBuyerProtocolInputs(";
   const failed = await setup(t, { edits: [omitted, [cleanup, stop + cleanup]] });
   refusal(await failed.run(), "host_inputs_invalid");

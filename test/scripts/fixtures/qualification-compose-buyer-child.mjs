@@ -20,13 +20,16 @@ const { passContext } = await import(walletPath);
 const { deriveStorageAddress, PAID_WRITE_FEE_CEILING_OS: feeCeilingOs } = await import(resolve("@kynesyslabs/dacs-client"));
 const { Demos } = await loadNodeDemos();
 const { connectWallet } = Demos.prototype;
-let instance, buyer, signatures = 0, questions = 0;
+// Each write has its own limit below the configured ceiling, so a limit that is swapped or replaced shows.
+const limits = { payment: "5000000000", agreement: "6000000000", second: "7000000000" };
+let instance, buyer, signatures = 0, questions = 0, givenLimitOs;
 mock.method(Demos.prototype, "connectWallet", function (...args) { instance = this; return connectWallet.apply(this, args); });
 const stopped = () => false;
 const approval = async request => {
   if (request.method !== "sendTransaction") return true;
   questions++;
-  assert.equal(request.content.feeCeilingOs, feeCeilingOs);
+  assert.notEqual(givenLimitOs, feeCeilingOs);
+  assert.equal(request.content.feeCeilingOs, givenLimitOs);
   return mode !== "decline";
 };
 
@@ -41,12 +44,12 @@ function countSignatures() {
   });
 }
 
-async function makeRequest(wallet, amount = "2500000000") {
+async function makeRequest(wallet, amount = "2500000000", write = site) {
   const from = wallet.getPublicAccount().address, to = "0x" + "2".repeat(64), nonce = 1;
   const content = { type: "native", from, to, amount, data: ["native", { nativeOperation: "send", args: [to, amount] }],
     nonce, timestamp: Date.now(), transaction_fee: { network_fee: 0, rpc_fee: 0, additional_fee: 0, rpc_address: null } };
   const transaction = { content, signature: null, hash: "", status: "", blockNumber: null };
-  if (site === "payment") return { method: "sendTransaction", params: [transaction] };
+  if (write === "payment") return { method: "sendTransaction", params: [transaction] };
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const seller = "did:demos:agent:" + Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
   const jobId = "01M5YKPJG0248H248H248H248H", logicalAddress = "dacs3:agreement:" + jobId, owner = "did:demos:agent:" + from.slice(2);
@@ -77,8 +80,26 @@ async function exercise({ session, owner, journal, walletForCall, walletFactoryF
   const direct = mode === "no-pass" ? session.wallet : walletForCall;
   const fromBridge = site === "agreement" || mode === "reverse", view = fromBridge ? bridge : direct;
   const request = await makeRequest(view);
-  const authorize = () => fromBridge ? obtainPaidWritePermit(request, bridge) : authorizeForCall(request);
+  const permitFor = (onBridge, write, limitOs) => {
+    givenLimitOs = limitOs;
+    return onBridge ? obtainPaidWritePermit(write, { ...bridge, feeCeilingOs: limitOs }) : authorizeForCall(write, { feeCeilingOs: limitOs });
+  };
+  const authorize = () => permitFor(fromBridge, request, limits[site]);
+  const other = site === "payment" ? "agreement" : "payment", otherOnBridge = other === "agreement";
+  const second = mode === "two-views" ? [otherOnBridge, await makeRequest(otherOnBridge ? bridge : direct, undefined, other), limits[other]]
+    : mode === "two-writes" ? [fromBridge, await makeRequest(view, "2500000001"), limits.second] : undefined;
   signatures = questions = 0;
+  if (mode === "no-limit") {
+    const before = node.calls.length;
+    for (const limitOs of [undefined, null, "", "0", "-1", "01", "1.5", 6_000_000_000]) {
+      await assert.rejects(permitFor(fromBridge, request, limitOs), { message: "paid_send_input_invalid" });
+    }
+    await assert.rejects(async () => fromBridge ? obtainPaidWritePermit(request, bridge) : authorizeForCall(request),
+      { message: "paid_send_input_invalid" });
+    await assert.rejects(view.request(request, { paidApproval: Object.freeze({}) }), { code: "paid_write_limit_missing" });
+    assert.equal(node.calls.length, before);
+    return "refused";
+  }
   if (mode === "wrong-order") {
     const fence = await owner.acquireConnectionFence();
     try {
@@ -90,6 +111,7 @@ async function exercise({ session, owner, journal, walletForCall, walletFactoryF
   }
   const paidApproval = await authorize();
   assert.ok(paidApproval);
+  if (second) assert.notEqual(await permitFor(...second), paidApproval);
   if (mode === "reuse") assert.ok((await view.request(request, { paidApproval })).success);
   const target = mode === "cross" ? bridge : mode === "reverse" ? direct : view;
   const answer = await target.request(mode === "changed" ? await makeRequest(view, "2500000001") : request, { paidApproval });

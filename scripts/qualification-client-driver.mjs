@@ -152,16 +152,26 @@ function deliveryFor(inputs, session, walletAgreement, listing) {
     reconcile: readDelivery, read: readDelivery, verifyReceipt: receipts.verifyReceipt });
 }
 
-function paidAdapters({ session, owner, approval, stopped, feeCeilingOs }) {
+function paidAdapters({ session, owner, approval, stopped }) {
   const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
-  const authorizeForCall = request => authorizePaidSend(session.wallet, request, { feeCeilingOs });
-  const obtainPaidWritePermit = (request, members) => authorizePaidSend(members, request, { feeCeilingOs });
+  // The purchase gives each paid write its own limit. The authorizer refuses a missing or unusable one before it asks the wallet,
+  // and the pass of a permit takes the limit that permit was approved with.
+  const limits = new WeakMap();
+  async function permitFor(wallet, request, feeCeilingOs) {
+    const permit = await authorizePaidSend(wallet, request, { feeCeilingOs });
+    limits.set(permit, feeCeilingOs);
+    return permit;
+  }
+  const authorizeForCall = (request, options) => permitFor(session.wallet, request, options?.feeCeilingOs);
+  const obtainPaidWritePermit = (request, members) => permitFor(members, request, members.feeCeilingOs);
   async function refreshAuthority({ signal }) {
     signal.throwIfAborted();
     await assertTp1Binding(session.binding, owner.currentLocal());
     signal.throwIfAborted();
   }
   async function sendInPass(view, args) {
+    const feeCeilingOs = limits.get(args[1].paidApproval);
+    if (feeCeilingOs === undefined) refuse("paid_write_limit_missing");
     const fence = await owner.acquireConnectionFence();
     try {
       const pass = session.effectPass({ fence, context: passContext(), deadline: Date.now() + PAID_PASS_WINDOW_MS,
@@ -234,7 +244,7 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     if (typeof inputs.close === "function") own(inputs);
     const keys = Reflect.ownKeys(inputs);
     if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
-    const adapters = paidAdapters({ session, owner, approval, stopped, feeCeilingOs });
+    const adapters = paidAdapters({ session, owner, approval, stopped });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
     const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
