@@ -19,7 +19,7 @@ function world(t,{aStatus='included',bStatus='pending',networkIdentity=async()=>
  let enter,release;const readingA=new Promise(r=>enter=r),gate=new Promise(r=>release=r);
  const included=hash=>({status:'included',txHash:hash,payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10});
  const chain={network:'testnet',pinnedIdentity:CHAIN,rpcOrigin:'https://rpc.invalid',evidenceMode:'TEST-stub',networkIdentity,
-  async observeTransfer(hash){if(hash===A){enter();await gate;return aStatus==='included'?included(A):{status:aStatus};}return bStatus==='included'?included(B):{status:bStatus};},
+  async observeTransfer(hash){if(hash===A){enter();await gate;return aStatus==='included'?included(A):aStatus==='mismatch'?{...included(A),amountOs:'7'}:{status:aStatus};}return bStatus==='included'?included(B):{status:bStatus};},
   getTransaction:async hash=>({hash,status:'confirmed',blockNumber:10,content:{from:WALLET,from_ed25519_address:WALLET,nonce:7}})};
  const service=()=>createPurchaseService({...active,config:{},chain,store,purposes});let purchases=service();
  const terms={buyer:{wallet:WALLET},seller:{payee:PAYEE,claim:'TEST-seller'},price:{amountOs:AMOUNT,amount:'2.5'},listing:{listingId:'TEST-listing',version:1,contentHash:CHAIN},network:'testnet',rail:'demos-native:DEM',domain:{network:'testnet',rail:'demos-native:DEM',mode:'public-chain-read',chainIdentity:CHAIN}};
@@ -37,7 +37,7 @@ function world(t,{aStatus='included',bStatus='pending',networkIdentity=async()=>
   events:()=>active.db.prepare('SELECT type,data FROM operation_events WHERE operation_id = ? ORDER BY seq').all(op.id).map(row=>[row.type,JSON.parse(row.data)]),
   coords:()=>active.coordinates};
 }
-for(const restart of [false,true])for(const order of ['reported-B','observed-B'])for(const aStatus of ['included','pending']) {
+for(const restart of [false,true])for(const order of ['reported-B','observed-B'])for(const aStatus of ['included','pending','mismatch']) {
  test(`D15 completion-orders/existing-b-observation/other-purchase-lane${restart?'/restart':''}: ${order}, stale A ${aStatus}`,async t=>{
   const w=world(t,{aStatus}),pending=w.verify();await w.readingA;
   try {
@@ -48,7 +48,7 @@ for(const restart of [false,true])for(const order of ['reported-B','observed-B']
    assert.deepEqual(after.coordinate.observation,before.coordinate.observation,'stale A cannot overwrite B observation');
    assert.equal(after.operation.status,before.operation.status,'stale A cannot settle or change B status');
    assert.equal(after.coordinate.verifiedAt,before.coordinate.verifiedAt,'stale A cannot verify B');
-   assert.deepEqual(after.consumptions.map(row=>[row.from_address,row.network,row.nonce,row.tx_hash,row.operation_id]),aStatus==='included'?[[WALLET,'testnet',7,A,w.op.id]]:[],'stale A records only the number that its confirmed transaction used');
+   assert.deepEqual(after.consumptions.map(row=>[row.from_address,row.network,row.nonce,row.tx_hash,row.operation_id]),aStatus!=='pending'?[[WALLET,'testnet',7,A,w.op.id]]:[],'stale A records only the number that its confirmed transaction used');
    assert.deepEqual(after.other,before.other,'stale A cannot supersede another purchase');
    assert.deepEqual(after.otherCoordinate,before.otherCoordinate,'stale A cannot consume another lane');
    assert.equal(answer.verification.outcome,'stale_readback','caller receives the current pointer without a stale success');

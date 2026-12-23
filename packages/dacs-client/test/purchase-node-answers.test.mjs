@@ -76,7 +76,7 @@ test('a body in another block that also names another payer keeps the reported h
 
 for (const [label, owner] of [['no owner', undefined], ['a null owner', null], ['an empty owner', '']]) {
   for (const reader of ['the chain reader and the service', 'the service alone']) {
-    test(`a body with ${label}, read by ${reader}, is unconfirmed; the complete body then settles`, async (t) => {
+    test(`a body with ${label}, read by ${reader}, leaves the payment open; the complete body then settles`, async (t) => {
       const { w, p } = await handedOff(t);
       if (reader === 'the service alone') answers(w, p, A, { content: { from_ed25519_address: owner } });
       else {
@@ -85,7 +85,8 @@ for (const [label, owner] of [['no owner', undefined], ['a null owner', null], [
         if (owner === undefined) delete w.native.transaction.content.from_ed25519_address;
       }
       const { verification } = await verify(w, p, A);
-      assert.deepEqual([verification.outcome, verification.rejectedReason], ['transaction_unconfirmed', 'canonical transaction payer is missing or unreadable']);
+      assert.deepEqual([verification.outcome, verification.rejectedReason], reader === 'the service alone'
+        ? ['transaction_unconfirmed', 'canonical transaction payer is missing or unreadable'] : ['chain_unavailable', undefined]);
       assertOpen(w, p, A, 'broadcast_reported');
       await assertSettles(w, p, A);
     });
@@ -103,7 +104,7 @@ for (const [signer, content] of [['the wallet', {}], ['another key of the accoun
   });
 }
 
-// A purchase row whose used number was stored without the block it was read in, as versions before slotBlockNumber left it.
+// A purchase row whose used number is stored without the block it was read in.
 function storedWithoutBlock(w, p) {
   const { from, network, expectedNonce } = saved(w, p);
   assert.ok(w.coordinates.reportHash(p.operationId, A));

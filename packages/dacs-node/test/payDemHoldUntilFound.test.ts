@@ -339,6 +339,13 @@ const showExecuted = (node: DemosNodeState): void => {
   node.records.set(CONFIRMED_HASH, recordedTransaction(CONFIRMED_HASH));
 };
 
+/** The payment is confirmed, but its record gives no number that can be read. */
+const showWithoutNumber = (node: DemosNodeState): void => {
+  const record = structuredClone(recordedTransaction(CONFIRMED_HASH));
+  delete (record.content as { nonce?: unknown }).nonce;
+  node.records.set(CONFIRMED_HASH, record);
+};
+
 type Situation = readonly [name: string, change: (node: DemosNodeState) => void];
 const NOT_FOUND: readonly Situation[] = [
   ["not found, with the account nonce past it", (node) => { node.accountNonce = CONFIRMED_NONCE + 1; }],
@@ -347,6 +354,7 @@ const NOT_FOUND: readonly Situation[] = [
   ["not found, with its nonce used to pay the same payee another amount", (node) =>
     useNonceElsewhere(node, DEMOS_PAYEE, "1000000000")],
 ];
+const UNKNOWN: readonly Situation[] = [...NOT_FOUND, ["confirmed without a readable number", showWithoutNumber]];
 const RECORDED_FAILED: readonly Situation[] = [
   ["recorded as failed, with its nonce unused", showFailed],
   ["recorded as failed, with its nonce used elsewhere", (node) => {
@@ -357,7 +365,7 @@ const RECORDED_FAILED: readonly Situation[] = [
 const PENDING = { state: "indeterminate", reasonCode: "pay-dem-prepared-transfer-pending" };
 const STOPPED = { state: "operator-action", reasonCode: "pay-dem-prepared-transfer-invalid" };
 const UNCERTAIN = [
-  ...NOT_FOUND.map(([name, change]) => [name, change, PENDING] as const),
+  ...UNKNOWN.map(([name, change]) => [name, change, PENDING] as const),
   ...RECORDED_FAILED.map(([name, change]) => [name, change, STOPPED] as const),
 ];
 
@@ -407,7 +415,7 @@ describe("a DEM payment that was handed to the node", { timeout: 60_000 }, () =>
     await expectLocked(subject, track);
   });
 
-  it.each(NOT_FOUND)("is settled once when it is found after it was %s", async (_name, change) => {
+  it.each(UNKNOWN)("is settled once when it is found after it was %s", async (_name, change) => {
     const subject = await buyer();
     await subject.start();
     change(subject.node);

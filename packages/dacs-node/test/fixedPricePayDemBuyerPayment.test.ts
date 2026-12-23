@@ -142,7 +142,8 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
   it.each([
     ["confirmed", "7", "completed"],
     ["confirmed", "8", "operator-action"],
-    ["confirmed", undefined, "operator-action"],
+    // A number that can't be read says nothing about the payment, so the buyer reads again.
+    ["confirmed", undefined, "indeterminate"],
     ["included", "7", "indeterminate"],
     ["finalized", "7", "indeterminate"],
     ["failed", "7", "operator-action"],
@@ -190,7 +191,8 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
       } });
     } else {
       expect(result).not.toHaveProperty("settlement");
-      expect(result).toHaveProperty("reasonCode", status === "indeterminate"
+      expect(result).toHaveProperty("reasonCode", nonce === undefined
+        ? "pay-dem-prepared-transfer-pending" : status === "indeterminate"
         ? "pay-dem-chain-execution-unconfirmed" : nonce === "8"
           ? "pay-dem-chain-observation-conflict" : "pay-dem-prepared-transfer-invalid");
     }
