@@ -117,26 +117,16 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     });
   });
 
-  it("fails closed on a malformed present ed25519 owner instead of falling back to the signer", async () => {
-    const fixture = includedFixture();
-    fixture.transaction.content.from_ed25519_address = "not-an-address";
-
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({ status: "invalid" });
-  });
-
-  it.each([["missing", undefined], ["null", null], ["empty", ""]])(
-    "answers invalid, naming the agreed block, when the ed25519 owner is %s", async (_label, owner) => {
+  it.each([["missing", undefined], ["null", null], ["empty", ""], ["malformed", "not-an-address"]])(
+    "leaves the transfer unknown when the ed25519 owner is %s", async (_label, owner) => {
       const fixture = includedFixture();
       const content = fixture.transaction.content as Record<string, unknown>;
       if (owner === undefined) delete content.from_ed25519_address;
       else content.from_ed25519_address = owner;
 
       await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
-        status: "invalid",
-        reason: "native transfer parties are malformed or inconsistent",
-        blockNumber: BLOCK_NUMBER,
+        status: "unavailable",
+        reason: "the node names no readable payer account for the transfer",
       });
     },
   );

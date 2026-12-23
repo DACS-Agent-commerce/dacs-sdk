@@ -381,17 +381,21 @@ export async function observePayDemTransferCore(
   // Demos applies the account nonce, native debit and gas edits to the
   // ed25519 owner address. `content.from` is the active signing key and can
   // legitimately differ under alternate/dual-signing modes, so it never
-  // stands in for a missing, empty or malformed owner field.
+  // stands in for the owner field. Without a readable owner the answer says
+  // nothing about who paid, so the transfer stays unknown.
   const payer = typeof content.from_ed25519_address === "string"
     ? normalizeDemosNativeAddress(content.from_ed25519_address)
     : null;
+  if (payer === null) {
+    return { status: "unavailable", reason: "the node names no readable payer account for the transfer" };
+  }
   const payee = typeof content.to === "string"
     ? normalizeDemosNativeAddress(content.to)
     : null;
   const payloadPayee = typeof native.args[0] === "string"
     ? normalizeDemosNativeAddress(native.args[0])
     : null;
-  if (!payer || !payee || !payloadPayee || payloadPayee !== payee) {
+  if (!payee || !payloadPayee || payloadPayee !== payee) {
     return invalid("native transfer parties are malformed or inconsistent", statusBlockNumber);
   }
 

@@ -144,7 +144,7 @@ for (const result of [undefined, 200]) {
     ['nonce', c => { c.nonce++; }],
     ['signed timestamp', c => { c.timestamp++; }],
     ['added payload memo', c => { c.data[1].memo = 'TEST-extra'; }],
-    ['deleted owner', c => { delete c.from_ed25519_address; }, 'invalid'], // the reader's own answer: no included transfer to compare
+    ['deleted owner', c => { delete c.from_ed25519_address; }, 'unavailable'], // the reader's own answer: who paid is unknown, so there is nothing to compare
   ]) {
     test(`passive readback refuses nested ${field} with inner result ${result ?? 'absent'}`, async t => {
       const w = await memoryWorld(t), before = await w.journal.entries();
