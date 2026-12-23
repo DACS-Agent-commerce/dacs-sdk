@@ -5,14 +5,16 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, readFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval } from './helpers/seller-node-wallet-world.mjs';
+import { inspect } from 'node:util';
+import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { NOT_FOUND, SHOWN, spendNumber, losingNode } from './helpers/lost-write-node.mjs';
 import { GAP, active, lostWorld } from './helpers/lost-write-release-world.mjs';
 import { commandWorld } from './helpers/listing-publish-command-world.mjs';
-import { listingDraft, listingPublisher } from './helpers/seller-publish-listing.mjs';
+import { listingDraft, listingPublisher, publishListing } from './helpers/seller-publish-listing.mjs';
 import { listingResumeWorld, settled } from './helpers/seller-withheld-world.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
@@ -20,7 +22,9 @@ const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-co
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
 const { resumeDevnetDemoListingPublication } = await import('../src/devnet-demo/listing.mjs');
 const { dispatchRetainedListingCreate, readListingCreateHistory } = await import('../src/cli/seller-composition.mjs');
-const { classifyDispatchHistory, createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { signedHashOf } = await import('../src/devnet-demo/retained-create-recovery.mjs');
+const { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 
 const ROW_TIMEOUT_MS = 120_000, CHILD = new URL('./helpers/lost-write-release-child.mjs', import.meta.url);
 const STRANGER = `0x${'9'.repeat(64)}`;
@@ -227,35 +231,192 @@ test('a replaced write seen after all signs nothing', { timeout: 2 * ROW_TIMEOUT
 const eventsIn = (file) => readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
 const signaturesIn = (file) => eventsIn(file).at(-1).events.filter((event) => event === 'sign').length;
 // `signatures` counts what the key signed for both writes, `sends` every broadcast of them, and `wait` is the time after the crash.
-// A signature whose bytes were not saved for a send never goes out, and no other one is made for the same replacement:
+// A recorded signature with no send recorded never goes out, and no other one is made for the same replacement:
 // the address stays unpublished, the wallet is free and the answer names the write. A write saved in only one of its two rows is not sent again and holds it.
 const CUTS = {
   search: {}, proof: {}, 'between the rows': {}, released: {}, prepared: {}, approved: {},
+  // The key signed and the history does not say so: the bytes never left the process, and the next publish signs.
+  unrecorded: { signed: 2, signatures: 3, wait: 1000 },
   signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'free' },
   kept: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   sent: { signed: 2, sends: 3, wait: GAP },
 };
+// A seller that lost its Listing and is killed at `cut` of its replacement; resolves its data directory, the node's state and its log files.
+async function crashAt(t, cut) {
+  const directory = privateDataDirectory(t), files = privateDataDirectory(t), stateFile = join(files, 'chain.json'), logFile = join(files, 'log.jsonl');
+  const child = fork(CHILD, [directory, stateFile, cut, logFile], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => { child.kill('SIGKILL'); });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += chunk; });
+  assert.deepEqual(await once(child, 'close'), [null, 'SIGKILL'], `${cut}: ${output}`);
+  return { directory, stateFile, logFile, output };
+}
+const filesIn = (directory) => readdirSync(directory, { recursive: true }).map((name) => join(directory, name)).filter((path) => statSync(path).isFile());
+const signedIn = (row) => { const { bytes } = JSON.parse(row); return { bytes, ...JSON.parse(Buffer.from(bytes, 'base64').toString()) }; };
+// Whether `text` holds anything of the signed transaction `tx`: its hash, its signature or its recorded bytes.
+const holdsAny = (text, tx) => [tx.hash, tx.signature.data.replace(/^0x/, ''), tx.bytes].some((part) => text.includes(part));
+// What a second signature of a write must repeat: everything but the time and, after another write of the wallet, the account number
+// with the storage address derived from it.
+const repeated = ({ timestamp: _, nonce, to, ...content }, { renumbered = false } = {}) => {
+  const [kind, { storageAddress, ...write }] = content.data;
+  return { ...content, data: [kind, write], ...(renumbered ? {} : { nonce, to, storageAddress }) };
+};
+
 test('a crash at any point of a release makes one replacement', { timeout: 5 * ROW_TIMEOUT_MS }, async (t) => {
   for (const [cut, { signed = 1, signatures = 2, sends = 2, wait = 0, end = 'present', state = 'free' }] of Object.entries(CUTS)) {
-    const directory = privateDataDirectory(t), files = privateDataDirectory(t), stateFile = join(files, 'chain.json'), logFile = join(files, 'log.jsonl');
-    const child = fork(CHILD, [directory, stateFile, cut, logFile], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    t.after(() => { child.kill('SIGKILL'); });
-    let stderr = '';
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    assert.deepEqual(await once(child, 'exit'), [null, 'SIGKILL'], `${cut}: ${stderr}`);
+    const { directory, stateFile, logFile } = await crashAt(t, cut);
     assert.equal(signaturesIn(logFile), signed, `${cut}: signed before the crash`);
     const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
     w.clock.time += wait;
     for (let run = 0; run < 2; run += 1) {
       const { status, reason } = await w.publish();
       assert.equal(status, end, `${cut}: run ${run}`);
-      if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and its bytes were not kept; it is not signed again, a person must decide$/);
+      if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and no record says that it was sent; it is not signed again, a person must decide$/);
     }
     assert.deepEqual([signed + w.effects()[0], w.node.broadcasts.length, (await w.held()).state], [signatures, sends, state], `${cut}: signatures, sends and wallet`);
     assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, `${cut}: one signed replacement`);
     if (end === 'present') await assertReplacedOnce(w, lost, cut);
     else assert.equal((await w.intent()).supersedes.hash, lost.hash, cut);
     for (const row of await w.rows(lost.hash)) assert.equal(row.stage, 'failed', `${cut}: both rows are finished`);
+  }
+});
+
+test('a replacement signed again after a crash takes the same account number as the signature nobody has', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { directory, stateFile, logFile, output } = await crashAt(t, 'unrecorded'), row = eventsIn(logFile).at(-1).row.find((text) => text.startsWith('{')), first = signedIn(row);
+  for (const path of [...filesIn(directory), stateFile]) assert.equal(holdsAny(readFileSync(path, 'latin1'), first), false, `${path} holds nothing of the first signature`);
+  assert.equal(holdsAny(output, first), false, 'nothing of it was printed');
+  const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
+  w.clock.time += 1000;
+  assert.equal((await w.publish()).status, 'present');
+  const second = w.node.broadcasts[1];
+  assert.equal(JSON.parse(row).operationId, `demo/replacement/${lost.hash}`);
+  assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, 'the same operation signed it');
+  assert.notEqual(second.hash, first.hash);
+  assert.equal(second.content.nonce, first.content.nonce, 'the chain can only ever execute one of the two');
+  assert.deepEqual(repeated(second.content), repeated(first.content), 'only the time of the write differs');
+});
+
+test('after a crash with an unrecorded signature the same Listing is signed under the next free number and another one is not', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { directory, stateFile, logFile } = await crashAt(t, 'unrecorded'), first = signedIn(eventsIn(logFile).at(-1).row.find((text) => text.startsWith('{')));
+  const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
+  w.clock.time += 1000;
+  const other = await settled(publishListing(w.world, { ...w.listing, artifact: fixtureListing(w.world.signer, { now: T0 + 1000 }) }, () => true));
+  assert.equal(other.code, 'conflict');
+  assert.deepEqual([w.effects(), w.approvals()], [[0, 1], 0], 'another Listing asks and signs nothing');
+  w.spend();
+  assert.equal((await w.publish()).status, 'present');
+  const second = w.node.broadcasts[1];
+  assert.equal(second.content.nonce, first.content.nonce + 1);
+  assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, 'the same operation signed it');
+  assert.deepEqual(repeated(second.content, { renumbered: true }), repeated(first.content, { renumbered: true }), 'only the time and the number of the write differ');
+});
+
+// The transactions the transport's journal in `directory` records as signed, read by a connection of its own.
+function recordedIn(directory) {
+  const found = [];
+  for (const path of filesIn(directory)) {
+    if (readFileSync(path).subarray(0, 15).toString() !== 'SQLite format 3') continue;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (db.prepare("SELECT name FROM sqlite_master WHERE name = 'records'").get()) found.push(...db.prepare("SELECT value FROM records WHERE key LIKE 'eb/%/signed'").all().map(({ value }) => signedIn(value).hash));
+    } finally { db.close(); }
+  }
+  return found;
+}
+
+test('the node first sees a replacement when its signature is recorded', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t);
+  await w.lose();
+  w.spend();
+  w.control.next = 'lands';
+  let recorded = null;
+  w.world.trace.onEvent({ event: 'node:confirmTx' }, () => { recorded = recordedIn(w.world.directory); });
+  assert.equal((await w.publish()).status, 'present');
+  assert.ok(recorded.includes(w.node.broadcasts[1].hash));
+});
+
+test('a replacement whose record was saved without the save answering is not signed again', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t), { run } = StatementSync.prototype, { exec } = DatabaseSync.prototype;
+  const lost = await w.lose();
+  w.spend();
+  w.control.next = 'lands';
+  let unanswered = null, lostAnswers = 0;
+  const writes = t.mock.method(StatementSync.prototype, 'run', function runAndMark(...values) {
+    if (values.some((value) => typeof value === 'string' && value.startsWith('eb/')) && values.some((value) => typeof value === 'string' && value.includes('"state":"signed"'))) unanswered = 'COMMIT';
+    return Reflect.apply(run, this, values);
+  });
+  const commits = t.mock.method(DatabaseSync.prototype, 'exec', function execAndLose(sql) {
+    const answer = Reflect.apply(exec, this, [sql]);
+    if (sql === unanswered) { unanswered = null; lostAnswers += 1; throw new Error('TEST the commit did not answer'); }
+    return answer;
+  });
+  const first = await settled(w.publish());
+  writes.mock.restore();
+  commits.mock.restore();
+  assert.equal(lostAnswers, 1);
+  assert.notEqual(first.value?.status, 'present');
+  const before = w.effects(), asked = w.approvals();
+  assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, 'the record is there');
+  for (let again = 0; again < 2; again += 1) {
+    w.clock.time += GAP;
+    const { value } = await settled(w.publish());
+    assert.equal(value?.status, 'indeterminate');
+    assert.match(value.reason, /was signed and no record says that it was sent/);
+  }
+  assert.deepEqual([w.effects(), w.approvals()], [before, asked], 'nothing more is asked, signed or sent');
+  assert.equal(w.node.broadcasts.length, 1);
+});
+
+test('a replacement whose signature cannot be recorded is not sent, kept or printed', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t), printed = [], { run } = StatementSync.prototype;
+  await w.lose();
+  w.spend();
+  w.control.next = 'lands';
+  let first = null;
+  const writes = t.mock.method(StatementSync.prototype, 'run', function runOrFail(...values) {
+    const row = values.find((value) => typeof value === 'string' && value.includes('"state":"signed"'));
+    if (row !== undefined && values.some((value) => typeof value === 'string' && value.startsWith('eb/'))) { first ??= signedIn(row); throw new Error('TEST the disk is full'); }
+    return Reflect.apply(run, this, values);
+  });
+  for (const name of ['error', 'warn', 'log', 'info', 'debug']) t.mock.method(console, name, (...values) => { printed.push(...values.map((value) => inspect(value, { depth: Infinity, showHidden: true, maxStringLength: Infinity }))); });
+  const outcome = await settled(w.publish()), confirmed = JSON.stringify(w.node.confirms ?? []);
+  writes.mock.restore();
+  assert.notEqual(first, null, 'the key signed');
+  assert.notEqual(outcome.value?.status, 'present');
+  assert.deepEqual([w.node.broadcasts.length, holdsAny(confirmed, first)], [1, false], 'the node saw nothing of it');
+  assert.equal(holdsAny(`${printed.join('\n')}\n${inspect(outcome, { depth: Infinity, maxStringLength: Infinity })}`, first), false, 'nothing of it was printed or answered');
+  for (const path of filesIn(w.world.directory)) assert.equal(holdsAny(readFileSync(path, 'latin1'), first), false, `${path} holds nothing of it`);
+});
+
+test('a replacement is not signed while its history cannot be read', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { directory, stateFile } = await crashAt(t, 'signed');
+  let changed = 0;
+  for (const path of filesIn(directory)) {
+    if (readFileSync(path).subarray(0, 15).toString() !== 'SQLite format 3') continue;
+    const db = new DatabaseSync(path);
+    try {
+      if (db.prepare("SELECT name FROM sqlite_master WHERE name = 'records'").get()) changed += Number(db.prepare("UPDATE records SET value = replace(value, 'demo/replacement/', 'demo/replacemenT/') WHERE key LIKE 'eb/%' AND value LIKE '%\"signed\"%demo/replacement/%'").run().changes);
+    } finally { db.close(); }
+  }
+  assert.ok(changed > 0, 'the record of the signature was changed');
+  const node = replayNode(stateFile), asked = [];
+  const outcome = await settled((async () => {
+    const w = await lostWorld(t, { next: 'lands', directory, node, options: { journalMode: 'open' } });
+    asked.push(w);
+    return w.publish();
+  })());
+  assert.notEqual(outcome.value?.status, 'present');
+  assert.match(inspect(outcome, { depth: Infinity }), /journal-integrity|cannot be read/);
+  assert.equal(node.broadcasts.length, 1, 'only the lost write was ever sent');
+  for (const w of asked) assert.deepEqual([w.effects()[0], w.approvals()], [0, 0], 'nothing is asked or signed');
+
+  const pins = { network: 'TEST-network', chainIdentity: 'a'.repeat(64) }, owner = `0x${'1'.repeat(64)}`, operationId = 'demo/replacement/TEST', lane = nativeWalletLaneKey(pins, owner), artifactHash = 'b'.repeat(64);
+  const read = (entries) => signedHashOf({ entries }, { pins, owner, operationId }), key = `eb/${encodeURIComponent(lane)}/${artifactHash}/first/signed`;
+  const record = { lane, artifactHash, passId: 'first', state: 'signed', operationId, bytes: Buffer.from('{"hash":"TEST-hash"}').toString('base64') };
+  assert.equal(await read(async () => []), null);
+  assert.equal(await read(async () => [[key, record]]), 'TEST-hash');
+  for (const entries of [async () => { throw new Error('TEST-journal'); }, async () => [[key, { ...record, state: 'signeD' }]], async () => [[key, { ...record, bytes: 'TEST' }]]]) {
+    await assert.rejects(read(entries), { code: 'indeterminate', message: /^it is unknown whether this replacement was signed/ });
   }
 });
 

@@ -46,7 +46,7 @@ import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } fro
 import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
-import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf } from './retained-create-recovery.mjs';
+import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
 import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
 import {
   DEVNET_AGREEMENT_PROFILE,
@@ -535,8 +535,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // A retry may carry a new provisional time, which the caller stamps again on each attempt. Only a new publication may
         // carry it, and only within the same scope: a proven unsigned attempt signed nothing, and a released CREATE can
         // never land, so no immutable intent is left to contradict. A released CREATE's replacement may differ only
-        // in the re-stamped fields (RESTAMPED_FIELDS). Any other change stays a conflict.
-        if(!sameInput&&publicationScope(retained.input)!==publicationScope(input)) scopeConflict(logicalAddress,retained,input);
+        // in the re-stamped fields (RESTAMPED_FIELDS), and in none once the wallet was asked with no answer kept: it may have signed.
+        if(!sameInput&&(publicationScope(retained.input)!==publicationScope(input)||retained.supersedes&&(retained.stage==='intent'||!restampedOnly(retained.input,input)))) scopeConflict(logicalAddress,retained,input);
         if(!unsigned) {
           if(!sameInput&&(retained.stage==='verified'||!restampedOnly(retained.input,input))) scopeConflict(logicalAddress,retained,input);
           const watching=awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now());
@@ -547,8 +547,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       }
       if(!retained&&(await snapshot()).addresses.has(logicalAddress)) return {answer:{status:'indeterminate',reason:'signed CREATE retained without an intent',noResend:true}};
       // A replacement is signed once, also when the process ended before the wallet kept its bytes: nothing more is asked or signed.
-      const made=supersedes&&(await sourceCapability.journal.entries()).find(([key,row])=>key.startsWith('eb/')&&row?.state==='signed'&&row.operationId===operationOf(keyFor(logicalAddress),supersedes).operationId);
-      if(made) return {answer:{status:'indeterminate',reason:`the replacement ${JSON.parse(Buffer.from(made[1].bytes,'base64').toString()).hash} was signed and its bytes were not kept; it is not signed again, a person must decide`,noResend:true}};
+      const made=supersedes&&await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(logicalAddress),supersedes).operationId});
+      if(made) return {answer:{status:'indeterminate',reason:`the replacement ${made} was signed and no record says that it was sent; it is not signed again, a person must decide`,noResend:true}};
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
       // Another application seam (for example native SettlementEvidence)

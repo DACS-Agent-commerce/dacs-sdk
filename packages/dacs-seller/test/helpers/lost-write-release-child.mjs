@@ -19,10 +19,10 @@ const [directory, stateFile, mode, logFile] = process.argv.slice(2);
 let w = null;
 
 // One JSON line on disk before anything else happens, so a kill right after it loses nothing.
-function log(outcome) {
+function log(outcome, row) {
   const descriptor = openSync(logFile, 'a');
   try {
-    writeSync(descriptor, `${JSON.stringify({ events: w.world.trace.events(), outcome })}\n`);
+    writeSync(descriptor, `${JSON.stringify({ events: w.world.trace.events(), outcome, row })}\n`);
     fsyncSync(descriptor);
   } finally { closeSync(descriptor); }
 }
@@ -35,7 +35,10 @@ function killBeforeRow(prefix, text) {
   const { run } = StatementSync.prototype;
   StatementSync.prototype.run = function runOrDie(...values) {
     const texts = values.filter((value) => typeof value === 'string');
-    if (texts.some((value) => value.startsWith(prefix)) && texts.some((value) => value.includes(text))) killHere();
+    if (texts.some((value) => value.startsWith(prefix)) && texts.some((value) => value.includes(text))) {
+      log('killed', texts);
+      process.kill(process.pid, 'SIGKILL');
+    }
     return Reflect.apply(run, this, values);
   };
 }
@@ -48,6 +51,8 @@ const CUTS = {
   released: () => killBeforeRow('demo/artifact/', '"supersedes"'),
   prepared: () => killAt('approve'),
   approved: () => killAt('kit-read'),
+  // The key signed, and the history does not say so yet.
+  unrecorded: () => killBeforeRow('eb/', '"state":"signed"'),
   signed: () => killAt('node:confirmTx'),
   // The lane row names the new write, and its own row is not written yet.
   kept: () => killBeforeRow('devnet/native-transfer/', 'broadcast-started'),

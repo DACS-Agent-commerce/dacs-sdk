@@ -2,6 +2,7 @@
 // under its own recovery id that also consults the operations the signed CREATE belongs to. The wallet's transport alone decides,
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -22,6 +23,15 @@ export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
 export const replacementIdOf = (hash) => `demo/replacement/${hash}`;
 /** The operation of the publication `key`'s CREATE, by its row's `supersedes`; a replacement also consults the publication's own. */
 export const operationOf = (key, supersedes) => (supersedes ? { operationId: replacementIdOf(supersedes.hash), suspensionOf: [key] } : { operationId: key });
+
+/** The hash of the CREATE that `operationId` signed for `owner` on the network of `pins`, from the wallet's dispatch history in `journal`; null when that history holds none.
+ * A history that cannot be read or checked fails indeterminate: it is unknown whether the operation signed, so nothing may be signed. */
+export async function signedHashOf(journal, { pins, owner, operationId }) {
+  try {
+    const signed = (await createEffectHistoryReader(journal).readOperation({ lane: nativeWalletLaneKey(pins, owner), operationId })).find(({ state }) => state === 'signed');
+    return signed ? JSON.parse(Buffer.from(signed.bytes, 'base64').toString()).hash : null;
+  } catch (cause) { throw Object.assign(new Error('it is unknown whether this replacement was signed: the dispatch history cannot be read; nothing was signed', { cause }), { code: 'indeterminate' }); }
+}
 
 /**
  * The read-time resend over the artifact anchor's own parts: `journal`, `sourceCapability`, `runCreate` (createSellerCreatePass's,

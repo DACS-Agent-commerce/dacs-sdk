@@ -2167,7 +2167,9 @@ sent, only an explicit resume sends those bytes, with a new approval. If the sel
 it recorded the signature and before the end of the save, a person must decide: the seller does not sign the
 record again. The record then either stays unpublished with the wallet free, and the answer names the write's
 hash, or keeps the wallet held. Look the write up by its hash, and do not edit or delete the journals. If the
-process ends before it recorded a signature, nothing was sent, and the next publish asks and signs.
+process ends before it recorded a signature, nothing was sent, and the next publish asks and signs. That can be a
+second signature of the same record with a new time; at most one of the two can be sent, because the first was never
+handed out. While the record of a signature cannot be read, nothing is signed.
 
 `dacs-seller status` shows the write in its last section:
 
