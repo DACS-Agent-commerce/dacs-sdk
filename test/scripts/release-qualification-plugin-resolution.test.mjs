@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import files from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { nodeEvidenceFs } from "../../scripts/produce-qualification-manifest.mjs";
@@ -358,6 +358,31 @@ test("a tree file that imports outside the tree is refused with plugin_regressio
   await files.writeFile(join(checked.tree, "local.mjs"), 'import "../checkout/external.mjs";');
   await files.appendFile(join(checked.tree, checked.suite.files[0]), '\nimport "./local.mjs";');
   await assert.rejects(observe(input), { code: outside });
+});
+
+test("only the recorder that the observer started may load a second time, and only as the preload", async t => {
+  const preload = pathToFileURL(recorder).href, name = basename(recorder);
+  const sdk = { parent: "/tree/local.mjs", resolved: "/tree/node_modules/sdk/index.js", specifier: "sdk" };
+  const admit = (row, started = preload) => assertResolutionsAdmitted({ tree: "/tree", suiteFiles: [], preload: started,
+    logBytes: Buffer.from(line(row) + line(sdk)), rootManifest: { dependencies: { sdk: "1" } },
+    rootLock: { packages: { "node_modules/sdk": { version: "1" } } }, admittedArchives: [{ name: "sdk", version: "1" }] });
+  const loaded = path => ({ specifier: pathToFileURL(path).href, parent: "/tree", resolved: path });
+  // The line that Node 24 adds for each test process.
+  assert.deepEqual(admit(loaded(recorder)), { sdkResolutions: 1 });
+  for (const row of [loaded("/other/external.mjs"), loaded("/other/scripts/" + name), loaded(reporter), loaded(join(scripts, "copy", name)),
+    { ...loaded(recorder), resolved: "/other/scripts/" + name }, { ...loaded("/other/scripts/" + name), resolved: recorder },
+    { ...loaded(recorder), specifier: recorder }, { ...loaded(recorder), parent: "/tree/local.mjs" }, { ...loaded(recorder), parent: "/tree/scripts" }])
+    assert.throws(() => admit(row), { code: outside }, JSON.stringify(row));
+  assert.throws(() => admit(loaded(recorder), pathToFileURL("/other/scripts/" + name).href), { code: outside });
+  if (!await hasHooks(t)) return;
+  for (const copied of [false, true]) {
+    const { observe, input, checked, host } = await (await pluginWorld(t)).adapter();
+    const target = copied ? join(checked.checkout, name) : recorder;
+    if (copied) await files.copyFile(recorder, target);
+    await files.appendFile(join(checked.tree, checked.suite.files[0]), "\nimport " + JSON.stringify(pathToFileURL(target).href) + ";");
+    await assert.rejects(observe(input), { code: outside, detail: target });
+    assert.equal(host.signer.use.mock.callCount(), 0);
+  }
 });
 
 test("a plugin resolving only one of two reviewed direct SDK dependencies is refused", async t => {

@@ -106,7 +106,7 @@ and markers under the test account's child root once its processes have stopped.
 | `plugin_tree_not_isolated`, `plugin_tree_source_mismatch`, `plugin_graph_mismatch` | Overlapping or unsafe roots, changed or unsafe source, or a graph that differs from its receipt. |
 | `suite_invalid`, `plugin_runner_unavailable` | Invalid suite or unchecked runner. |
 | `plugin_build_refused` | The suite declares a build step. |
-| `test_run_unobserved` | The SDK checkout is dirty, at the wrong commit or one of seven supporting files differs (`suite-source`). The tests could not start, failed, timed out or were cut short (`process-exit`), ran with other inputs (`runner-invocation`) or have an incomplete import log (`resolution-mismatch`). |
+| `test_run_unobserved` | The SDK checkout is dirty, at the wrong commit, has a file marked skip-worktree or assume-unchanged, or one of seven supporting files differs (`suite-source`). The tests could not start, failed, timed out or were cut short (`process-exit`), ran with other inputs (`runner-invocation`) or have an incomplete import log (`resolution-mismatch`). |
 | `observation_input_invalid`, `observation_signer_unavailable` | The command and observer disagree on inputs or the signing key cannot be used. |
 | `test_run_incomplete` | Missing, oversized, malformed or inconsistent report, failed or cancelled test, missing, unlisted or unsuccessful file, or missing, repeated or unsuccessful required check. |
 | `plugin_regression_resolution_log_invalid` | Any test child's recorder refused, or its log was empty, oversized, truncated or malformed. |
@@ -157,7 +157,8 @@ does not accept a list of failures or skips. A run that ended early has no summa
 
 For a signed observation, run the command below for `r1` and then `r2` in a clean SDK checkout at the frozen
 commit. Git checks tracked files and non-ignored untracked files. It excludes the ignored `node_modules/` and
-`dist/`. First run `npm ci` from the committed lock and then `npm run build` in that same checkout. The proof
+`dist/`. Git replacements are ignored, and a file marked skip-worktree or assume-unchanged is refused.
+First run `npm ci` from the committed lock and then `npm run build` in that same checkout. The proof
 does not record this preparation or bind the installed dependencies.
 
 ```sh

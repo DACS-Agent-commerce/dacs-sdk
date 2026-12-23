@@ -2280,7 +2280,7 @@ test("plugin wrapper runs Git with a fixed credential-free environment, a bounde
     assert.equal(options.seconds, PLUGIN_GIT_TIMEOUT_SECONDS);
     assert.equal(options.maxOutputBytes, index === 2 ? PLUGIN_PACKAGE_MAX_BYTES + 1 : PLUGIN_GIT_OUTPUT_MAX_BYTES);
     assert.deepEqual(options.env, { ...nodeEnv, NO_COLOR: "1", NODE_PATH: "", npm_config_userconfig: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" });
   });
 });
 

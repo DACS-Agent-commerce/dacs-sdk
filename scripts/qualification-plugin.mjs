@@ -7,6 +7,9 @@ import { runReleaseCommand, withoutCredentials } from "./release-command.mjs";
 export const PLUGIN_GIT_TIMEOUT_SECONDS = 60;
 /** Maximum bytes per output stream for a revision or listing. */
 export const PLUGIN_GIT_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
+/** Git arguments, expected output and byte limit for a checkout in which no file is marked skip-worktree or
+ * assume-unchanged. Git status leaves out changes to such files. */
+export const UNMARKED_FILES = [["ls-files", "-v"], /^(?:H [^\n]+\n)+$/, PLUGIN_GIT_OUTPUT_MAX_BYTES];
 
 const usage = message => new QualificationRunError("qualification_usage", message);
 function pluginRevisionsOf(values) {
@@ -25,6 +28,7 @@ export function createGit({ runCommand = runReleaseCommand, env, checkout }) {
   const child = Object.fromEntries(Object.entries(withoutCredentials(env)).filter(([key]) => !key.startsWith("GIT_")));
   child.GIT_CONFIG_NOSYSTEM = "1";
   child.GIT_CONFIG_GLOBAL = "/dev/null";
+  child.GIT_NO_REPLACE_OBJECTS = "1";
   const failed = (detail, cause) => new QualificationRunError("plugin_git_failed", `Git read failed (${detail})`, { detail, cause });
   return async (args, { maxBytes }) => {
     let result;
@@ -91,10 +95,10 @@ const SUPPORT_FILES = ["scripts/qualification-test-reporter.mjs", "scripts/quali
 async function checkPluginSdkSource({ runCommand = runReleaseCommand, env, fs, sdkRoot, sourceCommit }) {
   const { QualificationEvidenceError } = await import("./produce-qualification-manifest.mjs");
   const { gitBlobId } = await import("./qualification-plugin-tree.mjs");
-  const options = { cwd: sdkRoot, env, seconds: GIT_COMMAND_SECONDS, maxOutputBytes: GIT_OUTPUT_MAX_BYTES };
-  async function check(args, expected) {
-    const result = await runCommand("git", args, options);
-    if (result.exitCode !== 0 || result.signal !== null || result.timedOut !== false || result.cause || result.stdout !== expected)
+  async function check(args, expected, maxOutputBytes = GIT_OUTPUT_MAX_BYTES) {
+    const result = await runCommand("git", args, { cwd: sdkRoot, env, seconds: GIT_COMMAND_SECONDS, maxOutputBytes });
+    if (result.exitCode !== 0 || result.signal !== null || result.timedOut !== false || result.cause
+      || !(expected instanceof RegExp ? expected.test(result.stdout) : result.stdout === expected))
       throw result.cause ?? new Error("Git did not confirm " + step, { cause: { expected, ...result } });
   }
   let step = "HEAD";
@@ -108,6 +112,8 @@ async function checkPluginSdkSource({ runCommand = runReleaseCommand, env, fs, s
       if (bytes.length > SOURCE_FILE_MAX_BYTES) throw new Error("SDK file exceeds the source limit");
       await check(["rev-parse", sourceCommit + ":" + path], gitBlobId(bytes) + "\n");
     }
+    step = "marked files";
+    await check(...UNMARKED_FILES);
   } catch (cause) {
     throw Object.assign(new QualificationEvidenceError("test_run_unobserved", "Cannot verify SDK source at " + step, { cause }),
       { reason: "suite-source" });

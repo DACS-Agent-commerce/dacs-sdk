@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, realpath, rm } from "node:fs/promises";
 import { delimiter, dirname, join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { admitRawJson } from "@kynesyslabs/dacs/canonical";
 import { PLUGIN_PACKAGE_MAX_BYTES } from "./produce-qualification-manifest.mjs";
 import { lockEntryName } from "./qualification-manifest.mjs";
@@ -113,6 +113,11 @@ function judged(row, tree, suiteFiles) {
   return suiteFiles.some(file => join(tree, file) === path);
 }
 
+// Node 24's test runner hands NODE_OPTIONS to each test process a second time, as arguments. The recorder already runs
+// then and logs its own second preload, with the run folder as the parent. An import made by a file names that file.
+const isPreload = (row, tree, preload) =>
+  row.parent === tree && row.specifier === preload && pathToFileURL(row.resolved).href === preload;
+
 function* resolutions(bytes) {
   if (!Buffer.isBuffer(bytes) || !bytes.length) throw invalid("empty");
   if (bytes.length > RELEASE_COMMAND_OUTPUT_MAX_BYTES) throw invalid("oversized");
@@ -128,15 +133,16 @@ function* resolutions(bytes) {
   }
 }
 
-/** Returns the admitted SDK line count or throws a coded log, location, copy or dependency refusal. */
-export function assertResolutionsAdmitted({ logBytes, tree, rootManifest, rootLock, admittedArchives, suiteFiles }) {
+/** Returns the admitted SDK line count or throws a coded log, location, copy or dependency refusal.
+ * preload is the URL of the recorder that the observer started. */
+export function assertResolutionsAdmitted({ logBytes, tree, rootManifest, rootLock, admittedArchives, suiteFiles, preload }) {
   const archives = new Map(admittedArchives.map(archive => [archive.name, archive]));
   const missing = new Set();
   for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
     for (const name of Object.keys(rootManifest[section] ?? {})) if (archives.has(name)) missing.add(name);
   let sdkResolutions = 0;
   for (const row of resolutions(logBytes)) {
-    if (!judged(row, tree, suiteFiles)) continue;
+    if (!judged(row, tree, suiteFiles) || isPreload(row, tree, preload)) continue;
     const path = row.resolved;
     if (!inside(tree, path)) throw refusal("plugin_regression_outside_tree", path);
     const location = owningLocation(tree, path);

@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { nodeEvidenceFs } from "../../scripts/produce-qualification-manifest.mjs";
-import { verifyObservedProof } from "../../scripts/qualification-observation.mjs";
+import { runnerArgumentTemplate, verifyObservedProof } from "../../scripts/qualification-observation.mjs";
 import { observeRunner, observeRunnerForTest } from "../../scripts/qualification-observer.mjs";
 import { gitBlobId } from "../../scripts/qualification-plugin-tree.mjs";
 import { qualificationGraphIdentities } from "../../scripts/qualification-producer.mjs";
@@ -87,28 +87,76 @@ test("an observed run is published as a signed production record after its retai
   }
 });
 
-test("the source check admits the exact output from a clean Git checkout", async t => {
+/** Commits the reviewed files to a scratch SDK with real Git. Each outcome is the code that ended that command's source check,
+ * or "source checked" once the check passed and the observer was called. */
+async function committedSdk(t) {
   const { files } = await observedCommand();
-  const scratch = createScratchSdkRoot({ entries: [entry] });
+  const scratch = createScratchSdkRoot({ entries: [entry] }), { root } = scratch;
   t.after(scratch.remove);
   for (const file of files) {
-    mkdirSync(dirname(join(scratch.root, file)), { recursive: true });
-    copyFileSync(join(sdk, file), join(scratch.root, file));
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    copyFileSync(join(sdk, file), join(root, file));
   }
   const { observeTestRunCommandForTests, sourceGitEnvironment } = await scratch.importModule(entry);
+  const { createGit, pluginCommandForTests } = await scratch.importModule("scripts/qualification-plugin.mjs");
   const env = sourceGitEnvironment(process.env);
-  const git = (...args) => execFileSync("git", args, { cwd: scratch.root, env, encoding: "utf8", stdio: "pipe" });
+  const git = (...args) => execFileSync("git", args, { cwd: root, env, encoding: "utf8", stdio: "pipe" });
+  const commit = message => {
+    git("add", ".");
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message);
+    return git("rev-parse", "HEAD").slice(0, -1);
+  };
   git("init", "--object-format=sha1", "-q");
-  git("add", ".");
-  git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Reviewed suites");
-  const { set, options, context, model } = await observedCommand("r1", scratch.root);
-  const provenance = JSON.parse(model.read(set.provenancePath));
-  provenance.source.commit = git("rev-parse", "HEAD").slice(0, -1);
-  model.seedFile(set.provenancePath, Buffer.from(JSON.stringify(provenance)));
-  const stop = new Error("source checked");
-  await assert.rejects(observeTestRunCommandForTests(options, { ...context, env, runCommand: runReleaseCommand },
-    { fs: { ...model.fs, readFile: nodeEvidenceFs.readFile }, observe() { throw stop; } }), error => error === stop);
-  noOutput({ model, context });
+  const frozen = commit("Reviewed suites");
+  const ports = ({ model, set }) => {
+    const provenance = JSON.parse(model.read(set.provenancePath));
+    provenance.source.commit = frozen;
+    model.seedFile(set.provenancePath, Buffer.from(JSON.stringify(provenance)));
+    const readFile = (path, limit) => (path.startsWith(root) ? nodeEvidenceFs : model.fs).readFile(path, limit);
+    return { fs: { ...model.fs, readFile }, observe() { throw Object.assign(new Error("source checked"), { code: "source checked" }); } };
+  };
+  const outcome = call => call.then(() => "published", error => error.reason ?? error.code);
+  async function outcomes() {
+    const world = await observedCommand("r1", root), { options, context } = world;
+    const r1 = await outcome(observeTestRunCommandForTests(options, { ...context, env, runCommand: runReleaseCommand }, ports(world)));
+    noOutput(world);
+    const other = await pluginWorld(t, { sdkRoot: root }), attempt = other.attempt();
+    // The plugin checkout keeps its scripted Git replies. Only the SDK checkout is real here.
+    const runCommand = (command, args, options) => (args[0] === "-C" ? attempt.context.runCommand : runReleaseCommand)(command, args, options);
+    const plugin = await outcome(pluginCommandForTests(other.options, { ...attempt.context, runCommand }, ports(other)));
+    return { r1, plugin };
+  }
+  return { root, frozen, git, commit, outcomes, read: createGit({ env, checkout: root }) };
+}
+
+test("the source check admits the exact output from a clean Git checkout", async t => {
+  const { outcomes } = await committedSdk(t);
+  assert.deepEqual(await outcomes(), { r1: "source checked", plugin: "source checked" });
+});
+
+test("no Git read of the source check follows a replacement of the frozen commit", async t => {
+  const { root, frozen, git, commit, outcomes, read } = await committedSdk(t);
+  const file = "scripts/qualification-observer.mjs", blob = git("rev-parse", frozen + ":" + file);
+  await files.appendFile(join(root, file), "// other content\n");
+  const other = commit("Other content");
+  git("reset", "--soft", frozen);
+  git("replace", frozen, other);
+  const pluginRead = await read(["rev-parse", frozen + ":" + file], { maxBytes: 100 });
+  assert.deepEqual({ ...await outcomes(), pluginRead }, { r1: "suite-source", plugin: "suite-source", pluginRead: blob });
+});
+
+test("the source check refuses a file that Git status was told to skip", async t => {
+  const { root, git, outcomes } = await committedSdk(t), file = "scripts/qualification-test-run.mjs";
+  await files.appendFile(join(root, file), "// other content\n");
+  const seen = {};
+  for (const flag of ["skip-worktree", "assume-unchanged"]) {
+    git("update-index", "--" + flag, file);
+    assert.equal(git("status", "--porcelain", "--untracked-files=all"), "");
+    seen[flag] = await outcomes();
+    git("update-index", "--no-" + flag, file);
+  }
+  const refused = { r1: "suite-source", plugin: "suite-source" };
+  assert.deepEqual(seen, { "skip-worktree": refused, "assume-unchanged": refused });
 });
 
 test("the source check ignores inherited Git selectors and refuses changed checkout bytes before any runner start", async () => {
@@ -119,12 +167,12 @@ test("the source check ignores inherited Git selectors and refuses changed check
   await assert.rejects(run(control, () => { throw stop; }), error => error === stop);
   const { files, set, git } = control;
   assert.deepEqual(git.calls.map(call => call.args), [["rev-parse", "HEAD"], ["status", "--porcelain", "--untracked-files=all"],
-    ...files.map(file => ["rev-parse", set.bindings.sourceCommit + ":" + file])]);
-  for (const { command, options: { cwd, env, seconds, maxOutputBytes } } of git.calls) {
-    assert.deepEqual([command, cwd, seconds, maxOutputBytes], ["git", sdk, 30, 65536]);
+    ...files.map(file => ["rev-parse", set.bindings.sourceCommit + ":" + file]), ["ls-files", "-v"]]);
+  for (const { command, args, options: { cwd, env, seconds, maxOutputBytes } } of git.calls) {
+    assert.deepEqual([command, cwd, seconds, maxOutputBytes], ["git", sdk, 30, args[0] === "ls-files" ? 8 * 1024 * 1024 : 65536]);
     assert.equal(env.AUTH, undefined);
     assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("GIT_"))),
-      { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+      { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" });
   }
   async function refused(change, cause) {
     const world = await observedCommand();
@@ -133,6 +181,8 @@ test("the source check ignores inherited Git selectors and refuses changed check
     noOutput(world);
   }
   await refused(({ results }) => { results[1].stdout = "?? new\n"; });
+  for (const marked of ["", "S a\n", "h a\n", "s a\n", "H a\nS b\nH c\n", "H a\nH b"])
+    await refused(({ results }) => { results.at(-1).stdout = marked; });
   for (const index of [0, 2]) {
     for (const ending of ["", "\r\n", "\n\n", " \n"]) await refused(({ results }) => { results[index].stdout = results[index].stdout.slice(0, -1) + ending; });
     await refused(({ results }) => { results[index].stdout = " " + results[index].stdout; });
@@ -346,7 +396,8 @@ test("the runner child gets exactly the allowed names and the plugin preload nam
   const locales = ["LANG", "LC_ALL", "TZ"];
   const saved = { ...process.env };
   t.after(() => { process.env = saved; });
-  Object.assign(process.env, { NODE_PATH: "excluded", DACS_RELEASE_NODE_RPC_URL: "excluded", DACS_RELEASE_SELLER_CLAIM: "excluded" });
+  Object.assign(process.env, { NODE_PATH: "excluded", DACS_RELEASE_NODE_RPC_URL: "excluded", DACS_RELEASE_SELLER_CLAIM: "excluded",
+    NODE_TEST_WORKER_ID: "excluded" });
   for (const kind of ["r1", "r2", "plugin"]) {
     if (kind === "plugin" && !await hasHooks(t)) continue;
     const run = await runnerFixture(t, kind === "plugin" ? "r1" : kind);
@@ -354,9 +405,12 @@ test("the runner child gets exactly the allowed names and the plugin preload nam
     const tree = adapter ? adapter.checked.tree : run.input.checkoutRealPath;
     const file = (adapter ? adapter.checked.suite : run.suite).files[0];
     // Node adds NODE_TEST_CONTEXT in its worker and the report stream discards worker stderr.
+    // From Node 24 the runner also numbers its workers in NODE_TEST_WORKER_ID: one worker, so "1". The observer passes
+    // neither name to the runner, so any other value here is a leak from this process and stays in the list.
     await files.appendFile(join(tree, file), `
 import { writeFileSync as saveNames } from "node:fs";
-const names = JSON.stringify(Object.keys(process.env).filter(key => key !== "NODE_TEST_CONTEXT").sort());
+const names = JSON.stringify(Object.keys(process.env).filter(key => key !== "NODE_TEST_CONTEXT"
+  && !(key === "NODE_TEST_WORKER_ID" && process.env[key] === "1")).sort());
 console.error(names);
 saveNames("names.json", names);
 `);
@@ -372,32 +426,46 @@ saveNames("names.json", names);
   }
 });
 
-test("the sudoers rule permits only the two child shim forms", async () => {
-  const rules = (await files.readFile(join(sdk, "deploy/qualification-observer.sudoers"), "utf8"))
-    .split("\n").filter(line => line && !line.startsWith("#"));
-  const defaults = "Defaults:dacs-qualification ";
-  assert.deepEqual(rules.slice(0, 3), ["env_reset", "!secure_path",
-    'env_keep += "PATH HOME TMPDIR LANG LC_ALL TZ NODE_OPTIONS DACS_QUALIFICATION_RESOLUTION_SOCKET DACS_QUALIFICATION_RECORDER_FAILURE"'
-  ].map(value => defaults + value));
-  assert.equal(rules.length, 6);
-  assert.equal(rules[5], "dacs-qualification ALL=(dacs-test) NOPASSWD: DACS_QUAL_PREPARE, DACS_QUAL_RUN");
+test("the sudoers rule permits one exact command and one that runs chosen test files", async () => {
+  const text = await files.readFile(join(sdk, "deploy/qualification-observer.sudoers"), "utf8");
+  // sudo also obeys lines such as "#1001 ALL=..." and "#includedir ...". Only "# " starts a comment here.
+  const active = source => source.split("\n").filter(line => line && !line.startsWith("# "));
+  assert.equal(active("# note\n#1001 ALL=(ALL) NOPASSWD: ALL\n#includedir /etc/other\n").length, 2);
+  const rules = active(text);
+  // The child reads only the four SUDO_ names from its environment, so sudo keeps no further name such as NODE_OPTIONS.
+  assert.ok(!text.includes("env_keep"));
+  assert.deepEqual(rules.slice(0, 2), ["env_reset", "!secure_path"].map(value => "Defaults:dacs-qualification " + value));
+  assert.equal(rules.length, 5);
+  assert.equal(rules[4], "dacs-qualification ALL=(dacs-test) NOPASSWD: DACS_QUAL_PREPARE, DACS_QUAL_RUN");
   const [prepare, run] = ["PREPARE", "RUN"].map((name, i) => {
     const prefix = "Cmnd_Alias DACS_QUAL_" + name + " = /usr/bin/node ";
-    assert.ok(rules[i + 3].startsWith(prefix));
-    const expression = rules[i + 3].slice(prefix.length);
-    assert.match(expression, /^\^(?:[\w/ =()-]|\[(?:[.]|0-9a-f|A-Za-z0-9_-|\^ )\]|\{32\}|\+)+\$$/);
+    assert.ok(rules[i + 2].startsWith(prefix));
+    const expression = rules[i + 2].slice(prefix.length);
+    // Only forms that mean the same in sudo's expressions and here.
+    assert.match(expression, /^\^(?:[\w/ =()-]|\[(?:[.]|0-9a-f|A-Za-z0-9_-|\^ \/[.]?)\]|\{32\}|[+*])+\$$/);
     return new RegExp(expression);
   });
   const shim = "/usr/local/libexec/dacs-qualification-child.mjs";
   const path = "/var/lib/dacs-qualification/child/" + "a".repeat(32);
   const setup = shim + " prepare " + path + "-home " + path + "-tmp";
-  const args = shim + " run a_- /usr/bin/node --test --test-concurrency=1 --test-reporter=/reporter --test-reporter-destination=stdout";
-  const good = args + " /suite";
+  const command = (program, suite) => [shim, "run", "a_-", program, ...runnerArgumentTemplate(suite)].join(" ")
+    .replace("{sdk}", "/srv/dacs-sdk").replaceAll("{cwd}", "/srv/tree");
+  const good = command("/usr/bin/node", JSON.parse(await files.readFile(join(sdk, "scripts/qualification-suites/r1.json"))));
+  const plugin = command("/srv/tree/node_modules/tsx/dist/cli.mjs", { files: ["test/regression.test.ts"] });
   assert.match(setup, prepare);
-  assert.match(good, run);
+  for (const allowed of [good, plugin, good + " /srv/tree/test/a..b.test.mjs"]) assert.match(allowed, run);
+  const program = " /usr/bin/node ", reporter = "/srv/dacs-sdk/scripts/qualification-test-reporter.mjs";
+  assert.ok(good.includes(program) && good.includes(reporter));
   for (const bad of ["/usr/bin/node /runner", "/bin/tsx", "/usr/bin/env node", good.replace(shim, "/other"),
-    setup.replaceAll(path, "/other"), good.replace("--test ", "--test --only "), good.replace("--test --test-concurrency=1",
-      "--test-concurrency=1 --test"), args]) assert.ok(!prepare.test(bad) && !run.test(bad));
+    setup.replaceAll(path, "/other"), setup + " " + path + "-tmp", good.replace("--test ", "--test --only "),
+    good.replace("--test --test-concurrency=1", "--test-concurrency=1 --test"), good.replace(/=stdout .*/, "=stdout"),
+    ...["/../../tmp/other.mjs", "/srv/tree/../other.mjs", "/srv/tree/..", "/srv/./a.mjs", "/srv/.hidden/a.mjs", "/.hidden/a.mjs"]
+      .flatMap(value => [good + " " + value, good.replace(program, " " + value + " "), good.replace(reporter, value),
+        good.replace("/srv/dacs-sdk/scripts", value + "/scripts")]),
+    ...["/reporter", "/srv/scripts/other.mjs", "/srv/scripts/qualification-test-reporter.mjs.js", "/srv/scripts/qualification-test-reporter_mjs",
+      "/srv/scripts-qualification-test-reporter.mjs"].map(value => good.replace(reporter, value)),
+    ...["--import=/tmp/other.mjs", "--eval", "other.mjs", "../other.mjs", ""].map(value => good + " " + value),
+  ]) assert.ok(!prepare.test(bad) && !run.test(bad), bad);
 });
 
 async function recorderChild(t, { source, listen = true, env = {}, lost = false, testFile = false, pause = false } = {}) {

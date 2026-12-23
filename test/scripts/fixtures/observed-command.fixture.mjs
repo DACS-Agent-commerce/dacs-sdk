@@ -42,6 +42,7 @@ export async function observedCommand(kind = "r1", root = sdk) {
     set.writeFile(join(root, file), bytes);
     results.push({ stdout: gitBlobId(bytes) + "\n" });
   }
+  results.push({ stdout: "H package.json\n" });
   const options = { kind, "run-id": "sample", provenance: relative(".", provenancePath), "node-record": relative(".", nodeRecordPath),
     receipts: relative(".", receiptsDirectory), evidence: relative(".", evidenceDirectory),
     "plugin-revision": Object.entries(pluginRevisions).map(([name, revision]) => name + "=" + revision) };
@@ -212,6 +213,8 @@ function sdkSourceAnswers({ sourceCommit, sdkRoot, model }) {
     args.push(["rev-parse", sourceCommit + ":" + sdkFiles[index]]);
     results.push({ stdout: blob(model.read(path)) + "\n" });
   }
+  args.push(["ls-files", "-v"]);
+  results.push({ stdout: "H package.json\n" });
   return { args, results, paths };
 }
 
@@ -264,10 +267,10 @@ export async function pluginWorld(t, settings = {}) {
     };
     function check(length = expected.length) {
       assert.deepEqual(recorder.calls.map(c => [c.command, c.args]), expected.slice(0, length).map(args => ["git", args]));
-      for (const { options } of recorder.calls.slice(5)) {
+      for (const { args, options } of recorder.calls.slice(5)) {
         assert.equal(options.cwd, sdkRoot);
         assert.equal(options.seconds, 30);
-        assert.equal(options.maxOutputBytes, 65536);
+        assert.equal(options.maxOutputBytes, args[0] === "ls-files" ? 8 * 1024 * 1024 : 65536);
       }
     }
     const run = (observe, checked, command = plugin.pluginCommandForTests) => command(options, context, { observe, checked, fs: model.fs });

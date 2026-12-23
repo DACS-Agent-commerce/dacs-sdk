@@ -122,13 +122,13 @@ test("plugin observation keeps source graph node and resolution refusals", async
   attempt.check();
   for (const { options: { env } } of attempt.calls.slice(5))
     assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith("GIT_"))),
-      { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+      { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1" });
 });
 
 test("the plugin command refuses a changed SDK head, a dirty checkout or changes to any of seven SDK files before observation", async t => {
   const problems = [[0, { stdout: "a".repeat(40) + "\n" }], [1, { stdout: " M package.json\n" }], [1, { exitCode: 1 }],
     [1, { timedOut: true }], [1, { signal: "SIGTERM" }], [1, { cause: new Error("spawn") }], [2, { stdout: "bad\n" }],
-    ...Array.from({ length: 7 }, (_, k) => [2 + k])];
+    ...Array.from({ length: 7 }, (_, k) => [2 + k]), [9, { stdout: "H a\nS b\n" }], [9, { stdout: "h a\n" }], [9, { stdout: "" }]];
   for (const [i, change] of problems) {
     const world = await pluginWorld(t), { model, source } = world;
     if (change) Object.assign(source.results[i], change);
