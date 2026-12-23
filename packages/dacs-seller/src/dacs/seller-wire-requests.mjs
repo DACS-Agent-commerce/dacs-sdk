@@ -260,7 +260,8 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
  * kept for the job (`undefined` for a request that names another seller, which cannot be signed for: its refusal goes out
  * unsigned), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
  * reservation coordinator and ends each attempt through the completion port. Deferred reserve rechecks expiry; an expired recovery
- * claim grants read-only work and settles no retry or null end. `readbackOnly()` reads the clock each time too. Throws a TypeError
+ * claim grants read-only work and settles no retry or null end, except a payment's: once its request is reserved, neither the
+ * request's age nor its delegation's end stops the payment's work. `readbackOnly()` reads the clock each time too. Throws a TypeError
  * for a `wire` that createWireContext did not make, and an Error for one made for another agent than `agent`: its checks would read
  * one agent's records while the other serves the request.
  */
@@ -269,7 +270,8 @@ export function wireAuthenticator(wire, agent) {
   if (madeFor === undefined) throw new TypeError('the wire option must be a createWireContext context');
   if (madeFor !== agent) throw new Error('the wire context must be made for the handler\'s agent');
   // A retained effect is claimed and settled inside the agent's job fence after asynchronous waits. Recovery is
-  // read-only once the request or delegation expires. A request this authenticator did not admit is expired.
+  // read-only once the request or delegation expires, unless it is a payment's (`workLapse`). A request this authenticator did not
+  // admit is expired.
   // An expiry once seen is kept, as the old guard's read-back set kept it: a clock that later reads earlier (a correction)
   // never makes the request live again.
   const limits = new WeakMap(), lapsed = new WeakMap(), admitted = new WeakMap();
@@ -283,6 +285,9 @@ export function wireAuthenticator(wire, agent) {
     return code;
   };
   const expired = (request) => lapse(request) !== null;
+  // The age and session end that stop work already reserved. A payment has none: the buyer has paid, so its age and its delegation
+  // decide only whether `reserve` accepts it, and what stops its work is `owned` (lease, attempt, request hash and binding).
+  const workLapse = (request) => (request.path === DACS_SELLER_HTTP_PATHS.payments ? null : lapse(request));
   const refuse = (code = 'peer_reconciliation_conflict', status = 503) => { throw new SellerTransportError(code, status); };
   // As the old store's guards did, proposal work ends with its context session; the session is read at each check, after the
   // agent's own waits, because accounting's start check cannot cover work that follows it. Other routes are not fenced by it.
@@ -335,13 +340,14 @@ export function wireAuthenticator(wire, agent) {
     claim: (reservation, request, { live = true } = {}) => {
       const kept = owned(reservation);
       if (kept.request !== request || reservation.disposition !== 'uncertain' || claimed.has(reservation)) return refuse();
-      const canAct = live && !expired(request);
+      const canAct = live && workLapse(request) === null;
       // Read-only recovery is not fenced: it settles nothing and signs nothing.
       if (canAct && sessionEnded(request)) return refuse('seller_unavailable', 503);
       claimed.add(reservation);
       const check = () => {
         owned(reservation);
-        if (canAct && expired(request)) return refuse(lapse(request), 408);
+        const code = canAct ? workLapse(request) : null;
+        if (code !== null) return refuse(code, 408);
         if (canAct && sessionEnded(request)) return refuse('context_session_terminal', 409);
       };
       const claim = Object.freeze({ ...reservation, live: canAct, check });
@@ -355,9 +361,11 @@ export function wireAuthenticator(wire, agent) {
       finish(reservation, status, text, options);
     },
     finish,
+    // A request's expiry stops its work, except an accepted payment's (`workLapse`).
     assertPending: (reservation) => {
       const { request } = owned(reservation);
-      if (expired(request)) return refuse(lapse(request), 408);
+      const code = workLapse(request);
+      if (code !== null) return refuse(code, 408);
       if (sessionEnded(request)) return refuse('context_session_terminal', 409);
     },
     // The session check alone, for an answer written after its attempt ended: `assertPending` no longer holds then.
@@ -378,7 +386,9 @@ export function wireAuthenticator(wire, agent) {
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });
-      return wire.answers.signAnswer({ request, status, text }, signWith);
+      // Only a freshly opened request has admission deadlines. A replay-only lookup signs against an archived envelope.
+      const live = () => wire.stopped() === false && (!admitted.has(request) || !expired(request));
+      return wire.answers.signAnswer({ request, status, text, live }, signWith);
     },
   });
 }

@@ -563,7 +563,31 @@ export function createEffectBoundary({ stopped, binding, currentLocal, assertLoc
     return answer;
   }
 
+  // The key independently restricts this read-only answer to payment progress. Run the wire answer's
+  // checks without issuing a pass, admitting a write, or flushing pending stops outside the fence.
+  async function checkPaymentProgress(op) {
+    assertAdmitted();
+    checkOperation(op);
+    checkOperationPin(op, binding.profile.pinVersion);
+    try {
+      await preChecks(op, newWindow());
+      const snapshot = { generation, digest: localDigest(), context: PLAIN_CONTEXT };
+      const latest = await suspensions.latest(op.operationId).catch(() => REFUSED);
+      if (latest === REFUSED || latest?.seq >= MAX_SUSPENSION_RECORDS || latest?.state === 'suspended' || pendingStops.has(op.operationId)) {
+        throw refuse('seller_stopped', undefined, OPERATION_SUSPENDED, NOT_STOPPED_STATUS);
+      }
+      if (sendInFlight) throw refuse('eb_send_in_flight');
+      await checkNotStopped(newWindow());
+      recheckNow(snapshot, op);
+      return () => { recheckNow(snapshot, op); return !sendInFlight && !pendingStops.has(op.operationId); };
+    } catch (error) {
+      await noteStopBeforeFence(op, 'EB2', error);
+      throw error;
+    }
+  }
+
   const boundary = Object.freeze({
+    checkPaymentProgress,
     withFence, signPass, dispatchPass,
     pass: (op, innerSign, innerSend, { stage, context } = {}) => withFence(op, async (held) => {
       const { bytes } = await signUnderFence(held, innerSign);

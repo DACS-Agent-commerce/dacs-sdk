@@ -3655,7 +3655,11 @@ test('a report nested past the storage CREATE depth is held before the permit is
  assert.equal(w.createsAt(deliverable),1);
 });
 
-for (const stage of ['entry', 'restore', 'publish', 'approval']) for (const expiry of ['delegation', 'request']) test(`payment recovery refuses ${expiry} expiry during agent ${stage}`, { timeout: NATIVE_RECOVERY_TIMEOUT_MS }, async (t) => {
+// The payment was accepted, so the age of its request does not stop it; the delegation of this request outlives the attempt's lease, and
+// an attempt whose lease has ended sends nothing. No expired request is answered with a signature. The short delegation ends well inside
+// the lease, so only its own end is under test: it decides whether the payment is accepted, as the request's does, and stops nothing after that.
+for (const stage of ['entry', 'restore', 'publish', 'approval']) for (const expiry of ['delegation', 'short delegation', 'request']) test(expiry !== 'delegation' ? `payment recovery held during agent ${stage} finishes once after its ${expiry} expired`
+  : `payment recovery held during agent ${stage} sends nothing after its delegation expired and its lease ended`, { timeout: NATIVE_RECOVERY_TIMEOUT_MS }, async (t) => {
   const w = await world(t), p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
   assert.equal((await p.claim(tx)).delivery?.status, 'delivery-ready');
   assert.equal(w.createsAt(address), 0);
@@ -3676,7 +3680,9 @@ for (const stage of ['entry', 'restore', 'publish', 'approval']) for (const expi
   const now = w.capabilities().now, pin = agent.listingPin;
   const store = seller.createSellerTransportStore({ path: join(w.dataDirectory, 'transport', 'transport.sqlite'), now });
   t.after(() => { agent.close(); store.close(); });
+  let started = 0;
   const facade = { ...agent, submitPayment: async (body, options) => {
+    started += 1;
     if (stage === 'entry') { enter(); await released; }
     return agent.submitPayment(body, options);
   } };
@@ -3685,11 +3691,11 @@ for (const stage of ['entry', 'restore', 'publish', 'approval']) for (const expi
   const handler = seller.createSellerHttpHandler(facade, { wire });
   const body = { jobId: p.jobId, txHash: tx, payerPayingKey: w.buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE };
   const rawBody = JSON.stringify(body);
-  const signedRequest = async () => {
+  const signedRequest = async (delegationMs = 600000) => {
     const time = now();
     const payload = { version: '1', kind: 'seller-session-delegation', buyer: w.buyerKey.claim,
       sessionPublicKey: sessionKey.claim.slice('did:demos:agent:'.length), seller: w.sellerKey.claim,
-      listingPin: pin, jobId: p.jobId, notBefore: time - 1000, expiresAt: Math.min(time + 600000, session.agreement.terms.deadline), profile: wire.binding.profile };
+      listingPin: pin, jobId: p.jobId, notBefore: time - 1000, expiresAt: Math.min(time + delegationMs, session.agreement.terms.deadline), profile: wire.binding.profile };
     const delegation = { payload, signature: w.buyerKey.sign(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + core.canonicalize(payload))).toString('base64url') };
     const signed = await (await createBuyer()).signRequest('/dacs/v1/payments', body, { jobId: p.jobId, agreementHash: session.agreementHash, delegation, signer: sessionKey, text: rawBody });
     return { ...signed, delegationExpiry: payload.expiresAt };
@@ -3699,31 +3705,41 @@ for (const stage of ['entry', 'restore', 'publish', 'approval']) for (const expi
     Object.assign(req, { url: '/dacs/v1/payments', method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header },
       headersDistinct: { 'content-type': ['application/json'], [DACS_SELLER_HTTP_HEADER]: [signed.header] }, socket: { remoteAddress: '127.0.0.1', localAddress: '127.0.0.1' } });
     const res = { destroyed: false, writableEnded: false, headersSent: false,
-      writeHead(status) { this.status = status; this.headersSent = true; }, end(text) { this.body = JSON.parse(text); this.writableEnded = true; } };
+      writeHead(status, headers) { this.status = status; this.headers = headers; this.headersSent = true; }, end(text) { this.body = JSON.parse(text); this.writableEnded = true; } };
     await handler(req, res);
     return res;
   };
-  const signed = await signedRequest();
+  // What the order wrote, and the one transfer its retained payment work and settlement credit name.
+  const outcome = () => { agent.assertSettlementCredit(p.jobId); return { payment: agent.durableSessionOf(p.jobId).nativeEvidenceWork.txHash,
+    paymentProof: w.createsAt(paymentAddress(p)), proofSignatures: w.effects.signed.length, deliverable: w.createsAt(`dacs4:deliverable:${p.jobId}`),
+    deliveries: w.effects.deliverySubmit.length, deliveryEvidence: w.createsAt(address) }; };
+  const once = { payment: tx, paymentProof: 1, proofSignatures: 1, deliverable: 1, deliveries: 1, deliveryEvidence: 1 };
+  const signed = await signedRequest(expiry === 'short delegation' ? 60000 : undefined);
   pauseRestore = stage === 'restore';
   const pending = post(signed);
   await entered;
-  w.advance((expiry === 'delegation' ? signed.delegationExpiry : signed.payload.expiresAt) + 1 - now());
+  const inspect = () => inspectWireOperation(wire.journal, { seller: w.sellerKey.claim, jobId: p.jobId, path: '/dacs/v1/payments' }), accepted = inspect();
+  assert.equal(accepted.state, 'pending', 'the payment is accepted before its request or delegation ends');
+  assert.deepEqual(outcome(), { ...once, deliveryEvidence: 0 });
+  w.advance((expiry === 'request' ? signed.payload.expiresAt : signed.delegationExpiry) + 1 - now());
+  assert.equal(now() < accepted.leaseUntil, expiry !== 'delegation', 'only the long delegation outlives the lease');
   release();
-  const refused = await pending;
-  assert.equal(w.createsAt(address), 0, 'an expired refresh must not initiate a missing evidence CREATE');
-  assert.equal(refused.status, 503, shown(refused.body));
-  assert.equal(refused.body.error, 'operation_uncertain', 'an issued attempt stays open after expiry');
+  const refused = await pending, finished = expiry !== 'delegation';
+  assert.equal(w.createsAt(address), finished ? 1 : 0, 'the missing evidence CREATE is sent only under a live lease');
+  assert.deepEqual([refused.status, refused.body.error, DACS_SELLER_HTTP_HEADER in refused.headers], [408, 'peer_expired', false], shown(refused.body));
   const repeated = await post(signed);
   assert.equal(repeated.status, 408, shown(repeated.body));
   assert.equal(repeated.body.error, 'peer_expired', 'an expired envelope cannot refresh the saved success');
-  assert.equal(w.createsAt(address), 0);
-  const attempt = inspectWireOperation(wire.journal, { seller: w.sellerKey.claim, jobId: p.jobId, path: '/dacs/v1/payments' });
-  assert.equal(attempt.state, 'pending');
-  w.advance(Math.max(0, attempt.leaseUntil - now()));
+  assert.equal(w.createsAt(address), finished ? 1 : 0);
+  const attempt = inspect();
+  assert.equal(attempt.state, finished ? 'completed' : 'pending');
+  if (!finished) assert.ok(attempt.leaseUntil <= now(), 'the attempt that sent nothing had lost its lease');
   const fresh = await signedRequest();
-  assert.equal((await post(fresh)).body.delivery?.status, 'delivered', 'a live request can finish the retained delivery');
+  assert.equal((await post(fresh)).body.delivery?.status, 'delivered', 'a live request reads or finishes the retained delivery');
   assert.equal((await post(await signedRequest())).body.delivery?.status, 'delivered');
   assert.equal(w.createsAt(address), 1, 'the authorized retry publishes exactly once');
+  assert.deepEqual(outcome(), once, 'one payment, one proof and one delivery');
+  if (finished) assert.deepEqual([inspect().binding, started], [accepted.binding, 1], 'the accepted attempt alone did the work');
 });
 
 

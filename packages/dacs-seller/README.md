@@ -567,7 +567,8 @@ inclusion, by default for up to 120 s; that can outlast the claim's lease and
 spend one attempt. A payment that kept nothing (`indeterminate` before the
 evidence checkpoint, or `rejected`) also ends without an outcome. An
 uncertain or open attempt stays open, as does any other answer or refusal while
-payment work is unfinished: a request inside its 300 s lease gets `seller_effect_pending`,
+payment work is unfinished: a request inside its 300 s lease gets `seller_effect_pending`
+(a delegated payment command gets `payment_in_progress` instead, below),
 and the first after it recovers, spending one of 16 attempts at each lapse; after
 16 lapsed attempts the operation answers `seller_effect_unresolved`. A final
 payment answer is stored only after its sources are read again, and returns the
@@ -2274,6 +2275,23 @@ proposal, commitment or payment answer is then read again from the seller's reta
 seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
 agent's co-signature pass, which refuses 409 `cosignature_answer_unavailable` when the agent no longer names it. A replayed
 answer keeps its stored status, text and both headers byte for byte, the seller's `publicSignedCreates` included.
+
+The evidence and the Deliverable of a payment each wait for blocks, so a payment can outlast the 30-second internal request that
+brought it. That request's age and the session's end decide only whether the payment is accepted. Once it is, neither stops its
+evidence or its delivery; the attempt's lease and ownership, the job lock, the settlement credit, the stop check, the retained bytes
+and the operator's approvals are still checked before each signature and send. A payment command is answered within 10 seconds, or
+half of what its request has left: with the payment's own answer, or with the signed 200 answer `{"status":"held",
+"reason":"payment_in_progress"}` while the payment goes on in the host. A host lets 8 payments go on that way; one more keeps its
+command waiting. Another command for the same transaction and payer gets the same answer until the payment is done, and then its
+stored result; another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
+again just then gets it too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
+has expired: it is refused 408 `peer_expired`, unsigned, and a new command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
+
+A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
+seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's
+delegation; every check of a command but the session's end still applies. It gets the payment's stored result, the command's stored
+refusal or `payment_in_progress`, signed for the archived request. It accepts no payment, signs and sends no transaction and writes
+nothing. A command the seller has no record of is refused 503 `operation_uncertain`, or 408 `seller_session_expired` after the session.
 
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
 or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,

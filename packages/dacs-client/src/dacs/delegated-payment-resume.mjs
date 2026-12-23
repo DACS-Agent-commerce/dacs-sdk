@@ -42,11 +42,14 @@ export function resumeReadbackDue(row, now) {
 
 /**
  * The suspension to write back on purchase `row` at time `now`, or null: with no suspension stored, a chain head that stands for
- * its suspension (unanswered, or refused by the seller before broadcast) and that no act is sending gives the one it cleared.
+ * its suspension (unanswered, or refused by the seller before broadcast) and that no act is sending gives the one it cleared. An
+ * unanswered one read back as broadcast stands for none: that readback was saved together with the suspension, so a buyer act
+ * cleared it since, and the payment's answer is only asked for.
  */
 export function suspensionToRestore(row, now) {
   const p = row.state.protocol, [, head] = resumeHead(p) ?? [];
-  return !p.sellerSuspension && head && (unanswered(head) || head.refusedUnsent) && !sendingAt(head, now) ? head.resumeSuspension : null;
+  const standsFor = head && (head.refusedUnsent || (unanswered(head) && head.resumeReadback !== 'included'));
+  return !p.sellerSuspension && standsFor && !sendingAt(head, now) ? head.resumeSuspension : null;
 }
 
 /**

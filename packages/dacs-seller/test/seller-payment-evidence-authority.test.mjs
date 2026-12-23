@@ -1,6 +1,7 @@
 // Payment authority that ends while the seller host over the production wallet-session port waits on its last authority read: a
-// request whose delegation lapses, a connection the authority reader no longer approves, a settlement another job claims, and an
-// operator approval given after a long wait. The scripted node's purchase hold is lifted before any seller source module loads.
+// connection the authority reader no longer approves, a settlement another job claims, and an operator approval given after a long
+// wait. A request that lapses there with its delegation ends none: the payment it brought is accepted and finishes once. The scripted
+// node's purchase hold is lifted before any seller source module loads.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
@@ -15,8 +16,8 @@ const DELEGATION_MARGIN_MS = 4000;
 const MAX_SIGNED_LIFETIME_MS = 30_000;
 const APPROVAL_WAIT_MS = 30_000;
 const ANSWER_BOUND_MS = 10_000;
-const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
 const NOTHING = { transactionSignatures: 0, rpcSignatures: 0, rpcUncarried: 0, confirms: 0, broadcasts: 0, resends: 0, evidenceRows: 0 };
+const SENT_ONCE = { transactionSignatures: 1, rpcSignatures: 2, rpcUncarried: 0, confirms: 1, broadcasts: 1, resends: 0, evidenceRows: 1 };
 const bounded = (promise, what) => within(promise, ANSWER_BOUND_MS, what);
 
 // The claim of the world's first job, with every cut of `cuts` held and released in turn; resolves the answer and, per cut, `d`:
@@ -34,24 +35,28 @@ async function controlClaim(world, cuts) {
   return { answer: await claim, reach, job, txHash };
 }
 
-// The first job's delegated claim, signed to live `d + 3000` ms with a delegation ending `d + 4000` ms after signing.
+// The first job's delegated claim, signed to live `d + 3000` ms with a delegation ending `d + 4000` ms after signing. `claim` is the
+// host's answer to it as it came, whether or not it is signed.
 function lapsingClaim(world, job, txHash, d) {
   const endsAt = world.clock() + d + DELEGATION_MARGIN_MS;
-  return { endsAt, claim: job.claimOnWire(txHash, { delegated: true, lapse: false, lifetimeMs: d + LIFETIME_MARGIN_MS, delegationEndsAt: endsAt }) };
+  const signed = job.sign(txHash, { delegated: true, lapse: false, lifetimeMs: d + LIFETIME_MARGIN_MS, delegationEndsAt: endsAt });
+  return { endsAt, signed, claim: signed.then((request) => job.post(request)) };
 }
 
-// After a reopen with no request, then the case's own signed request sent again: nothing is signed or sent, and the same bytes are
-// refused at admission as expired.
-async function reopenAndResend(world, job, first) {
-  const before = world.counts(job.jobId), { header, text } = first.request;
+// The accepted payment whose request `lapsed` ran out in the middle of its work finished once: its evidence was signed and sent once,
+// its Deliverable once, with one credit. No answer was signed for the lapsed request. The buyer's next request reads the stored
+// result; after a reopen the lapsed request's exact bytes are refused at admission as expired. Neither signs or sends anything.
+async function assertFinishedOnce(world, job, txHash, lapsed) {
+  const answer = await lapsed.claim, effects = () => [world.counts(job.jobId), world.deliveries(job.jobId), world.settlementRows().length];
+  assert.deepEqual([answer.status, answer.body.error, answer.header], [408, 'peer_expired', null], 'nothing is signed for the lapsed request');
+  assert.deepEqual(effects(), [SENT_ONCE, 1, 1]);
+  assert.equal((await job.claim(txHash)).status, 'payment-evidenced', 'a new short request reads the stored result');
   await world.reopen();
-  assert.deepEqual(world.counts(job.jobId), before, 'a reopen with no request signs and sends nothing');
-  const again = await first.resend();
-  assert.equal(again.request, first.request, 'the same signed request');
-  assert.deepEqual([again.request.header, again.request.text], [header, text]);
-  assert.deepEqual([again.status, again.code], [408, 'peer_expired']);
-  assert.deepEqual(world.counts(job.jobId), before, 'the repeated request signs and sends nothing');
-  assert.ok(world.settlementRows().length <= 1, 'the credit is recorded at most once');
+  const request = await lapsed.signed, again = await job.post(request);
+  await request.verify({ header: again.header, status: again.status, responseBytes: Buffer.from(again.text) });
+  assert.deepEqual([again.status, again.body.error], [408, 'peer_expired'], 'the same signed request again');
+  assert.deepEqual(effects(), [SENT_ONCE, 1, 1]);
+  assert.equal((await world.work(job)).anchorError ?? null, null);
 }
 
 test('withdrawn authority prevents the next wallet signature or broadcast', { timeout: 4 * ROW_TIMEOUT_MS }, async (t) => {
@@ -66,20 +71,14 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
     assert.deepEqual([world.deliveries(control.job.jobId), world.settlementRows().length], [1, 1]);
   });
 
-  await t.test('the request lapses while the signature pass holds its last authority read', async (t) => {
+  await t.test('a request that lapses while the signature pass holds its last authority read does not stop its accepted payment', async (t) => {
     const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
-    const hold = world.holdNext(evidenceCut('signature', txHash));
-    const { endsAt, claim } = lapsingClaim(world, job, txHash, reach.signature);
-    await world.lapseAcross(hold, endsAt);
-    const answer = await claim;
-    assert.deepEqual(world.counts(job.jobId), NOTHING);
-    assert.deepEqual([answer.status, answer.code], [503, 'operation_uncertain']);
-    assert.equal(world.deliveries(job.jobId), 0);
-    assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released'], 'the approval is released once');
-    const { anchorError } = await world.work(job);
-    assert.deepEqual([anchorError.code, anchorError.message], ['peer_delegation_expired', GATE_REFUSED]);
-    await reopenAndResend(world, job, answer);
+    const hold = world.holdNext(evidenceCut('signature', txHash)), lapsed = lapsingClaim(world, job, txHash, reach.signature);
+    await hold.reached;
+    assert.deepEqual(world.counts(job.jobId), NOTHING, 'nothing is signed while the read is held');
+    await world.lapseAcross(hold, lapsed.endsAt);
+    await assertFinishedOnce(world, job, txHash, lapsed);
   });
 
   await t.test('the signature pass\'s last authority read names another chain', async (t) => {
@@ -94,21 +93,16 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
     assert.match((await world.work(job)).anchorError.code, /^tp1_/);
   });
 
-  await t.test('the request lapses while the send pass holds its read before broadcastTx', async (t) => {
+  await t.test('a request that lapses while the send pass holds its read before broadcastTx does not stop its accepted payment', async (t) => {
     const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
-    const hold = world.holdNext(evidenceCut('broadcast', txHash));
-    const { endsAt, claim } = lapsingClaim(world, job, txHash, reach.broadcast);
+    const hold = world.holdNext(evidenceCut('broadcast', txHash)), lapsed = lapsingClaim(world, job, txHash, reach.broadcast);
     await hold.reached;
     const kept = world.evidenceRows(job.jobId), atHold = world.counts(job.jobId);
-    await world.lapseAcross(hold, endsAt);
-    const answer = await claim;
-    assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 }, 'no signature of either kind after the hold, and nothing sent');
-    assert.deepEqual([answer.status, answer.code], [503, 'operation_uncertain']);
+    assert.deepEqual([atHold.transactionSignatures, atHold.broadcasts], [1, 0], 'the kept CREATE is not sent while the read is held');
+    await world.lapseAcross(hold, lapsed.endsAt);
+    await assertFinishedOnce(world, job, txHash, lapsed);
     assert.deepEqual(world.evidenceRows(job.jobId), kept, 'the kept row and its hash are unchanged');
-    assert.equal(world.deliveries(job.jobId), 0);
-    assert.equal((await world.work(job)).anchorError.code, 'outcome_unknown');
-    await reopenAndResend(world, job, answer);
   });
 
   await t.test('the send pass\'s read before broadcastTx names another chain', async (t) => {
@@ -195,16 +189,16 @@ test('a closed payment authority cannot authorize a later wallet effect', { time
     assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
   });
 
-  await t.test('the request lapses after the approval, while the signature pass holds its last authority read', async (t) => {
+  await t.test('a request that lapses after the approval, while the signature pass holds its last authority read, does not stop its accepted payment', async (t) => {
     const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('signature', txHash)), asked = world.nextAsk(job.jobId);
-    const { endsAt, claim } = lapsingClaim(world, job, txHash, d);
+    const lapsed = lapsingClaim(world, job, txHash, d);
     await approveAfterWait(world, job, asked);
-    await world.lapseAcross(hold, endsAt);
-    const answer = await claim;
-    assert.deepEqual(world.counts(job.jobId), NOTHING);
-    assert.deepEqual([answer.status, answer.code], [503, 'operation_uncertain']);
-    assert.equal((await world.work(job)).anchorError.code, 'peer_delegation_expired');
+    await hold.reached;
+    assert.deepEqual(world.counts(job.jobId), NOTHING, 'nothing is signed while the read is held');
+    await world.lapseAcross(hold, lapsed.endsAt);
+    await assertFinishedOnce(world, job, txHash, lapsed);
+    assert.equal(world.asked(job.jobId), 1, 'the operator was asked once');
   });
 });
