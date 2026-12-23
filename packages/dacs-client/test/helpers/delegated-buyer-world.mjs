@@ -298,7 +298,8 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `holdAuthority(answered = 0)`: the next `answered` authority reads of the binding answer, and every later one never does;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
- * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `endpointProofCalls()`, `host`
+ * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `setSellerBehind(ms)` (with the option
+ *   `ownClocks`: the seller's clock alone, that far behind the buyer's and the chain's; 0 sets it right again), `now()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
  * - `connector`: the buyer's pinned connector, through the front;
@@ -337,20 +338,22 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * expiry policy puts each begin scope's expiry.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
   // A paid buyer's sources come first, so the host's CREATEs bind the source the buyer verifies them with.
   let native = null;
-  const now = () => native.clock();
+  // How far the seller's clock is behind the buyer's and the chain's; with `ownClocks` the blocks carry the chain's time, not the seller's.
+  let sellerBehind = 0;
+  const now = () => native.clock() + sellerBehind;
   const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length, chainReadTimeoutMs }) : null;
   // The send control: the host's Deliverable goes through the send wallet, whose send approvals the test decides through `approval`.
   const approval = sendControl ? recordingApproval({ manual: true }) : null;
   const wallet = sendControl ? sendWallet(t, { get native() { return native; } }, approval, paidSide.sourceBinding) : null;
   const transform = sendControl?.capabilities ?? ((built) => built);
-  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
+  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...(ownClocks ? { stampedAt: (_kind, at) => at + sellerBehind } : {}), ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
     ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
   const { listing, buyerKey } = native;
@@ -573,6 +576,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     setBuyerAccessClosed: (on) => { closed = on; },
     setStopped: (on) => { stopped = on; },
     advanceBoth: (ms) => host.advance(ms),
+    setSellerBehind: (ms) => {
+      if (!ownClocks) throw new TypeError('TEST the seller has a clock of its own only with ownClocks');
+      native.setClock(now() - ms);
+      sellerBehind = ms;
+    },
     restart: () => { current.db.close(); current = open(); },
     post: (path, body) => fetchAsHost({ authority: new URL(endpoint).host })(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }),
   };
