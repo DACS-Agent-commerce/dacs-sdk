@@ -1,6 +1,7 @@
 // What the source does with a native transfer whose amount it cannot read, on the offline scripted node world: the amount is
 // unknown, never different, so a retained transfer keeps its hold. No network, chain or funds.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,4 +98,17 @@ test('a retained transfer with a readable amount is the payment or another trans
   const other = await openWorld(t, { retained: { send: '2000000001' } });
   assert.equal(await other.source.nativeTransferClaimed(other.address, other.payment), null);
   assert.deepEqual(await other.source.nativeNonceConsumer(other.address, other.payment), { hash: HASH, sameTerms: false });
+});
+
+test('a payment signed with a whole-DEM number is refused at its confirmation, before the node sees it', async (t) => {
+  const { world, source, address } = await openWorld(t);
+  const signed = (amounts) => {
+    const body = { ...content(address, { ...amounts, nonce: 1 }), from_ed25519_address: address }, hash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    return { content: body, hash, signature: { type: 'ed25519', data: world.wallet.signHex(hash) } };
+  };
+  const lease = await world.lease();
+  await assert.rejects(world.confirm(signed({ send: 2, projected: 2 })), { code: 'transfer_unreadable' });
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+  await world.release(lease);
+  assert.equal(await source.nativeTransferClaimed(address, { content: content(address, { nonce: 1 }) }), null, 'nothing was claimed for sending');
 });
