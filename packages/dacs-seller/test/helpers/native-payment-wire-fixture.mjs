@@ -123,7 +123,8 @@ let jobSequence = 0;
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  *
  * Without `walletSession`, `startHost({ dataDirectory, buildCapabilities })` (default `startSellerHost`) starts each host. With
- * `listingNotAfterMs` the Listing's validity ends `listingNotAfterMs` after `startAt`; without it the Listing has no end. With
+ * `listingNotAfterMs` the Listing's validity ends `listingNotAfterMs` after `startAt`; without it the Listing has no end. `priceDem`
+ * (default `'2.5'`) is the Listing's price. With
  * `vettedContext` (`'seller'` or `'independent'`) the seller's context provider answers a buyer's context request with the full
  * Agreement input over the presentation the request carries and both parties' Vet records, the seller's own record signed by the seller
  * or by a separate verifier; without it, with a fixed present answer. A buyer that
@@ -140,7 +141,8 @@ let jobSequence = 0;
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
-    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null, stampedAt = null, deadlineSecAfterCommit = DELEGATION_MS / 1000 + 1 } = worldOptions;
+    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null, stampedAt = null, deadlineSecAfterCommit = DELEGATION_MS / 1000 + 1,
+    priceDem = PRICE_DEM } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -164,7 +166,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey, now: clock });
   const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, startAt - 1000), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'native-payment-wire', listingVersion: 1, title: 'Native payment report', description: 'A paid report delivered through the wire handler.',
-    category: 'services.market-report', tags: ['native'], priceDem: PRICE_DEM, notBefore: startAt - 60000, deadlineSecAfterCommit,
+    category: 'services.market-report', tags: ['native'], priceDem, notBefore: startAt - 60000, deadlineSecAfterCommit,
     ...(listingNotAfterMs === undefined ? {} : { notAfter: startAt + listingNotAfterMs }) });
   delete draft.offering.deliverable.schemaUrl;
   const pinOf = (listing) => ({ listingId: listing.listingId, version: listing.listingVersion, contentHash: core.contentHash(listing) });

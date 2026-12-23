@@ -196,7 +196,8 @@ export interface AnchorWriteOnceOptions {
   metadata?: Record<string, unknown>;
   /**
    * Optional durable per-write and aggregate fee budget. The adapter reserves
-   * the confirmed fee before broadcast and counts the reservation even if the
+   * the per-write maximum before the node gets the signed write and lowers it to
+   * the confirmed fee before broadcast. It counts the reservation even if the
    * transaction is later reported failed, preventing restart/retry from
    * exceeding either retained ceiling.
    */

@@ -10,7 +10,7 @@ import {
 } from "../../src/rails/idempotency.js";
 import {
   PayDemIncludedNonceVisibilityError,
-  createPayDemRail,
+  createPayDemRail as createRail,
   payDemSettle,
 } from "../../src/rails/payDem.js";
 import {
@@ -24,6 +24,10 @@ const WALLET = `0x${"ab".repeat(32)}`;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const OTHER_TX_HASH = "34".repeat(32);
+
+/** A rail that saves every transfer; `createRail` builds one exactly as configured. */
+const createPayDemRail: typeof createRail = (config) =>
+  createRail({ journalPreparedTransfer: async () => undefined, ...config });
 
 const sdk = vi.hoisted(() => ({
   broadcast: vi.fn(),
@@ -66,7 +70,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+// The rail keeps an unanswered transfer per node and payer, so each test has its own node.
+let nodeUrl = "";
+let nodes = 0;
 beforeEach(() => {
+  nodes += 1;
+  nodeUrl = `https://node-${nodes}.test`;
   vi.clearAllMocks();
   vi.stubGlobal("fetch", vi.fn(async (_url, init: RequestInit) => {
     const request = JSON.parse(String(init.body)) as { params: [{ data: { hash: string } }] };
@@ -89,6 +98,7 @@ beforeEach(() => {
         "native",
         { nativeOperation: "send", args: [to, amountOs.toString()] },
       ],
+      gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
   }));
   sdk.confirm.mockImplementation(async (input?: {
@@ -157,7 +167,7 @@ describe("createPayDemRail nonce coordination", () => {
       : { state: "included", blockNumber: 42 });
     const journalPreparedTransfer = vi.fn(async () => undefined);
     const rail = await createPayDemFundedRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer,
     });
@@ -184,8 +194,9 @@ describe("createPayDemRail nonce coordination", () => {
     vi.setSystemTime(0);
     sdk.nodeCall.mockResolvedValue({ state: "pending" });
     const rail = await createPayDemFundedRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
+      journalPreparedTransfer: async () => undefined,
     });
     const result = rail.settle({ recipient: RECIPIENT, amount: "1" });
     const completed = vi.fn();
@@ -280,7 +291,7 @@ describe("createPayDemRail nonce coordination", () => {
       content: { ...signed.content, nonce: "7", gcr_edits: nativeSendEdits({ payer: WALLET, payee: RECIPIENT, amount: "1" }) },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -295,7 +306,7 @@ describe("createPayDemRail nonce coordination", () => {
     const nonceVisible = deferred<void>();
     sdk.waitForNonce.mockReturnValue(nonceVisible.promise);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -327,7 +338,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("keeps the included payment final when nonce visibility delays evidence catch-up", async () => {
     sdk.waitForNonce.mockRejectedValue(new Error("nonce read timed out"));
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -350,7 +361,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -366,7 +377,7 @@ describe("createPayDemRail nonce coordination", () => {
   ])("rejects a confirmation with %s before broadcast", async (_case, confirmation) => {
     sdk.confirm.mockResolvedValue(confirmation);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -390,7 +401,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer,
     });
@@ -419,7 +430,7 @@ describe("createPayDemRail nonce coordination", () => {
     }));
     const journalPreparedTransfer = vi.fn(async () => undefined);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer,
     });
@@ -441,7 +452,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.nonce = 8;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -454,7 +465,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("uses independent signed-hash inclusion even if transport metadata is unrelated", async () => {
     sdk.broadcast.mockResolvedValue({ response: { hash: OTHER_TX_HASH } });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -480,7 +491,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -496,7 +507,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.from = `0x${"ef".repeat(32)}`;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -509,7 +520,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("fails closed on unavailable fork state even without a debit ceiling", async () => {
     sdk.getNetworkInfo.mockResolvedValue({ forks: {} });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -533,7 +544,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("refuses to broadcast a transfer without a signed nonce", async () => {
     sdk.transfer.mockResolvedValue({ hash: TX_HASH, content: {} });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -565,14 +576,12 @@ describe("createPayDemRail nonce coordination", () => {
             amountOs: "1000000000",
             denomination: "os",
             maxTotalDebitOs: "2000000000",
-            confirmedTotalDebitOs: "2000000000",
-            confirmedRecordFeeOs: "1000000000",
             network: "demos",
           });
           return { response: { hash: TX_HASH } };
         });
         const rail = await createPayDemRail({
-          rpc: "https://node.test",
+          rpc: nodeUrl,
           secret: "test-secret",
           network: "demos",
           maxTotalDebitOs: 2_000_000_000n,
@@ -590,7 +599,7 @@ describe("createPayDemRail nonce coordination", () => {
     }
   });
 
-  it("journals validated immutable transfer facts immediately before broadcast", async () => {
+  it("journals validated immutable transfer facts before the node confirms them", async () => {
     const order: string[] = [];
     const journalPreparedTransfer = vi.fn(async (prepared) => {
       order.push("journal");
@@ -601,19 +610,22 @@ describe("createPayDemRail nonce coordination", () => {
         payer: "ab".repeat(32),
         payee: "cd".repeat(32),
         amountOs: "1000000000",
-        confirmedTotalDebitOs: "2000000000",
-        confirmedRecordFeeOs: "1000000000",
         denomination: "os",
         network: "demos",
         maxTotalDebitOs: "2000000000",
       });
+    });
+    const confirm = sdk.confirm.getMockImplementation()!;
+    sdk.confirm.mockImplementation(async (signed) => {
+      order.push("confirm");
+      return confirm(signed);
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
       return { response: { hash: TX_HASH } };
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       network: "demos",
       maxTotalDebitOs: 2_000_000_000n,
@@ -623,7 +635,7 @@ describe("createPayDemRail nonce coordination", () => {
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
     ).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: 42 });
-    expect(order).toEqual(["journal", "broadcast"]);
+    expect(order).toEqual(["journal", "confirm", "broadcast"]);
     expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
@@ -632,7 +644,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("defaults the journalled network and result chainId to demos when the rail has no network", async () => {
     const journalled: Array<{ network: string }> = [];
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
       journalPreparedTransfer: async (prepared) => {
@@ -649,8 +661,8 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("supports a per-settlement journal and rechecks its fence beside broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
-      rpc: "https://node.test",
+    const rail = await createRail({
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
     });
@@ -674,8 +686,8 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("keeps the settlement generation and prepared-transfer fences current through broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
-      rpc: "https://node.test",
+    const rail = await createRail({
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
     });
@@ -706,6 +718,7 @@ describe("createPayDemRail nonce coordination", () => {
     expect(order).toEqual([
       "generation-fence",
       "journal",
+      "generation-fence",
       "prepared-transfer-fence",
       "generation-fence",
       "broadcast",
@@ -714,7 +727,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("fails before signing when configured and per-settlement journals conflict", async () => {
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer: async () => undefined,
     });
@@ -732,7 +745,7 @@ describe("createPayDemRail nonce coordination", () => {
       throw new Error("journal-fsync-failed");
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
       journalPreparedTransfer,
@@ -754,7 +767,7 @@ describe("createPayDemRail nonce coordination", () => {
       .mockResolvedValueOnce({ state: "pending" })
       .mockResolvedValueOnce({ state: "included", blockNumber: 42 });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer,
       inclusionTimeoutMs: 100,
@@ -774,7 +787,7 @@ describe("createPayDemRail nonce coordination", () => {
     sdk.broadcast.mockReturnValue(new Promise<never>(() => undefined));
     sdk.nodeCall.mockImplementation(() => new Promise<never>(() => undefined));
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer: async () => undefined,
       inclusionTimeoutMs: 20,
@@ -797,7 +810,7 @@ describe("createPayDemRail nonce coordination", () => {
     sdk.broadcast.mockReturnValue(new Promise<never>(() => undefined));
     sdk.nodeCall.mockResolvedValue({ state: "not_found" });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       journalPreparedTransfer: async () => undefined,
       inclusionTimeoutMs: 20,
@@ -817,11 +830,12 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("enforces the confirmed maximum total debit before broadcast", async () => {
     const config = {
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 1_500_000_000n,
+      journalPreparedTransfer: async () => undefined,
     };
-    const rail = await createPayDemRail(config);
+    const rail = await createRail(config);
     config.maxTotalDebitOs = 3_000_000_000n;
 
     await expect(
@@ -832,7 +846,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("enforces a per-payment ceiling on a long-lived uncapped rail", async () => {
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -846,7 +860,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("does not let a per-payment ceiling exceed the retained rail ceiling", async () => {
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
     });
@@ -861,7 +875,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("rejects a non-bigint debit ceiling at the JavaScript boundary", async () => {
     await expect(createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: "3000000000",
     } as unknown as Parameters<typeof createPayDemRail>[0])).rejects.toThrow(
@@ -875,7 +889,7 @@ describe("createPayDemRail nonce coordination", () => {
     delete confirmed.response.data.transaction.content.transaction_fee;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -888,7 +902,7 @@ describe("createPayDemRail nonce coordination", () => {
 
   it("accepts a capped post-fork transaction within the explicit ceiling", async () => {
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
     });
@@ -904,7 +918,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.amount = 1;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 1_000_000_001n,
     });
@@ -920,7 +934,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.amount = 2;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -947,7 +961,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -996,7 +1010,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
     });
@@ -1018,7 +1032,7 @@ describe("createPayDemRail nonce coordination", () => {
     };
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -1036,7 +1050,7 @@ describe("createPayDemRail nonce coordination", () => {
       confirmed.response.data.gas_operation = gasOperation;
       sdk.confirm.mockResolvedValue(confirmed);
       const rail = await createPayDemRail({
-        rpc: "https://node.test",
+        rpc: nodeUrl,
         secret: "test-secret",
         maxTotalDebitOs: 3_000_000_000n,
       });
@@ -1051,14 +1065,14 @@ describe("createPayDemRail nonce coordination", () => {
   it("rejects an accessor debit ceiling without invoking it", async () => {
     let reads = 0;
     const config = {
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       get maxTotalDebitOs(): bigint | undefined {
         reads += 1;
         return reads === 1 ? 1_500_000_000n : undefined;
       },
     };
-    await expect(createPayDemRail(config)).rejects.toThrow(/must be stable data/);
+    await expect(createRail(config)).rejects.toThrow(/must be stable data/);
     expect(reads).toBe(0);
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
@@ -1066,7 +1080,7 @@ describe("createPayDemRail nonce coordination", () => {
   it("rejects a proxied rail config without invoking property traps", async () => {
     let reads = 0;
     const config = new Proxy({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     }, {
       get(target, property, receiver) {
@@ -1074,7 +1088,7 @@ describe("createPayDemRail nonce coordination", () => {
         return Reflect.get(target, property, receiver);
       },
     });
-    await expect(createPayDemRail(config)).rejects.toThrow(/must be stable data/);
+    await expect(createRail(config)).rejects.toThrow(/must be stable data/);
     expect(reads).toBe(0);
     expect(sdk.connect).not.toHaveBeenCalled();
   });
@@ -1085,7 +1099,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.data[1].args[1] = "1";
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -1112,6 +1126,7 @@ describe("createPayDemRail nonce coordination", () => {
           "native",
           { nativeOperation: "send", args: [RECIPIENT, 1] },
         ],
+        gcr_edits: nativeSendEdits({ payer: WALLET, payee: RECIPIENT, amount: 1 }),
       },
     });
     sdk.confirm.mockResolvedValue({
@@ -1146,7 +1161,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 1_500_000_000n,
     });
@@ -1162,7 +1177,7 @@ describe("createPayDemRail nonce coordination", () => {
     confirmed.response.data.transaction.content.transaction_fee.network_fee = 1;
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -1181,7 +1196,7 @@ describe("createPayDemRail nonce coordination", () => {
     };
     sdk.confirm.mockResolvedValue(confirmed);
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -1217,7 +1232,7 @@ describe("createPayDemRail nonce coordination", () => {
       },
     });
     const rail = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       maxTotalDebitOs: 3_000_000_000n,
     });
@@ -1425,7 +1440,7 @@ describe("payDemSettle requires a prepared-transfer journal unless the caller al
     payee: `did:demos:agent:${"cd".repeat(32)}`, expectedPayee: RECIPIENT,
     jobId: "unjournaled-rail", phaseIndex: 0,
   } as const;
-  const unjournaledRail = () => createPayDemRail({ rpc: "https://node.test", secret: "test-secret" });
+  const unjournaledRail = () => createRail({ rpc: nodeUrl, secret: "test-secret" });
 
   it("payDemSettle refuses a rail built without a prepared-transfer journal before any transfer", async () => {
     const rail = await unjournaledRail();
@@ -1490,13 +1505,14 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
   function confirmWith(edits: unknown, fee = { network_fee: DEM.toString(), rpc_fee: DEM.toString(), additional_fee: "0" }) {
     sdk.confirm.mockImplementation(async (input?: { hash: string; content: Record<string, unknown> }) => {
       const signed = input ?? await sdk.transfer(RECIPIENT, AMOUNT);
+      const { gcr_edits: _signedEdits, ...content } = signed.content;
       return { response: { data: { transaction: { hash: signed.hash, content: {
-        ...signed.content, transaction_fee: fee, ...(edits === undefined ? {} : { gcr_edits: edits }),
+        ...content, transaction_fee: fee, ...(edits === undefined ? {} : { gcr_edits: edits }),
       } } } } };
     });
   }
   const railWith = (maxTotalDebitOs?: bigint, journalPreparedTransfer?: (prepared: unknown) => Promise<void>) =>
-    createPayDemRail({ rpc: "https://node.test", secret: "test-secret", network: "demos",
+    createPayDemRail({ rpc: nodeUrl, secret: "test-secret", network: "demos",
       ...(maxTotalDebitOs === undefined ? {} : { maxTotalDebitOs }),
       ...(journalPreparedTransfer === undefined ? {} : { journalPreparedTransfer }) });
 
@@ -1509,7 +1525,7 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
     // 300 DEM - (amount + networkFeeOs) = 249 DEM, the observed balance.
     expect(300n * DEM - AMOUNT - BigInt(result.networkFeeOs!)).toBe(249n * DEM);
     expect(prepared).toEqual([expect.objectContaining({
-      confirmedTotalDebitOs: (AMOUNT + DEM).toString(), confirmedRecordFeeOs: (2n * DEM).toString(), maxTotalDebitOs: (AMOUNT + DEM).toString(),
+      maxTotalDebitOs: (AMOUNT + DEM).toString(),
     })]);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
