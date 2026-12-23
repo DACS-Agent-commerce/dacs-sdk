@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 import { loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+import { nodeTransactionAnswer, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { createPurchaseService, verifyDealPassive, OperationError } = await import('../src/index.mjs');
@@ -253,6 +254,18 @@ test('a CREATE that failed or is not included yet is unavailable', async () => {
   }
   Object.assign(w.node, { listed: true });
   assert.deepEqual(await ask(w), verified(w));
+});
+
+test('a CREATE whose signed reference block the node returns only in attrs verifies, and is unavailable when that value is not proven', async () => {
+  const w = await stoppedAt('broadcast'), signed = signedInstead(w, { change: (content) => { Object.assign(content, { amount: '0', reference_block: 5 }); } });
+  const served = nodeTransactionAnswer(signed, { blockNumber: 7 });
+  assert.deepEqual([Object.hasOwn(served.content, 'reference_block'), served.attrs.reference_block], [false, 5]);
+  w.node.created = [served];
+  assert.deepEqual(await ask(w), verified(w, signed.hash));
+  for (const [name, answer] of Object.entries(unprovedReferenceBlocks(served, 5))) {
+    w.node.created = [{ ...served, ...answer }];
+    assert.deepEqual(await ask(w), unavailable(w, w.id), name);
+  }
 });
 
 test('unreadable or conflicting records are unavailable', async () => {
