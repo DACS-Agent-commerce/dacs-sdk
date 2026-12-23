@@ -8,6 +8,11 @@ const FUNCTION_OPCODE = /^(Function|PureFunc|AggStep|AggFinal|AggValue|AggInvers
 // Virtual tables (including pragma_*() and ALTER TABLE checks) compile and run
 // SQL while the statement runs, so EXPLAIN cannot show the functions they call.
 const VIRTUAL_TABLE_OPCODE = /^V(Begin|Check|Column|Create|Destroy|Filter|InitIn|Next|Open|Rename|Update)$/;
+// Text without SQL that SQLite skips: whitespace, byte order marks, semicolons and comments.
+// A comment opener with nothing after it stays, because SQLite reads it as a syntax error.
+const EMPTY_TEXT = /^(?:[ \t\n\f\r][\t-\r ]*|[;\ufeff]|--[^\n]*|\/\*(?!$)[^]*?(?:\*\/|$))+/;
+// SQLite reads up to the first NUL.
+const withoutEmptyText = sql => sql.split('\0', 1)[0].replace(EMPTY_TEXT, '');
 const REFUSED_PROGRAM = 'SQL callbacks, virtual tables or unrecognized function opcodes are unsupported by the statement guard';
 const REFUSED_BINDINGS = 'named bindings with accessors or proxies are unsupported by the statement guard';
 const REFUSED_ITERATOR = 'an iterator whose own next is not a function is unsupported by the statement guard';
@@ -177,7 +182,12 @@ function install(db) {
     };
   }
   database.prepare = function (...args) {
-    check(); const result = guardedPrepare(this, ...args); owners.set(result, this); return result;
+    check();
+    // The same refusal as newer Node versions, see exec below.
+    if (callbacks.length && typeof args[0] === 'string' && !withoutEmptyText(args[0])) {
+      throw Object.assign(new TypeError('the SQL text contains no statement'), { code: 'ERR_INVALID_ARG_VALUE' });
+    }
+    const result = guardedPrepare(this, ...args); owners.set(result, this); return result;
   };
   for (const method of ['function', 'aggregate']) {
     if (typeof database[method] !== 'function') continue;
@@ -193,9 +203,13 @@ function install(db) {
     if (callbacks.length === 0 || checking || typeof sql !== 'string') return exec.call(this, sql);
     // SQLite itself finds statement boundaries, including CREATE TRIGGER
     // bodies and quoted semicolons. Never pass a whole batch after one check.
+    // Text without SQL must not reach prepare: newer Node versions throw there,
+    // older ones return a statement that is unsafe to collect before close.
     let remaining = sql;
     while (remaining.length) {
       check();
+      remaining = withoutEmptyText(remaining);
+      if (!remaining.length) break;
       const next = guardedPrepare(this, remaining);
       let sourceSQL;
       try { sourceSQL = next.sourceSQL; }
@@ -206,7 +220,8 @@ function install(db) {
       }
       if (!sourceSQL) break;
       execute(() => exec.call(this, sourceSQL), this, sourceSQL);
-      remaining = remaining.slice(sourceSQL.length);
+      // After a statement, native exec also skips a vertical tab.
+      remaining = remaining.slice(sourceSQL.length).replace(/^[\t-\r ]+/, '');
     }
   };
   installed = true;
