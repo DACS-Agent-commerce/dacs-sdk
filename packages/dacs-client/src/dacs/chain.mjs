@@ -90,9 +90,9 @@ const demosAddressOrNull = (value) => {
 // - The status is confirmed or failed, as demosHistory.ts reads it. A failed
 //   row is never proof that its nonce was taken and is skipped before anything
 //   else in it is read.
-// - The payer is read as observePayDemTransferCore reads it:
-//   from_ed25519_address when present, else from (a present one that is
-//   unreadable is not replaced by from). A readable other payer is skipped.
+// - The payer is from_ed25519_address when present, else from (a present one
+//   that is unreadable is not replaced by from). The row only names a hash to
+//   read back, and that read needs the field. A readable other payer is skipped.
 //   An unreadable payer may be the wallet, so it is 'unknown' (a known
 //   fail-closed trade-off: anyone paying the wallet from such a key keeps
 //   that page unknown).

@@ -224,11 +224,15 @@ async function send(session, handoff) {
   return { cause, report: await service.reportWalletResult({ ...auth, walletError: cause.message, walletErrorCode: cause.code }) };
 }
 
+// A payment held back because a node gave no clear answer. The purchase stays approved and the next call goes on with it.
+const HELD_HANDOFF = ['listing_recheck_unavailable', 'network_identity_unverified'];
+
 async function settle(session, operation) {
   const { input, service, auth } = session;
   const verify = () => service.verifyDeal({ accountId: input.accountId, ...auth });
   if (operation.status === 'settled_verified') return { result: await verify() };
   const handoff = await offer(session, operation);
+  if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
   const sent = handoff?.payload ? await send(session, handoff) : null;
   const result = await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;

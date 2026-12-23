@@ -613,4 +613,24 @@ test('a wallet error with nothing issued does not free the wallet once the payme
   assert.equal((await w.reportWalletError(p)).operation.status, 'payment_handoff');
   const cancelled = await cancel(w, p);
   assert.deepEqual([cancelled.cancelled, cancelled.operation.status], [false, 'payment_uncertain']);
+  assert.equal(cancelled.message, `Not cancelled: nothing shows that this payment was never sent. ${p.operationId} is read back only (get_purchase_status, verify_deal); nothing is ever resent.`);
+});
+
+test('a retained transfer is finished by another one only when the node names the account that owns it', async (t) => {
+  const { w, p } = await issued(t, 'TEST-competing-owner');
+  await w.sendRecorded(p, { hash: A });
+  w.node.set(p, { hash: B, mode: 'executed' });
+  const { content } = w.native.transaction, owner = content.from_ed25519_address;
+  const finish = () => w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: A, consumedByHash: B });
+  const row = () => w.durable.get(intentKeyOf(A)), before = await row();
+  for (const answer of [undefined, null, '', OTHER_PAYER]) {
+    if (answer === undefined) delete content.from_ed25519_address;
+    else content.from_ed25519_address = answer;
+    await assert.rejects(finish(), code('readback_unverified'), String(answer));
+    assert.deepEqual(await row(), before, String(answer));
+  }
+  content.from_ed25519_address = owner;
+  assert.equal((await finish()).consumedByHash, B);
+  assert.equal((await row()).stage, 'failed');
+  assert.equal(w.sends(), 0);
 });
