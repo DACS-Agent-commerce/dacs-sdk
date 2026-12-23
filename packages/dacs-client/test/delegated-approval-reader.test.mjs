@@ -16,10 +16,15 @@ const { openDatabase, transaction, isUniqueViolation } = await import('./helpers
 const { createCoordinateStore, createDelegatedPurchaseApprovalReader, createPurchaseChallenges, createPurchaseOperations, PURCHASE_STATE_SCHEMA } = await import('../src/index.mjs');
 const { createPurchaseService, PURCHASE_TERMINAL_STATUSES } = await import('../src/purchases.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+const { OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs');
+const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
+const { bindHostStop } = await import('../src/host-stop.mjs');
 
 const ACCOUNT = 'TEST-buyer', PURPOSE = 'TEST-approve', ORIGIN = 'https://portal.invalid', IDENTITY = 'f'.repeat(64), AMOUNT_OS = '1000000000';
 const NO_PURCHASE = `pur_${'0'.repeat(16)}`, HOUR_MS = 3_600_000, HANDOFF_SECRET = 'TEST-approval-reader-secret-000000000000';
 const DOMAIN = { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY };
+const AGREEMENT_MODE = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION };
 const binding = Object.freeze({ profile: { chainIdentity: IDENTITY }, recordDigest: 'a'.repeat(64) });
 const closed = (code) => ({ current: false, code });
 const later = (ms) => new Date(Date.now() + ms).toISOString();
@@ -47,22 +52,21 @@ function store(t) {
     // A purchase the wallet signed the session delegation of. Its window was moved once, so its two deadlines differ.
     purchase: () => {
       const terms = { approvalExpiresAt: later(HOUR_MS), buyer: { wallet: wallet.address }, seller: { claim: 'TEST-seller', payee: `0x${'b'.repeat(64)}` }, network: 'testnet', rail: 'demos-native:DEM', domain: DOMAIN,
-        listing: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, price: { amount: '1', amountOs: AMOUNT_OS } };
+        listing: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, price: { amount: '1', amountOs: AMOUNT_OS }, protocol: AGREEMENT_MODE };
       const protocol = { stage: 'identity', sessionBegin: { approvalSnapshot: { purchaseId: 'TEST-first-comparison' } }, sessionDelegation: { payload: { sessionPublicKey: 'a'.repeat(64) }, message: 'TEST-message', signature: 'TEST-delegation' } };
       return ops.createIdempotent({ accountId: ACCOUNT, kind: 'purchase', idempotencyKey: `TEST-${keys++}`, request: {}, status: 'agreement_pending', terms, termsHash: contentHash(terms), state: { protocol }, expiresAt: later(2 * HOUR_MS) }).operation.id;
     },
-    // The service records the wallet's approval; its Listing read after that fails, which leaves the purchase approved.
+    // The service records the wallet's approval; the payment lane it needs after that refuses, which leaves the purchase approved.
     approve: async (id) => {
       ops.transition(id, 'agreement_pending', 'awaiting_approval');
       const { listing, price, seller } = ops.get(ACCOUNT, id).terms, token = ops.handoffTokenFor(id);
-      let offline = false;
-      const verifier = { verify: async () => { if (offline) throw new Error('TEST the Listing cannot be read'); return { transactable: true, checks: [], contentHash: listing.contentHash, price, payee: seller.payee }; } };
-      const service = createPurchaseService({ db, ops, store: adapter, coordinates: createCoordinateStore({ db }), verifier, challenges: createPurchaseChallenges({ db, store: adapter, origin: ORIGIN, purpose: PURPOSE, ttlMs: HOUR_MS }),
-        accounts: { listWallets: () => [] }, purposes: { APPROVE_PURCHASE: PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN }, stopped: () => false, feeCeilingOs: '50000000000',
-        chain: { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n } });
+      const stopped = () => false, verifier = { verify: async () => ({ transactable: true, checks: [], contentHash: listing.contentHash, price, payee: seller.payee }) };
+      const protocol = bindHostStop({ available: true, recheckCommitment: async () => {}, withNativePaymentLane: async () => { throw new Error('TEST the payment lane refuses'); } }, stopped);
+      const service = createPurchaseService({ db, ops, protocol, store: adapter, coordinates: createCoordinateStore({ db }), verifier, challenges: createPurchaseChallenges({ db, store: adapter, origin: ORIGIN, purpose: PURPOSE, ttlMs: HOUR_MS }),
+        accounts: { listWallets: () => [] }, purposes: { APPROVE_PURCHASE: PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN }, stopped,
+        chain: { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }) } });
       const challenge = await service.issueApprovalChallenge({ operationId: id, token, address: wallet.address });
-      offline = true;
-      await assert.rejects(service.approve({ operationId: id, token, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) }), /TEST the Listing cannot be read/);
+      await assert.rejects(service.approve({ operationId: id, token, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) }), /TEST the payment lane refuses/);
       assert.equal(ops.get(ACCOUNT, id).status, 'approved');
     },
   };
