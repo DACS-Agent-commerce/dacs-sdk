@@ -331,7 +331,8 @@ stores or signs the payment, and it saves the signed hash and nonce before the
 node gets the transfer. After claiming execution,
 the buyer never signs again. Once the signed deadline has passed, an order
 can end unpaid only if the wallet confirms that sending never began, also
-when the signed hash was saved. Once sending began the hold stays. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+when the signed hash was saved. Once sending began the hold stays. See
+[The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
 
 When sending began, or the wallet cannot confirm that it never began, and a
 check still cannot confirm the saved transfer after the signed deadline, the
