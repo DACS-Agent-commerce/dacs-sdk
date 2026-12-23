@@ -1,0 +1,75 @@
+// The payments buyers reported for this seller's orders whose amount the node gives in no readable form, kept so that an operator
+// can check each transfer on the chain and settle it with the buyer. The records decide nothing: no payment, delivery or hold
+// reads them. Each order has one file, named by the SHA-256 of its job id, `{ jobId, payments }` with each payment
+// `{ txHash, code, firstSeenAt, lastSeenAt }` in the order first seen. Only the holder of the order's job lock writes it.
+import { createHash } from 'node:crypto';
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { isCanonicalJobId } from '@kynesyslabs/dacs';
+import { readFileUpTo, replaceFile, syncDirectory } from '../devnet-demo/durable-file.mjs';
+import { initHistory } from './effect-history.mjs';
+
+/** The directory of the records, in the seller's durable directory. */
+export const PAYMENTS_TO_CHECK_DIRECTORY = 'payments-to-check';
+/** The payment intake's reason for an included transfer whose amount cannot be read, and the only code a record holds. */
+export const AMOUNT_UNREADABLE = 'demos-amount-unreadable';
+/** The most payments one order's record holds; one reported after that is not kept. */
+export const PAYMENTS_PER_ORDER = 8;
+
+// A payment seen again is written again only this long after its last write, so frequent asks do not write each time.
+const LAST_SEEN_STEP_MS = 3_600_000;
+const RECORD_MAX_BYTES = 4_096;
+const TX_HASH = /^[0-9a-f]{64}$/;
+
+const recordName = (jobId) => `${createHash('sha256').update(jobId).digest('hex')}.json`;
+const hasFields = (value, names) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join() === names;
+const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
+const isPayment = (value) => hasFields(value, 'code,firstSeenAt,lastSeenAt,txHash') && typeof value.txHash === 'string' && TX_HASH.test(value.txHash)
+  && value.code === AMOUNT_UNREADABLE && isTime(value.firstSeenAt) && isTime(value.lastSeenAt) && value.firstSeenAt <= value.lastSeenAt;
+
+/** Returns the record `{ jobId, payments }` that `bytes` of the file `name` hold, or null when they are not a valid record of that file's order. */
+export function parsePaymentsToCheck(bytes, name) {
+  if (bytes.length > RECORD_MAX_BYTES) return null;
+  let record;
+  try { record = JSON.parse(bytes.toString('utf8')); } catch { return null; }
+  return hasFields(record, 'jobId,payments') && isCanonicalJobId(record.jobId) && recordName(record.jobId) === name
+    && Array.isArray(record.payments) && record.payments.length > 0 && record.payments.length <= PAYMENTS_PER_ORDER
+    && record.payments.every(isPayment) && new Set(record.payments.map(({ txHash }) => txHash)).size === record.payments.length ? record : null;
+}
+
+async function readPayments(path, name) {
+  let bytes;
+  try { bytes = await readFileUpTo(path, RECORD_MAX_BYTES); } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const record = parsePaymentsToCheck(bytes, name);
+  if (record === null) throw new Error(`${path} is not a valid record of payments to check`);
+  return record.payments;
+}
+
+/**
+ * Keeps in `directory` (created with its first record; its parent must exist) that the payment `txHash` (64 lowercase hex) of order
+ * `jobId` was seen at `at` with an unreadable amount. It writes for a payment not kept yet, and for a kept one at most once an
+ * hour, each time in one synced step; past PAYMENTS_PER_ORDER it keeps no further payment. Throws on a filesystem error and on a
+ * file that is not a valid record, which it leaves as it is.
+ */
+export async function recordPaymentToCheck({ directory, jobId, txHash, at }) {
+  const name = recordName(jobId), path = join(directory, name);
+  const payments = await readPayments(path, name);
+  const kept = payments.find((payment) => payment.txHash === txHash);
+  if (kept ? at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return;
+  const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, lastSeenAt: at } : payment))
+    : [...payments, { txHash, code: AMOUNT_UNREADABLE, firstSeenAt: at, lastSeenAt: at }];
+  await initHistory(directory);
+  await replaceFile(path, `${JSON.stringify({ jobId, payments: next })}\n`);
+}
+
+/** Removes the record of order `jobId` from `directory`, once its payment is verified; does nothing without one. Throws on any other filesystem error. */
+export async function removePaymentsToCheck({ directory, jobId }) {
+  try { await unlink(join(directory, recordName(jobId))); } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  await syncDirectory(directory);
+}

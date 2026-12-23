@@ -40,9 +40,9 @@ async function retainedCreate(world) {
   return tx;
 }
 
-/** The content of a native transfer of 5 by the world's wallet at `nonce`. */
-const transferContent = (world, nonce) => ({ type: 'native', from: world.wallet.address, to: `0x${'d'.repeat(64)}`, amount: 5, nonce, timestamp: 1_900_000_000_000,
-  data: ['native', { nativeOperation: 'send', args: [`0x${'d'.repeat(64)}`, 5] }] });
+/** The content of a native transfer of 5 OS by the world's wallet at `nonce`. */
+const transferContent = (world, nonce) => ({ type: 'native', from: world.wallet.address, to: `0x${'d'.repeat(64)}`, amount: '5', nonce, timestamp: 1_900_000_000_000,
+  data: ['native', { nativeOperation: 'send', args: [`0x${'d'.repeat(64)}`, '5'] }] });
 
 /** A retained native transfer by the world's wallet at nonce 3. */
 async function retainedTransfer(world) {

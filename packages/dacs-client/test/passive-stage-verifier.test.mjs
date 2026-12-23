@@ -205,6 +205,7 @@ test('a diagnostic projection, a foreign stage proof and a mismatched chain iden
     ['the body amount', { content: { amount: '1000000000' } }],
     ['the body amount as an OS number', { content: { amount: 1000000000 } }],
     ['the body send argument amount', { content: { data: ['native', { nativeOperation: 'send', args: ['TEST-payee', '1000000000'] }] } }],
+    ['the body send argument amount as a number', { content: { data: ['native', { nativeOperation: 'send', args: ['TEST-payee', Number(PRICE_OS)] }] } }],
     ['the body hash', { body: { hash: OTHER_HASH } }],
     ['the body status', { body: { status: 'pending' } }],
     ['the body block', { body: { blockNumber: BLOCK + 1 } }],
@@ -224,12 +225,18 @@ test('unused needs a confirmed other transaction at the reserved nonce with acco
   const { counts } = takerReads(taken.world, taken.operation);
   assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: TAKER, chainIdentity: IDENTITY } });
   assert.deepEqual(counts, { networkIdentity: 1, observePassiveTransfer: 1, getTransaction: 1, getAddressNonce: 1, findTransferAtNonce: 1 });
+  const sendOf = (amount) => ['native', { nativeOperation: 'send', args: ['TEST-payee', amount] }];
+  const wholeDem = await paidWorld(t, proven);
+  takerReads(wholeDem.world, wholeDem.operation, { content: { amount: 1, data: sendOf('1000000000') } });
+  assert.equal((await wholeDem.ask()).status, 'unused', 'content.amount as a whole number of DEM names the send\'s own amount');
   const cases = [
     ['the purchase\'s own payment under another hash', proven, (world, operation) => takerReads(world, operation, { payee: operation.terms.seller.payee, amountOs: PRICE_OS })],
     ['an unreadable taker', proven, (world, operation) => takerReads(world, operation, { observation: { status: 'unavailable', reason: 'TEST-unreadable' } })],
     ['a taker whose read rejects', proven, (world, operation) => { takerReads(world, operation); world.chain.observePassiveTransfer = async () => { throw new Error('TEST-read-failed'); }; }],
     ['a taker whose body did not execute', proven, (world, operation) => takerReads(world, operation, { body: { status: 'failed' } })],
     ['a taker whose body amount differs from its observation', proven, (world, operation) => takerReads(world, operation, { content: { amount: PRICE_OS } })],
+    ['a taker whose send gives its amount as a number of OS', proven, (world, operation) => takerReads(world, operation, { content: { data: sendOf(1000000000) } })],
+    ['a taker whose send gives its amount as a whole number of DEM', proven, (world, operation) => takerReads(world, operation, { content: { data: sendOf(1) } })],
     ['a taker whose body pays another address than its observation', proven, (world, operation) => takerReads(world, operation, { content: { to: world.wallet.address } })],
     ['a merely advanced nonce', proven, (world, operation) => takerReads(world, operation, {}, { slot: { status: 'not-found' } })],
     ['the default setting', { reported: null }, (world, operation) => takerReads(world, operation)],

@@ -443,7 +443,8 @@ test('a payment is not cancelled while another write of its payer is not read ba
   assert.equal((await cancel(w, p)).cancelled, true);
 });
 
-for (const [name, prepared, signed] of [['state the amount in whole DEM', 2, 2], ['state an amount nobody can read', '2500000000', 'TEST-amount']]) {
+for (const [name, prepared, signed] of [['state the amount in whole DEM', 2, 2], ['state an amount nobody can read', '2500000000', 'TEST-amount'],
+  ['state the amount as a number, which names no unit', '2500000000', 2500000000]]) {
   test(`signed bytes that ${name} count as the payment`, async (t) => {
     const { w, p } = await issued(t), coordinates = w.coordinates.get(p.operationId), { payload } = coordinates;
     const paying = (amount) => ({ ...payload.content, from: w.wallet.address, from_ed25519_address: w.wallet.address, amount, data: ['native', { nativeOperation: 'send', args: [payload.content.to, amount] }] });
