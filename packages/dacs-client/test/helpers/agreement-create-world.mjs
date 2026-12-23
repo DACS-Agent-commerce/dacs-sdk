@@ -20,7 +20,7 @@ const { createPurchaseOperations } = await import('../../src/host/purchase-ops.m
 const { createCoordinateStore } = await import('../../src/index.mjs');
 const { createPurchaseService } = await import('../../src/purchases.mjs');
 const { createPurchaseWalletBridge } = await import('../../src/purchase/wallet-bridge.mjs');
-const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
+const { createProtocolPurchases, createSellerRequestRecords, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { NATIVE_AGREEMENT_PAYMENT, nativeAgreementPaymentConfig } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
 const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../../src/devnet-demo/commitment-consumer.mjs');
@@ -81,7 +81,7 @@ function signedAgreement(buyer, seller, jobId) {
 export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-agreement-create-')));
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), node = scriptedNode(), artifacts = new Map();
-  const world = { buyer, node, host: { questions: 0, answer: () => true }, wallet: { requests: 0, outcome: 'answers' }, clock: { skewMs: 0 }, stop: { on: false }, bridgeFor: undefined, onPut: undefined };
+  const world = { buyer, node, host: { questions: 0, answer: () => true }, wallet: { requests: 0, outcome: 'answers' }, clock: { skewMs: 0 }, stop: { on: false }, bridgeFor: undefined, onPut: undefined, onLock: undefined };
   const now = () => Date.now() + world.clock.skewMs, stopped = () => world.stop.on;
   const expected = { network: NETWORK, chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: ENDPOINT, transportAuthority: 'TEST-owner' };
   const context = { network: NETWORK, endpoint: ENDPOINT, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
@@ -125,7 +125,8 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     const db = openDatabase(join(directory, 'purchases.sqlite')), store = { transaction, isUniqueViolation };
     const file = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), ...(journalId ? { mode: 'open', expectedJournalId: journalId } : { mode: 'create' }) });
     journalId = file.journalId;
-    const journal = { ...file, put: async (key, value) => { await world.onPut?.(key, value); return file.put(key, value); } };
+    const journal = { ...file, put: async (key, value) => { await world.onPut?.(key, value); return file.put(key, value); },
+      withWalletLock: (key, work) => { world.onLock?.(key); return file.withWalletLock(key, work); } };
     const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now: () => Date.now(), fetchImpl: node.fetch,
       transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: async () => ({ context: { ...context }, release() {} }) } });
     const ops = createPurchaseOperations({ db, store, handoffSecret: 'TEST-agreement-create-secret-0000000000', handoffTtlMs: 24 * WINDOW_MS, now }), coordinates = createCoordinateStore({ db, now });
@@ -150,6 +151,8 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
   const row = (id) => open.ops.get(ACCOUNT, id);
   const planOf = async (id) => (await open.file.entries()).find(([key, plan]) => key.startsWith('sr2/adapter/') && plan.logicalAddress === `dacs3:agreement:${row(id).terms.protocol.jobId}`)?.[1];
   return Object.assign(world, {
+    directory,
+    get journalId() { return journalId; },
     reopen: () => { close(); open = start(); },
     get journal() { return open.journal; }, get ops() { return open.ops; }, get db() { return open.db; }, packagedBridge, row, planOf,
     events: (id, type) => open.ops.history(id).filter((event) => event.type === type).map(({ data }) => data),
@@ -157,7 +160,9 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     cancel: (id) => open.service.cancel({ accountId: ACCOUNT, operationId: id }),
     // The host's own release of an ended purchase's unsent plan.
     retire: (id) => open.service.retireUnsentAgreementPlan({ accountId: ACCOUNT, operationId: id }),
-    recheck: async (id) => (await open.service.protocolRecheck({ operationId: id, token: open.ops.handoffTokenFor(id) })).operation,
+    recheck: async (id, extra = {}) => (await open.service.protocolRecheck({ operationId: id, token: open.ops.handoffTokenFor(id), ...extra })).operation,
+    setAdmission: setPurchaseAdmission,
+    suspend: (id, cause = 'seller_stopped') => createSellerRequestRecords({ db: open.db, ops: open.ops, transaction, holder: { get: () => row(id), set() {} }, now }).suspend(cause),
     // The saved window ends one millisecond ago on both clocks; the row still says agreement_pending.
     passWindow: (id) => { open.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1).toISOString(), id); },
     purchase: () => {
