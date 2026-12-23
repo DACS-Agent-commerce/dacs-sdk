@@ -2,7 +2,7 @@
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { reserveEffectRequest, wireOperationBinding, wireRequestHash, type WireRequestPayload } from "./envelope.js";
-import { inspectWireOperation, journalStore, lapsedAttempts, MAX_EFFECT_ATTEMPTS, type WireEffect, type WireRequestJournal } from "./journal.js";
+import { inspectWireOperation, journalStore, journalTime, lapsedAttempts, MAX_EFFECT_ATTEMPTS, type WireEffect, type WireRequestJournal } from "./journal.js";
 import { fail, isUint } from "./validate.js";
 
 const OWN_ATTEMPT_DOMAIN = "dacs-seller-own-attempt:v1:";
@@ -21,7 +21,7 @@ export interface AcceptedRequestResume { readonly request: WireRequestPayload; r
  * attempt for it, under the same binding, and must have ended with no outcome or have run out its lease at `now`. Else, and once half of
  * MAX_EFFECT_ATTEMPTS ran out their lease (the rest is kept for the buyer), it answers null. It reads no request age: that was checked when
  * the request was accepted. Reading reserves nothing. `reserve()` takes the next attempt as any later request would, once per attempt, and
- * throws `seller_effect_pending` (503) when another one came first. The effect it returns grants a recovery, never a first run.
+ * throws `seller_effect_pending` (503), having recorded nothing, when another one came first or the lease still runs by the journal's clock. The effect it returns grants a recovery, never a first run.
  */
 export function resumeAcceptedRequest(journal: WireRequestJournal, accepted: WireRequestPayload, now: number): AcceptedRequestResume | null {
   const latest = () => {
@@ -34,7 +34,8 @@ export function resumeAcceptedRequest(journal: WireRequestJournal, accepted: Wir
   if (lapsedAttempts(journal, accepted) >= MAX_EFFECT_ATTEMPTS / 2) return null;
   const request = ownAttemptRequest(accepted, view.attempt + 1);
   const reserve = () => {
-    if (latest()?.attempt !== view.attempt) fail("seller_effect_pending", 503);
+    const current = latest();
+    if (current?.attempt !== view.attempt || (current.state === "pending" && journalTime(journal) < current.leaseUntil)) fail("seller_effect_pending", 503);
     return reserveEffectRequest(request, journalStore(journal));
   };
   return Object.freeze({ request, reserve });

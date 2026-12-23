@@ -15,18 +15,18 @@ const FIRST_WAIT_MS = 60_000, LONGEST_WAIT_MS = 3_600_000;
 /**
  * Builds the pass over the open payments of one host. `commands` is its kept payment commands (seller-delegated-command.mjs
  * keptPaymentCommands), `finishAccepted` its handler's, `wire` and `agent` the handler's, and `trackWork(start)` starts the pass as the
- * host's own work, which the host waits for before it closes. The returned function starts a pass, unless one runs, and resolves when it
- * has ended; it never rejects. One payment is finished at a time. The host's stop ends the pass before its next payment, and inside a
- * payment before its next signature or send.
+ * host's own work, which the host waits for before it closes. `hostClosing()` is true once the host's close began. The returned function starts a pass, unless one runs, and resolves when it
+ * has ended; it never rejects. One payment is finished at a time. The host's stop
+ * or close ends the pass before its next payment, and inside a payment before its next signature or send.
  */
-export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork }) {
+export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork, hostClosing = () => false }) {
   const finished = new Set(), waits = new Map();
   let running = null;
   const assertRunning = () => {
     const stop = readStopPredicate(wire.stopped);
-    if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+    if (stop.stopped || hostClosing()) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
   };
-  // The agent's recovery with a claim that also ends with the host's stop.
+  // The agent's recovery with a claim that also ends with the host's stop or close.
   const recover = ({ transport, ...input }) => agent.reconcileTransport({ ...input, ownRun: true, transport: { ...transport, claim: () => {
     const claimed = transport.claim();
     return Object.freeze({ ...claimed, check: () => { assertRunning(); claimed.check(); } });

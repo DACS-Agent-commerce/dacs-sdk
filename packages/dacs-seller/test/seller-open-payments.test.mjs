@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
   PAYMENT_ANSWER_WAIT_MS, POINTS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
 
@@ -24,9 +25,9 @@ async function until(what, holds, timeoutMs = 60_000) {
   }
 }
 // Records what the seller's own finish did on every start of the host: the problem it read for each open payment (null for none), how many
-// runs it started and how many ended.
+// runs it started and how many ended. A run waits for `seen.hold` once it has its attempt.
 function watched() {
-  const seen = { problems: [], runs: 0, ended: 0 };
+  const seen = { problems: [], runs: 0, ended: 0, hold: null };
   return { seen, onAgent: (agent) => {
     const { openDeliveryProblem, reconcileTransport } = agent;
     agent.openDeliveryProblem = async (jobId) => {
@@ -36,6 +37,7 @@ function watched() {
     agent.reconcileTransport = async (input) => {
       if (input.ownRun !== true) return reconcileTransport(input);
       seen.runs++;
+      await seen.hold;
       try { return await reconcileTransport(input); } finally { seen.ended++; }
     };
   } };
@@ -43,7 +45,15 @@ function watched() {
 // A paid order whose Deliverable is on chain, while the seller's clock jumped over the lease that its result is recorded under: the work
 // stopped with the payment open, and the buyer's only command was answered that it is in progress.
 async function stoppedWorld(t, options = {}) {
-  const { seen, onAgent } = watched(), w = await fencedWorld(t, { onAgent, ...options }), sent = w.pay('first');
+  const { seen, onAgent } = watched(), { capabilities = (built) => built, ...rest } = options;
+  // Runs `afterSignature()` once, when the seller's key has signed the delivery evidence and nothing has recorded that signature yet.
+  const signing = { afterSignature: null };
+  const withSigner = (built) => capabilities({ ...built, signer: { ...built.signer, sign: (bytes) => {
+    const signature = built.signer.sign(bytes);
+    if (signing.afterSignature && Buffer.from(bytes).toString('utf8').startsWith(ARTIFACT_SEPARATORS.SettlementEvidence)) { const act = signing.afterSignature; signing.afterSignature = null; act(); }
+    return signature;
+  } } });
+  const w = await fencedWorld(t, { onAgent, ...rest, capabilities: withSigner }), sent = w.pay('first');
   await w.held.reached;
   w.advance(PAYMENT_ANSWER_WAIT_MS);
   await assertInProgress(w, await sent);
@@ -52,7 +62,7 @@ async function stoppedWorld(t, options = {}) {
   await until('the delivery stops', () => w.agent().durableSessionOf(w.s.jobId)?.deliveryHold !== undefined);
   await pause(200);
   assert.deepEqual([w.effects(), attempts(w), w.counts.evidenceSignatures], [DELIVERED_ONLY, [null], 1], 'delivered, with no evidence signed for it');
-  return { ...w, seen };
+  return { ...w, seen, signing };
 }
 const finished = (w) => until('the seller finishes the payment', () => attempts(w).at(-1)?.status === 200);
 // Sweeps until the payment is finished, as the host does every minute: a sweep that comes while an earlier one still looks starts nothing.
@@ -73,6 +83,7 @@ async function sweepLooks(w) {
 const assertFinishedOnce = (w) => {
   assert.deepEqual(w.effects(), ONE_OF_EACH);
   assert.equal(w.counts.evidenceSignatures, BOTH_SIGNED, 'each evidence was signed once');
+  assert.equal(w.native.counts.resends, 0, 'nothing was sent again');
 };
 const assertStillOpen = (w, effects = DELIVERED_ONLY, signatures = 1) => {
   assert.deepEqual([w.effects(), w.counts.evidenceSignatures], [effects, signatures]);
@@ -123,21 +134,39 @@ test('two sweeps at once sign once', LONG, async (t) => {
 });
 async function sweepsDone(w) { await w.sweep(); await pause(300); }
 
-for (const order of ['sweep first', 'question first']) {
-  test(`a sweep and a question at once sign once, ${order}`, LONG, async (t) => {
-    const w = await stoppedWorld(t);
-    w.advance(PAST_LEASE_MS);
-    const both = order === 'sweep first' ? [w.sweep(), w.pay('asked')] : [w.pay('asked'), w.sweep()];
-    const answer = await both[order === 'sweep first' ? 1 : 0];
-    assert.equal(answer.status, 200, answer.text);
-    await finished(w);
-    await sweepsDone(w);
-    assertFinishedOnce(w);
-    assert.deepEqual(attempts(w), [{ status: null }, { status: 200 }]);
-    await assertReceipt(w, await w.pay('later'));
-    assertFinishedOnce(w);
-  });
-}
+test('a question while a sweep finishes the payment is answered that it is in progress, and one signature is made', LONG, async (t) => {
+  const w = await stoppedWorld(t);
+  w.advance(PAST_LEASE_MS);
+  let release;
+  w.seen.hold = new Promise((resolve) => { release = resolve; });
+  t.after(release);
+  await until('the sweep has its attempt', () => { void w.sweep(); return w.seen.runs === 1; });
+  assert.deepEqual(attempts(w), [{ status: null }, null]);
+  await assertInProgress(w, await w.pay('asked'));
+  release();
+  await finished(w);
+  assertFinishedOnce(w);
+  assert.deepEqual(attempts(w), [{ status: null }, { status: 200 }]);
+  await assertReceipt(w, await w.pay('later'));
+  assertFinishedOnce(w);
+});
+
+test('a sweep while a question finishes the payment starts nothing, and one signature is made', LONG, async (t) => {
+  const w = await stoppedWorld(t);
+  w.advance(PAST_LEASE_MS);
+  const asked = w.pay('asked');
+  await until('the question has its attempt', () => attempts(w).length === 2);
+  await sweepsDone(w);
+  const answer = await asked;
+  assert.equal(answer.status, 200, answer.text);
+  await finished(w);
+  await sweepsDone(w);
+  assert.equal(w.seen.runs, 0);
+  assertFinishedOnce(w);
+  assert.deepEqual(attempts(w), [{ status: null }, { status: 200 }]);
+  await assertReceipt(w, await w.pay('later'));
+  assertFinishedOnce(w);
+});
 
 test('a payment whose delivery is not on chain stays open, and the seller delivers nothing on its own', LONG, async (t) => {
   const { seen, onAgent } = watched(), world = await expiryWorld(t, { onAgent }), w = { ...world, seen };
@@ -163,7 +192,7 @@ test('a seller that dies right after it signed the delivery evidence signs no ot
   const w = await stoppedWorld(t);
   w.advance(PAST_LEASE_MS);
   let back = null;
-  inOwnRun(w, () => w.counts.evidenceSignatures === BOTH_SIGNED, () => { back = crashHere(w); });
+  w.signing.afterSignature = () => { back = crashHere(w); };
   await w.sweep();
   await until('the seller dies', () => back !== null && w.seen.ended === 1);
   back();
@@ -191,19 +220,21 @@ test('delivery evidence that was sent before the stop is only read back', LONG, 
 const STOPS = {
   'a KILL file': (w) => { const kill = join(w.native.dataDirectory, 'KILL'); writeFileSync(kill, ''); return () => rmSync(kill); },
   'a lost lease': (w) => { w.advance(PAST_LEASE_MS); return () => {}; },
+  'the host\'s close': (w) => { const closed = w.native.host().close(); return async () => { await closed; await w.restart(); }; },
 };
-// Runs the seller's own finish until `act` stops it once `signatures` evidence signatures exist, and undoes the stop.
+// Runs the seller's own finish until `act` stops it, before the delivery evidence is signed or right before its CREATE is, and undoes the stop.
 async function stopOwnRun(w, act, signatures) {
   w.advance(PAST_LEASE_MS);
   let undo = null;
-  inOwnRun(w, () => w.counts.evidenceSignatures === signatures, () => { undo = act(w); });
+  const stop = () => { undo = act(w); };
+  if (signatures === BOTH_SIGNED) w.beforeCreate(stop); else inOwnRun(w, () => true, stop);
   await w.sweep();
   await until('the run stops', () => undo !== null && w.seen.ended === 1);
   assertStillOpen(w, DELIVERED_ONLY, signatures);
-  undo();
+  await undo();
 }
 for (const [stop, act] of Object.entries(STOPS)) {
-  test(`${stop} right before the signature of the delivery evidence stops the seller's own finish, and a later sweep signs once`, LONG, async (t) => {
+  test(`${stop} before the signature of the delivery evidence stops the seller's own finish, and a later sweep signs once`, LONG, async (t) => {
     const w = await stoppedWorld(t);
     await stopOwnRun(w, act, 1);
     w.advance(PAST_LEASE_MS);

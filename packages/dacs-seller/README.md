@@ -2303,12 +2303,13 @@ command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
 A payment the seller accepted can stay open: its delivery is on chain, but the work stopped before its evidence or its answer was stored,
 and the buyer's session is over. The host finishes such a payment itself, once it listens and with every sweep, after the attempt's lease
 has run out (`src/dacs/seller-open-payments.mjs`). It goes through the recovery a payment command uses, with the same reservation, claim,
-job lock, approval and journals, one payment at a time. It never pays, delivers or sends anything again. It signs the delivery evidence
-only when the payment and exactly this order's Deliverable are read back from the chain and its own records show that no such evidence was
-ever signed, approved or sent. Evidence that may have been signed is only read back. A record that is missing, unreadable or from an
-earlier version proves nothing. Whatever is not clear stays open for the buyer's next command. The operator's stop and a lost lease are
-checked before the signature and the send. A run that did not finish waits a minute before the next, then twice as long each time, up to an
-hour. The seller uses at most half of the operation's attempts that end by a lapsed lease; the rest stay for the buyer.
+job lock, approval and journals, one payment at a time. It never pays, delivers or sends anything again, a CREATE of another order
+included. It signs the delivery evidence only when the payment and exactly this order's Deliverable are read back from the chain and its
+own records show that no such evidence was ever signed, approved or sent. Evidence that may have been signed is only read back. A record
+that is missing, unreadable or from an earlier version proves nothing. Whatever is not clear stays open for the buyer's next command. The
+operator's stop, the host's close and a lost lease are checked before the signature and the send. A run that did not finish waits a minute
+before the next, then twice as long each time, up to an hour. The seller uses at most half of the operation's attempts that end by a
+lapsed lease; the rest stay for the buyer.
 
 A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
 seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's

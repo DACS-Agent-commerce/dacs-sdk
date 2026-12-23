@@ -650,15 +650,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // Deliverable and no payment evidence is signed or sent, and the delivery evidence only when `first`: proven never signed before.
   const ownFinish = new AsyncLocalStorage();
   const ownFinishRefused = (reason) => new SellerAgentError('seller_own_finish_refused', reason, 503);
-  // Signs the delivery evidence. The session keeps, before the signature, that one is made: a later own finish then only reads back.
+  // Signs the delivery evidence. The session keeps, right before the key signs, that a signature is made: a later own finish then only
+  // reads back. A run that a check refuses before that keeps nothing.
   const signDeliveryEvidence = (session, bytes) => {
     const own = ownFinish.getStore(), bytesHash = sha256Hex(bytes), kept = session.deliveryEvidenceSigning;
-    const recheck = own ? () => { heldFor(session.jobId)(); } : undefined;
     if (own && (!own.first || (kept && (own.signing === undefined || kept.bytesHash !== bytesHash)))) throw ownFinishRefused('this delivery evidence may have been signed before');
-    recheck?.();
-    if (own) own.signing = true;
-    if (!kept) { session.deliveryEvidenceSigning = { bytesHash }; persist(session); }
-    return sign(bytes, { jobId: session.jobId, resumesAfterStop: true, ...(recheck ? { recheck } : {}) });
+    return sign(bytes, { jobId: session.jobId, resumesAfterStop: true, ...(own ? { recheck: () => { heldFor(session.jobId)(); } } : {}), beforeSignature: () => {
+      if (own) own.signing = true;
+      if (!session.deliveryEvidenceSigning) { session.deliveryEvidenceSigning = { bytesHash }; persist(session); }
+    } });
   };
   function recordPhase(session, index, invokedAt, result, write = true) {
     const contextDelta = structuredClone(result.contextDelta ?? {});
@@ -2261,7 +2261,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if(!session.deliveryEvidenceWork){
         if(own&&!own.first)return held('the delivery evidence may have been signed before');
         session.deliveryEvidenceWork={address,evidenceHash:ready.evidenceHash};persist(session);
-        read=await nativeArtifactAnchor.publish({logicalAddress:address,artifact:evidence,artifactKind:'SettlementEvidence',authorize:heldFor(session.jobId),authorizeSigning:heldFor(session.jobId),...evidencePass});
+        read=await nativeArtifactAnchor.publish({logicalAddress:address,artifact:evidence,artifactKind:'SettlementEvidence',...(own?{resend:false}:{}),authorize:heldFor(session.jobId),authorizeSigning:heldFor(session.jobId),...evidencePass});
       }else{
         if(session.deliveryEvidenceWork.address!==address||session.deliveryEvidenceWork.evidenceHash!==ready.evidenceHash)return held('retained delivery evidence work differs from the verified Deliverable');
         // Only a seller that publishes delivery evidence may send its retained CREATE again,

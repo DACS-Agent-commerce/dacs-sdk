@@ -72,6 +72,18 @@ describe("resumeAcceptedRequest", () => {
     expect(wire.resumeAcceptedRequest(j.journal, accepted, Number.NaN)).toBeNull();
   });
 
+  it("records nothing when the journal's clock fell back before the lease's end, and takes the attempt later", () => {
+    const j = openJournal();
+    j.reserve();
+    j.lapse();
+    const resumed = j.resume()!;
+    j.state.now -= 1;
+    expect(() => resumed.reserve()).toThrowError(expect.objectContaining({ code: "seller_effect_pending", status: 503 }));
+    expect(reservationsIn(j.directory)).toHaveLength(1);
+    j.state.now += 1;
+    expect(j.resume()!.reserve()).toMatchObject({ state: "recover", attempt: 1 });
+  });
+
   it("stops once half of the operation's attempts ran out their lease, so a buyer's request still recovers it", () => {
     const j = openJournal();
     j.reserve();

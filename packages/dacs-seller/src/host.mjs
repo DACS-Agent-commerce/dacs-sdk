@@ -710,10 +710,10 @@ export async function startSellerHost(options) {
         sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
+    const hostClosing = () => closeCalled || phases.phase() === 'closed';
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
-      delegatedCommands, trackPaymentWork: contextWork.track, hostClosing: () => closeCalled || phases.phase() === 'closed', publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
-    // Accepted payments that nobody asks about any more: finished one at a time, once the host listens and with every sweep.
-    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track });
+      delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
