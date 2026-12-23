@@ -645,6 +645,25 @@ describe("remote PostgreSQL wallet authority boundary", () => {
     },
   );
 
+  it("refuses a not-held answer to a settlement", async () => {
+    const local = await serverV2();
+    const remote = await createDacsRemoteWalletSpendAuthorityV2({
+      policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(),
+      authorityId: local.authorityId, epoch: local.epoch,
+      witnessVerificationKey: local.verificationKey, allowInsecureLoopback: true,
+      fetch: async (input, init) => {
+        const response = await local.handler(new Request(input, init));
+        const body = await response.json() as { result: unknown };
+        return Response.json({ ...body, result: "not-held" });
+      },
+    });
+    await local.authority.reserve(reservation());
+    await expect(remote.reconcile(reservation(), {
+      disposition: "settled", evidenceHash: "d".repeat(64),
+      debits: [{ asset: "ASSET", purpose: "service", amount: "25" }],
+    })).rejects.toMatchObject({ reasonCode: "wallet-spend-authority-reconcile-invalid" });
+  });
+
   it("uses V2 current-head proofs for reserve, current, begin, settle, reconcile and inspect", async () => {
     const tokenFilePath = await tokenFile();
     const local = await serverV2();

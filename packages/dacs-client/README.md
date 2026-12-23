@@ -213,6 +213,22 @@ The native payment lane readback: `nativePaymentLaneRead({ operationId, token, k
 - It resolves `{ record: { readback: true, retained: { stage, hash, nonce } } }`: the retained Agreement CREATE's lane, with no top-level `stage`, `hash` or `nonce`, so a wallet guard reader does not take it as a second send. `nonce` is the CREATE's own nonce, not the payment's. A lane that no longer holds that CREATE rejects `wallet_fenced`; another lane key rejects `wallet_lane_mismatch`. It says nothing about the chain's current state or the payment.
 - It also rejects `not_found` for an unknown purchase or a missing or expired handoff token, `buyer_access_closed` when the host gave no buyer access capability and a native seller commitment is configured or recorded on the purchase, and `dacs_protocol_unavailable` when protocol purchases, or the protocol's native payment readback, are not configured. The service's chain identity read rejects `network_identity_unverified` when the RPC reports no chain identity. A build that pins no chain identity for the network fails the binding comparison before that read, so it is refused `native_payment_lane_unverified`, never `network_identity_unpinned`.
 
+When a DEM payment with a reported hash remains unconfirmed past the
+deadline in the signed Agreement, `verifyDeal` adds `verification.unconfirmedPayment`.
+It contains `code` (`pay-dem-unconfirmed-after-deadline`), `txHash` and `message`.
+The status and portal evidence views show the same object and use its message
+as the next step. This applies when the transfer cannot be found or its nonce
+cannot be read. The purchase status and verification outcome keep their values.
+
+> Your payment was sent but can't be confirmed yet. Don't pay again. Your wallet stays locked. Check again with this transaction hash.
+
+The purchase service uses its clock in milliseconds, normally `Date.now()`.
+When verification records that the deadline has passed for this hash, a
+restart or clock rollback keeps that fact. Status and portal reads alone
+do not write it. Use `verifyDeal` or `protocolRecheck` to check the same
+hash again. A later proof can still settle the payment. Held purchase
+actions continue to show diagnostic guidance.
+
 Payment recovery: `protocolRecheck` on a native protocol purchase at `payment_handoff`, `payment_uncertain` or `broadcast_reported` that is not yet verified first recovers its payment from the buyer's own records, then continues as before. It reads the wallet journal and the chain only; it never signs, sends, approves or issues a wallet guard.
 - A saved transaction hash with a stored report of it (`broadcast_reported` or `reported_hash_replaced`) is verified as it is.
 - With no saved hash, the protocol's `readIssuedPaymentForHandoff(operation)` reads the wallet journal for the transfer the handoff saved (payer, nonce, payee, amount). An issued transfer, also one the transport withheld at its last check, is attached with the source `retained-native-journal`, only where no hash is saved yet; a hash saved meanwhile wins and is the one verified.

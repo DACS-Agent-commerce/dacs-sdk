@@ -69,9 +69,9 @@ the save.
 
 Until the node's record shows that transfer as executed or failed, no rail of the
 process signs another transfer for the same payer and node URL. The rail reads the
-record only once the node gives the transfer's status as included. When the status
-itself says failed, the record is not read and the payer stays held until the
-process restarts. The next `settle`
+record once the node gives the transfer's status as included or failed, with its
+block. A failed status frees the payer only when the record binds this transfer
+and says failed too. The next `settle`
 looks the transfer up first and, without a clear result, throws a transient error
 that names the hash; nothing is signed. The rail keeps this in memory only. After
 a restart it is not known, so a direct caller must check its own journal before it
@@ -325,6 +325,19 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
+With the SDK's own rail, the dacs-node buyer takes its wallet hold before it
+stores or signs the payment, and it saves the signed hash and nonce before the
+node gets the transfer. After claiming execution,
+the buyer never signs again. Once the signed deadline has passed, an order
+can end unpaid only if the wallet confirms that sending never began. A
+possible checkpoint keeps the hold. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+
+When a check still cannot confirm the saved transfer after the signed
+deadline, the buyer track stays `indeterminate`. Its reason is
+`pay-dem-unconfirmed-after-deadline`. The service shows the saved hash,
+and the buyer can check the same transfer again. An executed transfer
+can settle on a later check. No second signature or broadcast is needed.
+
 The default observer reads the amount from the native send itself
 (`content.data[1].args[1]`). Canonical decimal text there is that many OS, and
 `content.amount` must name the same amount, as OS text, as an OS number or as a
@@ -360,7 +373,7 @@ which the seller's deployment check accepts next to 61b8e75:
 
 | Behaviour | Source |
 |---|---|
-| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
+| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced there; later nodes answer it, with the block, for a failed row. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
 | A failure of the node's own status lookup is answered `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk hands back only `response`. The Demos adapter's write wait reads exactly that answer as no information for that poll, like a transport failure, so it still reads the row in the same poll and keeps polling to its deadline. Other `error` answers, such as `Missing or invalid 'hash' field` or `Unknown message`, still stop the write as `demos-write-unresolved`. | `src/libs/network/routines/nodecalls/getTransactionStatus.ts` at e6af8f4 |
 | A transaction record's `status` is `confirmed`, `failed` or `pending`. | `src/utilities/constants.ts` (`TRANSACTION_STATUS`) |
 | `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail and the default observer accept both, beside the send's own amount as decimal text. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
@@ -406,7 +419,7 @@ shapes before treating another deployment as compatible.
 
 A bound terminal failed record maps to `permanent`, as §9.5.9's failure modes
 require for a transaction that reaches terminal `failed` on-chain. The SDK takes
-`failed` from the transaction record, because the status index never reports it,
+`failed` from the transaction record, also when the status index reports it,
 and preserves `permanent` through the rail result and the durable outcome. The
 proof is an authenticated node observation under the rail's existing trust
 model; the bridge refuses a malformed or mismatched proof. Failure

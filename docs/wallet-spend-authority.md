@@ -66,16 +66,18 @@ has no record for the payment. The hold uses `x402BuyerUnsignedIntentHash()` to 
 terms before signing; the stored settlement intent still binds the signed bytes.
 A retry with stored input and no carried permit reconciles without sending.
 
-`balance-unavailable` means the authority could not read the balance. It is not a
-refusal: the x402 and DEM buyer tracks take no hold and try the purchase again
-until its deadline. Every other denied reason, including a balance that was read
-and is too low, ends the purchase. The DEM track checks that the balance can be
-read before it stores the payment's input, so it waits with nothing signed. It
-does not check again after that. If the balance is unreadable when the hold is
-asked for, no hold is granted, the transfer is not broadcast and the purchase
-stops for an operator. It never signs another transfer by itself. A custom DEM
-rail asks for the hold before signing, so there the purchase stops with nothing
-signed.
+`balance-unavailable` means the authority could not read the balance, and
+`concurrency-limit` means that other purchases hold the wallet. Both can pass
+without an operator. With the SDK's own DEM rail the buyer track asks for the
+hold before it stores or signs the payment. When it is denied for one of these
+two reasons, nothing is stored, signed or held, and the purchase asks again until
+its order's deadline. With a custom DEM rail the track looks for both before it
+stores the payment, waits the same way, and asks for the hold before it signs. If
+the hold is then denied, for whatever reason, that purchase stops for an operator
+with nothing signed. The x402 buyer track waits for `balance-unavailable` only:
+`concurrency-limit` ends its purchase, with nothing signed. Every other denied
+reason, including a balance that was read and is too low, ends the purchase on
+both tracks with nothing signed.
 
 If a process fails after `beginEffect()`, the reservation remains charged at its
 worst case. Lease expiry does not release it or authorize another effect.
@@ -83,6 +85,63 @@ worst case. Lease expiry does not release it or authorize another effect.
 accepts an exact finalized settlement or authoritative absence proof. For an
 absence it passes the authenticator the stored hold's generation and expiry, and
 the release applies only while both are still the stored ones.
+
+## The hold of a DEM payment
+
+With the SDK's own rail the buyer reserves the authorised maximum before it
+stores the payment input. The buyer then claims execution in its database.
+The rail checks the worker's fence and claims the signature on the wallet
+reservation. Once the signature is claimed, a second buyer database cannot
+retake this reservation.
+
+Before the buyer saves the signed hash and nonce, the wallet records that the
+checkpoint may exist. The buyer never saves the signed transfer itself. It
+checks any planned nonce and calls `beginEffect()` before giving the transfer
+to the node for confirmation. The broadcast has its own fence check.
+
+**A late worker cannot send.** The wallet checks the owner, generation, stage
+and lease in the transaction that records the start of sending. The preparation
+steps check the same permit. A new hold has a new generation.
+
+**A hold that never began can end.** After lease expiry, a buyer can claim
+`not-invoked` with evidence from `payDemUnbegunHoldEvidenceHash()`. The
+evidence binds the reservation id and the reason for release. A worker can
+retake a reservation released for `retake` under a new generation until a
+signature is claimed. Release for `unpaid` ends it for good. A live lease,
+a possible checkpoint, a start of sending or a failed read prevents release.
+An authority using the buyer database also checks for a saved checkpoint.
+
+**The deadline comes from the signed Agreement.** The buyer uses SQLite time
+in milliseconds. It remembers a passed deadline in its database even if the
+clock moves back. A forward jump can end the wait early. It cannot grant a
+late worker permission to send.
+
+- A waiting order ends with `pay-dem-deadline-passed-unpaid` once the
+  deadline has passed and its wallet confirms release or no hold.
+- If a worker stops after claiming execution but before saving a signed
+  transfer, the buyer keeps checking without signing again. The order can
+  end unpaid once the deadline and lease have passed and the authority
+  confirms release. An unclear answer leaves it open.
+- If the wallet records a possible checkpoint but the buyer cannot finish
+  saving it, the hold can remain unresolved indefinitely. Once sending
+  begins, the SDK requires proof of execution to settle the hold.
+
+### A payment still unconfirmed after its deadline
+
+When a check of a saved transfer remains indeterminate past the signed
+deadline, the SDK buyer reports `pay-dem-unconfirmed-after-deadline`.
+This includes a transfer the node cannot find and one without a readable
+nonce. The payment stays open and the wallet stays held. A later check
+can still settle the payment on proof of execution.
+
+The buyer service's `getOrderStatus(jobId)` includes `unconfirmedPayment`
+with `code`, `txHash` and this `message`:
+
+> Your payment was sent but can't be confirmed yet. Don't pay again. Your wallet stays locked. Check again with this transaction hash.
+
+A host using the coordinator directly can read the same fields with
+`loadDacsPayDemUnconfirmedPaymentV1(database, orderStatus)`. The hash
+comes from the saved checkpoint. Checking again sends no payment.
 
 ## Durable stores
 
@@ -218,10 +277,9 @@ runtime user that owns the secret files:
    executed from the policy wallet to the agreed payee for the exact amount,
    with the fee the chain record shows, and it keeps one claim per transfer in
    its data directory's `transfers/` folder, so a transfer settles one hold even
-   across restarts. Only a payment found this way ends a DEM hold. The buyer
-   signs a DEM payment, saves its hash and nonce, takes and begins the hold at
-   the authorised maximum, and only then gives the signed payment to the node to
-   confirm. At reserve the lane records the wallet's next account nonce, and the
+   across restarts. Once sending began, only a payment found this way ends a DEM
+   hold. See [The hold of a DEM payment](#the-hold-of-a-dem-payment).
+   At reserve the lane records the wallet's next account nonce, and the
    buyer refuses to give the node a payment for that hold signed with any other
    nonce. If a DEM
    payment may have been sent and is not found, the buyer's Demos wallet stays
@@ -282,7 +340,8 @@ the DEM lane. In each case the hold stays.
   payee. That nonce paid for something else, and the wallet key should be
   treated as in use elsewhere.
 - `wallet-spend-dem-held-until-payment-found`: the service was asked to release
-  a DEM hold. It stays until its payment is found.
+  a DEM hold whose sending began, or without the evidence of a hold that never
+  began. It stays until its payment is found.
 - `wallet-spend-dem-transfer-mismatch`: the transfer the buyer named does not
   move the hold's amount from the policy wallet to the hold's payee, or does
   not carry the hold's recorded nonce.
@@ -297,6 +356,8 @@ again in any of them, and no other purchase should start from this wallet:
   broadcast. The hold stays and the buyer looks for the transfer.
 - `pay-dem-prepared-transfer-pending`: the node does not show the transfer as
   executed. The hold stays and the buyer keeps looking for the transfer.
+  After the deadline the SDK buyer reports `pay-dem-unconfirmed-after-deadline`
+  for this open payment.
 - `pay-dem-prepared-transfer-invalid`: the node shows the transfer as failed or
   with other facts. The hold stays and the purchase stops for an operator.
 - `pay-dem-absence-not-accepted`: the host's own `reconcile` answered that there
@@ -305,8 +366,9 @@ again in any of them, and no other purchase should start from this wallet:
 - `pay-dem-earlier-transfer-unresolved`: an earlier transfer of this purchase was
   set aside without being found. The purchase stops for an operator.
 
-A `pay-dem` hold that was released before is not taken again: a new reservation
-for the same payment is refused with `wallet-spend-released`. While a DEM
+A `pay-dem` hold that was released is taken again only when it was ended for
+`retake`. Otherwise a new reservation for the same payment is refused with
+`wallet-spend-released`. While a DEM
 transfer or a record write of a wallet was saved for the node and is not found, or
 a DEM transfer is recorded as failed, each later Demos write of that wallet fails
 with `demos-write-unresolved` and is not sent. A saved entry without a transaction
