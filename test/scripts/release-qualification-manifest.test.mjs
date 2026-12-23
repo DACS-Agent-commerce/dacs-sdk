@@ -29,7 +29,7 @@ const INSTALL_SECONDS = 900;
 const FINAL_INSTALL_SECONDS = 300;
 // Two real installs, a real native build from headers and a real final registry install.
 const CONSUME_INTEGRATION_TIMEOUT_MS = 1_500_000;
-const VERSION = "0.1.0-alpha.1";
+const VERSION = "0.1.0-alpha.2";
 const TEST_RUN_KINDS = ["r1", "r2", "plugin-regression:http-mcp", "plugin-regression:stdio"];
 const SDK_NAMES = packages.map(({ name }) => name);
 const EDGE_MAPS = ["dependencies", "optionalDependencies", "peerDependencies"];

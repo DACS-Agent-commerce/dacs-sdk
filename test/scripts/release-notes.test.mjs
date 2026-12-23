@@ -13,7 +13,7 @@ import { consumerPackages } from "../../scripts/release-consumer-commands.mjs";
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const collapse = text => text.replace(/\s+/g, " ");
-const notesSource = read("docs/releases/0.1.0-alpha.1.md");
+const notesSource = read("docs/releases/0.1.0-alpha.2.md");
 const notes = collapse(notesSource);
 const policy = JSON.parse(read("scripts/release-policy.json"));
 const POLICY_NAMES = policy.packages.map(({ name }) => name);
@@ -35,7 +35,8 @@ const EARLY_CLAIM = /qualification (?:has )?passed|has been qualified|release is
 const CODE_TOKENS = [...GATED_JOBS, "npm-prerelease-gated", "qualification_manifest", "qualification_manifest_sha256",
   "consumer-without-native", "consumer-with-native", "without-native", "with-native", "next", "main", "files", "indeterminate",
   "engines", "runtime_unsupported", "reconcile", "settle", "purchase-resume-target-missing", "cancel", "verify_deal", "release", "off",
-  "account", "payment_uncertain", "payment_mismatch", "broadcast_reported", "invalid_observation"];
+  "account", "payment_uncertain", "payment_mismatch", "broadcast_reported", "invalid_observation",
+  "paid-write-limit-unsupported"];
 // Reviewed plain-prose words that hold a hyphen, dot, underscore or digit, or stand before a package word. Same review.
 const PROSE_WORDS = ["a", "the", "core", "five", "installed", "internal", "native", "neither", "present", "registry", "resolved",
   "runtime", "separate", "transitive", "caller-supplied", "dry-run", "file-checked", "file-policy", "fixed-price",
@@ -359,7 +360,7 @@ test("the release notes and the three TP-1 texts name only reviewed names, and a
 
 // The payment recovery section. Each check below is a function of the notes' text, like the checks above.
 const RECOVERY = "Payment recovery rules and known limits";
-const NOTES_PATH = "docs/releases/0.1.0-alpha.1.md";
+const NOTES_PATH = "docs/releases/0.1.0-alpha.2.md";
 const GUIDE_LINK = "../pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart";
 const replaceRecovery = (source, text) => source.replace(section(source, RECOVERY), `\n## ${RECOVERY}\n\n${text}\n`);
 const addToRecovery = (source, line) => insertAfterHeading(source, RECOVERY, line);

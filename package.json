@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "TypeScript SDK for building DACS (Demos Agent Commerce Standards) agents — the reusable runtime for the Identify → Vet → Negotiate → Settle → Verify lifecycle.",
   "keywords": [
     "dacs",
