@@ -14,7 +14,7 @@ import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixtur
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, api, evidenceInput, finalization, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, replyTo,
   sellerPublications, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
-import { allZero, createSellerWalletSession, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { PASS_WINDOW_MS, allZero, createSellerWalletSession, inSessionPass, jobCreate, passOver, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { heldOperator, manualSellerApproval, PAYMENT_EVIDENCE_JOURNAL } from './helpers/payment-evidence-test-journals.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -38,7 +38,6 @@ const PORT_MEMBERS = ['authority', 'connectionAuthority', 'sessionAdmission', 'r
 const SESSION_MEMBERS = ['effectPass', 'runInEffectPass', 'walletFactory', 'transport', 'acquireConnectionFence', 'address', 'observer', 'artifactJournal',
   'journalRoom', 'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
 const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
-const PASS_WINDOW_MS = 10_000;
 const AUTHORITY_DEADLINE_MS = 10_000;
 const JOB_ID = '01M5YKPJG0248H248H248H248H';
 const OTHER_CHAIN = 'd'.repeat(64);
@@ -55,19 +54,8 @@ const otherChain = (row) => (row.body?.params[0].message === 'getBlockByNumber'
   ? jsonResponse(ok({ number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } })) : undefined);
 const flush = async () => { for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve)); };
 const staticsOf = ({ source, authority, writer, vetMode }) => ({ source, authority, writer, vetMode });
-const jobCreate = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
 // The error code of a failed wallet answer envelope, or null for any other answer.
 const refusalCode = (answer) => (answer?.success === false ? answer.error?.code : null);
-
-// A pass of `session` over `fence`, opened as the host's effect boundary opens one.
-const passOver = (session, fence) => session.effectPass({ fence, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() {}, finalStop() {}, synchronousChecks: [],
-  feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
-
-// Sends `request` through `wallet` in one pass of `session` on a fence the session leased.
-async function inSessionPass(session, wallet, request) {
-  const lease = await session.acquireConnectionFence();
-  try { return await session.runInEffectPass(passOver(session, lease), () => wallet.request(request)); } finally { lease.release(); }
-}
 
 // A kit effect boundary over `binding`, with its history in `directory`.
 const boundaryOver = (binding, directory) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: () => binding.local, feeCeilingOs: finalization.feeCeilingOs,

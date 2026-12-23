@@ -110,8 +110,8 @@ const checkNamed = (result, name) => result.checks.find((check) => check.name ==
 
 // The Directory and chain checks all pass and the Standard reader gets past
 // its signature, validity and revocation steps. It then stops at step 8, the
-// rail step, because the client has no authenticated rail resolution yet, and
-// the purchase-support check holds for the same reason.
+// rail step, because purchase actions are held here, and the purchase-support
+// check holds for the same reason.
 function assertReachesRailAdmission(w, result) {
   assert.deepEqual(failedChecks(result), ['standard-reader-verified', RAIL_CHECK]);
   assert.match(checkNamed(result, 'standard-reader-verified').detail, /step 8: malformed-rail-authority/);

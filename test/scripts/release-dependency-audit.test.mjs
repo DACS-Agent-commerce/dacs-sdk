@@ -16,7 +16,7 @@ import {
   affectedTuple, auditReport, auditWorld, consumerName, everyVulnTuple, NAMES, PHASE_RELEASES, recordingNpm, reportReply, SEVEN,
 } from "./helpers/release-audit-world.mjs";
 
-const VERSION = "0.1.0-alpha.1";
+const VERSION = "0.1.0-alpha.2";
 const CORE = "@kynesyslabs/dacs";
 const HOST = "@kynesyslabs/dacs-node";
 const CLIENT = "@kynesyslabs/dacs-client";
