@@ -268,6 +268,12 @@ export type DemosTransferObservation =
       payer: string;
       payee: string;
       amountOs: string;
+      /**
+       * What the executed record's own edits debit the payer: the amount plus the
+       * fee. Absent when the edits do not show it. Buyer recovery needs it when
+       * the prepared transfer was saved before its fee was known.
+       */
+      totalDebitOs?: string;
       blockNumber: number;
       includedAt: number;
     };
@@ -1384,8 +1390,10 @@ function isDemosTransferObservationValue(
     "includedAt",
     ...(Object.prototype.hasOwnProperty.call(value, "execution") ? ["execution"] : []),
     ...(Object.prototype.hasOwnProperty.call(value, "nonce") ? ["nonce"] : []),
+    ...(Object.prototype.hasOwnProperty.call(value, "totalDebitOs") ? ["totalDebitOs"] : []),
   ]) &&
     (value.nonce === undefined || isSafeUint(value.nonce)) &&
+    (value.totalDebitOs === undefined || typeof value.totalDebitOs === "string") &&
     typeof value.txHash === "string" &&
     typeof value.payer === "string" &&
     typeof value.payee === "string" &&

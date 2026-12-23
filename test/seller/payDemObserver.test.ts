@@ -5,6 +5,7 @@ import {
   observePayDemTransferCore,
   type PayDemObservationClient,
 } from "../../src/seller/index.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const HASH = "ab".repeat(32);
 const PAYER = "11".repeat(32);
@@ -206,6 +207,23 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
         .resolves.toMatchObject({ status: "included", execution: "executed", nonce: Number(nonce) });
     },
   );
+
+  it.each([
+    { record: "an executed record", status: "confirmed", gas: "102", totalDebitOs: "2500" },
+    { record: "an executed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
+    { record: "a record not marked confirmed", status: "included", gas: "102", totalDebitOs: undefined },
+  ])("reports the payer's total debit from $record as $totalDebitOs", async ({ status, gas, totalDebitOs }) => {
+    const fixture = includedFixture();
+    fixture.transaction.status = status;
+    const edits = nativeSendEdits({ payer: `0x${PAYER}`, payee: PAYEE, amount: "2398", gas: gas ?? "0" });
+    Object.assign(fixture.transaction.content, {
+      gcr_edits: gas === null ? edits.filter((edit) => edit.operation !== "remove") : edits,
+    });
+
+    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    expect(observation.status).toBe("included");
+    expect((observation as { totalDebitOs?: string }).totalDebitOs).toBe(totalDebitOs);
+  });
 
   it("rejects an included status whose transaction record failed", async () => {
     const fixture = includedFixture();

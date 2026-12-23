@@ -826,6 +826,20 @@ describe("verifySellerPaymentIntake", () => {
     },
   );
 
+  it("accepts an observation that also reports the payer's total debit, and rejects a malformed one", async () => {
+    const accepted = makeContext("pay-dem");
+    accepted.demosObservation = { ...accepted.demosObservation, totalDebitOs: "2250000000" } as never;
+    await expect(verifySellerPaymentIntake(accepted.input, accepted.deps)).resolves.toMatchObject({
+      disposition: "verified", fulfilment: "claim",
+    });
+
+    const malformed = makeContext("pay-dem");
+    malformed.demosObservation = { ...malformed.demosObservation, totalDebitOs: 2_250_000_000 } as never;
+    await expect(verifySellerPaymentIntake(malformed.input, malformed.deps)).resolves.toMatchObject({
+      disposition: "error", reason: "demos-observation-invalid-result", fulfilment: "none",
+    });
+  });
+
   it.each(["failed", "unknown", null, true, "confirmed"])(
     "rejects an included observation with execution %s before fulfilment",
     async (execution) => {

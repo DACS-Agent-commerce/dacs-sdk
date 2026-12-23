@@ -3,6 +3,7 @@ import { types as nodeTypes } from "node:util";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
+import { confirmedEditDebitOs } from "../rails/demosTransferDebit.js";
 import type { DemosTransferObservation } from "./paymentIntake.js";
 
 const TX_HASH_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
@@ -435,12 +436,21 @@ export async function observePayDemTransferCore(
     return unreadable("signed nonce");
   }
 
+  // Only the confirmed transaction record proves execution. The other
+  // accepted inclusion labels retain their legacy observation shape.
+  const executed = transaction.status === "confirmed" && nonce !== null;
+  const totalDebitOs = executed
+    ? confirmedEditDebitOs(transaction, {
+      payer,
+      payee,
+      amountOs: BigInt(amountOs),
+      postFork: typeof native.args[1] === "string",
+    })
+    : null;
   return {
     status: "included",
-    // Only the confirmed transaction record proves execution. The other
-    // accepted inclusion labels retain their legacy observation shape.
-    ...(transaction.status === "confirmed" && nonce !== null
-      ? { execution: "executed" as const, nonce } : {}),
+    ...(executed ? { execution: "executed" as const, nonce } : {}),
+    ...(totalDebitOs === null ? {} : { totalDebitOs: totalDebitOs.toString() }),
     txHash: requestedHash,
     payer,
     payee,

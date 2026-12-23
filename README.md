@@ -170,7 +170,11 @@ Every write-capable Demos agent must supply a durable write journal. The
 filesystem implementation coordinates processes on one host and survives
 process termination; multi-host writers need a shared journal backend with the
 same exclusive lease and generation-fencing guarantees. Read-only agents may
-omit it.
+omit it. Each record write is saved with its hash, nonce and signed transaction before
+the confirmation, the first call that hands it to the node. If the node refuses
+the confirmation, does not answer, or the process stops, the saved write holds
+the wallet until its transaction is found; nothing else is signed and nothing is
+resent.
 
 ### Demos agent ClaimReferences
 
@@ -532,8 +536,9 @@ The funded boundary test is disabled by default. It requires two independent
 Demos wallets and DIDs, an explicit `PAY_DEM_AMOUNT_OS` (capped at 1 DEM), an
 explicit `PAY_DEM_MAX_TOTAL_DEBIT_OS` (transfer plus confirmed fees, capped at
 3 DEM), a unique `LIVE_PAY_DEM_RUN_ID`, and `LIVE_PAY_DEM_CONFIRM=1`. The rail
-checks the node-confirmed fee against that ceiling before broadcast and fails
-closed if the fee is missing or ambiguous. Its
+checks the signed debit against that ceiling before the node gets the transfer,
+and the node-confirmed fee before broadcast, and fails closed if the fee is
+missing or ambiguous. Its
 `LIVE_PAY_DEM_MARKER_DIR` must be provisioned before the run on persistent local
 storage: use its canonical absolute path (no symlink components), make it owned
 by the test process user, and set mode `0700`. The test will not create or repair
@@ -551,10 +556,11 @@ and fsync guarantees have been independently established. Use fresh dedicated
 wallets and a new run id only for a separately reconciled and approved attempt.
 
 The funded pay-DEM runner also writes and syncs a second, write-once preparation
-checkpoint after confirmation, denomination, fee and debit-cap validation and
-immediately before broadcast. It contains only public recovery facts: the
+checkpoint after signing and the denomination, body and signed-debit checks, and
+immediately before the confirmation, the first call that gives the node the
+signed transfer. It contains only public recovery facts: the
 canonical transaction hash, nonce, payer, payee, amount, cap and network. A
-crash after this checkpoint but before the broadcast call is intentionally
+crash after this checkpoint, or a confirmation that fails, is
 treated exactly like a lost response after submission: the original run stays
 blocked and recovery may only observe that hash/nonce. The checkpoint does not
 contain the signed validity body, so it cannot reconstruct or authorize an
@@ -564,12 +570,14 @@ action.
 `createPayDemRail` exposes the same boundary as the `journalPreparedTransfer`
 hook. `payDemSettle` and `settleFromRail` refuse a rail built without it, before
 any transfer, unless the caller passes `allowUnjournaled: true`. That opt-out
-accepts that a crash after the broadcast leaves no record of the transaction.
+accepts that a crash after the confirmation or the broadcast leaves no record of
+the transaction. `rail.settle` itself signs nothing unless the rail or the call
+has the hook. While the result of a payer's last transfer is unknown, the rail
+looks that transfer up and signs nothing new for the payer. It keeps this in
+memory only: after a restart, use your journal.
 A purchase that must finish after a restart needs the journal the hook fills
 (see [the recovery recipe](./docs/pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)).
-Without the hook the low-level rail provides only in-process hash-first
-observation. Across a
-process restart, at-most-once settlement requires `payDemSettle` with a
+Across a process restart, at-most-once settlement requires `payDemSettle` with a
 caller-supplied durable `SettlementIdempotencyStore`. The journal does not
 replace that store: if the store is lost or not shared, a plain retry can pay
 again even when the hook is set. The journal makes recovery possible; recover

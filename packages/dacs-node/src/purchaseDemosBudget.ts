@@ -166,8 +166,9 @@ function loadGrant(
 
 /**
  * Bind one fixed-price artifact publication to its role-local durable fee
- * budget. The Demos wallet journal reserves the authenticated confirmed fee
- * before broadcast, including attempts that later become definitively failed.
+ * budget. The Demos wallet journal reserves the per-write maximum before the
+ * node gets the write and lowers it to the confirmed fee before broadcast,
+ * including attempts that later become definitively failed.
  */
 export function dacsFixedPricePurchaseAnchorOptionsV1(
   context: Readonly<DacsLiveRoleOperationContextV1>,

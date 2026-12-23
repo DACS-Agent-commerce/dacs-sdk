@@ -54,9 +54,33 @@ confirmation before the broadcast. The settlement store records both with the
 outcome. The evidence's payment amount continues to describe the agreed
 transfer amount.
 
+The rail saves a payment before the node gets it. The confirmation already posts
+the whole signed transfer, so after signing the rail checks the hash, nonce, fork
+state, send body and signed debit, calls `journalPreparedTransfer` once with the
+hash, nonce, payer, payee, amount and maximum, and only then asks for the
+confirmation. A rejected hook gives the node nothing. From the save on, the
+transfer may have been sent: when the confirmation is refused, fails or times
+out, `rail.settle` throws an error that names the hash and nonce, nothing is
+broadcast or sent again, and the payment stays unresolved until that hash is
+found. `assertCurrentBeforeBroadcast` runs after the confirmation; a rejection
+there stops the broadcast but does not prove that the transfer will not execute.
+With a maximum set, a signed transfer whose debit cannot be read is refused before
+the save.
+
+Until the node's record shows that transfer as executed or failed, no rail of the
+process signs another transfer for the same payer and node URL. The rail reads the
+record only once the node gives the transfer's status as included. When the status
+itself says failed, the record is not read and the payer stays held until the
+process restarts. The next `settle`
+looks the transfer up first and, without a clear result, throws a transient error
+that names the hash; nothing is signed. The rail keeps this in memory only. After
+a restart it is not known, so a direct caller must check its own journal before it
+pays from that wallet again. `payDemSettle` with a durable store does this per
+settlement key.
+
 The rail also reads the payer's debit from the confirmation before the
-broadcast, when it can, and journals it with the prepared transfer. If the node
-record later shows a different debit, the node record is what happened. At or
+broadcast, when it can. If the node record later shows a different debit, the
+node record is what happened. At or
 below the authorised maximum (`maxTotalDebitOs`), or with no maximum set, the
 payment settles with the node record's figure, and the `message` of the
 `rail.settle` result names both figures. Above the maximum the payment is not
@@ -80,10 +104,11 @@ observations withhold success and never authorize a replacement debit.
 After a restart the bridge returns a reconciled success only after the journal
 read and its own node read described below. Its `networkFeeOs` is set from the
 node record's debit minus the amount; a `reconcile` result with a different
-value is refused. Its `recordFeeOs` comes only from the fee journalled with the
-prepared transfer before the broadcast; a different value is refused, and with
-none journalled a supplied one is dropped. You do not need to copy fees into
-your own checkpoints for the bridge to report them.
+value is refused. Its `recordFeeOs` comes only from a fee that the journal entry
+names; a different value is refused, and with none named a supplied one is
+dropped. The SDK's rail saves its entry before the confirmation that shows this
+fee, so a success returned after a restart has no `recordFeeOs`. You do not need
+to copy fees into your own checkpoints for the bridge to report `networkFeeOs`.
 
 The bridge keeps no durable mark of that authentication, so every new process
 repeats it.
@@ -156,7 +181,8 @@ during audit.
 This recipe requires a prepared-transfer journal. Build the rail with
 `journalPreparedTransfer`. The SDK ships `createFsDemosWriteJournal` but no
 ready-made hook, so write the few lines that put each prepared transfer into
-your journal before it is broadcast. `payDemSettle` and `settleFromRail` refuse
+your journal; the rail calls the hook before the node gets the transfer and
+waits for it. `payDemSettle` and `settleFromRail` refuse
 a rail built without the hook unless the caller passes `allowUnjournaled: true`
 (under `payDem` for `settleFromRail`). They cannot check what the hook records:
 a hook that records nothing leaves the recipe no hash to read.
@@ -192,11 +218,12 @@ In order:
    the purchase completes and the account has moved once.
 2. A missing journal record means nothing was sent only when the rail that ran
    the first attempt was built with a durable `journalPreparedTransfer` that runs
-   before every broadcast. Then abandon the purchase and use a new job id. A rail
-   rebuilt with the hook for the recovery proves nothing about the first attempt.
+   before the node gets any transfer. Then abandon the purchase and use a new job
+   id. A rail rebuilt with the hook for the recovery proves nothing about the
+   first attempt.
 3. A purchase that has a prepared-transfer record is never abandoned because the
-   reconciler finds nothing: the transfer may still be pending, and a crash
-   between the journal record and the broadcast looks the same. Keep it
+   reconciler finds nothing: the transfer may still be pending, and a crash or a
+   failed confirmation after the journal record looks the same. Keep it
    unfinished and neither sign nor resend. Once the account's confirmed nonce
    passes the record's nonce, run the recipe again. If the transfer was included
    it completes with one transfer. If another transaction used that nonce,
@@ -280,12 +307,16 @@ The dacs-node fixed-price buyer reconciler also requires an included
 observer sets it only after the transaction record is `confirmed` and its hash,
 nonce, block, payer, payee and amount have been checked against the confirmed
 block and native send payload. Unlike the rail, which settles only when the
-confirmed record's balance edits show the payer's debit, it does not parse the
-record's `gcr_edits`. It carries the validated record nonce as a safe non-negative
+confirmed record's balance edits show the payer's debit, it accepts a record
+whose `gcr_edits` do not show it, and reports the debit as `totalDebitOs` when they
+do. It carries the validated record nonce as a safe non-negative
 integer `nonce`. The buyer reconciler requires that value to equal the retained
 prepared transfer's signed nonce before returning `completed`; missing or
-conflicting nonces require operator recovery. Custom observers must supply the
-same checked nonce, and must check the record's `gcr_edits` as described for
+conflicting nonces require operator recovery. The SDK's rail saves a transfer
+before its fee is confirmed, so the reconciler takes the fee from `totalDebitOs`;
+without one, or with one outside the amount and the authorised maximum, an
+executed transfer requires operator recovery. Custom observers must supply the
+same checked nonce and debit, and must check the record's `gcr_edits` as described for
 custom clients. An included observation that matches the retained payment but
 whose `execution` is missing or is not `"executed"` returns `indeterminate` with
 `pay-dem-chain-execution-unconfirmed`, keeping the payment held. The reconciler
@@ -294,7 +325,7 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
-The default observer does not check `gcr_edits`. On seller intake, the seller
+The default observer does not require `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
 mempool admission re-deriving the edits from the body and refusing a mismatch
 (see the table below). This is a dependency on node admission, rather than an
