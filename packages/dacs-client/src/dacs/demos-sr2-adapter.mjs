@@ -667,11 +667,21 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
+  // The index names no owner, so each program it lists is read. One read that fails or names no exact owner proves nothing.
+  async function ownedByOthers(rows, plan) {
+    for (const row of rows) {
+      if (!object(row) || row.storageAddress === plan.nativeAddress) return false;
+      const { owner } = await nativeRead(row.storageAddress);
+      if (!/^0x[0-9a-f]{64}$/.test(owner) || owner === plan.owner) return false;
+    }
+    return true;
+  }
+
   // Terminal retirement of one explicitly denied, never-authorized embedded
   // handoff; `refusedInCall` says that the call which issued it saw the refusal. Under the writer's lane lock it requires: the exact retained plan
   // at `handoff-issued` with no adopted authorization, the caller's proof that
-  // no signed wallet record exists for it (read inside this lock), an empty
-  // exact name index for its program, and an account nonce that has not
+  // no signed wallet record exists for it (read inside this lock), an exact
+  // name index without a program of this owner, and an account nonce that has not
   // consumed the plan's nonce (a later plan reuses that nonce, so the two can
   // never both apply). Any
   // other state, or any unavailable observation, rejects and stays fenced. The
@@ -686,7 +696,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       await chainIdentity();
       const rows = await nodeCall('searchStoragePrograms', { query: current.programName, options: { exactMatch: true, limit: 50, offset: 0 } });
-      if (!Array.isArray(rows) || rows.length !== 0) reject('indeterminate', 'the name index does not prove the program absent');
+      if (!Array.isArray(rows) || rows.length >= 50 || !await ownedByOthers(rows, current)) reject('indeterminate', 'the name index does not prove the program absent');
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       current.stage = DENIED_UNSIGNED;
