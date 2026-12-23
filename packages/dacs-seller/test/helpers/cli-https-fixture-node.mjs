@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeHistoryPage, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { recordedNetworkInfo } from './recorded-testnet-node.mjs';
 import { replayNode, T0 } from './seller-node-wallet-world.mjs';
@@ -177,8 +178,10 @@ async function requestText(request) {
  * With `beforeReply`, the node awaits `beforeReply({ body, replied })` for each JSON request, after parsing `body` and before it
  * computes the answer; `replied` resolves true once that answer is written and false when the client closes first. A rejection
  * answers HTTP 500. Body-less GETs pass through.
+ * An applied CREATE whose hash is in `asSigned` is answered richer than the recorded node answers: as it was signed, by a program
+ * that names it. A reader that holds no signed copy of it can then prove it.
  */
-export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode, beforeReply }) {
+export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode, beforeReply, asSigned = new Set() }) {
   const { key, cert, certFile, keyFile } = nodeCertificate(directory);
   const node = purchaseNode ?? replayNode(stateFile);
   if (purchaseNode) node.save = () => writeDurably(stateFile, purchaseNode.exportState());
@@ -238,6 +241,14 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     node.save();
     return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
   };
+  const executed = (tx) => {
+    const blockNumber = blockNumberOf(tx.hash);
+    return asSigned.has(tx.hash) ? { ...structuredClone(tx), status: 'confirmed', blockNumber } : nodeTransactionAnswer(tx, { blockNumber });
+  };
+  const storageProgram = async (path, scripted) => {
+    const named = appliedCreates().find((tx) => asSigned.has(tx.hash) && path === `/storage-program/${tx.content.to}`);
+    return named === undefined ? scripted() : json({ ...(await (await scripted()).json()), createdByTx: named.hash, interactionTxs: [named.hash] });
+  };
   const historyPage = ({ query, options }) => {
     if (options?.offset !== HISTORY_PAGE.offset || options.limit !== HISTORY_PAGE.limit) return unscripted('searchStoragePrograms');
     return rpc(appliedCreates().filter((tx) => tx.content.data[1].programName.startsWith(query))
@@ -247,8 +258,9 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     getChainIdentity: () => new Response('', { status: 404 }),
     getBlockByNumber: ({ blockNumber }) => blockNumber === 0 ? rpc({ number: 0, status: 'confirmed', hash: genesisHash, content: {} })
       : knownBlock(blockNumber) ? rpc(block(blockNumber)) : unscripted('getBlockByNumber'),
-    getTxByHash: ({ hash }, scripted) => (node.applied.has(hash)
-      ? rpc({ ...structuredClone(node.applied.get(hash)), status: 'confirmed', blockNumber: blockNumberOf(hash) }) : scripted()),
+    getTxByHash: ({ hash }, scripted) => (node.applied.has(hash) ? rpc(executed(node.applied.get(hash))) : scripted()),
+    getTransactionHistory: ({ address, ...page }) => rpc(nodeHistoryPage([...node.applied.values()]
+      .filter((tx) => tx.content.from === address && tx.content.type === 'storageProgram').reverse().map(executed), page)),
     getTransactionStatus: ({ hash }, scripted) => {
       if (!node.applied.has(hash)) return scripted();
       const blockNumber = blockNumberOf(hash), checkedThroughBlock = node.applied.size;
@@ -264,12 +276,6 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     },
   };
 
-  async function storageProgram(path, scripted) {
-    const created = appliedCreates().find((tx) => path === `/storage-program/${tx.content.to}`);
-    if (created === undefined) return scripted();
-    return json({ ...(await (await scripted()).json()), createdByTx: created.hash, interactionTxs: [created.hash] });
-  }
-
   async function answer(request, replied) {
     const text = await requestText(request), url = new URL(request.url, rpcUrl).href;
     const init = { method: request.method, headers: { 'content-type': 'application/json' }, ...(text === '' ? {} : { body: text }) };
@@ -277,7 +283,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     if (text === '') {
       const path = new URL(url).pathname;
       reads.push(`GET ${path}`);
-      return purchaseNode ? scripted() : storageProgram(path, scripted);
+      return storageProgram(path, scripted);
     }
     const body = JSON.parse(text), call = body.params?.[0];
     if (beforeReply !== undefined) await beforeReply({ body, replied });
@@ -357,7 +363,7 @@ const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', param
  *   the held Listing's CREATE, which is setup. `holdListing`, `holdAgreement` and `holdTransfer` hold through the ledger's lane rule
  *   too: a transaction that is not its signer's next nonce throws `TEST-held-<kind>-refused:TEST-nonce-not-next` and holds nothing;
  * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
- *   and save as a broadcast, without counting as a chain write; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
+ *   and save as a broadcast, without counting as a chain write, and answers it as `asSigned` does; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
  *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;
  * - `close()`: stops the server, then the ledger.
  */
@@ -365,9 +371,11 @@ export async function startSharedInstalledPurchaseNode({ directory, stateFile, g
   const { sharedPurchaseNode } = await import('../../../../test/kit-client/shared-purchase-node.mjs');
   const initialState = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : undefined;
   const purchaseNode = sharedPurchaseNode({ clock: { now: () => Date.now() }, initialState });
-  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode, beforeReply });
+  const asSigned = new Set();
+  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode, beforeReply, asSigned });
   async function holdSignedCreate({ signedTransaction }) {
     assertHeld('create', () => selfSignedCreateMismatch(signedTransaction));
+    asSigned.add(signedTransaction.hash);
     const answer = await (await purchaseNode.fetch(purchaseNode.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: broadcastBody(signedTransaction) })).json();
     if (answer.result !== 200) throw new Error(`TEST-held-create-refused:${answer.response}`);

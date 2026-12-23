@@ -163,6 +163,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/signing-gate-bind.mjs': { effect: {  }, pure: ['bindWhenNoSigningGate'] },
   'src/dacs/sr2-live-identity.mjs': { effect: {}, pure: ['liveExpectedIdentity', 'sameSharedTuple'] },
   'src/dacs/signature-domain.mjs': { effect: {  }, pure: ['assertNoCallerSignatureDomain', 'signatureDomainFromNetworkInfo', 'transactionSignatureMessage'] },
+  'src/dacs/storage-create-history.mjs': { effect: {}, pure: ['findStorageCreateHash'] },
   'src/dacs/transaction-signature.mjs': { effect: {  }, pure: ['verifyTransactionSignature'] },
   'src/dacs/wallet-transactions.mjs': { effect: {  }, pure: ['assertStorageJsonDepth', 'buildStorageProgramCreatePayload', 'deriveStorageAddress'] },
   'src/devnet-demo/agreement-context.mjs': { effect: { createDevnetDemoAgreementContextProvider: ['createDevnetDemoAgreementContextProvider'] }, pure: [] },

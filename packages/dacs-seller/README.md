@@ -161,8 +161,8 @@ directory's lock, opens the key or listens.
 
 8. Publish the Listing. For the key of step 5, `listing publish` finds its
 Listing on testnet, checks that its terms are those of `seller.json`, reads it
-back authenticated and records it as adopted; it signs and sends nothing and asks
-for no approval. A held Listing with other terms refuses `listing_already_published`.
+back authenticated and records it as adopted, with the signed CREATE that proved
+it; it signs and sends nothing and asks for no approval. A held Listing with other terms refuses `listing_already_published`.
 For a key that holds no Listing, it signs and publishes a new Listing CREATE once
 you approve it on the terminal (see "Publishing the Listing").
 
@@ -2015,13 +2015,19 @@ must send the public `Host`, or it is answered 421.
   writer, signedProjection, nativeAddress, signal })` checks the node's chain
   against the approved identity record, then reads the writer's Listing CREATE
   and authenticates it against the included transaction and the signed
-  projection. It resolves `{ status: 'present', listing, receipt, demosEvidence,
-  evidenceMode, finality: 'not-established' }`. The receipt keeps the Demos
+  projection. Without `signedProjection`, and when the node's program answer
+  names no creating transaction, it finds the CREATE in the writer's storage
+  history (at most 2,000 rows, in pages of 50 rows and 4 MiB), reads it by its
+  hash and rebuilds the signed content. Only a content whose SHA-256 is that hash
+  counts, and it passes the same checks as a given projection. The read resolves
+  `{ status: 'present', listing, receipt, signedProjection, demosEvidence,
+  evidenceMode, finality: 'not-established' }`, where `signedProjection` is the
+  signed CREATE that proved the Listing. The receipt keeps the Demos
   labels a live receipt has, but this read establishes no finality. It refuses
   `writer-required`, `invalid` or `indeterminate` (cause kept, also for a node
   on another chain or an answer that carries the simulation marker), the
-  signal's abort reason, and `transport_closed` after `close()`. Identity replies are
-  limited to 4 MiB and adapter replies to 1 MiB. Each name-index page holds
+  signal's abort reason, and `transport_closed` after `close()`. Identity replies and
+  storage history pages are limited to 4 MiB each and other adapter replies to 1 MiB. Each name-index page holds
   at most 50 rows and each read has a 10 s deadline. It
   never writes, signs or recovers, and keeps nothing after it closes. `fetchImpl`
   is required, with no default (a missing or non-function value refuses

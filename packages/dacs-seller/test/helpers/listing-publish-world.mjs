@@ -1,11 +1,12 @@
 // Unshipped test world for `dacs-seller listing publish`: a data directory made by `runInit` with the test identity double,
 // a complete seller.json, Listings built and signed the way the kit builds them, and a scripted TP-1 node that holds the
-// seller's genuinely signed Listing CREATE and answers the reads the production passive Listing reader makes.
+// seller's genuinely signed Listing CREATE and answers the production passive Listing reader's reads in the recorded node's form.
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeHistoryPage, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { identityDouble } from './init-identity-fixture.mjs';
 import { NOW, seller } from './protocol-fixture.mjs';
 import { readbackFixture } from './sr2-readback-fixture.mjs';
@@ -86,20 +87,22 @@ function signAgain(signed) {
 
 /**
  * `artifact` (a Listing) inside the seller's genuinely signed CREATE as a TP-1 node holds it once confirmed, at the address of
- * the Listing's own seller, id and version unless `logicalAddress` is given. Returns `{ logicalAddress, projection, tx, native,
- * block, rows, networkInfo }`; `projection` is the signed CREATE.
+ * the Listing's own seller, id and version unless `logicalAddress` is given. `alter(content)`, when given, changes the content
+ * before it is signed. Returns `{ logicalAddress, projection, tx, native, block, rows, history, networkInfo }`: `projection` is
+ * the signed CREATE, `history` the writer's storage transactions, newest first, and the others are the node's answers.
  */
-export function publishedCreate(artifact, { logicalAddress } = {}) {
+export function publishedCreate(artifact, { logicalAddress, alter = () => {} } = {}) {
   logicalAddress ??= listingAddress(artifact.seller.identity.presentedBy, artifact.listingId, artifact.listingVersion);
   const f = readbackFixture({ logicalAddress, artifact, artifactKind: 'Listing' });
   Object.assign(f.signed.content, { network: RECORD.network, chainIdentity: RECORD.chainIdentity });
   f.signed.content.data[1].metadata.networkBinding = { ...SELLER_BINDING };
+  f.signed.content = signedCreateContent(f.signed.content, { referenceBlock: 0 });
+  alter(f.signed.content);
   signAgain(f.signed);
-  const tx = { ...structuredClone(f.signed), status: 'confirmed', blockNumber: 1 };
-  const native = { ...f.native, metadata: structuredClone(f.signed.content.data[1].metadata), createdByTx: f.signed.hash, interactionTxs: [f.signed.hash] };
+  const { hash, content, signature } = f.signed, tx = nodeTransactionAnswer(f.signed), native = nodeStorageAnswer(f.signed);
   const block = { number: 1, status: 'confirmed', hash: sha256Hex('TEST listing publish block one'),
     content: { previousHash: RECORD.chainIdentity, timestamp: NOW / 1000, ordered_transactions: [f.signed.hash] }, validation_data: { signers: ['TEST-validator'] } };
-  return { logicalAddress, projection: structuredClone(f.signed), tx, native, block, rows: f.rows, networkInfo: f.networkInfo };
+  return { logicalAddress, projection: structuredClone({ hash, content, signature }), tx, native, block, rows: [nodeSearchRow(native)], history: [structuredClone(tx)], networkInfo: f.networkInfo };
 }
 
 /** The search page size of the history scan: its bound of 50 programs and one more to see a longer history. */
@@ -129,6 +132,7 @@ export function scriptedNode(published) {
     if (message === 'getBlockByNumber') return reply(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: RECORD.chainIdentity, content: {} } : held?.block ?? null);
     const prefixSearch = message === 'searchStoragePrograms' && call.data.options.exactMatch === false;
     if (prefixSearch && call.data.options.limit !== SCAN_PAGE_LIMIT) throw new Error(`TEST-unscripted-scan-limit:${call.data.options.limit}`);
+    if (message === 'getTransactionHistory') return reply(nodeHistoryPage(call.data.address === held?.native.owner ? held.history : [], call.data));
     const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : held?.rows ?? [],
       getNetworkInfo: held?.networkInfo ?? null, getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
     if (!Object.hasOwn(answers, message)) throw new Error(`TEST-unscripted-node-read:${message}`);
@@ -142,9 +146,9 @@ export async function adoptedStageFields(node, listing) {
   const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: node.fetch });
   try {
     const logicalAddress = listingAddress(listing.seller.identity.presentedBy, listing.listingId, listing.listingVersion);
-    const { receipt } = await reader.readPublishedListing({ logicalAddress, writer: listing.seller.identity.presentedBy });
+    const { receipt, signedProjection } = await reader.readPublishedListing({ logicalAddress, writer: listing.seller.identity.presentedBy });
     return { origin: 'adopted', listing, logicalAddress, listingVersion: listing.listingVersion,
-      reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, signedProjection: null,
+      reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, signedProjection,
       contentHash: contentHash(listing), observedAt: receipt.observedAt };
   } finally { await reader.close(); }
 }

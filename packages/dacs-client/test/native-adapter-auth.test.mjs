@@ -9,6 +9,7 @@ import {sha256Hex} from '@kynesyslabs/dacs';
 import {createDevnetAgreementTransport} from '../src/wallet/devnet-native-transport.mjs';
 import {createDemosSr2Adapter,createInMemoryDemosSr2Journal,isDemosSr2Contradiction} from '../src/dacs/demos-sr2-adapter.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import {readTransactionSignaturePrefix} from '../src/dacs/transaction-signature-domain.mjs';
 import {deriveStorageAddress} from '../src/dacs/wallet-transactions.mjs';
 const f=JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json',import.meta.url)));
@@ -19,8 +20,7 @@ const OS_DENOMINATION={activationHeight:0,activated:true,currentHeight:9};
 const DOMAIN_INACTIVE={forks:{osDenomination:OS_DENOMINATION,signatureDomain:{activationHeight:null,activated:false,currentHeight:9}}};
 const domainActive=(chainId,activationHeight=7)=>({forks:{osDenomination:OS_DENOMINATION,signatureDomain:{activationHeight,activated:true,currentHeight:9}},chainId});
 function setup({projection=clone(f.valid),owner=f.owner,networkInfo=DOMAIN_INACTIVE,changeTx=()=>{},changeNative=()=>{},changeBlock=()=>{}}={}) {
- const op=projection.content.data[1],tx={...clone(projection),status:'confirmed',blockNumber:7};
- const native={success:true,storageAddress:op.storageAddress,owner,programName:op.programName,data:clone(op.data),metadata:clone(op.metadata),createdByTx:projection.hash,interactionTxs:[projection.hash]};
+ const op=projection.content.data[1],tx=nodeTransactionAnswer(projection,{blockNumber:7}),native=nodeStorageAnswer(projection,{owner});
  const block={number:7,status:'confirmed',hash:'a'.repeat(64),content:{timestamp:1790000010,ordered_transactions:[projection.hash]},validation_data:{TEST:'single-node-observation',chainIdentity:f.pins.chainIdentity}};
  changeTx(tx);changeNative(native);changeBlock(block);
  let effects=0,info=networkInfo;
@@ -68,7 +68,7 @@ for(const [name,options] of [
  ['changed executed content',{changeTx:tx=>{tx.content.data[1].data.TEST='changed';}}],
  ['changed native bytes',{changeNative:n=>{n.data.TEST='changed';}}],
  ['wrong nonce-derived address',{projection:clone(f.wrongNonce)}],
- ['wrong creation receipt binding',{changeNative:n=>{n.createdByTx='b'.repeat(64);}}],
+ ['a richer program answer that names another creating transaction',{changeNative:n=>{n.createdByTx='b'.repeat(64);n.interactionTxs=[f.valid.hash];}}],
  ['unconfirmed transaction',{changeTx:tx=>{tx.status='pending';}}],
  ['unconfirmed containing block',{changeBlock:b=>{b.status='pending';}}],
  ['transaction missing from block',{changeBlock:b=>{b.content.ordered_transactions=[];}}],

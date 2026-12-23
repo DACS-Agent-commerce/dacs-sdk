@@ -12,6 +12,7 @@ import { listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { createNodeTransportOwner } from '@kynesyslabs/dacs-client/node-wallet';
 import { installNoNetworkTrap } from './helpers/no-network-trap.mjs';
+import { nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const networkTrap = installNoNetworkTrap();
 const lookups = [];
@@ -44,7 +45,8 @@ function signAgain(signed) {
 /**
  * The seller's Listing CREATE as a TP-1 node holds it once confirmed. The signed content carries `network` and `chainIdentity`
  * (`signedNetwork`, `signedChain`) and the metadata carries `networkBinding`; `executed(content)` gives the content the node
- * reports for the confirmed transaction (the signed content by default).
+ * reports for the confirmed transaction (the signed content by default). The program answer is the richer one, which names the
+ * transaction that made it; passive-listing-history.test.mjs reads a Listing from answers without it.
  */
 function publishedListing({ signedNetwork = RECORD.network, signedChain = CHAIN, networkBinding = SELLER_BINDING, executed = (content) => content } = {}) {
   const listing = fixtureListing(seller, { now: NOW });
@@ -118,13 +120,51 @@ function recordIdentityReads(node, change = () => {}) {
 
 const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
 
+test('a recorded Listing signed without a reference block passes every check up to the pin version it was signed for, whatever attrs holds', async () => {
+  const { reads } = JSON.parse(readFileSync(new URL('../../../test/substrate/fixtures/demos-node-replies/transactions/kit-listing.json', import.meta.url), 'utf8'));
+  const program = reads.storageProgram, { networkBinding } = program.metadata, signed = signedFromRecordedCreate(reads.getTxByHash, networkBinding);
+  assert.equal(signed.hash, reads.getTxByHash.hash, 'the recorded CREATE was signed without the field');
+  assert.deepEqual([networkBinding.network, networkBinding.chainIdentity, networkBinding.pinVersion === RECORD.pinVersion], [RECORD.network, CHAIN, false]);
+  for (const attrs of [reads.getTxByHash.attrs, { reference_block: 7 }, undefined]) {
+    const node = scriptedNode({ tx: { ...reads.getTxByHash, attrs }, native: program, block: reads.getBlockByNumber, rows: reads.searchStoragePrograms, networkInfo: reads.getNetworkInfo });
+    const error = await refusal(passiveAdapter(node).read(program.metadata.logicalAddress,
+      { expectedWriter: `did:demos:agent:${program.owner.slice(2)}`, signedProjection: signed, nativeAddress: program.storageAddress }));
+    assert.deepEqual([error.code, error.message], ['invalid', 'signed CREATE does not bind the approved identity record']);
+  }
+});
+
+test('a Listing CREATE reads back when the node returns its reference block in attrs, and is refused when the answer does not prove that value', async (t) => {
+  const { published, read } = readerWorld(t), signed = published.projection;
+  signed.content = signedCreateContent(signed.content, { referenceBlock: 5 });
+  signAgain(signed);
+  delete published.native.createdByTx; delete published.native.interactionTxs;
+  published.block.content.ordered_transactions = [signed.hash];
+  const served = nodeTransactionAnswer(signed), adapter = passiveAdapter(scriptedNode(published));
+  published.tx = served;
+  const { receipt } = await read();
+  assert.equal(receipt.transactionRef.value, signed.hash);
+  assert.deepEqual(published.tx, nodeTransactionAnswer(signed), 'the answer is not changed');
+  const verdict = () => adapter.verifyReceipt({ receipt, logicalAddress: published.logicalAddress, artifact: published.listing, expectedWriter: seller.claim, artifactKind: 'Listing', signedProjection: signed });
+  assert.equal(await verdict(), 'valid');
+  // Only an answer that changes another signed member speaks against the CREATE; one that just does not prove the block is unknown.
+  const contradicted = ['another timestamp', 'another nonce', 'another amount', 'another fee', 'another edit'];
+  for (const [name, change] of Object.entries(unprovedReferenceBlocks(served, 5))) {
+    published.tx = { ...served, ...change };
+    const expected = contradicted.includes(name) ? 'invalid' : 'indeterminate';
+    assert.equal((await refusal(read())).code, expected, name);
+    assert.equal(await verdict(), expected, name);
+  }
+  published.tx = served;
+  assert.equal(await verdict(), 'valid', 'the same receipt is valid once the node returns the signed value');
+});
+
 test('a Listing published on the bound chain reads back with its receipt, and the reader opens no journal, wallet or anchor', async (t) => {
   const { published, node, reader, read } = readerWorld(t);
   assert.ok(Object.isFrozen(reader));
   assert.deepEqual(Object.keys(reader).sort(), ['close', 'readPublishedListing']);
   const result = await read();
   assert.ok(Object.isFrozen(result));
-  assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'status']);
+  assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'signedProjection', 'status']);
   assert.deepEqual({ status: result.status, evidenceMode: result.evidenceMode, finality: result.finality }, { status: 'present', evidenceMode: PASSIVE_MODE, finality: 'not-established' });
   assert.deepEqual(result.listing, published.listing);
   const { receipt } = result;
@@ -379,7 +419,7 @@ test('the passive Listing reader authenticates a Listing over approved testnet H
     const { published, node, read } = readerWorld(t, { endpoint });
     const result = await read();
     assert.ok(Object.isFrozen(result));
-    assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'status']);
+    assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'signedProjection', 'status']);
     assert.equal(result.status, 'present');
     assert.deepEqual(result.listing, published.listing);
     assert.equal(node.calls[0], 'getBlockByNumber');
