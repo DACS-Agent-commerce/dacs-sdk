@@ -2,7 +2,7 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
 // reported explicitly so the model (and user) can see exactly what held.
-import { canonicalize, contentHash, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
+import { canonicalize, contentHash, isSignedListing, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
 import { addressForClaim, normalizeDemosAddress } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
@@ -118,8 +118,8 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       standardReaderInput,
       revocation: standard.revocation ?? null,
       transactable,
-      // True once the node returned the stored listing with its owner. Without that, nothing here shows that the listing changed.
-      chainAnswered: ownerRead,
+      // True once the node returned a whole listing with its owner. Without that, nothing here shows that the listing changed.
+      chainAnswered: ownerRead && isSignedListing(readback.data),
       checks,
       validity: listing.validity ?? null,
       price: support.price,
