@@ -5,6 +5,7 @@ import {
   observePayDemTransferCore,
   type PayDemObservationClient,
 } from "../../src/seller/index.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const HASH = "ab".repeat(32);
 const PAYER = "11".repeat(32);
@@ -126,6 +127,42 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     ).resolves.toMatchObject({ status: "invalid" });
   });
 
+  it.each([["missing", undefined], ["null", null], ["empty", ""]])(
+    "answers invalid, naming the agreed block, when the ed25519 owner is %s", async (_label, owner) => {
+      const fixture = includedFixture();
+      const content = fixture.transaction.content as Record<string, unknown>;
+      if (owner === undefined) delete content.from_ed25519_address;
+      else content.from_ed25519_address = owner;
+
+      await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+        status: "invalid",
+        reason: "native transfer parties are malformed or inconsistent",
+        blockNumber: BLOCK_NUMBER,
+      });
+    },
+  );
+
+  it("names the agreed block for a confirmed transaction that is no native transfer", async () => {
+    const fixture = includedFixture();
+    fixture.transaction.content.type = "storageProgram";
+
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "invalid",
+      reason: "transaction is not a native DEM transfer",
+      blockNumber: BLOCK_NUMBER,
+    });
+  });
+
+  it("names no block when the transaction body gives another one than its status", async () => {
+    const fixture = includedFixture();
+    fixture.transaction.blockNumber = BLOCK_NUMBER + 1;
+
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      status: "invalid",
+      reason: "transaction and status block numbers do not match",
+    });
+  });
+
   it.each(["included", "confirmed", "finalized"])(
     "accepts transaction-body state %s only behind included status and confirmed-block proof",
     async (transactionState) => {
@@ -181,6 +218,23 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
         .resolves.toMatchObject({ status: "included", execution: "executed", nonce: Number(nonce) });
     },
   );
+
+  it.each([
+    { record: "an executed record", status: "confirmed", gas: "102", totalDebitOs: "2500" },
+    { record: "an executed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
+    { record: "a record not marked confirmed", status: "included", gas: "102", totalDebitOs: undefined },
+  ])("reports the payer's total debit from $record as $totalDebitOs", async ({ status, gas, totalDebitOs }) => {
+    const fixture = includedFixture();
+    fixture.transaction.status = status;
+    const edits = nativeSendEdits({ payer: `0x${PAYER}`, payee: PAYEE, amount: "2398", gas: gas ?? "0" });
+    Object.assign(fixture.transaction.content, {
+      gcr_edits: gas === null ? edits.filter((edit) => edit.operation !== "remove") : edits,
+    });
+
+    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    expect(observation.status).toBe("included");
+    expect((observation as { totalDebitOs?: string }).totalDebitOs).toBe(totalDebitOs);
+  });
 
   it("rejects an included status whose transaction record failed", async () => {
     const fixture = includedFixture();

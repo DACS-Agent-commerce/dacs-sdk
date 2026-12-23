@@ -6,6 +6,8 @@ import { TP1_APPROVED_IDENTITY_RECORD, WireError } from "@kynesyslabs/dacs/wire"
 import { createDacsWalletSpendDemosReaderV1 } from "../src/walletSpendDemosReader.js";
 import { DacsWalletSpendTestnetAuthorityError } from "../src/walletSpendTestnetSettings.js";
 import {
+  CONFIRMED_AMOUNT,
+  CONFIRMED_FEE,
   CONFIRMED_HASH,
   CONFIRMED_NONCE,
   DEMOS_WALLET,
@@ -232,6 +234,7 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
     const seen = await readerFor(node.url).observeTransfer(CONFIRMED_HASH);
     expect(seen.observation).toMatchObject({
       status: "included", execution: "executed", nonce: CONFIRMED_NONCE, txHash: CONFIRMED_HASH,
+      totalDebitOs: (BigInt(CONFIRMED_AMOUNT) + BigInt(CONFIRMED_FEE)).toString(),
     });
     expect(seen.record).toEqual(recordedTransaction(CONFIRMED_HASH));
     expect(node.calls.filter((call) => call.message === "getTxByHash")).toHaveLength(1);

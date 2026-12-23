@@ -826,6 +826,20 @@ describe("verifySellerPaymentIntake", () => {
     },
   );
 
+  it("accepts an observation that also reports the payer's total debit, and rejects a malformed one", async () => {
+    const accepted = makeContext("pay-dem");
+    accepted.demosObservation = { ...accepted.demosObservation, totalDebitOs: "2250000000" } as never;
+    await expect(verifySellerPaymentIntake(accepted.input, accepted.deps)).resolves.toMatchObject({
+      disposition: "verified", fulfilment: "claim",
+    });
+
+    const malformed = makeContext("pay-dem");
+    malformed.demosObservation = { ...malformed.demosObservation, totalDebitOs: 2_250_000_000 } as never;
+    await expect(verifySellerPaymentIntake(malformed.input, malformed.deps)).resolves.toMatchObject({
+      disposition: "error", reason: "demos-observation-invalid-result", fulfilment: "none",
+    });
+  });
+
   it.each(["failed", "unknown", null, true, "confirmed"])(
     "rejects an included observation with execution %s before fulfilment",
     async (execution) => {
@@ -972,6 +986,31 @@ describe("verifySellerPaymentIntake", () => {
       disposition: "rejected",
       fulfilment: "none",
       reason: "demos-transfer-invalid",
+    });
+  });
+
+  it("rejects an invalid Demos observation that names its block the same way", async () => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "invalid", reason: "transaction is not a native DEM transfer", blockNumber: 7 };
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "rejected",
+      fulfilment: "none",
+      reason: "demos-transfer-invalid",
+    });
+  });
+
+  it.each([
+    { status: "invalid", blockNumber: -1 }, { status: "invalid", blockNumber: "7" }, { status: "invalid", blockNumber: null },
+    { status: "failed", blockNumber: 7 }, { status: "pending", blockNumber: 7 },
+  ])("answers an invalid result for the Demos observation %j", async (observation) => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = observation as never;
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "error",
+      fulfilment: "none",
+      reason: "demos-observation-invalid-result",
     });
   });
 

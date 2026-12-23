@@ -260,11 +260,10 @@ describe("DemosAdapter transaction posts", () => {
       expect(node.count("execute:broadcastTx")).toBe(0);
       expect(error).toMatchObject({
         code: "prepare-failed",
-        receipt: { state: "not-broadcast" },
+        receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
       });
-      expect(puts.map((record) => record.stage)).not.toContain(
-        "broadcast-intent",
-      );
+      // The node was given the signed write, so its entry holds the wallet.
+      expect(puts.map((record) => record.stage)).toEqual(["signed"]);
     },
   );
 

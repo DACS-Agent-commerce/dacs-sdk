@@ -5,6 +5,8 @@ import { deepFreeze } from './util/deep-freeze.mjs';
 import { usesAgreementContext, OFFLINE_AGREEMENT_MODE } from './dacs/protocol-purchases.mjs';
 import { normalizeDemosAddress } from './dacs/read-only-address.mjs';
 import { sellerEndpointOrigin } from './dacs/seller-http.mjs';
+import { POSITIVE_OS_AMOUNT } from './public-admission.mjs';
+import { bindRequestFeeCeiling } from './wallet/signed-write-fees.mjs';
 
 const INPUTS = ['sellerOrigin', 'purchaseService', 'protocolPurchases', 'wallet', 'chain', 'accountId', 'handoffTokenFor', 'authorizePaidSend'];
 const SERVICE = ['prepare', 'portalOperation', 'portalEvidence', 'agreementBeginRequest', 'agreementBeginAccept',
@@ -195,11 +197,15 @@ async function offer({ service, auth, address, input }, operation) {
   return service.approve({ ...auth, challengeId, signature });
 }
 
-async function requestPayment({ input, service, auth, current }, payload) {
+async function requestPayment({ input, service, auth, current }, { payload, paymentFeeCeilingOs }) {
+  if (typeof paymentFeeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(paymentFeeCeilingOs)) {
+    refuse('paid_send_not_authorized', 'the payment has no fee limit; this call sent no payment');
+  }
   const request = deepFreeze({ method: 'sendTransaction', params: [payload] });
+  bindRequestFeeCeiling(request, paymentFeeCeilingOs);
   let permit;
   try {
-    permit = await input.authorizePaidSend(request);
+    permit = await input.authorizePaidSend(request, { feeCeilingOs: paymentFeeCeilingOs });
     if (!permit || typeof permit !== 'object') throw new TypeError('missing paid send permit');
   } catch (error) { refuse('paid_send_not_authorized', 'this call sent no payment', error); }
   const { network, domain, buyer } = current.terms;
@@ -209,9 +215,9 @@ async function requestPayment({ input, service, auth, current }, payload) {
   catch (error) { return { error }; }
 }
 
-async function send(session, payload) {
+async function send(session, handoff) {
   const { service, auth } = session;
-  const answer = await requestPayment(session, payload);
+  const answer = await requestPayment(session, handoff);
   const txHash = answer?.success === true && answer.data?.hash;
   if (hash(txHash)) return { txHash, report: await service.reportWalletResult({ ...auth, txHash }) };
   const cause = answer?.error ?? new Error('the wallet returned no payment hash');
@@ -223,7 +229,7 @@ async function settle(session, operation) {
   const verify = () => service.verifyDeal({ accountId: input.accountId, ...auth });
   if (operation.status === 'settled_verified') return { result: await verify() };
   const handoff = await offer(session, operation);
-  const sent = handoff?.payload ? await send(session, handoff.payload) : null;
+  const sent = handoff?.payload ? await send(session, handoff) : null;
   const result = await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;
   if (!verification && result.operation.status === 'settled_verified') return { result: await verify(), sent };

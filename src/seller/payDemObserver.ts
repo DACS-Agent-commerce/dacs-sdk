@@ -3,6 +3,7 @@ import { types as nodeTypes } from "node:util";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
+import { confirmedEditDebitOs } from "../rails/demosTransferDebit.js";
 import type { DemosTransferObservation } from "./paymentIntake.js";
 
 const TX_HASH_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
@@ -224,8 +225,8 @@ export interface PayDemSellerObserverConfig {
   fetchImpl?: typeof fetch;
 }
 
-function invalid(reason: string): DemosTransferObservation {
-  return { status: "invalid", reason };
+function invalid(reason: string, blockNumber?: number): DemosTransferObservation {
+  return { status: "invalid", reason, ...(blockNumber === undefined ? {} : { blockNumber }) };
 }
 
 /**
@@ -370,24 +371,20 @@ export async function observePayDemTransferCore(
   if (content.type !== "native" || !Array.isArray(content.data) ||
       content.data.length !== 2 || content.data[0] !== "native" ||
       !isRecord(content.data[1])) {
-    return invalid("transaction is not a native DEM transfer");
+    return invalid("transaction is not a native DEM transfer", statusBlockNumber);
   }
   const native = content.data[1];
   if (native.nativeOperation !== "send" || !Array.isArray(native.args) ||
       native.args.length !== 2) {
-    return invalid("native transaction is not a send operation");
+    return invalid("native transaction is not a send operation", statusBlockNumber);
   }
 
   // Demos applies the account nonce, native debit and gas edits to the
   // ed25519 owner address. `content.from` is the active signing key and can
-  // legitimately differ under alternate/dual-signing modes. Prefer the owner
-  // field whenever it is present; a malformed present owner fails closed
-  // instead of silently falling back to a different signer identity.
-  const payerSource = content.from_ed25519_address === undefined
-    ? content.from
-    : content.from_ed25519_address;
-  const payer = typeof payerSource === "string"
-    ? normalizeDemosNativeAddress(payerSource)
+  // legitimately differ under alternate/dual-signing modes, so it never
+  // stands in for a missing, empty or malformed owner field.
+  const payer = typeof content.from_ed25519_address === "string"
+    ? normalizeDemosNativeAddress(content.from_ed25519_address)
     : null;
   const payee = typeof content.to === "string"
     ? normalizeDemosNativeAddress(content.to)
@@ -396,29 +393,38 @@ export async function observePayDemTransferCore(
     ? normalizeDemosNativeAddress(native.args[0])
     : null;
   if (!payer || !payee || !payloadPayee || payloadPayee !== payee) {
-    return invalid("native transfer parties are malformed or inconsistent");
+    return invalid("native transfer parties are malformed or inconsistent", statusBlockNumber);
   }
 
   const amountOs = transactionAmountToOs(content.amount, native.args[1]);
   if (!amountOs) {
-    return invalid("native transfer amounts are malformed or inconsistent");
+    return invalid("native transfer amounts are malformed or inconsistent", statusBlockNumber);
   }
   const includedAt = blockTimestampToMilliseconds(block.content.timestamp);
   if (includedAt === null) {
-    return invalid("confirmed block timestamp is malformed");
+    return invalid("confirmed block timestamp is malformed", statusBlockNumber);
   }
 
   const nonce = recordNonce(content.nonce);
   if (transaction.status === "confirmed" && nonce === null) {
-    return invalid("confirmed transaction has no valid signed nonce");
+    return invalid("confirmed transaction has no valid signed nonce", statusBlockNumber);
   }
 
+  // Only the confirmed transaction record proves execution. The other
+  // accepted inclusion labels retain their legacy observation shape.
+  const executed = transaction.status === "confirmed" && nonce !== null;
+  const totalDebitOs = executed
+    ? confirmedEditDebitOs(transaction, {
+      payer,
+      payee,
+      amountOs: BigInt(amountOs),
+      postFork: typeof native.args[1] === "string",
+    })
+    : null;
   return {
     status: "included",
-    // Only the confirmed transaction record proves execution. The other
-    // accepted inclusion labels retain their legacy observation shape.
-    ...(transaction.status === "confirmed" && nonce !== null
-      ? { execution: "executed" as const, nonce } : {}),
+    ...(executed ? { execution: "executed" as const, nonce } : {}),
+    ...(totalDebitOs === null ? {} : { totalDebitOs: totalDebitOs.toString() }),
     txHash: requestedHash,
     payer,
     payee,

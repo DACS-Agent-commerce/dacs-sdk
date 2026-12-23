@@ -74,7 +74,7 @@ export let log: SettlementLog;
 export let signed: number;
 export let broadcastCalls: number;
 // The fee the confirmation declares; when set, the confirmation also carries
-// the send's edits, so the rail journals a confirmed debit and declared fee.
+// the send's edits, so the rail reports a confirmed debit and declared fee.
 let confirmedFee: Record<string, string> | undefined;
 // Changes the balance edits the node's record of a send shows.
 let editRecord: (edits: NativeSendEdit[]) => NativeSendEdit[];
@@ -170,6 +170,10 @@ export const auditOf = (request: SettleRequest, ok = true): SettleRequest => ({
   ...request, recoveryOnly: true,
   priorAttempts: [{ txHash: journal[0]?.txHash ?? "", chainId: "demos", ok }],
 });
+/** Adds the confirmed debit and declared fee a caller's journal may keep with the first saved transfer. */
+export const journalConfirmedFees = () => {
+  journal[0] = { ...journal[0]!, confirmedTotalDebitOs: "2000000000", confirmedRecordFeeOs: "2000000000" };
+};
 export const journalFor = async (key: string) => journal.filter((prepared) => prepared.recovery?.settlementKey === key);
 export type ReadPreparedTransfers = (key: string) => Promise<readonly PayDemPreparedTransfer[]>;
 

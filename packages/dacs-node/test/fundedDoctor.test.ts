@@ -770,7 +770,8 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { invoke } = await runs();
     await expect(invoke(await process(scenario, { deadlineMs: 60 })))
       .resolves.toMatchObject({ status: "reconciliation-required" });
-    expect(await journalStages(scenario)).toEqual(["write-1:prepared"]);
+    // A row is saved only once the write is signed, so this run leaves none.
+    expect(await journalStages(scenario)).toEqual([]);
     expect(scenario.state.signed).toEqual([]);
     scenario.land();
     await expect(invoke(await process(scenario)))

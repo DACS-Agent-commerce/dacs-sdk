@@ -36,6 +36,7 @@ import {
   loadDacsLiveOrderInputForTrackV1,
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
+import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
 import { requireFreeDemWallet } from "./payDemWalletWait.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
@@ -447,8 +448,8 @@ function generatedBuyerPaymentEffectId(
 }
 
 /**
- * Authenticate generated native-DEM wallet recovery against both finalized
- * chain facts and the pre-broadcast checkpoint's exact confirmed fee debit.
+ * Authenticate generated native-DEM wallet recovery against the saved hash and
+ * nonce and the finalized chain facts, including the executed fee debit.
  * Missing checkpoints never authenticate absence because actor-local backups
  * can roll back independently of the wallet authority and the Demos chain.
  */
@@ -502,10 +503,7 @@ export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
       if (observation.disposition !== "settled") return false;
       if (checkpoint === undefined) return false;
       const prepared = capturePrepared(checkpoint.value, payment);
-      if (prepared.txHash !== observation.evidenceHash ||
-          prepared.confirmedTotalDebitOs === undefined) {
-        return false;
-      }
+      if (prepared.txHash !== observation.evidenceHash) return false;
       const chain = await observeDemosTransfer(prepared.txHash);
       if (chain.status !== "included" || chain.execution !== "executed" ||
           typeof chain.nonce !== "number" || !Number.isSafeInteger(chain.nonce) ||
@@ -515,9 +513,8 @@ export function createDacsPayDemWalletSpendRecoveryAuthenticatorV1(
           chain.amountOs !== payment.amountOs) {
         return false;
       }
-      const networkFeeOs = (
-        BigInt(prepared.confirmedTotalDebitOs) - BigInt(payment.amountOs)
-      ).toString();
+      const networkFeeOs = payDemNetworkFeeOs(chain, prepared, payment);
+      if (networkFeeOs === undefined || networkFeeOs === null) return false;
       const expected: WalletSpendSettlementObservationV1 = Object.freeze({
         disposition: "settled",
         evidenceHash: prepared.txHash,
@@ -808,8 +805,10 @@ function captureChainReconciliation(
 
 /**
  * Compose native DEM settlement into the buyer coordinator. The SQLite outer
- * effect is the sole execution grant; the signed hash/nonce checkpoint commits
- * before broadcast, and every ambiguous restart enters read-only reconciliation.
+ * effect is the sole execution grant. The rail's `journalPreparedTransfer` call
+ * saves the signed hash and nonce, reserves the authorised maximum at the wallet
+ * and begins that effect before the node gets the transfer. Every ambiguous
+ * restart enters read-only reconciliation.
  */
 export function createDacsPayDemBuyerPaymentTrackV1(
   options: Readonly<DacsPayDemBuyerPaymentTrackOptionsV1>,
@@ -903,10 +902,9 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         let claim: Extract<WalletSpendReservationClaimV1, { status: "reserved" }> |
           undefined;
         let claimFailure: DacsLiveEffectExecutionControlV1 | undefined;
-        // The rail type makes the pre-broadcast hook optional. A failure is
-        // named "before broadcast" only when the hook was entered and did not
-        // pass; a rail that skipped the hook may already have broadcast.
-        let broadcastHookEntered = false;
+        // How far the payment got when it stops. The rail type makes both hooks
+        // optional, so a rail that skipped one may already have broadcast.
+        let stopReason = "pay-dem-settlement-ambiguous";
         let broadcastReleased = false;
         let reserveFailed = false;
         const reserveWallet = async (): Promise<NonNullable<typeof claim>> => {
@@ -962,8 +960,8 @@ export function createDacsPayDemBuyerPaymentTrackV1(
                   if (claim === undefined) {
                     // The core rail asserts once before preparing a transfer.
                     // Deferred reservation is safe there only while no
-                    // prepared checkpoint exists; the mandatory pre-broadcast
-                    // hook acquires and begins the wallet effect later.
+                    // prepared checkpoint exists; the journal hook acquires
+                    // and begins the wallet effect before confirmation.
                     if (preparedNonce === undefined) return;
                     throw new DacsPayDemBuyerPaymentError(
                       "pay-dem-wallet-reservation-missing",
@@ -989,20 +987,27 @@ export function createDacsPayDemBuyerPaymentTrackV1(
               const captured = capturePrepared(rawPrepared, payment);
               await fence.checkpoint(PREPARED_CHECKPOINT, captured);
               preparedNonce = captured.nonce;
+              stopReason = "pay-dem-stopped-before-broadcast";
+              await beginPreparedEffect();
+              // Only the SDK's own rail is known to confirm next and to broadcast
+              // after the second hook.
+              stopReason = deferWalletReservationUntilPrepared
+                ? "pay-dem-transfer-not-confirmed"
+                : "pay-dem-settlement-ambiguous";
             },
             assertCurrentBeforeBroadcast: async () => {
-              broadcastHookEntered = true;
+              stopReason = "pay-dem-stopped-before-broadcast";
               await beginPreparedEffect();
               await fence.assertCurrent();
               broadcastReleased = true;
+              stopReason = "pay-dem-settlement-ambiguous";
             },
           }, railEffectFence);
-          if (beginEffect === undefined) {
+          if (!broadcastReleased) {
             throw new DacsPayDemBuyerPaymentError(
               "pay-dem-pre-broadcast-fence-not-invoked",
             );
           }
-          await beginEffect;
           if (!plainObject(raw) || raw.execution !== "executed") {
             throw new DacsPayDemBuyerPaymentError("pay-dem-chain-execution-unconfirmed");
           }
@@ -1017,12 +1022,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           if (claimFailure !== undefined) return claimFailure;
           // Still indeterminate either way: a prepared checkpoint may exist and
           // only reconciliation can retire it. The reason says how far it got.
-          if (!broadcastHookEntered || broadcastReleased) {
-            return control("pay-dem-settlement-ambiguous");
-          }
-          return control(reserveFailed
-            ? "pay-dem-wallet-reservation-failed"
-            : "pay-dem-stopped-before-broadcast");
+          return control(reserveFailed ? "pay-dem-wallet-reservation-failed" : stopReason);
         }
         return result(settlement);
       },

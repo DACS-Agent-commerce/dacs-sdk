@@ -149,8 +149,12 @@ afterEach(async () => {
 /** What the rail did: one entry per signature and one per transfer handed to the node. */
 interface RailRecord { signed: string[]; sent: string[] }
 
-/** Signs the next transfer and hands it over. The answer is lost unless the node shows the transfer. */
-function handingOverRail(record: RailRecord, node: DemosNodeState): PayDemRail {
+/**
+ * Signs the next transfer, saves it and hands it over for its confirmation, as the SDK's rail does. The
+ * answer to the broadcast is lost unless the node shows the transfer; with `confirms: false` the
+ * confirmation fails and nothing is broadcast.
+ */
+function handingOverRail(record: RailRecord, node: DemosNodeState, confirms: boolean): PayDemRail {
   return {
     address: DEMOS_PAYER,
     async settle(input) {
@@ -162,10 +166,11 @@ function handingOverRail(record: RailRecord, node: DemosNodeState): PayDemRail {
       record.signed.push(transfer.txHash);
       await input.journalPreparedTransfer({
         ...transfer, payer: DEMOS_PAYER, payee: DEMOS_PAYEE, amountOs: CONFIRMED_AMOUNT, denomination: "os",
-        network: "demos", maxTotalDebitOs: MAX_TOTAL, confirmedTotalDebitOs: PAID_TOTAL, recovery: input.recovery,
+        network: "demos", maxTotalDebitOs: MAX_TOTAL, recovery: input.recovery,
       });
-      await input.assertCurrentBeforeBroadcast();
       record.sent.push(transfer.txHash);
+      if (!confirms) throw new Error("the node did not confirm it");
+      await input.assertCurrentBeforeBroadcast();
       if (!node.records.has(transfer.txHash)) throw new Error("the node's answer was lost");
       return {
         ok: true, execution: "executed", txHash: transfer.txHash, chainId: "demos", payer: DEMOS_PAYER,
@@ -185,6 +190,8 @@ interface BuyerOptions {
   resolveAuthority?: DacsPayDemBuyerPaymentTrackOptionsV1["resolveAuthority"];
   /** False for a host's own rail, whose wallet hold is taken before it signs. */
   preparedRail?: boolean;
+  /** False when the node never confirms a transfer it was given. */
+  confirms?: boolean;
 }
 
 /** A wallet authority of a host that believes every claim it is given; `reserve` and `reconcile` record their calls. */
@@ -228,7 +235,7 @@ async function buyer(options: Readonly<BuyerOptions> = {}) {
     databasePath: join(root, name), mode: "live-demos", profile: DACS_NODE_LIVE_PROFILE, role: "buyer", authority: BUYER,
   });
   const record: RailRecord = { signed: [], sent: [] };
-  const rail = handingOverRail(record, node.state);
+  const rail = handingOverRail(record, node.state, options.confirms ?? true);
   const observer = createPayDemSellerObserver({ rpc: DEMOS_NODE_URL, fetchImpl: routed });
   const reconcile = options.reconcile ??
     createDacsFixedPricePayDemBuyerReconciliationV1(observer.observeDemosTransfer);
@@ -436,6 +443,20 @@ describe("a DEM payment that was handed to the node", { timeout: 60_000 }, () =>
     await expect(subject.wallet().reconcile(reservation, demosSettledClaim())).resolves.toBe("settled");
     await expect(subject.wallet().reconcile(reservation, demosSettledClaim())).resolves.toBe("existing");
     await subject.pass(2);
+    await expectSettledOnce(subject);
+  });
+
+  it("is held over a restart of buyer and wallet authority when it was never confirmed, and settled once when found", async () => {
+    const subject = await buyer({ confirms: false });
+    await subject.start();
+    await expectLocked(subject, { state: "indeterminate", reasonCode: "pay-dem-transfer-not-confirmed" });
+    await subject.restartBuyer();
+    await subject.restartWalletAuthority();
+    await subject.pass(2);
+    await expectLocked(subject, PENDING);
+    showExecuted(subject.node);
+    await subject.pass(2);
+    expect(await subject.paymentTrack()).toMatchObject({ state: "final", outcome: "success" });
     await expectSettledOnce(subject);
   });
 

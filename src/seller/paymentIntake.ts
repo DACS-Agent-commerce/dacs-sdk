@@ -247,7 +247,13 @@ export type DestinationBindingResolution =
 
 export type DemosTransferObservation =
   | { status: "pending" | "not-found" | "unavailable"; reason?: string }
-  | { status: "failed" | "invalid"; reason?: string }
+  | { status: "failed"; reason?: string }
+  | {
+      status: "invalid";
+      reason?: string;
+      /** The confirmed block that holds the transaction; absent until its status, body and block agree on one. */
+      blockNumber?: number;
+    }
   | {
       status: "included";
       /**
@@ -262,6 +268,12 @@ export type DemosTransferObservation =
       payer: string;
       payee: string;
       amountOs: string;
+      /**
+       * What the executed record's own edits debit the payer: the amount plus the
+       * fee. Absent when the edits do not show it. Buyer recovery needs it when
+       * the prepared transfer was saved before its fee was known.
+       */
+      totalDebitOs?: string;
       blockNumber: number;
       includedAt: number;
     };
@@ -1362,7 +1374,9 @@ function isDemosTransferObservationValue(
   if (value.status === "pending" || value.status === "not-found" ||
       value.status === "unavailable" || value.status === "failed" ||
       value.status === "invalid") {
-    return hasOnlyKeys(value, ["status", "reason"]) &&
+    const placed = value.status === "invalid" && value.blockNumber !== undefined;
+    return hasOnlyKeys(value, ["status", "reason", ...(placed ? ["blockNumber"] : [])]) &&
+      (!placed || isSafeUint(value.blockNumber)) &&
       (value.reason === undefined || typeof value.reason === "string");
   }
   return value.status === "included" &&
@@ -1376,8 +1390,10 @@ function isDemosTransferObservationValue(
     "includedAt",
     ...(Object.prototype.hasOwnProperty.call(value, "execution") ? ["execution"] : []),
     ...(Object.prototype.hasOwnProperty.call(value, "nonce") ? ["nonce"] : []),
+    ...(Object.prototype.hasOwnProperty.call(value, "totalDebitOs") ? ["totalDebitOs"] : []),
   ]) &&
     (value.nonce === undefined || isSafeUint(value.nonce)) &&
+    (value.totalDebitOs === undefined || typeof value.totalDebitOs === "string") &&
     typeof value.txHash === "string" &&
     typeof value.payer === "string" &&
     typeof value.payee === "string" &&
