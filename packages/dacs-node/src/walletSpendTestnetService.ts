@@ -55,9 +55,9 @@ type Settings = Readonly<DacsWalletSpendTestnetAuthoritySettingsV1>;
 const BUYER_ROLE = "buyer";
 const OWNER = "dacs-wallet-spend-testnet-authority";
 /**
- * Operations the log keeps; once full, the oldest completed one is dropped for a
- * new claim, but not before it has been kept long enough for a client that lost
- * the reply to query it (the client's request timeout is at most one minute).
+ * Operations the log keeps; once full, the oldest completed or refused one is
+ * dropped for a new claim, but not before it has been kept long enough for a client
+ * that lost the reply to query it (the client's request timeout is at most one minute).
  */
 const RETAINED_OPERATIONS = 50_000;
 const RETAINED_OPERATION_MIN_MS = 5 * 60_000;
@@ -235,9 +235,8 @@ function x402Lane(stores: Lane["stores"], policy: Lane["policy"], reader: Readon
 
 /**
  * The DEM lane: Demos testnet reads and its chain rule. It binds no validBefore: a signed DEM
- * transfer carries no expiry. Each new hold binds the wallet's next account nonce instead, so the
- * hold ends when the chain shows its transfer, or shows that nonce used by a transaction that pays
- * the payee nothing.
+ * transfer carries no expiry. Each new hold binds the wallet's next account nonce instead, and only a
+ * transfer with that nonce can settle it. The hold ends only when the chain shows its payment.
  */
 function payDemLane(
   stores: Lane["stores"],

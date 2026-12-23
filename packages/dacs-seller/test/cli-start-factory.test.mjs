@@ -18,9 +18,10 @@
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { createServer } from 'node:net';
+import { Server, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress, identityBundleHash } from '@kynesyslabs/dacs';
@@ -46,7 +47,8 @@ const { commandWorld, fixtureIdentity } = await import('./helpers/listing-publis
 const { LISTING_ID, completeConfig, directorySnapshot, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { sessionCapabilityInputs, startCliFixtureNode } = await import('./helpers/cli-fixture-node.mjs');
 const { buyer: fixtureBuyer, seller: fixtureSeller, testWallet } = await import('./helpers/protocol-fixture.mjs');
-const { freePort, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { listeningOnFreePort } = await import('./helpers/cli-start-hooks.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { parseSellerConfig, sellerEnrollmentTrustPin } = await import('../src/cli/config.mjs');
 const { runInit } = await import('../src/cli/init.mjs');
@@ -269,9 +271,11 @@ const factoryOptions = (world, changes = {}) => ({ identity: world.identity, now
   railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => Date.now() } }),
   enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: world.node.fetch, ...changes });
 
-// startSellerHost over `world`'s data directory with the factory for `config` (the world's seller.json, parsed) and `changes`.
-const startHost = (world, changes = {}, config = parsed(world.config)) => startSellerHost({ dataDirectory: world.dataDirectory,
-  buildCapabilities: createSellerCapabilityFactory(config, factoryOptions(world, changes)) });
+// startSellerHost over `world`'s data directory with the factory `build`, on a free port of the host's own choosing.
+const hostOver = (world, build) => startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => listeningOnFreePort(await build(lease)) });
+
+// hostOver with the factory for `config` (the world's seller.json, parsed) and `changes`.
+const startHost = (world, changes = {}, config = parsed(world.config)) => hostOver(world, createSellerCapabilityFactory(config, factoryOptions(world, changes)));
 
 // Runs `work(host)` over a host started for `world`, then closes the host, also when `work` fails.
 async function withHost(world, work, changes) {
@@ -290,7 +294,7 @@ async function initializedDirectory(t) {
 
 /**
  * A seller whose key `init` made from the fixture mnemonic and whose Listing `listing publish` published on the world's node,
- * with seller.json completed for start: the test enrollment key, the fixture fee ceilings and a free loopback port. The node
+ * with seller.json completed for start: the test enrollment key and the fixture fee ceilings. The node
  * answers enrollment proofs (`enrollment`, answerEnrollmentProofs' control). With `journals: false` the data directory is a
  * fresh one holding only that Listing's stage 5, adopted, and no journal at all.
  */
@@ -307,7 +311,7 @@ async function publishedWorld(t, { journals = true } = {}) {
     }
   }
   const config = { ...publisher.config, dataDirectory, keyPath: join(dataDirectory, 'seller-key.json'), enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
-    receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS }, listener: { ...publisher.config.listener, port: await freePort() } };
+    receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } };
   writeConfig(dataDirectory, config);
   return { ...publisher, dataDirectory, config, identity: fixtureIdentity, enrollment: answerEnrollmentProofs(publisher.node) };
 }
@@ -486,7 +490,7 @@ test('with the production wallet session the host takes the payment-evidence pai
   const world = await publishedWorld(t);
   const build = createSellerCapabilityFactory(parsed(world.config), factoryOptions(world));
   let result;
-  const host = await startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => (result = await build(lease)) });
+  const host = await hostOver(world, async (lease) => (result = await build(lease)));
   try {
     assert.equal(['nativePaymentEvidence', 'reconcilePaymentEvidence'].some((name) => Object.hasOwn(result, name)), false, 'the factory supplies no payment-evidence pair');
     const { args: [inputs], result: building } = sessionBuilds.at(-1);
@@ -868,15 +872,21 @@ test('through the extended frozen factory lease, the context admission row suppl
   assert.equal(broadcastsAt(world, deliverableAddress(jobId)).length, 1, 'the Deliverable was sent');
 });
 
-// A TLS file's first line; no refusal may carry it.
-const PEM_MARKER = '-----BEGIN TEST CERTIFICATE-----';
-// Whether nothing listens on the loopback `port`: a listen there succeeds.
-const portFree = (port) => new Promise((resolve) => {
-  const server = createServer().once('error', () => resolve(false)).listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
+test('a purchase world\'s host listens on a port of its own when another server holds the one seller.json names', async (t) => {
+  const other = createServer().listen({ host: '127.0.0.1', port: 0 });
+  await once(other, 'listening');
+  t.after(() => other.close());
+  const { port } = other.address(), world = await purchaseWorld(t, { config: (config) => ({ ...config, listener: { ...config.listener, port } }) });
+  const { host, close } = await world.start();
+  assert.notEqual(Number(new URL(host.url).port), port);
+  await close();
 });
 
+// A TLS file's first line; no refusal may carry it.
+const PEM_MARKER = '-----BEGIN TEST CERTIFICATE-----';
+
 test('for both TLS cert and key, a symlink, a file over 64 KiB and a directory each refuse `seller_capability_unavailable{listener}` before binding; the in-process refusal projection contains no PEM bytes', async (t) => {
-  const world = await startWorld(t), port = await freePort();
+  const world = await startWorld(t), listen = t.mock.method(Server.prototype, 'listen');
   const path = (name) => join(world.parent, name);
   const files = { certificatePath: path('TEST-cert.pem'), privateKeyPath: path('TEST-key.pem') };
   for (const file of Object.values(files)) writeFileSync(file, `${PEM_MARKER}\nTEST\n`);
@@ -884,7 +894,7 @@ test('for both TLS cert and key, a symlink, a file over 64 KiB and a directory e
   writeFileSync(path('TEST-oversized.pem'), `${PEM_MARKER}\n${'x'.repeat(65_536)}`);
   mkdirSync(path('TEST-directory.pem'));
   const config = parsed(world.config);
-  const tls = (paths) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port, ...paths } });
+  const tls = (paths) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port: config.listener.port, ...paths } });
   assert.ok((await listenerOptions(tls(files))).tls.cert.toString().startsWith(PEM_MARKER), 'the regular files read');
   for (const field of Object.keys(files)) {
     for (const [label, file] of [['a symlink', 'TEST-link.pem'], ['a file over 64 KiB', 'TEST-oversized.pem'], ['a directory', 'TEST-directory.pem']]) {
@@ -892,7 +902,7 @@ test('for both TLS cert and key, a symlink, a file over 64 KiB and a directory e
       const projection = sellerDiagnostic(refusal.code, refusal);
       assert.deepEqual(projection, { code: UNAVAILABLE, capability: 'listener' }, `${field}, ${label}: ${refusal.cause?.message}`);
       assert.equal([JSON.stringify(projection), refusal.message].some((text) => text.includes('BEGIN')), false, `${field}, ${label}: no PEM bytes`);
-      assert.equal(await portFree(port), true, `${field}, ${label}: nothing was bound`);
+      assert.equal(listen.mock.callCount(), 0, `${field}, ${label}: nothing was bound`);
       assert.deepEqual(journalsIn(world.dataDirectory), [], `${field}, ${label}: nothing was opened`);
       assert.equal(lockPresent(world.dataDirectory), false, `${field}, ${label}`);
     }
@@ -934,7 +944,7 @@ test('with the real factory and host, omission of `participantImplementations` o
 // A host over `world`'s data directory with the factory `build`, its result and the session capabilities its hook built.
 async function startedThroughFactory(world, build) {
   let result;
-  const host = await startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => (result = await build(lease)) });
+  const host = await hostOver(world, async (lease) => (result = await build(lease)));
   const { args: [inputs], result: building } = sessionBuilds.findLast((call) => call.args[0].walletSession === result.walletSession);
   return { host, result, inputs, capabilities: await building };
 }

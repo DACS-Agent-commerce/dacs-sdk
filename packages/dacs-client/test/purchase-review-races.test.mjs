@@ -18,7 +18,7 @@ function world(t, { observe, native = false, resolve = async () => true, failMar
   const chain={network:'testnet',pinnedIdentity:CHAIN,rpcOrigin:'https://rpc.invalid',evidenceMode:'TEST-stub',
     networkIdentity:async()=>({identity:CHAIN,mode:'public-chain-read'}),
     observeTransfer:hash=>observe ? observe(hash) : included(hash),
-    getTransaction:async hash=>({hash,status:'confirmed',blockNumber:10,content:{from:WALLET,nonce:7}})};
+    getTransaction:async hash=>({hash,status:'confirmed',blockNumber:10,content:{from:WALLET,from_ed25519_address:WALLET,nonce:7}})};
   const protocol={nativePaymentSuperseded:async(op,coords)=>{calls.push(op.id);return resolve(op,coords,active);},nativeIntentsSupersededBy:async()=>[]};
   const open=()=>{
     const db=openDatabase(file);connections.push(db);

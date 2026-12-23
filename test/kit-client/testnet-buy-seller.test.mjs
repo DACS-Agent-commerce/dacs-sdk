@@ -371,17 +371,42 @@ test('an explicit manual mode refuses `seller_manual_mode_unsupported` before sp
   }
 });
 
-test('a `seller.json` of `CONFIG_MAX_BYTES + 1` bytes, a directory or other nonregular file, and a symlink each refuse before spawn, with zero child starts; removing the size, regular-file or no-symlink check makes its respective case fail', async (t) => {
+test('a `seller.json` one byte over `CONFIG_MAX_BYTES` refuses for size before spawn and one at the limit reaches spawn', async (t) => {
+  const config = sellerConfig();
+  const json = JSON.stringify(config);
+  const atLimit = json + ' '.repeat(CONFIG_MAX_BYTES - Buffer.byteLength(json));
+  const oversized = `${atLimit} `;
+  assert.equal(Buffer.byteLength(atLimit), CONFIG_MAX_BYTES);
+  assert.equal(Buffer.byteLength(oversized), CONFIG_MAX_BYTES + 1);
+  assert.deepEqual(JSON.parse(oversized), config);
+
+  let spawns = 0;
+  const stop = new Error('stop at spawn');
+  const { input, calls, sellerDataDir } = processInput(t, temporary(t, 'seller-config-size'), {
+    config: oversized,
+    spawnImpl: () => { spawns += 1; throw stop; },
+  });
+  await assert.rejects(startSellerProcess(input), {
+    code: 'seller_config_invalid', message: 'seller.json is over its byte limit',
+  });
+  assert.equal(spawns, 0);
+  assert.equal(calls.fetches, 0);
+
+  writeSellerJson(sellerDataDir, atLimit);
+  await assert.rejects(startSellerProcess(input), { code: 'seller_start_failed', cause: stop });
+  assert.equal(spawns, 1);
+  assert.equal(calls.fetches, 0);
+});
+
+test('a directory or symlink at `seller.json` refuses before spawn', async (t) => {
   const directory = temporary(t, 'seller-config');
-  const oversized = join(directory, 'oversized');
-  writeSellerJson(oversized, 'x'.repeat(CONFIG_MAX_BYTES + 1));
   const nonregular = join(directory, 'nonregular');
   mkdirSync(join(nonregular, 'seller.json'), { recursive: true });
   const symlinked = join(directory, 'symlinked');
   mkdirSync(symlinked, { recursive: true });
   writeFileSync(join(symlinked, 'target.json'), JSON.stringify(sellerConfig()));
   symlinkSync(join(symlinked, 'target.json'), join(symlinked, 'seller.json'));
-  for (const [sellerDataDir, label] of [[oversized, 'oversized'], [nonregular, 'directory'], [symlinked, 'symlink']]) {
+  for (const [sellerDataDir, label] of [[nonregular, 'directory'], [symlinked, 'symlink']]) {
     const stateDir = join(sellerDataDir, 'state'); mkdirSync(stateDir, { recursive: true });
     let spawns = 0, fetches = 0;
     await assert.rejects(startSellerProcess({ sellerDataDir, stateDir, spawnImpl: () => { spawns += 1; return exitingChild(); },

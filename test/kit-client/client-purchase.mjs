@@ -156,7 +156,9 @@ export async function purchaseWorld(t, { host, listing }) {
   // Prepare and the protocol's eligibility reads use the same trusted Listing verifier.
   const protocol = withSeller(reachHost, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
     receiptFeeCeilings: RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
-    dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
+    dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal,
+      // The stand-in bridge sends nothing, so no write of it can cost more than the limit.
+      bridgeFor: () => ({ keepsFeeLimit: () => true }) },
       nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerTransport,
       nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }),
       agreementContext } }));

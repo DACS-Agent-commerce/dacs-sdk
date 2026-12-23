@@ -105,7 +105,7 @@ or signed transaction and does not authorize a new native transfer.
 Non-observation, absence without an independent replay fence, or an ambiguous
 transaction must never cause an automatic broadcast.
 
-Hash-first observation has its own deadline. Demos SDK 4.0.34 defaults to
+Hash-first observation has its own deadline. Demos SDK 4.0.35 defaults to
 120 seconds per HTTP attempt and can retry reads. It never retries
 `broadcastTx`. A request may still be in flight when observation ends.
 If the acknowledgement is lost, preserve the durable records and reconcile

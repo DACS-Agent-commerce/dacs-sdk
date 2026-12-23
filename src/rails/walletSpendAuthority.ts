@@ -1528,6 +1528,12 @@ export function createWalletSpendAuthorityV1(
         WalletSpendReservationClaimV1,
         { status: "reserved" } | { status: "denied" }
       >;
+      /** The answer for a released row: a DEM payment never takes its hold again, others may (null). */
+      const releasedClaim = (
+        row: Readonly<WalletSpendStoredReservationV1>,
+      ): ExistingClaim | null => reservation.phase === "pay-dem"
+        ? { status: "released", bindingHash: binding, evidenceHash: row.evidenceHash! }
+        : null;
       const prior = await update<ExistingClaim | null>((state) => {
         const existing = state.reservations.find(({ reservationId }) =>
           reservationId === reservation.reservationId);
@@ -1544,7 +1550,7 @@ export function createWalletSpendAuthorityV1(
           // An authenticated absence proves the prior effect did not debit the
           // wallet. The same immutable authorization may therefore obtain a
           // fresh generation; a settled row remains permanently terminal.
-          return { state, value: null };
+          return { state, value: releasedClaim(existing) };
         }
         return { state, value: {
           status: "held", bindingHash: binding, stage: existing.stage,
@@ -1641,6 +1647,8 @@ export function createWalletSpendAuthorityV1(
               status: "held", bindingHash: binding, stage: existing.stage,
             } as const };
           }
+          const released = releasedClaim(existing);
+          if (released !== null) return { state, value: released };
         }
         if (!existing && state.reservations.length >= policy.maximumRetainedReservations) {
           return { state, value: { status: "denied", reason: "retention-limit" } as const };

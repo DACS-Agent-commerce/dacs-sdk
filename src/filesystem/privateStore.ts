@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   rename,
   statfs,
@@ -19,14 +20,25 @@ import { DacsError } from "../errors.js";
 const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 const WRITE_ACCESS_MASK = 0o022;
+const PERMISSION_BITS = 0o7777;
 const STICKY_BIT = 0o1000;
 
 // exclusiveWritePrivateFile commits with link(temporary, path) and then removes
 // its temporary name, so a complete published file briefly has exactly two
-// links. Readers retry with these delays (315 ms in total) before the
-// single-link check refuses the file.
+// links. Readers retry with these delays (315 ms in total). A file that still
+// has both names then belongs to a killed or stalled writer, and the reader
+// removes the temporary name itself.
 const PUBLICATION_LINK_COUNT = 2;
 const PUBLICATION_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 160] as const;
+
+// Random part of a temporary name, written as lowercase hex.
+const TEMPORARY_RANDOM_BYTES = 24;
+const TEMPORARY_RANDOM_HEX = new RegExp(`^[0-9a-f]{${TEMPORARY_RANDOM_BYTES * 2}}$`, "u");
+const TEMPORARY_SUFFIX = ".tmp";
+
+// atomicWritePrivateFile renames over the path, which leaves the version a
+// reader has already found with no name.
+const REPLACED_LINK_COUNT = 0;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -212,10 +224,26 @@ function assertSingleLink(metadata: Stats, label: string, path: string): void {
 }
 
 /**
+ * Apply the retained-file policy to a file that is being read. A writer
+ * publishes a new version by renaming a finished temporary over the path and
+ * never writes a published file in place, so a file that has just lost its
+ * only name is still one complete version and is admitted.
+ */
+function assertReadableFile(metadata: Stats, label: string, path: string): void {
+  if (!metadata.isFile()) {
+    throw filesystemError(label, `path is not a regular file: ${path}`);
+  }
+  if (metadata.nlink !== REPLACED_LINK_COUNT) assertSingleLink(metadata, label, path);
+  assertOwnerAndMode(metadata, label, path, assertPosixPolicyAvailable(label), true);
+}
+
+/**
  * lstat `path`, looking again after each retry delay while it is a regular file
  * with exactly two links: the state exclusiveWritePrivateFile leaves between
- * its link and the removal of its temporary name. Returns the latest metadata;
- * the caller's checks still refuse a file that keeps two links.
+ * its link and the removal of its temporary name. If the file keeps both links,
+ * finish that publication when the second name is provably its temporary.
+ * Returns the latest metadata; the caller's checks still refuse a file that
+ * keeps two links.
  */
 async function lstatAfterPublicationWindow(path: string, label: string): Promise<Stats> {
   let metadata = await lstat(path);
@@ -225,6 +253,10 @@ async function lstatAfterPublicationWindow(path: string, label: string): Promise
   for (const delayMs of PUBLICATION_RETRY_DELAYS_MS) {
     if (!metadata.isFile() || metadata.nlink !== PUBLICATION_LINK_COUNT) break;
     await sleep(delayMs);
+    metadata = await lstat(path);
+  }
+  if (metadata.isFile() && metadata.nlink === PUBLICATION_LINK_COUNT) {
+    await finishInterruptedPublication(path, metadata, label);
     metadata = await lstat(path);
   }
   return metadata;
@@ -399,7 +431,13 @@ export async function preparePrivateStoreDirectory(
 /**
  * Read a private regular file without following a symlink at the endpoint.
  * A file with exactly two links (an exclusive publication still removing its
- * temporary name) is looked at again for up to 315 ms before it is refused.
+ * temporary name) is looked at again for up to 315 ms. If it then still has
+ * both, a writer that was killed in between left them: this call removes the
+ * temporary name and reads the file. Any other second name is left in place and
+ * the file is refused.
+ * Type, owner, mode and links are checked on the open file. When a writer
+ * replaces or removes the path during the call, the result is the complete
+ * version that was opened, which may already be the previous one.
  */
 export async function readPrivateFile(
   requestedPath: string,
@@ -416,11 +454,7 @@ export async function readPrivateFile(
   if (before.isSymbolicLink()) {
     throw filesystemError(label, `path is unsafe because it is a symbolic link: ${path}`);
   }
-  if (!before.isFile()) {
-    throw filesystemError(label, `path is not a regular file: ${path}`);
-  }
-  assertSingleLink(before, label, path);
-  assertOwnerAndMode(before, label, path, assertPosixPolicyAvailable(label), true);
+  assertReadableFile(before, label, path);
   let handle;
   try {
     handle = await open(
@@ -434,21 +468,9 @@ export async function readPrivateFile(
     throw error;
   }
   try {
-    const opened = await handle.stat();
-    const after = await lstat(path);
-    if (!opened.isFile() || !sameIdentity(opened, before) || !sameIdentity(opened, after)) {
-      throw filesystemError(label, `file changed while it was being opened: ${path}`);
-    }
-    assertSingleLink(opened, label, path);
-    assertSingleLink(after, label, path);
+    assertReadableFile(await handle.stat(), label, path);
     const contents = await handle.readFile({ encoding });
-    const finalOpened = await handle.stat();
-    const finalPath = await lstat(path);
-    if (!sameIdentity(finalOpened, opened) || !sameIdentity(finalPath, opened)) {
-      throw filesystemError(label, `file changed while it was being read: ${path}`);
-    }
-    assertSingleLink(finalOpened, label, path);
-    assertSingleLink(finalPath, label, path);
+    assertReadableFile(await handle.stat(), label, path);
     return contents;
   } finally {
     await handle.close();
@@ -456,48 +478,119 @@ export async function readPrivateFile(
 }
 
 /**
- * Remove a temporary only while its pathname still names the inode created by
- * this process. Node has no unlinkat-by-descriptor primitive, so the final
- * pathname unlink retains the narrow same-UID race documented in the durable
- * filesystem policy; an identity mismatch always fails closed and is left for
- * an operator to inspect.
+ * Remove a temporary only while its pathname still names the expected inode.
+ * Node has no unlinkat-by-descriptor primitive, so the final pathname unlink
+ * retains the narrow same-UID race documented in the durable filesystem policy;
+ * an identity mismatch always fails closed and is left for an operator to
+ * inspect. A name that is gone at any step is the wanted result: the writer and
+ * a reader that finishes its publication may both be removing it.
  */
 async function unlinkTemporaryIfSameIdentity(
   path: string,
   expected: FileIdentity,
   label: string,
 ): Promise<void> {
-  let before: Stats;
   try {
-    before = await lstat(path);
-  } catch (error) {
-    if (errno(error) === "ENOENT") return;
-    throw error;
-  }
-  if (before.isSymbolicLink() || !before.isFile() || !sameIdentity(before, expected)) {
-    throw filesystemError(
-      label,
-      `temporary publication changed before cleanup; refusing to remove it: ${path}`,
-    );
-  }
-  const handle = await open(
-    path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  try {
-    const opened = await handle.stat();
-    const after = await lstat(path);
-    if (!opened.isFile() || !sameIdentity(opened, expected) ||
-        !sameIdentity(after, expected)) {
+    const before = await lstat(path);
+    if (before.isSymbolicLink() || !before.isFile() || !sameIdentity(before, expected)) {
       throw filesystemError(
         label,
         `temporary publication changed before cleanup; refusing to remove it: ${path}`,
       );
     }
-  } finally {
-    await handle.close();
+    const handle = await open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const opened = await handle.stat();
+      const after = await lstat(path);
+      if (!opened.isFile() || !sameIdentity(opened, expected) ||
+          !sameIdentity(after, expected)) {
+        throw filesystemError(
+          label,
+          `temporary publication changed before cleanup; refusing to remove it: ${path}`,
+        );
+      }
+    } finally {
+      await handle.close();
+    }
+    await unlink(path);
+  } catch (error) {
+    if (errno(error) !== "ENOENT") throw error;
   }
-  await unlink(path);
+}
+
+function temporaryName(finalName: string, randomHex: string): string {
+  return `.${finalName}.${randomHex}${TEMPORARY_SUFFIX}`;
+}
+
+/** True when `name` is exactly a name createSyncedTemporary gives to `finalName`. */
+function isTemporaryNameOf(finalName: string, name: string): boolean {
+  const randomHex = name.slice(finalName.length + 2, -TEMPORARY_SUFFIX.length);
+  return TEMPORARY_RANDOM_HEX.test(randomHex) && name === temporaryName(finalName, randomHex);
+}
+
+/**
+ * Find the temporary name that exclusiveWritePrivateFile left on `published`:
+ * in the same directory, in the exact form made for this file, and naming the
+ * same inode with exactly two links and the owner and mode the writer sets.
+ * Those two links are then `path` and this name, so no other name exists.
+ */
+async function findPublicationTemporary(
+  path: string,
+  published: FileIdentity,
+  label: string,
+): Promise<string | undefined> {
+  const { base, dir } = parse(path);
+  for (const name of await readdir(dir)) {
+    if (!isTemporaryNameOf(base, name)) continue;
+    const candidate = join(dir, name);
+    let metadata: Stats;
+    try {
+      metadata = await lstat(candidate);
+    } catch (error) {
+      if (errno(error) === "ENOENT") continue;
+      throw error;
+    }
+    if (metadata.isFile() && sameIdentity(metadata, published) &&
+        metadata.nlink === PUBLICATION_LINK_COUNT &&
+        metadata.uid === assertPosixPolicyAvailable(label) &&
+        (metadata.mode & PERMISSION_BITS) === FILE_MODE) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Do what exclusiveWritePrivateFile does after its link, for a writer that was
+ * killed there. Leaves everything in place when the second name is not provably
+ * that writer's temporary.
+ *
+ * The writer may also be alive and only slow. That is safe: it links a finished,
+ * synced file, and after the link its only use for the temporary name is to
+ * remove it, which unlinkTemporaryIfSameIdentity accepts as already done.
+ */
+async function finishInterruptedPublication(
+  path: string,
+  published: FileIdentity,
+  label: string,
+): Promise<void> {
+  const parent = dirname(path);
+  const directory = await openVerifiedDirectory(parent, label);
+  try {
+    const temporary = await findPublicationTemporary(path, published, label);
+    if (temporary === undefined) return;
+    // The killed writer may not have synced its link. The published name must
+    // be durable before the only other name of the file is removed.
+    await directory.handle.sync();
+    await verifyDirectoryIdentity(parent, directory.identity, label);
+    await unlinkTemporaryIfSameIdentity(temporary, published, label);
+    await directory.handle.sync();
+  } finally {
+    await directory.handle.close();
+  }
 }
 
 async function createSyncedTemporary(
@@ -507,7 +600,7 @@ async function createSyncedTemporary(
 ): Promise<{ temporary: string; identity: FileIdentity }> {
   const temporary = join(
     dirname(finalPath),
-    `.${parse(finalPath).base}.${randomBytes(24).toString("hex")}.tmp`,
+    temporaryName(parse(finalPath).base, randomBytes(TEMPORARY_RANDOM_BYTES).toString("hex")),
   );
   const handle = await open(temporary, "wx", FILE_MODE);
   let identity: FileIdentity | undefined;
@@ -601,7 +694,8 @@ export async function atomicWritePrivateFile(
  * Durably publish a private file only when the final path is absent. A hard
  * link is the no-overwrite commit point; EEXIST is preserved for callers.
  * Until the temporary name is removed the file has two links, which
- * readPrivateFile retries with a 315 ms total delay budget before refusing it.
+ * readPrivateFile retries with a 315 ms total delay budget. If this process is
+ * killed in that state, the next readPrivateFile removes the temporary name.
  */
 export async function exclusiveWritePrivateFile(
   requestedPath: string,

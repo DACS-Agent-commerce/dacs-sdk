@@ -1,5 +1,7 @@
-// Cancel of a handed-off non-native payment, through the real purchase service and SQLite stores over ONE fake node RPC. The slot
-// read, the transfer observation (through createDemosChainReader) and the nonce read are the package's own code. Every scenario runs
+// Cancel of a handed-off non-native payment, through the real purchase service and SQLite stores over ONE fake node RPC. The first
+// purchase ('one') was prepared without the Agreement mode and its payment is seeded as already handed out; every later purchase is
+// a native Agreement purchase the service hands out, over a stand-in protocol. The slot read, the transfer observation (through
+// createDemosChainReader) and the nonce read are the package's own code. Every scenario runs
 // in both node projections, with the gate (config.nonceSlotProof) off and on, and for each key that may sign the buyer's transactions:
 //   wallet  the wallet's own key signs everything
 //   alt     from = ALT_KEY, from_ed25519_address = WALLET (another key signs for the wallet)
@@ -23,7 +25,7 @@ import { createOperationStore } from '../../packages/dacs-client/test/helpers/pu
 // @ts-ignore
 import { createPurchaseService } from '../../packages/dacs-client/src/purchases.mjs';
 // @ts-ignore
-import { createCoordinateStore } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
+import { buildNativeTransferPayload, createCoordinateStore } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
 // @ts-ignore
 import { createDemosChainReader } from '../../packages/dacs-client/src/dacs/chain.mjs';
 
@@ -42,6 +44,12 @@ type Scenario = (world: (o?: Opts) => World) => Promise<Row[]>;
 const CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64), OTHER = '0x' + '5'.repeat(64), AMOUNT = '2500000000';
 const ALT_KEY = '0x' + 'c'.repeat(64);
 const SELLER_PROTOCOL = { jobId: 'TEST-job', transportBinding: { source: 'TEST-seller-transport' } };
+const NATIVE_PROTOCOL = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
+// The signed Agreement CREATE a native purchase keeps; the service counts what it cost before it hands out the payment.
+const DEBIT = { type: 'balance', operation: 'remove', account: WALLET, amount: 1 };
+const CREATE_CONTENT = { from: WALLET, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, gcr_edits: [DEBIT, DEBIT] };
+const CREATE_HASH = createHash('sha256').update(JSON.stringify(CREATE_CONTENT)).digest('hex');
+const AGREEMENT = { signedProjection: { hash: CREATE_HASH, content: CREATE_CONTENT }, anchorReceipt: { transactionRef: { value: CREATE_HASH } } };
 const store = { transaction, isUniqueViolation }, purposes = { APPROVE_PURCHASE: 'approve-purchase' };
 const ok = (response: any) => new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } });
 
@@ -111,17 +119,30 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const verifier = { verify: async () => ({ transactable: true, contentHash: CHAIN, price: { amountOs: AMOUNT }, payee: PAYEE, checks: [], evidence: { chainMode: 'public-chain-read' } }) };
   const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8) });
   const coordinates = createCoordinateStore({ db });
-  const protocol = o.sellerRecheck ? { available: true, assertBuyerAccess() {}, recheckCommitment: async () => {}, recheck: o.sellerRecheck } : null;
-  // The per-write fee ceiling the cancel release is checked against.
+  const protocol = { available: true, assertBuyerAccess() {}, recheckCommitment: async () => {}, withNativePaymentLane: (_operation: any, work: () => any) => work(),
+    assertSellerReceiptReservation() {}, nativePaymentTermsCancelled: async () => false, ...(o.sellerRecheck ? { recheck: o.sellerRecheck } : {}) };
+  // The fee ceiling the payment and the cancel release are checked against.
   const purchases = createPurchaseService({ db, ops, coordinates, config: { demAmountEncoding: 'os-string', nonceSlotProof: gate }, chain: chainApi, verifier, protocol, store, purposes,
     feeCeilingOs: '50000000000' });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date().toISOString());
   const terms = { buyer: { wallet: WALLET }, seller: { payee: PAYEE, claim: 'TEST-seller' }, price: { amountOs: AMOUNT, amount: '2.5' },
     listing: { listingId: 'TEST-listing', version: 1, contentHash: CHAIN }, network: 'testnet', rail: 'demos-native:DEM',
-    domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: CHAIN }, ...(o.sellerRecheck ? { protocol: SELLER_PROTOCOL } : {}) };
-  const buy = (key: string) => ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: { k: key }, status: 'approved',
-    terms, termsHash: CHAIN, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }).operation;
-  const handoff = (op: any) => purchases.prepareHandoff({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
+    domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: CHAIN } };
+  const buy = (key: string) => {
+    const protocolTerms = key !== 'one' ? NATIVE_PROTOCOL : o.sellerRecheck ? SELLER_PROTOCOL : null;
+    return ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: { k: key }, status: 'approved', state: { protocol: { commitment: { contentHash: CHAIN }, ...(protocolTerms === NATIVE_PROTOCOL ? { agreement: AGREEMENT } : {}) } },
+      terms: { ...terms, ...(protocolTerms ? { protocol: protocolTerms } : {}) }, termsHash: CHAIN, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }).operation;
+  };
+  // Saves the coordinates and status the first purchase's row holds once its payment was handed to the wallet.
+  const seedHandedOut = async (op: any) => {
+    const nonceFence = await chainApi.getAddressNonce(WALLET), expectedNonce = nonceFence + 1;
+    const payload = buildNativeTransferPayload({ from: WALLET, to: PAYEE, amountOs: AMOUNT, nonce: expectedNonce, timestamp: Date.now(), encoding: 'os-string' });
+    coordinates.save({ operationId: op.id, kind: 'dem-transfer', network: 'testnet', from: WALLET, nonceFence, expectedNonce, target: PAYEE, amountOs: AMOUNT, payload });
+    ops.transition(op.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce } });
+    return { payload };
+  };
+  const handoff = (op: any): Promise<any> => op.idempotencyKey === 'one' && !coordinates.get(op.id) ? seedHandedOut(op)
+    : purchases.prepareHandoff({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
   const cancel = (op: any) => purchases.cancel({ accountId: 'TEST-buyer', operationId: op.id });
   const verifyHash = (op: any, txHash: string) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id, txHash });
   const verifyReportedHash = (op: any) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id });
@@ -240,10 +261,10 @@ const SCENARIOS: Array<[string, Scenario]> = [
     const unreadable = world({ historyDown: true }), withoutMethod = world({ noSeam: true });
     return [await openAfterSlotTaken('X8', unreadable, () => unreadable.external()), await openAfterSlotTaken('X10', withoutMethod, () => withoutMethod.external())];
   }],
-  ['re-offering the same payload twice pays once', async (world) => {
+  ['a second handoff returns no payload, and sending the first payload twice pays once', async (world) => {
     const w = world(); const op1 = w.buy('one'); const a = await w.handoff(op1); w.broadcast(a.payload);
-    const b = await attempt(() => w.handoff(op1)); if (b.payload) w.broadcast(b.payload); w.mine();
-    return [row('X6', w, { samePayload: JSON.stringify(a.payload) === JSON.stringify(b.payload), op1: w.status(op1) }, { p1: a.payload })];
+    const b = await attempt(() => w.handoff(op1)); w.broadcast(b.payload ?? a.payload); w.mine();
+    return [row('X6', w, { second: outcome(b), op1: w.status(op1) }, { p1: a.payload })];
   }],
   ['cancel after a landed handoff settles it', async (world) => {
     const w = world(); const op1 = w.buy('one'); const r = await w.handoff(op1); w.broadcast(r.payload); w.mine();
@@ -258,10 +279,11 @@ const SCENARIOS: Array<[string, Scenario]> = [
   }],
   ['a failed row beside a confirmed one does not hide it', async (world) => {
     const w = world({ failPayment: 'free' }); const op1 = w.buy('one'); const a = await w.handoff(op1); w.broadcast(a.payload); w.mine();
-    const b = await attempt(() => w.handoff(op1)); const again = b.payload && { ...b.payload, content: { ...b.payload.content, timestamp: b.payload.content.timestamp + 1 } };
-    if (again) w.broadcast(again); w.mine();
+    // The wallet signs the same payment again, one millisecond later.
+    const again = { ...a.payload, content: { ...a.payload.content, timestamp: a.payload.content.timestamp + 1 } };
+    w.broadcast(again); w.mine();
     const c = await attempt(() => w.cancel(op1));
-    return [row('X11b', w, { samePayload: Boolean(b.payload), cancel: cancelled(c), op1: w.status(op1) }, { p1: again })];
+    return [row('X11b', w, { cancel: cancelled(c), op1: w.status(op1) }, { p1: again })];
   }],
   ['a transaction that is not a native transfer at the slot leaves it open', async (world) => {
     const w = world(); return [await openAfterSlotTaken('X12', w, () => w.external(w.chain.nonce + 1, 'storageProgram'))];
@@ -387,14 +409,14 @@ const EXPECTED: Array<[string, number, number, any]> = [
   ['X0', 1, 0, { cancel: false, hasRelease: true, op1AfterCancel: 'payment_uncertain', rebuyBeforeRelease: 'unresolved_payment', resolve: true, op1: 'cancelled', rebuyAfterRelease: 'payload' }],
   ['X4', 1, 0, { cancel: false, resolve: true, op1: 'cancelled', rebuy: 'payload' }],
   ['X5', 1, 1, { resolve: true, op1: 'cancelled', rebuy: 'payload' }],
-  ['X6', 1, 1, { samePayload: true, op1: 'payment_handoff' }],
+  ['X6', 1, 1, { second: 'native_payment_already_issued', op1: 'payment_handoff' }],
   ['X7', 0, 1, { cancel: false, resolve: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment', rebuyNonce: null }],
   ['X8', 0, 0, { resolve: 'request failed', op1: 'payment_uncertain' }],
   ['X9 release first', 1, 1, { resolve: true, op1: 'cancelled', rebuy: 'payload' }],
   ['X9 old first', 2, 1, { resolve: false, op1: 'settled_verified', rebuy: 'payload' }],
   ['X10', 0, 0, { resolve: false, op1: 'payment_uncertain' }],
   ['X11', 0, 0, { cancel: false, op1: 'payment_uncertain' }],
-  ['X11b', 1, 0, { samePayload: true, cancel: false, op1: 'settled_verified' }],
+  ['X11b', 1, 0, { cancel: false, op1: 'settled_verified' }],
   ['X12', 0, 0, { resolve: false, op1: 'payment_uncertain' }],
   ['X13', 0, 0, { resolve: false, op1: 'payment_uncertain' }],
   ['X14', 0, 0, { resolve: false, op1: 'payment_uncertain' }],

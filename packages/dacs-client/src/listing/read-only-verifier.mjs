@@ -43,7 +43,16 @@ ReadOnlyListingError.prototype.name = 'ReadOnlyListingError';
 const refuse = (reason) => { throw new ReadOnlyListingError(reason); };
 
 const isOrigin = (value) => typeof value === 'string' && URL.canParse(value) && new URL(value).origin === value && ['http:', 'https:'].includes(new URL(value).protocol);
-const isHttpUrl = (value) => typeof value === 'string' && URL.canParse(value) && ['http:', 'https:'].includes(new URL(value).protocol);
+// An http or https URL with no credentials, query or fragment: fetch refuses credentials, and empty delimiters can survive URL parsing.
+function isHttpUrl(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const trimmed = value.trim();
+  const { protocol, username, password, search, hash } = new URL(trimmed);
+  if (!['http:', 'https:'].includes(protocol)) return false;
+  if (username !== '' || password !== '' || search !== '' || hash !== '') return false;
+  if (trimmed.includes('?') || trimmed.includes('#')) return false;
+  return !/^https?:\/\/[^/?#]*@/i.test(trimmed);
+}
 
 function assertOptions({ directoryOrigin, rpcUrl, network, pinnedIdentity, directoryFetchImpl, chainFetchImpl, now }) {
   const valid = isOrigin(directoryOrigin) && isHttpUrl(rpcUrl) && network === TESTNET && typeof pinnedIdentity === 'string' && PIN.test(pinnedIdentity)

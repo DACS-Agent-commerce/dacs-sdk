@@ -457,6 +457,7 @@ type Lock = { packages: Record<string, LockEntry> };
 type ConsumeIntegrationWorld = {
   root: string; head: string; source: ReleaseSource; toolchain: { node: string; npm: string }; archives: (Archive & { bytes: Buffer })[];
   admitted: Archive[]; environment: Record<string, string>; npmBin: string; npmCli: string; preparationNpmCalls: { npm: string; args: string[] }[];
+  gitResolution: string;
   consume(scratch: string, outputDirectory: string): Promise<void>;
   receiptGraphs(outputDirectory: string): Promise<{ graphs: Record<string, string>; lockBytes: Record<string, Buffer> }>;
   serveBuiltDriver(consumer: string): Promise<void>;
@@ -1191,6 +1192,8 @@ describe("release admission in the gated publish workflow", () => {
             const entry = lock.packages[`node_modules/${name}`];
             if (entry !== undefined) expect(entry.resolved, name).toMatch(/^file:/u);
           }
+          // An optional git dependency resolves to the local repository's commit, which no git host holds.
+          for (const [location, { resolved }] of Object.entries(lock.packages)) if (resolved?.startsWith("git")) expect(resolved, location).toBe(world.gitResolution);
         }
 
         // The npm wrapper ran every npm command of the command and of consume: the measurement, then two installs and the rebuild.

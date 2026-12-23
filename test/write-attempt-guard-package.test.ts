@@ -1,4 +1,4 @@
-// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.34 and
+// The packed SDK ships the write-attempt-guard subpath, and a consumer that installed it beside demosdk 4.0.35 and
 // the Axios 1.22.0 copy demosdk resolves can install the guard. The consumer is assembled offline from the packed
 // tarball and this checkout's installed packages; demosdk is copied, not linked, so its own Axios resolution is
 // the consumer's. Nothing is fetched or published. Run `npm run build` first.
@@ -122,7 +122,7 @@ it("the write-attempt-guard entry and declaration are packed and release-listed"
   expect(rootPolicy.requiredExports).toContain(SUBPATH);
   expect(packedFiles).toEqual(expect.arrayContaining([ENTRY, DECLARATION]));
   const declaration = readFileSync(join(consumer, "node_modules", "@kynesyslabs", "dacs", DECLARATION), "utf8");
-  expect(declaration).toContain("export declare function installWriteAttemptGuard(instance: Demos, guard: () => void): void;");
+  expect(declaration).toContain("export declare function installWriteAttemptGuard(instance: Demos, guard: () => undefined): void;");
   expect(declaration).toContain("export declare class WriteAttemptRefusedError extends Error");
   expect(declaration).toContain("export declare class WriteAttemptInstallError extends Error");
 });
@@ -146,7 +146,8 @@ it("a packed consumer satisfying the install-time demosdk and Axios contract can
 
   const demosdkManifest = join(consumer, "node_modules", "@kynesyslabs", "demosdk", "package.json");
   const reviewed = readFileSync(demosdkManifest, "utf8");
-  writeFileSync(demosdkManifest, JSON.stringify({ ...JSON.parse(reviewed), version: "4.0.18" }));
+  // The guard supports one version, so the release just before the reviewed one is refused.
+  writeFileSync(demosdkManifest, JSON.stringify({ ...JSON.parse(reviewed), version: "4.0.34" }));
   try {
     expect(installInConsumer()).toMatchObject({ installError: "write_attempt_install_invalid", adapterCalls: 0, unchanged: true });
   } finally {

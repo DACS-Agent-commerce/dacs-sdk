@@ -1,0 +1,101 @@
+// The wallet's sending side for a purchase of retained-native-lane-world.mjs: the real Agreement transport and effect boundary
+// over the world's journal, against an in-process node, and the purchase's own payment signed by the world's wallet. The world
+// needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. No network, chain or funds.
+import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook
+import { createHash } from 'node:crypto';
+import { networkInfo } from './network-info.mjs';
+import { IDENTITY, NOW } from './passive-native-world.mjs';
+import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
+import { nativePayloadDigest } from '../../src/wallet/payload-helpers.mjs';
+
+export { BOUND_PIN_VERSION, NOW };
+// How long the relay waits for a node that does not answer.
+const NODE_DEADLINE_MS = 200;
+const HEADER_SETS = 6;
+const PINS = { network: 'testnet', chainIdentity: IDENTITY, pinVersion: BOUND_PIN_VERSION, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
+const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: PINS.transportAuthority, connectionId: 'TEST-relay' };
+const sha = (value) => createHash('sha256').update(value).digest('hex');
+let stamps = 0; // each RPC authentication is accepted once, so every one gets its own timestamp
+
+// The connection fence: one holder at a time, in arrival order.
+function relayOwner() {
+  const waiting = [];
+  let held = false;
+  const grant = () => { if (!held && waiting.length) { held = true; waiting.shift()(); } };
+  return { getContext: async () => ({ ...CONTEXT }), acquireConnectionFence: () => new Promise((resolve) => {
+    waiting.push(() => resolve({ context: { ...CONTEXT }, release() { held = false; grant(); } }));
+    grant();
+  }) };
+}
+
+// Rejects when the request's own deadline ends it; the timer keeps the process alive until then, as an open connection does.
+const neverAnswered = (signal) => new Promise((_resolve, reject) => {
+  const open = setInterval(() => {}, NODE_DEADLINE_MS);
+  signal.addEventListener('abort', () => { clearInterval(open); reject(signal.reason); }, { once: true });
+});
+
+/**
+ * Opens the relay over `journal`. `nonce()` is the payer nonce the node answers, `confirm` how it answers confirmTx (`accept`, `refuse`
+ * or `silent`), `stopped()` the host's stop, and `onWrite(key, value)` runs after each durable write. Returns the `transport` and the hashes
+ * the node received, as `confirms` and `broadcasts`.
+ */
+export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, reopenGrants = null } = {}) {
+  const confirms = [], broadcasts = [], owner = relayOwner();
+  const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} }
+    : { number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [] } }),
+  getNetworkInfo: () => networkInfo(), getAddressNonce: () => nonce() };
+  const fetchImpl = async (_url, { body, signal }) => {
+    const call = JSON.parse(body).params[0];
+    const answer = (response) => Response.json({ result: 200, response, require_reply: false, extra: null });
+    if (call.extra === 'confirmTx') {
+      confirms.push(call.data.hash);
+      if (confirm === 'silent') return neverAnswered(signal);
+      return answer({ data: { valid: confirm === 'accept', gas_operation: null, transaction: call.data } });
+    }
+    if (call.extra === 'broadcastTx') {
+      broadcasts.push(call.data.response.data.transaction.hash);
+      return answer({ message: 'TEST accepted' });
+    }
+    return answer(reads[call.message](call.data));
+  };
+  const view = { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
+    appendUnderLock: async (lane, key, value) => { await journal.appendUnderLock(lane, key, value); onWrite(key, value); } };
+  const transport = createDevnetAgreementTransport({ expected: PINS, journal: view, fetchImpl, now, timeoutMs: NODE_DEADLINE_MS, inclusionWaitMs: 0, inclusionPollMs: 1,
+    stamps: { next: () => now() + stamps++ }, reopenGrants, boundary: writingBoundary({ owner, journal: view, stopped: async () => stopped() }), transportOwner: owner });
+  return { transport, confirms, broadcasts };
+}
+
+/** The purchase's prepared payment signed by its wallet: the transaction, the transfer a lease names, and the RPC headers of a few requests. `change` replaces members of the signed content. */
+export async function signPayment(w, purchase, { clock = NOW, change = {} } = {}) {
+  const { from: address, target, amountOs, expectedNonce, payload } = w.coordinates.get(purchase.operationId);
+  const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
+  const content = { ...structuredClone(payload.content), from_ed25519_address: address,
+    transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null },
+    gcr_edits: [edit('balance', 'remove', address, amountOs), edit('balance', 'add', target, amountOs), edit('nonce', 'add', address, 1)], ...change };
+  const hash = sha(JSON.stringify(content)), signed = (message) => w.wallet.signHex(message).slice(2), identity = `ed25519:${address}`;
+  const headers = Array.from({ length: HEADER_SETS }, () => { const timestamp = String(clock + stamps++); return { identity, timestamp, signature: signed(sha(`${identity}:${timestamp}`)) }; });
+  return { address, hash, headers, tx: { content, signature: { type: 'ed25519', data: signed(hash) }, hash, status: '', blockNumber: null },
+    transfer: { nonce: expectedNonce, to: target, amountOs, payloadDigest: await nativePayloadDigest(payload.content) } };
+}
+
+/** Binds and takes the signature lease that names the payment; resolves the lease id. */
+export async function leasePayment({ transport }, { address, transfer }) {
+  const { binding } = await transport.binding({ phase: 'bind', address });
+  return (await transport.binding({ phase: 'signature', address, binding, transfer })).leaseId;
+}
+
+/** Gives a lease back, as the wallet does once its attempt ends. */
+export const releasePayment = ({ transport }, { address }, leaseId) => transport.binding({ phase: 'release', address, leaseId });
+
+/** Asks the node, through the relay, to confirm the signed payment under the current lease. */
+export const confirmPayment = ({ transport }, { tx, headers }) => transport.rpc({ method: 'execute', params: [{ extra: 'confirmTx', data: tx }] }, headers.shift());
+
+/** One whole attempt of the wallet: lease, confirmation, broadcast, and the lease given back at its end. */
+export async function sendPayment(relay, request) {
+  const leaseId = await leasePayment(relay, request);
+  try {
+    const confirmation = await confirmPayment(relay, request);
+    await relay.transport.binding({ phase: 'broadcast', address: request.address, leaseId, hash: request.hash });
+    return await relay.transport.rpc({ method: 'execute', params: [{ extra: 'broadcastTx', data: confirmation }] }, request.headers.shift());
+  } finally { await releasePayment(relay, request, leaseId); }
+}

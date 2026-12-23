@@ -112,6 +112,10 @@ let jobSequence = 0;
  * `startAt` (default `T0`) is the clock's first reading and the time the Listing and the session delegation start from; with
  * `ticking` the clock also moves with real time from the world's start.
  *
+ * With `stampedAt(kind, now)` each block carries that time (see `scriptedDemosNode`) and the host's clock no longer follows the
+ * blocks. `setClock(ms)` sets the host's clock, also back; what `performance.now` reads stays as it is. `deadlineSecAfterCommit` is the
+ * Listing's term, by default a second longer than the delegation.
+ *
  * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
  * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
  * hostAdvancedMs })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
@@ -136,7 +140,7 @@ let jobSequence = 0;
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
-    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null } = worldOptions;
+    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null, stampedAt = null, deadlineSecAfterCommit = DELEGATION_MS / 1000 + 1 } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -147,9 +151,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // also moves with real time from the world's start.
   let node = null;
   const realStart = Date.now(), elapsed = () => (ticking ? Date.now() - realStart : 0);
-  const clock = () => Math.max(wallClock + elapsed(), node?.latestBlockMs() ?? 0);
-  node = scriptedDemosNode(clock, { onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
+  const clock = () => Math.max(wallClock + elapsed(), stampedAt === null ? node?.latestBlockMs() ?? 0 : 0);
+  node = scriptedDemosNode(clock, { stampedAt, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
   const advance = (milliseconds) => { wallClock = clock() - elapsed() + milliseconds; advancedMs += milliseconds; };
+  const setClock = (milliseconds) => { wallClock = milliseconds - elapsed(); };
   // The wire times an admission with `performance.now`, which moves forward with the world's clock.
   const monotonicNow = performance.now.bind(performance);
   mock.method(performance, 'now', () => monotonicNow() + advancedMs);
@@ -159,7 +164,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey, now: clock });
   const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, startAt - 1000), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'native-payment-wire', listingVersion: 1, title: 'Native payment report', description: 'A paid report delivered through the wire handler.',
-    category: 'services.market-report', tags: ['native'], priceDem: PRICE_DEM, notBefore: startAt - 60000, deadlineSecAfterCommit: DELEGATION_MS / 1000 + 1,
+    category: 'services.market-report', tags: ['native'], priceDem: PRICE_DEM, notBefore: startAt - 60000, deadlineSecAfterCommit,
     ...(listingNotAfterMs === undefined ? {} : { notAfter: startAt + listingNotAfterMs }) });
   delete draft.offering.deliverable.schemaUrl;
   const pinOf = (listing) => ({ listingId: listing.listingId, version: listing.listingVersion, contentHash: core.contentHash(listing) });
@@ -586,7 +591,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       allocations: db.prepare('SELECT allocationId, state, rev FROM kit_allocations WHERE jobId = ?').all(p.jobId) })) });
   const retain = () => ({ node: node.retain(), finalized: finalized.retain(), admission: admission.retain(), journals: anchorJournals.map(({ rows }) => [...rows]),
     agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles] });
-  return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, host: () => host,
+  return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, setClock, host: () => host,
     hold, steps, lockedJobs, snapshot, inputOf: vettedInput, agreementOf, takeBuyerBundle, takeAgreement, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
     lookupWith: (replacement) => {
       if (walletSession !== null) throw new TypeError('TEST-lookupWith-not-with-walletSession');

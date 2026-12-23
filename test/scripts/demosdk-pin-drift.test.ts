@@ -10,10 +10,10 @@ const repoRoot = resolve(import.meta.dirname, "../..");
 const ciPath = join(repoRoot, ".github/workflows/ci.yml");
 const compatPath = join(repoRoot, ".github/workflows/demosdk-compat.yml");
 const driftScript = join(repoRoot, "scripts/demosdk-pin-drift.mjs");
-const PIN_STEP = "Typecheck and test against demosdk 4.0.34";
-const PINNED = "4.0.34";
+const PIN_STEP = "Typecheck and test against demosdk 4.0.35";
+const PINNED = "4.0.35";
 // A release newer than PINNED, within RANGE.
-const NEWER = "4.0.35";
+const NEWER = "4.0.36";
 const RANGE = "^4.0.17";
 const TIMEOUT_OVERRIDE_MS = "200";
 

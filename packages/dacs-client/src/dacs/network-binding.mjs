@@ -241,9 +241,11 @@ function stabilisedGenesisPolicy(value, expected) {
  * A block's `id`, when present, must equal its number, so a node that answers
  * with its database row id (the number plus one) is refused with `wrong_block`.
  * A reader that returns the literal `'error'` for block zero is refused with
- * `genesis_representation_mismatch`. The SDK's own readers return the node's
- * `{result: 400, response: 'error'}` envelope as it is under this pin, which has
- * no fallback, so through them that answer is refused as `unavailable`.
+ * `genesis_representation_mismatch`. Under this pin, which has no fallback, the
+ * node's `{result: 400, response: 'error'}` envelope is refused as `unavailable`
+ * through either SDK reader: the shared reader returns it as it is and the binder
+ * refuses its non-200 result, while the strict storage-recovery reader rejects it
+ * itself as `malformed_observation`, which the binder keeps as the `cause`.
  *
  * A pin with both options is invalid. A saved binding of the other representation
  * is refused with binding_mismatch.

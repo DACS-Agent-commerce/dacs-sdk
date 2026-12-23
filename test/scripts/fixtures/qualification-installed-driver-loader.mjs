@@ -51,6 +51,10 @@ export function install(loader) {
       appendFileSync(traceFile, line + "\n");
     }
   };
+  // Records how the child ends: "drained" means its event loop ran empty, "resources" names what still held it open.
+  let drained = false;
+  process.once("beforeExit", () => { drained = true; });
+  process.once("exit", code => trace("exit", { code, drained, resources: process.getActiveResourcesInfo().slice(0, 20) }));
   const stops = new WeakMap(), readers = [], endpoints = new WeakSet();
   let next = 0, enrollment, authority, session, inputs, admission, verifier, receipts, delivery, capability, ops, operationId;
   function observe(reader) {

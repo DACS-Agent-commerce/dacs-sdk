@@ -105,26 +105,32 @@ export function refusal(result, code, exit = 1) {
   assert.ok(!result.lines.some(line => line.outcome === "deliverable-verified"));
 }
 
-/** Runs both purchase factories at the quoted fee and checks the wallet preview and confirmed charges. */
+/** The highest whole-DEM fee per write at which both writes and the Agreement storage reserve stay within the 18 DEM ceiling. */
+export const HIGHEST_FEE_DEM = 7;
+
+/** Runs both purchase factories at the quoted fee per write and checks the wallet preview and confirmed charges. */
 export async function assertFeeCeiling(world, feeDem) {
-  // Leave one DEM for Agreement storage in the wallet's debit. The node quotes gas plus
-  // the network fee and one additional DEM, with no RPC fee, throughout the purchase.
-  const quote = { networkFee: feeDem - 2, rpcFee: 0, additionalFee: 1 };
+  const { CREATE_STORAGE_RESERVE_OS: reserveOs } = await import("@kynesyslabs/dacs-client");
+  const purchaseOs = fee => 2n * BigInt(fee) * 1_000_000_000n + BigInt(reserveOs);
+  assert.ok(purchaseOs(HIGHEST_FEE_DEM) <= 18_000_000_000n && purchaseOs(HIGHEST_FEE_DEM + 1) > 18_000_000_000n);
+  // The node quotes the network fee on top of one DEM of gas, with no RPC or additional fee, throughout the purchase.
+  const quote = { networkFee: feeDem - 1, rpcFee: 0, additionalFee: 0 };
   world.node.fees = quote;
   const result = await world.run();
   for (const name of ["createProtocolPurchases", "createPurchaseService"]) assert.equal(event(world, name).feeCeilingOs, "18000000000");
   assert.deepEqual(world.node.feeQuotes.purchase, quote);
-  if (feeDem > 18) {
+  if (feeDem > HIGHEST_FEE_DEM) {
     assert.equal(result.exitCode, 1);
     assert.equal(event(world, "fee-refused").code, "write-fee-cap");
     return;
   }
-  await assertCompletedPurchase(result, world, "18000000000");
+  await assertCompletedPurchase(result, world, "7000000000");
   assert.deepEqual(world.node.feeQuotes.readback, quote);
   const [create, payment] = world.asked().filter(request => request.method === "sendTransaction");
-  assert.equal(create.content.debit.totalOs, "18000000000");
+  // The CREATE's debit is its fee and one DEM of Agreement storage.
+  assert.equal(create.content.debit.totalOs, "8000000000");
   // The native wallet preview includes gas and the network and RPC fees, without storage.
-  assert.equal(BigInt(payment.content.debit.totalOs) - BigInt(payment.content.amountOs), 17_000_000_000n);
+  assert.equal(BigInt(payment.content.debit.totalOs) - BigInt(payment.content.amountOs), 7_000_000_000n);
   await assertCheckedPurchase(result.lines);
 }
 
