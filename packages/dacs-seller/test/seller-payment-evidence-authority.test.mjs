@@ -150,7 +150,7 @@ test('a closed payment authority cannot authorize a later wallet effect', { time
     assert.deepEqual([counts.transactionSignatures, counts.broadcasts], [1, 1]);
   });
 
-  await t.test('a second job\'s claim of the same payment before the signature', async (t) => {
+  await t.test('another job\'s claim of the same payment before the signature is refused and the first job\'s evidence is sent', async (t) => {
     const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', purchases: 2, observationHolds: true });
     const [one, two] = world.jobs, txHash = await one.pay();
     // The second job's claim is held after its payment observation, with its connection fence released and nothing claimed, so it
@@ -164,19 +164,35 @@ test('a closed payment authority cannot authorize a later wallet effect', { time
       await approveAfterWait(world, one, asked);
       await hold.reached;
       barrier.release();
-      // The second job's answer is signed in a pass of its own, which waits behind the held read, so the row reads its claim from
-      // the settlement row instead.
-      await world.untilClaimedBy(`demos:${txHash}`, two.jobId);
+      // The second job's answer is signed in a pass of its own, which waits behind the held read, so the row reads the settlement
+      // row instead.
+      await world.keptAloneBy(one.jobId);
       assert.ok(hold.held(), 'the first job\'s read is still held');
       assert.equal(world.counts(one.jobId).transactionSignatures, 0);
       hold.release();
-      const [, answerTwo] = await Promise.all([bounded(claimOne, 'the first job\'s answer'), bounded(claimTwo, 'the second job\'s answer')]);
-      assert.deepEqual([answerTwo.status, answerTwo.code, answerTwo.body.status], [200, null, 'indeterminate']);
-      assert.equal(world.counts(one.jobId).transactionSignatures, 0);
+      const [answerOne, answerTwo] = await Promise.all([bounded(claimOne, 'the first job\'s answer'), bounded(claimTwo, 'the second job\'s answer')]);
+      assert.deepEqual([answerOne.status, answerOne.body.status], [200, 'payment-evidenced']);
+      assert.deepEqual([answerTwo.status, answerTwo.code, answerTwo.body.status, answerTwo.body.reason], [200, null, 'rejected', 'payment_belongs_to_another_order']);
+      const counts = world.counts(one.jobId);
+      assert.deepEqual([counts.transactionSignatures, counts.broadcasts], [1, 1], 'the first job\'s evidence is signed and sent once');
       assert.deepEqual([world.asked(one.jobId), world.asked(two.jobId)], [1, 0], 'the first job\'s approval was asked for; nothing was asked for the second');
       assert.deepEqual(world.counts(two.jobId), NOTHING);
-      assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
     } finally { barrier.release(); }
+  });
+
+  await t.test('a contest of the settlement before the signature', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
+    const [one] = world.jobs, txHash = await one.pay();
+    const hold = world.holdNext(evidenceCut('signature', txHash)), asked = world.nextAsk(one.jobId);
+    const claimOne = one.claimOnWire(txHash, { lapse: false });
+    await approveAfterWait(world, one, asked);
+    await hold.reached;
+    world.contestSettlement(one.jobId);
+    hold.release();
+    assert.notEqual((await bounded(claimOne, 'the job\'s answer')).body.status, 'payment-evidenced');
+    assert.equal(world.counts(one.jobId).transactionSignatures, 0);
+    assert.equal(world.asked(one.jobId), 1, 'the approval was asked for once');
+    assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
   });
 
   await t.test('the request lapses after the approval, while the signature pass holds its last authority read', async (t) => {

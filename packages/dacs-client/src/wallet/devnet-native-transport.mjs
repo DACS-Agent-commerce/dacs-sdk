@@ -23,6 +23,7 @@ import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
 import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
+import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
 
 export const DEVNET_NATIVE_RPC_PATH = '/portal/api/devnet-native-wallet-rpc';
@@ -196,18 +197,15 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 
 const nativeAddress = (v) => { const m = typeof v === 'string' ? /^(?:0x)?([0-9a-fA-F]{64})$/.exec(v.trim()) : null; return m ? `0x${m[1].toLowerCase()}` : null; };
 const decimalOs = (v) => typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) > 0n ? v : null;
-const settledAmountOs = (projected, argument) => {
-  if (typeof argument === 'string') return decimalOs(argument) !== null && (decimalOs(projected) ?? (Number.isSafeInteger(projected) && projected > 0 ? String(projected) : null)) === argument ? argument : null;
-  return Number.isSafeInteger(argument) && argument > 0 && projected === argument ? (BigInt(argument) * 1_000_000_000n).toString() : null;
-};
+const settledAmountOs = (projected, argument) => { const amount = readNativeSendAmount(projected, argument); return amount.status === 'readable' ? amount.amountOs : null; };
 /**
  * nativeTransferTerms(content) returns a native send's settlement terms `{ payer, nonce, to, amountOs }`. A payload prepared here
  * names its payer in `from` until `from_ed25519_address` is set. Settlement reads the payer of a transfer on the chain only from
  * `from_ed25519_address` (@kynesyslabs/dacs observePayDemTransferCore, which purchases.mjs settles on) and the other terms as
  * here: the nonce (an integer, or its decimal text as a node projects it), the payee (content.to, which
- * must equal the send's own payee argument) and the amount in OS (the send's amount argument; a decimal OS string with
- * content.amount the same OS as a string or number, or a whole-DEM number equal to content.amount). Addresses are compared as
- * 0x and lowercase hex. A term settlement cannot read is null; null for anything not native. Package-internal.
+ * must equal the send's own payee argument) and the amount in OS (the send's amount argument with content.amount, read by
+ * readNativeSendAmount as settlement reads them). Addresses are compared as 0x and lowercase hex. A term settlement cannot read
+ * is null, which means unknown, never different; null for anything not native. Package-internal.
  */
 export const nativeTransferTerms = (content) => {
   if (content?.type !== 'native') return null;
@@ -697,6 +695,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // cancellations and claims match on these alone. The payload digest is kept
   // as evidence and binds a lease to the exact payload it named (samePayload).
   const sameTransfer = (a, b) => !!a && !!b && a.nonce === b.nonce && a.to === b.to && a.amountOs === b.amountOs;
+  // A retained write whose readable terms all equal `transfer`'s: it may be the same transfer, as an unreadable term says nothing.
+  const mayBeTransfer = (retained, transfer) => !!retained && ['nonce','to','amountOs'].every((term) => retained[term] === null || retained[term] === transfer[term]);
   const samePayload = (a, b) => sameTransfer(a,b) && a.payloadDigest === b.payloadDigest;
   const cancelledTransfer = async (address, transfer) => {
     if (!transfer) return null;
@@ -733,14 +733,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     try { if ((await journal.get(claimsKey(address)))?.claims?.some((c) => c.nonce <= used)) await writeClaims(address,(claims) => claims.filter((c) => c.nonce > used)); }
     catch { /* the claims stay */ }
   };
-  // A live claim on this transfer's terms, or a retained transfer with those
-  // terms not yet read back. A transfer read back as failed (readback) is
-  // resolved, as an observed one is. Another retained write is no claim on
-  // this transfer: the plugin's proof (unissued) refuses the cancellation.
+  // A live claim on this transfer's terms, or a retained transfer that has, or
+  // for an unreadable term may have, those terms and is not yet read back. A
+  // transfer read back as failed (readback) is resolved, as an observed one is.
+  // Another retained write is no claim on this transfer: the plugin's proof
+  // (unissued) refuses the cancellation.
   const transferClaimed = async (address, transfer) => {
     if ((await journal.get(claimsKey(address)))?.claims?.some((c) => sameTransfer(c,transfer) && live(c))) return 'signature-lease';
     const latest = await journal.get(lane(address));
-    return latest && !['observed','failed'].includes(latest.stage) && sameTransfer(nativeTransferTerms(latest.signedTransaction?.content),transfer) ? latest.stage : null;
+    return latest && !['observed','failed'].includes(latest.stage) && mayBeTransfer(nativeTransferTerms(latest.signedTransaction?.content),transfer) ? latest.stage : null;
   };
   // released: the wallet released the lease, or its broadcast was claimed or
   // refused, so its claim goes. Expiry ends it at the next write (writeClaims)
@@ -1731,7 +1732,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // network that reads back included (readback; an observed one already
       // did), sameTerms when that write has this transfer's settlement terms;
       // 'pending' while such a write is retained but not read back included
-      // or failed; null when it retained none but failed ones (the nonce was
+      // or failed, or is included with an unreadable term and may be this
+      // transfer; null when it retained none but failed ones (the nonce was
       // used outside this source).
       nativeNonceConsumer:(address,payload)=>tracked(async()=>{
         const transfer=await identityOf(payload?.content);
@@ -1748,8 +1750,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           let read;
           try { read=r.stage==='observed' ? { disposition:'included' } : await readback(address,hash); }
           catch { pending=true; continue; }
-          if(read.disposition==='included') return { hash,sameTerms:sameTransfer(nativeTransferTerms(r.signedTransaction.content),transfer) };
-          if(read.disposition!=='failed') pending=true;
+          if(read.disposition==='included') {
+            const terms=nativeTransferTerms(r.signedTransaction.content),sameTerms=sameTransfer(terms,transfer);
+            if(sameTerms || !mayBeTransfer(terms,transfer)) return { hash,sameTerms };
+            pending=true;
+          } else if(read.disposition!=='failed') pending=true;
         }
         return pending ? 'pending' : null;
       }),

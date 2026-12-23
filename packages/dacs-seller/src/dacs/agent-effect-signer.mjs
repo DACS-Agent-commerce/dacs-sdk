@@ -4,8 +4,8 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 
 /** The boundary operation a job's effect signature (and the answer that carries it) runs under: lane `job-<jobId>`. */
-export const agentEffectOperation = ({ jobId, operationId, k1Rev = null, pinVersion }) => ({
-  operationId, lane: `job-${jobId}`, kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev, pinVersion,
+export const agentEffectOperation = ({ jobId, operationId, k1Rev = null, pinVersion, resumesAfterStop = false }) => ({
+  operationId, lane: `job-${jobId}`, kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev, pinVersion, resumesAfterStop,
 });
 
 // A signer for one call: it signs `exact` once, only while the pass's inner signer runs, and only with the effect role.
@@ -23,14 +23,15 @@ function passSignerFor(effectSigner, exact) {
 /**
  * Builds the agent's signing helper over `effectBoundary` (the host's boundary), `effectSigner` (the key's effect role,
  * `{ sign(bytes) }`), `durable` (the seller's durable state, or null) and `pinVersion` (the boundary binding's).
- * `sign(bytes, { jobId, recheck, k1Rev })` runs `recheck()` (the caller's synchronous signing-time checks), then one
- * sign pass for the operation `signature-<sha256 of bytes>` on lane `job-<jobId>`. Its inner signer runs `recheck()`
+ * `sign(bytes, { jobId, recheck, k1Rev, resumesAfterStop })` runs `recheck()` (the caller's synchronous signing-time checks), then one
+ * sign pass for the operation `signature-<sha256 of bytes>` on lane `job-<jobId>`, with `resumesAfterStop: true` for a paid order's
+ * signature, which a stop does not suspend. Its inner signer runs `recheck()`
  * again and then `durable.signOnce` (or the effect role directly without durable state), with nothing awaited
  * between them. A signature the pass or the durable state already retains is returned without signing again.
  * Resolves the signature bytes. Rejects with `recheck`'s error, the boundary's WireError or the durable state's error.
  */
 export function createAgentEffectSigner({ effectBoundary, effectSigner, durable, pinVersion }) {
-  return async function sign(bytes, { jobId, recheck = () => {}, k1Rev = null }) {
+  return async function sign(bytes, { jobId, recheck = () => {}, k1Rev = null, resumesAfterStop = false }) {
     const exact = Buffer.from(bytes);
     const bytesHash = sha256Hex(exact);
     recheck();
@@ -39,7 +40,7 @@ export function createAgentEffectSigner({ effectBoundary, effectSigner, durable,
       recheck();
       return new Uint8Array(durable ? durable.signOnce(`signature:${bytesHash}`, exact, passSigner) : passSigner(exact));
     });
-    const op = agentEffectOperation({ jobId, operationId: `signature-${bytesHash}`, k1Rev, pinVersion });
+    const op = agentEffectOperation({ jobId, operationId: `signature-${bytesHash}`, k1Rev, pinVersion, resumesAfterStop });
     return (await effectBoundary.signPass(op, innerSign)).bytes;
   };
 }

@@ -28,6 +28,7 @@ import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resu
 import { createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { signedProjectionOfText } from './commit-on-signature.mjs';
+import { createPaymentAskTurns } from './payment-ask-turns.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
 const MAX_BODY = 64 * 1024;
@@ -42,6 +43,10 @@ export const refusalMessage = (message, cause) => (cause === undefined ? message
 const MAX_CLIENT_TIMEOUT_MS = 2 ** 31 - 1;
 // How long a wire route waits for the agent's settlement-credit check before it withholds a signed 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
+// An operator ask of a payment claim ends this long before the attempt's lease, so the claim can still settle and answer `held`.
+const ASK_LEASE_MARGIN_MS = 90_000;
+// How long an order keeps its place in the ask queue between two claims: the length of an attempt's lease.
+const ASK_PLACE_KEPT_MS = 300_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 // A request that repeats one of these is refused before its body is read: Node joins or drops the later copies in `req.headers`.
 const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER, EXPLICIT_RESUME_SCOPE_HEADER]);
@@ -303,6 +308,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
   const routes = commitOnSignature ? SIGNATURE_ROUTES : ROUTES;
   const effectRoutes = createSellerEffectRoutes({ commitOnSignature });
+  const runPaymentClaim = createPaymentAskTurns({ keepMs: ASK_PLACE_KEPT_MS });
   if (wire.signer.claim !== agent.claim) throw new Error('seller transport identity must match the independently configured agent');
   if (wire.requireDelegation && typeof agent.transportAgreementOf !== 'function') throw new Error('delegated seller transport needs retained Agreement scope');
   if (context !== null && (context?.path !== DACS_SELLER_HTTP_PATHS.context || context?.challengePath !== DACS_SELLER_HTTP_PATHS.contextChallenge || typeof context.challengeOnWire !== 'function' || (context.handleContext !== undefined && typeof context.handleContext !== 'function'))) throw new TypeError('the seller context route needs its paths and its wire challenge (challengeOnWire), and its context step (handleContext) must be a function when given');
@@ -484,6 +490,10 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const row = rowOfRoute();
       return { noEffect: outcome.noEffect, retry: outcome.retry, ...(row === undefined ? {} : { decision: row.endAfter({ ...outcome, text }, routeEvidence(agent, path, request.jobId, outcome)) }) };
     };
+    // A payment route's work runs as a payment claim, whose operator asks take turns. An order's first claim does not ask: its checks
+    // end with its request, long before an operator can be expected to answer.
+    const asPaymentClaim = (work) => (path === PAYMENT_PATH ? runPaymentClaim({ jobId: request.jobId, asks: reservation.disposition !== 'perform',
+      windowMs: () => reservation.leaseUntil - ASK_LEASE_MARGIN_MS - wire.now() }, work) : work());
     const finishWith = (outcome) => conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)), () => auth.store.assertPending(reservation));
     try {
       // Before the wire opens the request: the buyer's own signature (refused here before any authority read), then a scope for this request only.
@@ -553,7 +563,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         if (typeof agent.reconcileTransport === 'function') {
           // The stored request keeps its body as received; the agent takes a commitment's projection text parsed.
           const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH ? commitmentBody(body) : body;
-          await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume }));
+          await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume })
+            : asPaymentClaim(() => row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume })));
         }
         if (delivered) return await transmitted();
         return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
@@ -562,7 +573,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       // any work and settles there, so the attempt is answered where it is settled.
       const classified = (result) => transportOutcome(path, result, { retained: retainedBy(agent, path, request?.jobId ?? body?.jobId) });
       const transport = Object.freeze({ path, check: () => auth.store.assertPending(reservation), settle: finishWith });
-      const answer = await route(agent, body, { transport, ...admitResume() });
+      const answer = await asPaymentClaim(() => route(agent, body, { transport, ...admitResume() }));
       if (!delivered) await finishWith(classified({ answer }));
       await transmitted();
     } catch (error) {

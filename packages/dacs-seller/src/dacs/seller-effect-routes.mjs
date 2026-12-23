@@ -8,6 +8,8 @@ import { isFinalPaymentAnswer, isPendingPaymentAnswer } from './seller-agent.mjs
 
 const NO_EFFECT = Object.freeze({ kind: 'no-effect' });
 const OPEN = Object.freeze({ kind: 'open' });
+// The causes of a resume answer whose operator ask ended unanswered, given only before anything is sent.
+const ASK_UNANSWERED = ['approval_ask_expired', 'operation_closed'];
 
 // Evidence is `{ retained: 'none' | 'work' | 'unknown', workerQuiescent, signatureIntent, createIntent, final, withheldNeverInvoked }`,
 // read from the agent inside the job's lock. Unknown evidence is never proof that nothing was done.
@@ -48,13 +50,13 @@ const commitmentRow = (path) => row(path, {
 // done): progress is not a crash, so it spends no crash attempt and the next request recovers at once. Any other answer or refusal while work
 // is unfinished keeps the attempt open. Only a final answer is stored, and it returns the purchase's remaining capacity. A delegated
 // payment suspended for the buyer's explicit resume ends with no outcome too, when the journal proves its CREATE's broadcast was never
-// invoked: the resume then recovers the operation at once.
+// invoked: the resume then recovers the operation at once. So does an explicit resume whose own operator ask ended unanswered.
 const paymentRow = row(PATHS.payments, {
   sink: 'the payment evidence CREATE in the wallet journal, then the delivery',
   idempotenceKey: 'payment:<settlement id of the transfer>',
   endAfter: (answer, evidence) => {
     let stored; try { stored = JSON.parse(answer.text); } catch { /* not an answer */ }
-    if (answer.status === 503 && stored?.error === 'seller_stopped' && stored.cause === 'explicit_resume_required' && evidence.withheldNeverInvoked === true) return NO_EFFECT;
+    if (answer.status === 503 && stored?.error === 'seller_stopped' && ((stored.cause === 'explicit_resume_required' && evidence.withheldNeverInvoked === true) || ASK_UNANSWERED.includes(stored.cause))) return NO_EFFECT;
     if (answer.retry && isPendingPaymentAnswer(stored)) return NO_EFFECT;
     if (answer.retry || answer.noEffect) return noWorkRetained(evidence) ? NO_EFFECT : OPEN;
     return answer.status === 200 && evidence.final && isFinalPaymentAnswer(stored) ? Object.freeze({ kind: 'outcome', outcome: { status: answer.status, text: answer.text }, cleanup: 'purchase-final' }) : OPEN;

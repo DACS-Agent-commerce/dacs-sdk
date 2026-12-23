@@ -282,13 +282,20 @@ const badlySigned = async (transaction) => ({ ...await signSdkCreate(transaction
 /**
  * One prior-source case over `host`: an isolated anchor whose source lane holds only the anchor's own CREATE with `edit` applied
  * (signed by `sign`, kept under `rowHash` or its own hash), the ids `suspend({ hash, publicationKey })` names stopped through real
- * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may.
+ * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may. `stop(count)`
+ * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite and `onResend` its onStorageWriteResend. `again()` publishes once more and resolves the new counts.
  */
-async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null } = {}) {
+async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null, stop = () => {}, transport = null, onResend } = {}) {
   const p = await retainedOver(t, host);
   p.w.source.settlementPublication = { railId: PAYMENT_RAIL, phaseIndex: PAYMENT_PHASE };
+  if (transport !== null) p.w.source.recoverStorageWrite = transport;
+  if (onResend) p.w.source.onStorageWriteResend = onResend;
   const phases = [];
-  p.w.controls.qualify = async ({ phase }) => { phases.push(phase); return 'TEST-connection-generation'; };
+  p.w.controls.qualify = async ({ phase }) => {
+    phases.push(phase);
+    if (phase === 'recovery') stop(phases.filter((entry) => entry === 'recovery').length);
+    return 'TEST-connection-generation';
+  };
   const transaction = structuredClone((await p.w.journal.get(p.publicationKey)).transaction);
   edit(transaction.content.data[1]);
   const signedTransaction = await sign(transaction), hash = rowHash ?? signedTransaction.hash;
@@ -296,8 +303,57 @@ async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signS
   await p.w.sourceJournal.put('source/prior', { stage: 'signed', hash, signedTransaction });
   for (const id of suspend({ hash, publicationKey: p.publicationKey })) await host.stop(id);
   await host.restart();
-  const error = await p.w.publish(p.w.open(), OTHER_JOB).then(() => null, (refusal) => refusal);
-  return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller };
+  const again = async () => {
+    const error = await p.w.publish(p.w.open(), OTHER_JOB).then(() => null, (refusal) => refusal);
+    return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller, again };
+  };
+  return again();
+}
+
+for (const [title, edit] of [['payment evidence', payDem], ['delivery evidence', deliveryEvidence]]) {
+  test(`KILL seen right before the recovery pass of a paid order's ${title} is not recorded, and once KILL is removed the one resend is made`, async (t) => {
+    const host = await recoveryHost(t);
+    const stopped = await priorSourceCase(t, host, edit, { stop: (count) => { if (count === 1) host.createKill(); } });
+    assert.deepEqual([stopped.phases.at(-1), stopped.runCreates, stopped.resent, stopped.recoveryRow], ['recovery', 0, [], null], 'the pass was not started');
+    host.removeKill();
+    await host.restart();
+    assert.deepEqual(await suspensionRows(host.directory), []);
+    const later = await stopped.again();
+    assert.deepEqual([later.resent, later.recoveryRow?.stage], [[later.hash], 'issued']);
+  });
+}
+
+for (const [when, killAt, announces, stage, sentAfter] of [
+  ['after the confirmation is authenticated', 'confirmation', true, 'unsent', 1],
+  ['after the resend is authenticated and before the transport reserves it', 'resend', true, 'unsent', 1],
+  ['after the transport reserved the resend', 'reserved', true, 'issued', 0],
+  ['after the resend is authenticated by a transport that announces no resend', 'resend', false, 'issued', 0],
+]) {
+  test(`KILL ${when} suspends nothing, leaves a paid order's recovery row ${stage}, and a later claim sends the CREATE ${sentAfter === 1 ? 'once' : 'no more'}`, async (t) => {
+    const host = await recoveryHost(t), listeners = new Set(), sent = [];
+    let killed = false;
+    const killOnce = (at) => { if (at === killAt && !killed) { killed = true; host.createKill(); } };
+    // As the client's transport: it authenticates the confirmation and the resend, checks the stop, reserves the one resend, announces
+    // it and transmits. A refusal answers pending.
+    const transport = async ({ signedTransaction: { hash }, signRpc }) => {
+      try {
+        for (const step of ['confirmation', 'resend']) { await signRpc('TEST-authentication'); killOnce(step); }
+        if (host.isStopped()) return { disposition: 'pending' };
+        for (const listener of listeners) listener({ hash: 'TEST-another-hash' });
+        for (const listener of listeners) listener({ hash });
+        killOnce('reserved');
+        if (!host.isStopped()) sent.push(hash);
+      } catch { /* answered as pending */ }
+      return { disposition: 'pending' };
+    };
+    const onResend = announces ? (listener) => { listeners.add(listener); return () => listeners.delete(listener); } : undefined;
+    const stopped = await priorSourceCase(t, host, deliveryEvidence, { transport, onResend });
+    assert.deepEqual([stopped.runCreates, stopped.recoveryRow?.stage, sent, await suspensionRows(host.directory)], [1, stage, [], []]);
+    host.removeKill();
+    await host.restart();
+    for (let claim = 0; claim < 2; claim += 1) await stopped.again();
+    assert.deepEqual([sent, (await stopped.again()).recoveryRow?.stage, listeners.size], [sentAfter === 1 ? [stopped.hash] : [], 'issued', 0]);
+  });
 }
 
 test('retained pay-dem evidence consults its sign and send suspension ids; delivery evidence consults its publication id', async (t) => {

@@ -14,8 +14,8 @@ import type { SettleRequest, SettleResult } from "../../src/rails/settlementType
 import type { NativeSendEdit } from "../support/payDemEdits.js";
 import {
   AMOUNT_OS, BLOCK, CRASH_AT, DECLARED_FEE, LEASE_MS, NO_NEW_EFFECTS, NO_PAYER_DEBIT, NONCE, PAYEE, PAYER, SHORT_READS,
-  auditOf, broadcastCalls, buildRail, demosSdk, expectPublicSuccess, hashOf, journal, journalFor, keyOf, log, node,
-  outcomeOf, payAndLoseOutcome, reconcileFromJournalAndNode, reconcileWithoutReading, recordFailedSends, requestFor,
+  auditOf, broadcastCalls, buildRail, demosSdk, expectPublicSuccess, hashOf, journal, journalConfirmedFees, journalFor,
+  keyOf, log, node, outcomeOf, payAndLoseOutcome, reconcileFromJournalAndNode, reconcileWithoutReading, recordFailedSends, requestFor,
   resetRetainedHarness, restartedBridge, restoreRetainedHarness, rpcCounter, setConfirmedFee, setEditRecord, signed,
   statusIncluded, withoutPayerDebit,
   type NodeRecord, type ReadPreparedTransfers,
@@ -51,6 +51,12 @@ vi.mock("../../src/rails/payDemExecutionAuthority.js", async (importOriginal) =>
 
 beforeEach(resetRetainedHarness);
 afterEach(restoreRetainedHarness);
+
+const withoutDeclaredFee = (result: SettleResult): SettleResult => {
+  const rest = { ...result };
+  delete rest.recordFeeOs;
+  return rest;
+};
 
 describe("a retained pay-dem success is bound to the journal record and a fresh node read", () => {
   it("reports a retained success when the journal record and a fresh node read agree, without signing or sending", async () => {
@@ -433,7 +439,7 @@ describe("a remembered pay-dem success is checked again before it is repeated", 
 });
 
 describe("authenticated pay-dem fees and labels are kept", () => {
-  it("an audit keeps the fee the rail authenticated when the reconciler omits it", async () => {
+  it("an audit takes the fee from the node record when the reconciler omits it", async () => {
     setConfirmedFee(DECLARED_FEE);
     const reconcile = vi.fn<PayDemSettlementReconcile>(reconcileFromJournalAndNode);
     const { bridge, effects } = await restartedBridge({ reconcile });
@@ -441,15 +447,17 @@ describe("authenticated pay-dem fees and labels are kept", () => {
 
     const first = await bridge(request);
     expect(first).toMatchObject({ ok: true, ...FEES });
-    expect(journal[0]).toMatchObject({ confirmedTotalDebitOs: "2000000000", confirmedRecordFeeOs: "2000000000" });
-    await expect(bridge(auditOf(request))).resolves.toEqual(first);
+    // The transfer is saved before the node declares a fee, so an audit cannot repeat that fee.
+    expect(journal[0]).not.toHaveProperty("confirmedTotalDebitOs");
+    const audited = withoutDeclaredFee(first);
+    await expect(bridge(auditOf(request))).resolves.toEqual(audited);
 
     reconcile.mockImplementationOnce(async (context) => {
       const reply = await reconcileFromJournalAndNode(context);
       return reply === null ? null : { ...reply, networkFeeOs: "5" };
     });
     await expect(bridge(auditOf(request))).rejects.toThrow("pay-dem: the reported fee differs from the debit the node record shows");
-    await expect(bridge(auditOf(request))).resolves.toEqual(first);
+    await expect(bridge(auditOf(request))).resolves.toEqual(audited);
     expect(effects()).toMatchObject({ signed: 1, broadcastCalls: 1 });
   });
 
@@ -600,6 +608,7 @@ describe("a recovered pay-dem success needs the node record's debit", () => {
   const payWithConfirmedFee = async (request: SettleRequest) => {
     setConfirmedFee(DECLARED_FEE);
     await payAndLoseOutcome(request, { maxTotalDebitOs: 3000000000n });
+    journalConfirmedFees();
   };
 
   it("a recovered success needs the node record's debit, within the authorised maximum", async () => {
@@ -692,12 +701,13 @@ describe("a durable pay-dem success found after a restart is checked before it i
 
     const reconcile = reconcileUnread();
     const { bridge, effects, readPreparedTransfers } = await restartedBridge({ reconcile, restartNumber: 2 });
-    await expect(bridge(request)).resolves.toEqual(first);
+    const restarted = withoutDeclaredFee(first);
+    await expect(bridge(request)).resolves.toEqual(restarted);
     expect(readPreparedTransfers).toHaveBeenCalledTimes(1);
     expect(readsOfNode()).toBe(reads + 1);
-    // The remembered result carries the rebuilt fee members: a repeat checks it again without reconciling.
-    await expect(bridge(request)).resolves.toEqual(first);
-    expect(reconcile).toHaveBeenCalledTimes(1);
+    // The stored outcome still names the declared fee, so a repeat reconciles and checks it again.
+    await expect(bridge(request)).resolves.toEqual(restarted);
+    expect(reconcile).toHaveBeenCalledTimes(2);
     expect(readPreparedTransfers).toHaveBeenCalledTimes(2);
     expect(readsOfNode()).toBe(reads + 2);
     expect(effects()).toMatchObject({ signed: 1, broadcastCalls: 1 });
@@ -714,6 +724,7 @@ describe("a durable pay-dem success found after a restart is checked before it i
     setConfirmedFee(DECLARED_FEE);
     const request = requestFor("durable-wrong-fee");
     await payAndRecord(request);
+    journalConfirmedFees();
     const reconcile = reconcileUnread(fees);
     const { bridge } = await restartedBridge({ reconcile, restartNumber: 2 });
 

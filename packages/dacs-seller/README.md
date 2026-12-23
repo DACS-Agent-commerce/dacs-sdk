@@ -554,8 +554,17 @@ ends the attempt without an outcome, and the next request recovers at once, the
 agent reconciling first. A payment answer that says the payment is in progress,
 a `held` payment or evidence whose delivery is not done, ends its attempt the
 same way and is not stored: waiting for a transfer is not a crash, so it spends
-none of the 16 attempts below. A payment that kept nothing (`indeterminate`
-before the evidence checkpoint, or `rejected`) also ends without an outcome. An
+none of the 16 attempts below. An operator's answer is waited for in the same
+way. An ask of a payment claim ends about 3.5 minutes after the claim began; an
+order's first claim does not ask. The claim answers `held`, and a later claim
+asks again. While other paid orders wait, the order that has waited longest asks
+first; it keeps its place while its buyer claims at least every 5 minutes. The
+order of waiting is not stored: after a restart the orders line up again as
+their buyers claim. A
+write approved near the end of its ask still signs, sends and waits for its
+inclusion, by default for up to 120 s; that can outlast the claim's lease and
+spend one attempt. A payment that kept nothing (`indeterminate` before the
+evidence checkpoint, or `rejected`) also ends without an outcome. An
 uncertain or open attempt stays open, as does any other answer or refusal while
 payment work is unfinished: a request inside its 300 s lease gets `seller_effect_pending`,
 and the first after it recovers, spending one of 16 attempts at each lapse; after
@@ -930,13 +939,21 @@ must send the public `Host`, or it is answered 421.
   carries the Agreement co-signature answers the signed `seller_stopped` refusal instead.
   An entry the host cannot inspect counts as present.
   When an effect pass sees KILL, the operation guard switched off, or a stop check that fails, the operation it was about to act
-  for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A graceful host close records nothing, and neither
+  for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A paid order's own steps are the exception: the
+  seller's signature over its payment evidence, the signature and send of its payment evidence CREATE, the signatures inside its
+  delivery evidence, and the signed answer to each payment claim, verified or not. KILL or a failed stop check refuses these only
+  while it lasts, and the buyer's next payment claim goes on with them. A buyer that received the signed `seller_stopped` answer
+  first runs its `protocolRecheck`. The guard switched off suspends these steps like any other. A graceful host close records nothing, and neither
   does a pass that simply ran out of time. A stop seen while another pass is still running is recorded when that pass ends.
   A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
-  returns readback only; the record may still be pending when that read answers.
-  Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended, a withheld
-  CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
-  Only an explicit resume clears a suspension, at most once, and only for a CREATE that was signed and never sent:
+  returns readback only; the record may still be pending when that read answers. For a paid order's payment evidence, Deliverable
+  or delivery evidence only the guard switched off is recorded (`demo/recovery/<hash>`): KILL or a failed stop check delays that
+  resend, and a later claim sends the same bytes once. A stop that comes after the transport has durably reserved the
+  resend, right before it transmits, uses up that one resend, and the CREATE is then only read back.
+  Removing KILL, restarting or switching the guard back on resumes nothing by itself: a suspended operation stays suspended until an
+  explicit resume, or the one claim named below, clears it, a withheld CREATE included. Passive readback stays available; an
+  Agreement co-signature read or replay that observed a stop stays refused.
+  An explicit resume clears a suspension at most once, and only for a CREATE that was signed and never sent:
   - A suspended job CREATE resumes on the buyer's new explicit request, the public
     `protocolRecheck({ operationId, token, resumeSuspensionId })`, whose request carries the scoped resume proof this host's
     effect routes verify and use up once (below). Authentication, a retry, a timer or a restart clears nothing.
@@ -945,12 +962,16 @@ must send the public `Host`, or it is answered 421.
     unavailable in this host.
   - The suspension is cleared only after the node accepted the resent CREATE. A refused broadcast, or a 200 answer with a failed
     body or another hash, keeps it suspended, and the history of that send makes a second resume ineligible.
+  One suspension needs no explicit resume: a paid order's Deliverable or delivery evidence CREATE that stopped before its first
+  signature, and whose record says that nothing was signed. The buyer's next payment claim after the stop clears it, asks the
+  operator again where needed and signs once.
   Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
-  `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and `demo/recovery/` suspensions stay
-  suspended, and so does any CREATE stopped before its first signature. Leave `effects/suspensions/` as it is:
+  Such suspensions, when recorded, stay: `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
+  `demo/recovery/`. So does a CREATE stopped before its first signature, except a paid order's payment evidence, Deliverable and
+  delivery evidence CREATEs. Leave `effects/suspensions/` as it is:
   `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
-  job's CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
-  publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
+  job's CREATE whose resent broadcast the node refused, or that stopped after its signature and before the wallet kept the signed
+  bytes, stays suspended, and later publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
   paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
 - It fails closed on configuration. Top-level options other than `dataDirectory` and
   `buildCapabilities`, and a relative, shared or symlinked data directory, are refused before any
@@ -1132,12 +1153,13 @@ must send the public `Host`, or it is answered 421.
   last before the signature and before each transmission, so `publish` needs
   `operationClass` and `currentAuthorization` for every artifact kind. The
   operator's approval of a CREATE is taken before that pass, on the exact
-  request the wallet presents, while no wallet lane or fence is held, so a
-  manual `APPROVE` may take as long as the operator needs. The pass uses that
-  approval once, and only for a request with the same bytes; any other request
-  is refused `not-authorized` before it is signed. A fee or fork change between
-  the approval and the pass changes the bytes, so it is refused this way and
-  the next publication asks the operator again. Publications of one seller
+  request the wallet presents, while no wallet lane or fence is held, so no
+  other publication waits for a manual `APPROVE`. In a payment claim the ask
+  ends before the claim's attempt does, and the buyer's next claim asks again.
+  The pass uses that approval once, and only for a request with the same bytes;
+  any other request is refused `not-authorized` before it is signed. A fee or
+  fork change between the approval and the pass changes the bytes, so it is
+  refused this way and the next publication asks the operator again. Publications of one seller
   wallet are prepared one at a time, but no lock is held while the operator
   decides, so another `publish` for the same wallet is prepared and asked
   meanwhile. The first then takes its locks again and refuses
@@ -1203,7 +1225,7 @@ must send the public `Host`, or it is answered 421.
   the Deliverable's current delivery binding (which must equal the retained one), the
   job's Agreement for the evidence, the admitted context scope for a Vet. A payments
   request for a job with such a CREATE gets the withheld answer instead of a pending
-  one, unless another job has claimed its transfer (`503 operation_uncertain`).
+  one. Another order's claim of the same transfer is refused and does not change this answer.
 - A context start whose Vet is withheld keeps its admission running, until a resume or
   the admission sweep, only when `demDeliveryContext` is built with the provider's
   `withheldVet` and `resumeWithheldVet`; without them the failed start ends as before.
@@ -2062,7 +2084,37 @@ a terminal, it shows each such write there, one at a time, and only the line
 `APPROVE <hash>` typed after that write is shown approves it; any other line declines it.
 Run it in the foreground: the shell stops a background process that reads the terminal.
 Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
-undecided, with nothing signed, and the next start asks again.
+undecided, with nothing signed, and the next start asks again. A paid order's write that is not
+answered in time is also left undecided, and the buyer's next claim asks again.
+
+### Payments to check
+
+A buyer can report a transfer that the node shows as included without an amount this seller can
+read: the send gives its amount as a number, which does not say whether it counts OS or DEM, or an
+amount is missing or malformed. The seller answers `indeterminate` with reason
+`demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
+paid, rejected or failed. A later request for the same transfer is judged on a new read.
+
+`dacs-seller status` lists these payments in its last section, oldest first:
+
+```text
+payments-to-check: ok
+  order <job id> tx=<transaction hash> code=demos-amount-unreadable first-seen=<n>s last-seen=<n>s
+```
+
+A listed payment is not proof that this seller was paid. A person must look the transfer up on the
+chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
+records decide nothing: the seller accepts and refuses payments without reading them.
+
+- An order's rows go away only when a payment of that order is verified.
+- Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
+  its first 8 transfers, and its rows then end with `order-limit-reached`.
+- The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
+  the bound of a report, and `unreadable{<cause>}` for a directory or record it cannot read.
+- The records are private files in `<dataDirectory>/seller/payments-to-check/`, one for each order. A
+  record that cannot be saved or removed prints one line `seller-payments: <diagnostic>` to stderr with
+  code `seller_payment_record_failed` and changes no answer. When the removal fails and the payment is
+  answered as evidenced, the row stays; the order needs no settling then.
 
 ### Testnet Listing admission
 
