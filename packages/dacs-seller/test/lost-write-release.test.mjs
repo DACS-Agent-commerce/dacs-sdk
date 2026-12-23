@@ -12,10 +12,14 @@ import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval } 
 import { NOT_FOUND, SHOWN, spendNumber, losingNode } from './helpers/lost-write-node.mjs';
 import { GAP, active, lostWorld } from './helpers/lost-write-release-world.mjs';
 import { commandWorld } from './helpers/listing-publish-command-world.mjs';
+import { listingDraft, listingPublisher } from './helpers/seller-publish-listing.mjs';
+import { listingResumeWorld, settled } from './helpers/seller-withheld-world.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
+const { resumeDevnetDemoListingPublication } = await import('../src/devnet-demo/listing.mjs');
+const { classifyDispatchHistory, createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 
 const ROW_TIMEOUT_MS = 120_000, CHILD = new URL('./helpers/lost-write-release-child.mjs', import.meta.url);
 const STRANGER = `0x${'9'.repeat(64)}`;
@@ -248,6 +252,61 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
     else assert.equal((await w.intent()).supersedes.hash, lost.hash, cut);
     for (const row of await w.rows(lost.hash)) assert.equal(row.stage, 'failed', `${cut}: both rows are finished`);
   }
+});
+
+// A Listing the node lost, its number used by another transaction, and its replacement stopped at `at`: once the operator approved it
+// ('approved', before anything is signed) or while the node confirms it ('confirmTx', after the signature). The stop is over and the
+// seller restarted. `publish(listingId?)` and `resume()` are the publisher and the explicit Listing resume of the restarted seller.
+async function stoppedReplacement(t, at) {
+  const stop = { on: false, armed: false };
+  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator: async () => { if (stop.armed && at === 'approved') stop.on = true; return true; } });
+  const control = losingNode(w);
+  assert.ok((await w.publish()).error, 'the first Listing is lost');
+  const [lost] = structuredClone(w.node.broadcasts), operationId = `demo/replacement/${lost.hash}`;
+  spendNumber(w.node, w.session.address);
+  control.next = 'lands';
+  stop.armed = true;
+  w.onNode((message) => { if (message === 'confirmTx' && at === 'confirmTx') stop.on = true; });
+  const stopped = await w.publish();
+  w.onNode(null);
+  assert.deepEqual([stop.on, stopped.value], [true, undefined], 'the replacement was stopped');
+  Object.assign(stop, { on: false, armed: false });
+  const logicalAddress = await w.logicalAddress();
+  await w.world.restart();
+  const rows = () => createEffectHistoryReader(w.world.session.transport.journal).readOperation({ lane: w.lane, operationId });
+  return { w, lost, signed: async () => (await rows()).filter(({ state }) => state === 'signed').length, dispatch: async () => classifyDispatchHistory(await rows()).status,
+    intent: async () => (await w.world.session.artifactJournal.entries()).map(([, row]) => row).find((row) => row?.input?.logicalAddress === logicalAddress),
+    publish: (listingId) => { const draft = listingDraft(w.world); return settled(listingPublisher(w.world)(listingId ? { ...draft, listingId } : draft)); },
+    resume: () => settled(resumeDevnetDemoListingPublication({ anchor: w.world.port.artifactAnchor, logicalAddress })),
+    effects: () => [w.signatures.length, w.node.broadcasts.length] };
+}
+
+test('a replacement stopped after its signature goes out once, by the explicit resume of its own operation', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { w, lost, signed, dispatch, intent, publish, resume, effects } = await stoppedReplacement(t, 'confirmTx');
+  assert.deepEqual([effects(), await signed(), await dispatch(), (await intent()).supersedes.hash], [[2, 1], 1, 'never-transmitted', lost.hash], 'signed once and not sent');
+  const { asks } = w.approvals();
+  for (let run = 0; run < 2; run += 1) assert.ok((await publish()).error, `run ${run}: publishing again does not send it`);
+  assert.deepEqual([effects(), w.approvals().asks, await dispatch()], [[2, 1], asks, 'never-transmitted'], 'nothing is asked, signed or sent');
+  const sent = await resume();
+  assert.equal(sent.error, undefined, `${sent.code} ${sent.error?.message}`);
+  const [first, replacement, ...more] = w.node.broadcasts;
+  assert.deepEqual([first, more, sent.value.txRef], [lost, [], replacement.hash]);
+  assert.notEqual(replacement.hash, lost.hash);
+  assert.deepEqual([effects(), w.approvals().asks, await signed()], [[2, 2], asks + 1, 1], 'one new approval, no new signature');
+  assert.equal((await resume()).code, 'not_resumable');
+  assert.equal((await publish()).value?.txRef, replacement.hash, 'publishing it again reads it back');
+  assert.deepEqual([effects(), await signed(), (await intent()).hash], [[2, 2], 1, replacement.hash], 'never a second signature or replacement');
+});
+
+test('a replacement stopped before its signature is never signed, by a resume or by publishing it again', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { w, lost, signed, intent, publish, resume, effects } = await stoppedReplacement(t, 'approved');
+  assert.deepEqual([effects(), await signed(), (await intent()).supersedes.hash], [[1, 1], 0, lost.hash], 'nothing was signed');
+  const { asks } = w.approvals();
+  assert.equal((await resume()).code, 'not_resumable');
+  for (let run = 0; run < 2; run += 1) assert.ok((await publish()).error, `run ${run}`);
+  assert.deepEqual([effects(), await signed()], [[1, 1], 0], 'nothing is signed or sent');
+  assert.equal((await publish('fixture-next')).error, undefined, 'the wallet is free for a new Listing');
+  assert.deepEqual([effects(), await signed(), w.approvals().asks > asks], [[2, 2], 0, true]);
 });
 
 test('two processes release once and make one replacement', { timeout: ROW_TIMEOUT_MS }, async (t) => {
