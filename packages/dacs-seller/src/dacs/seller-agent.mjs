@@ -600,7 +600,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // lost its job's row before the wallet signs signs and sends nothing. In a
   // job's CREATE pass (jobCreatePass below) the check is asked last before the
   // signature and again before each transmission, so a row lost after signing
-  // stops any later send of that CREATE.
+  // stops any later send of that CREATE. The request's expiry is asked with it,
+  // except for an accepted payment, which its age never stops.
   const transportAuthority = new AsyncLocalStorage();
   const heldFor = (jobId) => {
     const transport = transportAuthority.getStore();

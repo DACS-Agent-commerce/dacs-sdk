@@ -41,7 +41,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
  * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
  * of every host start before its routes are built, so a test may wrap its methods; `capabilities(built)` (none by default),
- * which returns the capabilities each host start takes in place of the world's own `built` ones; and `commitOnSignature` (default
+ * which returns the capabilities each host start takes in place of the world's own `built` ones; `ticking` (default false) as the native
+ * world takes it, true for a clock that moves with real time; and `commitOnSignature` (default
  * false), true to compose every start of the host with commitment on signature, so its capabilities and command path offer the
  * signature commitment route.
  *
@@ -81,7 +82,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
-  onAgent, capabilities = (built) => built, commitOnSignature = false } = {}) {
+  onAgent, capabilities = (built) => built, ticking = false, commitOnSignature = false } = {}) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
@@ -150,7 +151,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     armed.resolve(running);
     throw new Error('TEST the host start failed after it started');
   };
-  native = await nativePaymentWorld(t, { publishSignedCreates, listingNotAfterMs, startHost, vettedContext, sourceBinding });
+  native = await nativePaymentWorld(t, { publishSignedCreates, listingNotAfterMs, startHost, vettedContext, sourceBinding, ticking });
   const { listing, buyerKey: buyer } = native, seller = listing.seller.identity.presentedBy, pin = listingPin(listing);
   const fetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
 

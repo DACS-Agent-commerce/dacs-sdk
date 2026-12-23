@@ -287,6 +287,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
       node.apply(signed);
+      await node.committed(signed.hash);
       const { metadata, data } = signed.content.data[1];
       if (metadata.artifactKind === 'FinalityCommitmentRecord') {
         const included = node.inclusion(signed.hash);
@@ -330,6 +331,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       // A broadcast that fails before the node receives anything: the signed CREATE stays in the wallet journal.
       if (faults.walletBroadcast > 0) { faults.walletBroadcast--; throw new Error('TEST wallet broadcast failed'); }
       if (JSON.parse(signedTransaction).hash === txHash) node.receive(signedTransaction);
+      // While the node makes timed blocks the send returns once the CREATE is in one, so one payment run waits for its evidence.
+      await node.included(txHash);
       await holdHere('walletBroadcast');
     },
     readNetworkInfo: readInactiveForkNetworkInfo });

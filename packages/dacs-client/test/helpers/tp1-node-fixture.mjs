@@ -20,6 +20,7 @@ export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(ne
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
+/** `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. */
 export function scriptedNode() {
   // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
   const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1 };
@@ -29,7 +30,7 @@ export function scriptedNode() {
   const recordedBlock = number => {
     const answer = recordedAnswer('getBlockByNumber');
     Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor(T0 / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {

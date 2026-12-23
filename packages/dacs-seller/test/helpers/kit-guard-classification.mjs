@@ -375,7 +375,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     'handlers./dacs/v1/sessions/identity'], effect: {}, pure: [] },
   // The capability store writes only its own rows and the session generation; it signs nothing.
   'src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
-    'readIdentityPresentation', 'requireDelegatedCapability'] },
+    'readIdentityPresentation', 'requireDelegatedCapability', 'requirePaymentReadback'] },
   // The command mount runs a dispatched command on the handler's own Base routes, which reach the same guarded entries as the handler.
   'src/dacs/seller-delegated-commands.mjs#createDelegatedCommands': { role: [], effect: { serve: ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: ['admitDelegatedBasePath'] },
   // `command` signs the internal request through the endpoint proof's guarded signer, then dispatches it to its Base route; each read

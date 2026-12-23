@@ -29,6 +29,8 @@ import { INACTIVE_FORK_NETWORK_INFO } from './helpers/network-info.mjs';
 const { proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
 // The host's lease of an open wire attempt (the native payment world's).
 const ATTEMPT_LEASE_MS = 300_000;
+// How long the seller keeps a payment command waiting before it answers that the payment is in progress.
+const PAYMENT_ANSWER_WAIT_MS = 10_000;
 const declined = () => Object.assign(new Error('TEST the operator declined the send'), { code: 'approval_required' });
 
 // The seller's Deliverable journal and the native delivery capability made from it, over the node of the world `holder.native`
@@ -154,6 +156,13 @@ test('a withheld delegated payment gives a signed suspension', async (t) => {
   assert.deepEqual([direct.status, (await direct.json()).error], [403, 'seller_session_identity_required']);
   assert.deepEqual(effects(w), before, 'neither payment entry is called');
   assert.deepEqual([w.counts.baseCalls.submitPayment, w.counts.baseCalls.submitDelegatedPayment], [0, 1]);
+});
+
+test('a lookup of a suspended payment repeats its signed suspension', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, answer, body } = await suspendedPayment(w), before = effects(w);
+  const looked = await w.command(s, { route: PAYMENTS, requestId, payload: body, headers: { 'x-dacs-replay-only': '1' } });
+  assert.deepEqual([looked.status, looked.text, looked.derivedHeader, looked.peerHeader], [503, answer.text, answer.derivedHeader, answer.peerHeader]);
+  assert.deepEqual([effects(w), rowOf(w, requestId).state], [before, 'suspended']);
 });
 
 test('a payment command for another claim under a withheld CREATE answers the withheld suspension', async (t) => {
@@ -340,6 +349,11 @@ const stateRead = async (w, s, requestId, { identity, headers } = {}) => w.comma
 const rowOf = (w, requestId) => w.rows().find((row) => row.requestId === requestId);
 const refusalOf = (answer) => answer.json?.result?.answer?.error ?? answer.json?.error;
 const causeOf = (answer) => answer.json?.result?.answer?.cause;
+// Asserts the signed answer of a payment command that met its own payment's live attempt: the payment is in progress.
+async function assertInProgress(w, answer) {
+  assert.deepEqual([answer.status, answer.json.result?.answer], [200, { status: 'held', reason: 'payment_in_progress' }], answer.text);
+  await w.verifyPeer(answer.text, answer.peerHeader);
+}
 // The payment reservations of `jobId` in the transport store, oldest first.
 const paymentReservations = (w, jobId) => withDatabase(transportPath(w.native.dataDirectory), (db) => db.prepare('SELECT state FROM kit_reservations WHERE jobId = ? AND route = ? ORDER BY rowid')
   .all(jobId, PAYMENTS).map(({ state }) => state));
@@ -524,8 +538,8 @@ test('an explicit resume that finds its CREATE on the node leaves the ask for th
 
 test('matching suspended payment resumes once while conflicting scopes make no effect', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t);
-  // In progress, before the suspension is saved: no row can match a pointer, and an unscoped repeat meets the live attempt, which
-  // refuses it seller_effect_pending; that refusal is no suspension, so no row of it could ever be resumed.
+  // In progress, before the suspension is saved: no row can match a pointer, and an unscoped repeat meets the live attempt and is
+  // answered that the payment is in progress; that answer is no suspension, so no row of it could ever be resumed.
   const s = await paidReady(w), requestId = `TEST-payment-${s.jobId}`, body = await w.payload(s, PAYMENTS);
   const early = holdNextSendApproval(w), first = send(w, s, PAYMENTS, requestId);
   try {
@@ -535,11 +549,14 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     assert.deepEqual([scoped.status, refusalOf(scoped)], [403, 'session_scope_refused'], scoped.text);
     assert.deepEqual(effects(w), before, 'the scoped command dispatched nothing');
     const unscoped = await payWith(w, s, null, `TEST-payment-early-${s.jobId}`, body);
-    assert.deepEqual([unscoped.status, refusalOf(unscoped), causeOf(unscoped)], [503, 'seller_effect_pending', undefined], unscoped.text);
+    await assertInProgress(w, unscoped);
+    // Another transaction meets the same live attempt and is refused by name.
+    const another = await payWith(w, s, null, `TEST-payment-other-${s.jobId}`, { ...body, txHash: '1'.repeat(64) });
+    assert.deepEqual([another.status, refusalOf(another)], [409, 'payment_already_recorded'], another.text);
     assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast, w.counts.baseCalls.submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment],
-      'the live attempt refused it before the agent ran');
+      'both were answered before the agent ran');
     assert.deepEqual(w.rows().filter((row) => row.state === 'suspended'), [], 'nothing is suspended while the first payment runs');
-    assert.deepEqual([rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, `TEST-payment-early-${s.jobId}`).scope], ['pending', null], 'the refusal suspends nothing and settles nothing');
+    assert.deepEqual([rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, `TEST-payment-early-${s.jobId}`).scope], ['completed', null], 'the answer suspends nothing');
     assert.deepEqual(wireAttempts(w, s.jobId), [null], 'the first attempt is still open');
   } finally { early.release(); }
   const suspended = await first;
@@ -569,10 +586,10 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     const other = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
     assert.deepEqual([other.status, refusalOf(other)], [403, 'session_scope_refused'], other.text);
     assert.equal(rowOf(w, requestId).state, 'resuming');
-    // An unscoped command meanwhile meets the running resume's attempt while the CREATE still reads as withheld: a plain refusal.
+    // An unscoped command meanwhile meets the running resume's attempt while the CREATE still reads as withheld: in progress, not suspended.
     const meanwhile = await payWith(w, s, null, `TEST-payment-during-${s.jobId}`, body);
-    assert.deepEqual([meanwhile.status, refusalOf(meanwhile)], [503, 'seller_effect_pending'], meanwhile.text);
-    assert.deepEqual([rowOf(w, `TEST-payment-during-${s.jobId}`).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'no suspension was saved, and the held row stays held');
+    await assertInProgress(w, meanwhile);
+    assert.deepEqual([rowOf(w, `TEST-payment-during-${s.jobId}`).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'no suspension was saved, and the held row stays held');
   } finally { during.release(); }
   const [resumed, twin] = await pair;
   assert.equal(resumed.status, 200, resumed.text);
@@ -584,8 +601,8 @@ test('matching suspended payment resumes once while conflicting scopes make no e
   assert.ok(reached.length > 0);
   assert.deepEqual(reached, reached.map(() => ({ admission: { mode: 'delegated', jobId: s.jobId }, delegated: { jobId: s.jobId, explicitResumeScope: scope } })));
   assert.deepEqual([w.counts.baseCalls.submitDelegatedPayment, w.counts.baseCalls.submitPayment], [conflicts.submitDelegatedPayment, 0], 'the resume reconciled; no payment entry was called');
-  assert.deepEqual([rowOf(w, requestId).state, rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, resumeId).state], ['resumed', 'pending', 'completed'],
-    'the suspended row of the CREATE is resumed; the refused early command stays pending, as every 5xx answer does');
+  assert.deepEqual([rowOf(w, requestId).state, rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, resumeId).state], ['resumed', 'completed', 'completed'],
+    'the suspended row of the CREATE is resumed; the early command keeps its own answer');
   // A later unscoped command reads the sent CREATE back; it sends nothing.
   const later = await payWith(w, s, null, `TEST-payment-later-${s.jobId}`, body);
   assert.notEqual(causeOf(later), 'explicit_resume_required', later.text);
@@ -624,14 +641,9 @@ test('a resume refused before its broadcast answers a signed suspension and may 
   assert.equal(paymentReservations(w, s.jobId).at(-1), 'recover', 'the repeat recovered the ended attempt at once, with no lease wait');
   assert.equal(rowOf(w, `TEST-payment-again-${s.jobId}`).state, 'suspended');
 
-  // The resume's own expiry passes while its send approval is asked: the claim's check refuses before any broadcast.
-  w.wallet.grant.send = 'open';
-  w.wallet.record.atSendApproval = () => { w.wallet.record.atSendApproval = null; w.advance(30_001); };
-  const expired = await payWith(w, s, scope, `TEST-resume-expired-${s.jobId}`, body);
-  // The approval stays withdrawn during a second resume.
-  w.wallet.grant.send = 'declined';
-  const declinedResume = await payWith(w, s, scope, `TEST-resume-declined-${s.jobId}`, body);
-  for (const [label, answer, id] of [['expired', expired, `TEST-resume-expired-${s.jobId}`], ['declined', declinedResume, `TEST-resume-declined-${s.jobId}`]]) {
+  // The approval stays withdrawn during two resumes.
+  for (const label of ['declined', 'declined again']) {
+    const id = `TEST-resume-${label.replace(' ', '-')}-${s.jobId}`, answer = await payWith(w, s, scope, id, body);
     assert.deepEqual([answer.status, refusalOf(answer), causeOf(answer)], [503, 'seller_stopped', 'explicit_resume_required'], `${label}: ${answer.text}`);
     await w.verifyPeer(answer.text, answer.peerHeader);
     assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], `${label}: nothing sent`);
@@ -662,6 +674,45 @@ test('a resume refused before its broadcast answers a signed suspension and may 
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [2, 1]);
   assert.equal(rowOf(w, late.requestId).state, 'suspended');
   assert.deepEqual(await w.scopeOf(late.s.jobId), late.scope, 'the marker stays withheld');
+});
+
+test('a resume whose request expires while its send approval is asked still sends the kept CREATE once and answers no expired request', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope } = await suspendedPayment(w);
+  w.wallet.grant.send = 'open';
+  w.wallet.record.atSendApproval = () => { w.wallet.record.atSendApproval = null; w.advance(30_001); };
+  const resumeId = `TEST-resume-expired-${s.jobId}`, signatures = w.counts.responseSignatures;
+  const expired = await payWith(w, s, scope, resumeId, body);
+  assert.deepEqual([expired.status, expired.json.error, expired.peerHeader, expired.derivedHeader], [408, 'peer_expired', null, null], expired.text);
+  assert.equal(w.counts.responseSignatures, signatures, 'nothing was signed for the expired request');
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1], 'the accepted resume sent the kept bytes once');
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the resume has no saved answer');
+  // A new short command reads the stored outcome back; nothing is signed by the wallet or sent again.
+  const later = await payWith(w, s, null, `TEST-payment-later-${s.jobId}`, body);
+  assert.deepEqual([later.status, later.json.result.answer.delivery?.status], [200, 'delivery-ready'], later.text);
+  await w.verifyPeer(later.text, later.peerHeader);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
+});
+
+test('a resume answered in progress keeps the suspended payment it resumes held, and the payment still sends the kept CREATE once', { timeout: 90_000 }, async (t) => {
+  let asked = null;
+  // Registered before the world, so a failed test lets the held resume finish before the world closes its host.
+  t.after(() => asked?.release());
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope } = await suspendedPayment(w), resumeId = `TEST-resume-slow-${s.jobId}`;
+  w.wallet.grant.send = 'open';
+  asked = holdNextSendApproval(w);
+  const resume = payWith(w, s, scope, resumeId, body);
+  assert.equal(await asked.reachedBefore(resume), true, 'the resume reached its send approval');
+  w.advance(PAYMENT_ANSWER_WAIT_MS);
+  await assertInProgress(w, await resume);
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'nothing is resumed yet');
+  asked.release();
+  for (let turn = 0; wireAttempts(w, s.jobId).at(-1) === null; turn++) {
+    assert.ok(turn < 400, 'the resumed payment ended');
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+  }
+  const later = await payWith(w, s, null, `TEST-payment-later-${s.jobId}`, body);
+  assert.deepEqual([later.status, later.json.result.answer.delivery?.status], [200, 'delivery-ready'], later.text);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
 });
 
 test('a crashed payment resume stays bound to its retained CREATE and authority', async (t) => {
@@ -756,12 +807,11 @@ test('a payment resume cut by a crash while its dispatch still runs keeps the wi
   assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'nothing signed or sent');
   assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'the replay answer is kept and the held row stays');
   assert.deepEqual(await w.scopeOf(s.jobId), scope, 'the CREATE is still withheld');
-  // Another command before the open attempt's lease ends is refused.
-  for (const [id, pointed, expected] of [[`TEST-resume-second-${s.jobId}`, scope, [403, 'session_scope_refused']], [`TEST-payment-early-${s.jobId}`, null, [503, 'seller_effect_pending']]]) {
-    const refused = await payWith(w, s, pointed, id, body);
-    assert.deepEqual([refused.status, refusalOf(refused)], expected, refused.text);
-  }
-  assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'refused with nothing signed or sent');
+  // Before the open attempt's lease ends another resume is refused, and an unscoped command is answered in progress.
+  const second = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
+  assert.deepEqual([second.status, refusalOf(second)], [403, 'session_scope_refused'], second.text);
+  await assertInProgress(w, await payWith(w, s, null, `TEST-payment-early-${s.jobId}`, body));
+  assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'answered with nothing signed or sent');
 
   // After the lease an unscoped command recovers the open attempt and holds the CREATE again; a new resume then sends it once.
   w.advance(ATTEMPT_LEASE_MS + 1);
@@ -791,9 +841,8 @@ test('a payment resume cut by a crash after its broadcast is replayed and read b
   assert.deepEqual([replayed.status, refusalOf(replayed)], [409, 'peer_request_replayed'], replayed.text);
   await w.verifyPeer(replayed.text, replayed.peerHeader);
   unchanged('the same resume again');
-  // Before the open attempt's lease ends, a new unscoped command is refused, and so is a second resume.
-  const early = await payWith(w, s, null, `TEST-payment-early-${s.jobId}`, body);
-  assert.deepEqual([early.status, refusalOf(early)], [503, 'seller_effect_pending'], early.text);
+  // Before the open attempt's lease ends, a new unscoped command is answered in progress, and a second resume is refused.
+  await assertInProgress(w, await payWith(w, s, null, `TEST-payment-early-${s.jobId}`, body));
   const second = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
   assert.deepEqual([second.status, refusalOf(second)], [403, 'session_scope_refused'], second.text);
   unchanged('before the lease ends');

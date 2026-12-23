@@ -17,6 +17,8 @@ const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
 const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
 // The pointer a payment command carries to name the withheld seller CREATE it resumes; the connector admits it on this path only.
 const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
+// The header that makes a payment command a read-only lookup of the answer the seller stored for its request ID.
+const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 /** The most response header bytes read from the seller, as for the signed routes. */
 const RESPONSE_HEADER_MAX_BYTES = 16384;
 /** The range of a per-call command deadline, in milliseconds: the buyer's seller timeout range. */
@@ -40,7 +42,7 @@ const WITHHELD_ANSWER_MEMBERS = ['error', 'message', 'cause'];
 // The one finish mode besides none: the attempt is suspended until the buyer's explicit resume.
 const isSuspendedMode = (mode) => sameNames(mode, ['answerClass', 'cause']) && mode.answerClass === SELLER_ANSWER_CLASS.SUSPENDED && mode.cause === EXPLICIT_RESUME_REQUIRED;
 
-const commandRefused = () => new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command');
+const commandRefused = (details) => new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command', details);
 const sameNames = (value, names) => isRecord(value) && Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 // The hash a command's `bodyHash` names: the canonical JSON of the whole command without its top-level `bodyHash`.
@@ -128,7 +130,7 @@ function withheldAnswer(bytes) {
  *
  * Returns frozen `{begin, bootstrap, identity, command}`. `begin({body})`, `bootstrap({body})` and `identity({body})` resolve
  * `{status, bodyBytes, replayed, finish}` once the seller's session-answer proof verifies; `command({body, expected, timeoutMs,
- * explicitResumeScope})` resolves `{status, bodyBytes, request, replayed, finish}` once the derived request's envelope, the outer response and every
+ * explicitResumeScope, replayOnly})` resolves `{status, bodyBytes, request, replayed, finish}` once the derived request's envelope, the outer response and every
  * member of `expected.request` and `expected.delegation` check. On the context route before an Agreement is bound, the signed
  * Agreement hash must equal `expected.contextAgreementHash`: the hash of the accepted context scope with the buyer's identity
  * bundle hash added. On the proposal and state routes the signed Agreement hash must be the planned one, `h`: with
@@ -136,6 +138,9 @@ function withheldAnswer(bytes) {
  * name `h`. `timeoutMs`, when given, replaces the route's deadline for that
  * one call. `explicitResumeScope`, when given, is the `{operationId, lane, hash}` of the withheld seller CREATE a payment command
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
+ * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
+ * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
+ * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`.
  * `finish()` stores the answer for replay; the caller calls it once, after its own save. A command's `finish` also takes
  * `{answerClass: 'suspended', cause: 'explicit_resume_required'}`, only for a payment answer that was sent now (not replayed) and is
  * the seller's signed 503 `seller_stopped` with exactly the members error, message and cause `explicit_resume_required`: the
@@ -148,7 +153,7 @@ function withheldAnswer(bytes) {
  * wire's envelope and response codes, tp1_local_binding_changed, the stop's refusal, the request records' codes, or the
  * connector's SellerHttpsConnectorError; `command` rejects with seller_request_invalid, before anything is reserved or sent, for
  * a scope that is not exactly that object with nonempty strings and a lowercase SHA-256 hex hash, whose header would pass 4096
- * characters, or on a command whose inner route is not `/dacs/v1/payments`.
+ * characters, or on a command whose inner route is not `/dacs/v1/payments`, and for a lookup that names a scope or is not a payment command.
  */
 export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now }) {
   if (typeof endpoint !== 'string' || !endpoint || typeof seller !== 'string' || typeof connector?.send !== 'function' || typeof requestRecords?.start !== 'function'
@@ -160,11 +165,12 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     if (canonicalize(admission.currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the buyer connection changed since the session client was made');
   };
 
-  const checkStop = (path, route) => route === undefined ? assertNotStopped(path) : assertNotStopped(path, route);
+  const checkStop = (path, route, readback) => route === undefined ? assertNotStopped(path) : readback ? assertNotStopped(path, route, true) : assertNotStopped(path, route);
 
   // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
-  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS) {
+  // `readback` sends the stored bytes of a payment again for a lookup, also when its ID has a stored answer, which is left as it is.
+  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false) {
     const attempt = requestRecords.start(path, body);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;
     const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
@@ -173,7 +179,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       throw commandRefused();
     }
 
-    if (attempt.replay) return { answer: attempt.replay, attempt, route, replayed: true };
+    if (attempt.replay && !readback) return { answer: attempt.replay, attempt, route, replayed: true };
     const policy = SELLER_REQUEST_POLICY[path];
     if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
       attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
@@ -181,12 +187,12 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     }
     let guardRefusal = null;
     const beforeTransmit = () => {
-      try { checkStop(path, route); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
+      try { checkStop(path, route, readback); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
     };
     try {
       const answer = await connector.send({ origin: endpoint, path, method: policy.method, headers, body: Buffer.from(attempt.text),
         deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit });
-      return { answer, attempt, route, replayed: false };
+      return { answer, attempt, route, replayed: false, readback };
     } catch (error) {
       if (error?.dispatched === false) {
         if (guardRefusal) guardRefusal.dispatched = false;
@@ -198,8 +204,8 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   }
 
   // The checked result: the stop and the local binding are read again after the last await, and `finish` stores this exact answer.
-  function verified(path, { answer, attempt, route, replayed }, members) {
-    checkStop(path, route);
+  function verified(path, { answer, attempt, route, replayed, readback }, members) {
+    checkStop(path, route, readback);
     assertLocalUnchanged();
     const finish = () => { if (!replayed) attempt.finish(SELLER_ANSWER_CLASS.RESULT, { status: answer.status, headers: answer.headers, body: answer.body }); };
     return Object.freeze({ status: answer.status, ...members, replayed, finish });
@@ -225,15 +231,16 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     };
   }
 
-  async function command({ body, expected, timeoutMs, explicitResumeScope }) {
+  async function command({ body, expected, timeoutMs, explicitResumeScope, replayOnly = false }) {
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < MIN_TIMEOUT_MS || timeoutMs > MAX_TIMEOUT_MS)) {
       throw new TypeError('timeoutMs must be an integer from 1000 through 300000');
     }
-    const headers = explicitResumeScope === undefined ? SENT_HEADERS : { ...SENT_HEADERS, [EXPLICIT_RESUME_SCOPE_HEADER]: scopeHeader(explicitResumeScope, body) };
+    if (replayOnly && (explicitResumeScope !== undefined || body?.body?.route !== DACS_SELLER_HTTP_PATHS.payments)) throw new OperationError('seller_request_invalid', 'only a payment command that resumes nothing can be looked up; nothing was sent');
+    const headers = { ...SENT_HEADERS, ...(explicitResumeScope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scopeHeader(explicitResumeScope, body) }), ...(replayOnly ? { [REPLAY_ONLY_HEADER]: '1' } : {}) };
     const path = DACS_SELLER_SESSION_PATHS.commands;
-    const sent = await exchange(path, body, timeoutMs, headers);
+    const sent = await exchange(path, body, timeoutMs, headers, replayOnly);
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
-    if (typeof peerHeader !== 'string') throw commandRefused();
+    if (typeof peerHeader !== 'string') throw commandRefused({ unsignedStatus: answer.status });
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;
     const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',

@@ -2,7 +2,7 @@
 // Load it after the world, whose fixtures must come before any seller or client source.
 import assert from 'node:assert/strict';
 import { paymentEvidenceAddress } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
@@ -14,6 +14,30 @@ export const protocolOf = (b, p) => b.stored(p.id).state.protocol;
 /** The purchase's saved command entries on `route`, oldest first, each `[requestId, entry]`. */
 export const entriesOn = (b, p, route = PAYMENTS) => Object.entries(protocolOf(b, p).delegatedCommandHandoffs ?? {}).filter(([, entry]) => entry.route === route)
   .sort(([, older], [, newer]) => older.revision - newer.revision);
+/** The headers the front received with each payment command, in order. */
+export const paymentHeaders = (b) => b.sent(DACS_SELLER_SESSION_PATHS.commands).filter((request) => JSON.parse(request.body.toString('utf8')).body.route === PAYMENTS).map(({ headers }) => headers);
+
+/**
+ * A hold of the seller's payment work with no time limit of its own: `capabilities` goes into the world's `paidHost`, and `hold()` keeps the
+ * next payment waiting right after its transfer was observed, before anything of its evidence is signed; it returns `{ reached, release() }`.
+ */
+export function observationHold() {
+  let next = null;
+  const hold = () => {
+    const held = {};
+    held.reached = new Promise((resolve) => { held.reach = resolve; });
+    held.released = new Promise((resolve) => { held.release = resolve; });
+    next = held;
+    return { reached: held.reached, release: held.release };
+  };
+  const afterPaymentObservation = async () => {
+    const held = next;
+    next = null;
+    held?.reach();
+    await held?.released;
+  };
+  return { hold, capabilities: (built) => ({ ...built, afterPaymentObservation }) };
+}
 
 /** A purchase taken to its signed plan; `signature` is what `agreementSubmit` takes. */
 export async function plannedPaidPurchase(b) {

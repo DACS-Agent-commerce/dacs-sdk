@@ -25,15 +25,18 @@ import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
-import { createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
+import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
+import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
 import { signedProjectionOfText } from './commit-on-signature.mjs';
 import { createPaymentAskTurns } from './payment-ask-turns.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
 const MAX_BODY = 64 * 1024;
-/** How many requests one handler serves at once unless its `maxConcurrent` says otherwise; the host bounds its live bootstrap scopes by it too. */
+/** How many requests one handler serves at once unless its `maxConcurrent` says otherwise. */
 export const SELLER_HTTP_MAX_CONCURRENT = 8;
+/** The bound of a host's live bootstrap scopes: one for each request served at once and each payment that goes on after its command's answer. */
+export const SELLER_HTTP_MAX_SCOPES = SELLER_HTTP_MAX_CONCURRENT + SELLER_BACKGROUND_PAYMENTS_MAX;
 const MAX_RESPONSE_LIST = 256;
 // A refusal whose string `cause` names what the buyer can act on carries it in its answer's message.
 const CAUSE_ANSWERED_REFUSALS = new Set(['context_challenge_failed', 'seller_stopped', 'seller_source_unavailable']);
@@ -79,13 +82,6 @@ const COMMITMENT_PATH = '/dacs/v1/commitments';
 const COMMITMENT_SIGNATURE_PATH = '/dacs/v1/commitments/signature';
 // The refusal of an answer whose signed CREATE pointer cannot be looked up because the seller's store cannot be read.
 const SIGNED_CREATE_UNAVAILABLE = 'signed_create_unavailable';
-// The answer a dispatched command's Base route writes in place of an HTTP response: unsigned and undecorated (the command signs
-// it), with whether a 200's credit check passed and the co-signature pass the answer carries, which the command mount runs.
-class DispatchedAnswer {
-  destroyed = false; writableEnded = false; headersSent = false; status = null; text = null; creditOk = false; pass = null;
-  writeHead(status) { this.status = status; this.headersSent = true; }
-  end(text) { this.text = text; this.writableEnded = true; }
-}
 // What a concluded attempt whose answer was not written sends.
 const unsentAnswer = (error) => (error instanceof SellerTransportError && error.code === SIGNED_CREATE_UNAVAILABLE
   ? { status: 503, value: { error: error.code, message: error.message } } : { status: 503, value: UNCERTAIN });
@@ -297,7 +293,9 @@ function readRequest(req, timeoutMs) {
 // made with `requireDelegation: true` (else a TypeError). A direct request to any Base route other than the public ones is then refused
 // 403 seller_session_identity_required after route and method admission, unsigned, and POST /dacs/v1/sessions/commands serves the
 // command, which reaches a Base route only through its dispatch. Without it that path answers 404.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null } = {}) {
+// `trackPaymentWork(start)` starts a command's payment as the host's own work and returns its promise: the payment may go on after its
+// command was answered (seller-payment-dispatch.mjs), and the host waits for it before it closes. By default it is only started.
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, trackPaymentWork = (start) => start() } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
@@ -429,7 +427,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     contextStep: typeof context?.handleContext === 'function' && path === DACS_SELLER_HTTP_PATHS.context });
   // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
   // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
-  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, table }) => {
+  // `onReserved(request)` is told once the request's own attempt is reserved, before its work runs.
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, onReserved = () => {}, table }) => {
     let request;
     let reservation;
     let body = admittedBody;
@@ -467,13 +466,29 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       transmit = null;
       try { await pass(); } catch (error) { if (!written) await answerWithheld(error); }
     };
+    // A payment's work can outlast its request. No answer is signed for a request that has expired since it was reserved: it is refused,
+    // unsigned, and the buyer's next request reads what the attempt left. A dispatched answer is signed by its command, which checks this.
+    const outlived = () => path === PAYMENT_PATH && !(res instanceof DispatchedAnswer) && reservation !== undefined && request.expiresAt <= wire.now();
+    const refuseOutlived = async () => {
+      const refusal = JSON.stringify({ error: 'peer_expired', message: 'peer_expired' });
+      return write(res, 408, await signedHeaders(408, refusal, null, true), refusal);
+    };
+    const reply = (status, value, options) => (outlived() ? refuseOutlived() : send(res, status, value, request, options));
     const conclude = async (outcome, end, recheck = () => {}) => {
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       await revalidateFinalPayment(outcome);
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       concluded = true;
       // A dispatched answer is not pointed here: its command decorates it.
-      const text = auth.encode(JSON.stringify(outcome.value)), sent = res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
+      const text = auth.encode(JSON.stringify(outcome.value));
+      // The attempt of an expired payment request still ends with its outcome.
+      if (outlived()) {
+        if (outcome.status === 200) await creditHeld(request.jobId, res);
+        end(text);
+        delivered = true;
+        return refuseOutlived();
+      }
+      const sent = res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
       const headers = await signedHeaders(outcome.status, sent, signerOf(res, request));
       if (outcome.status === 200) await creditHeld(request.jobId, res);
       // An answer that carries the co-signature is that signature's transmission: it is stored here, after its reservation check,
@@ -542,11 +557,13 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         }
         await rowOfRoute()?.revalidate({ agent, jobId: request.jobId, outcome: { status: reservation.status, text: reservation.text } });
         const text = res instanceof DispatchedAnswer ? reservation.text : await pointed(reservation.status, reservation.text, request.jobId, path);
-        return await send(res, reservation.status, null, request, { text, cosignature: cachedCosignature(agent, path, reservation, body) });
+        return await reply(reservation.status, null, { text, cosignature: cachedCosignature(agent, path, reservation, body) });
       }
+      onReserved(request);
       if (reservation.disposition === 'uncertain') {
         // A request its expired delegation admits only for readback reconciles read only.
-        const readOnly = opened.readbackOnly();
+        // A reserved payment is accepted work: neither its request's age nor its session's end makes its recovery read only.
+        const readOnly = path !== PAYMENT_PATH && opened.readbackOnly();
         // One fenced recovery (seller-agent.mjs reconcileTransport): the
         // agent claims this exact effect inside its job fence before it
         // restores or runs anything, and settles it there. Only an answer
@@ -567,7 +584,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
             : asPaymentClaim(() => row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume })));
         }
         if (delivered) return await transmitted();
-        return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
+        return await reply(503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' });
       }
       // One classification (seller-agent.mjs transportOutcome). An agent run checks its reservation inside its job fence before
       // any work and settles there, so the attempt is answered where it is settled.
@@ -593,7 +610,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         try { return await finishWith(outcome); } catch { if (delivered) return; ({ status, value: answer } = { status: 503, value: UNCERTAIN }); }
       }
       const close = status === 408 || status === 413;
-      try { return await send(res, status, answer, request, { close }); } catch {
+      try { return await reply(status, answer, { close }); } catch {
         // A refusal before any effect that cannot be signed still goes out as itself, unsigned: its cause is never lost.
         try { if (refusal && beforeEffect && request) return await send(res, status, answer, null, { close }); } catch { /* the 503 below */ }
         // A failed seller signer or journal cannot turn into a definite refusal.
@@ -605,10 +622,14 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   };
   // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry; the ordinary route keeps the direct one.
   const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
+  // A payment command is answered inside its request's life, and its payment may go on after that (seller-payment-dispatch.mjs).
+  const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
   const runBaseRoute = async ({ path, header, rawBody, body, onOpened }) => {
+    const options = { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes };
+    if (path === PAYMENT_PATH) return dispatchPayment(options);
     const answer = new DispatchedAnswer();
-    await runRoute(answer, { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes });
+    await runRoute(answer, options);
     return answer;
   };
   const delegated = delegatedCommands === null ? null
@@ -637,8 +658,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       }
       // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
       // scope pointer, before the command is admitted.
-      let explicitResumeScope = null;
-      if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); }
+      let explicitResumeScope = null, replayOnly = false;
+      if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); replayOnly = carryReplayOnly(req.headers); }
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await send(res, 415, { error: 'json_required' }, null, { close: true });
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
@@ -648,7 +669,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
-      if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope);
+      if (commandRoute) return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly });
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
       // A request refused before its route ran was never opened: its refusal goes out unsigned.

@@ -50,6 +50,7 @@ const { commandRows } = await import('../../../dacs-seller/test/helpers/delegate
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
+const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/seller-delegated-commands.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
 // What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
@@ -177,6 +178,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
     claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs }));
     node.apply(signed);
+    await node.committed(signed.hash);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
       transactionHash: signed.hash, hash: wanted.receiptContentHash, authorizedTransaction: signed });
     return { status: 'native-read-visible', artifact: wanted.artifact, receipt: agreementReceipt(node, signed, wanted) };
@@ -368,10 +370,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
   const forward = fetchAsHost({ authority: new URL(endpoint).host }), gates = new Map(), changes = new Map(), holds = new Map(), relayed = [];
-  // The host receives `content-type` and, when the buyer sent one, its explicit resume scope pointer byte for byte; no other header.
+  // The host receives `content-type` and, when the buyer sent them, its explicit resume scope pointer and its lookup header byte for byte;
+  // no other header.
   const hostAnswer = async (record) => {
-    const scope = record.headers[EXPLICIT_RESUME_SCOPE_HEADER];
-    const headers = { 'content-type': 'application/json', ...(scope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scope }) };
+    const passed = [EXPLICIT_RESUME_SCOPE_HEADER, REPLAY_ONLY_HEADER].filter((name) => record.headers[name] !== undefined);
+    const headers = { 'content-type': 'application/json', ...Object.fromEntries(passed.map((name) => [name, record.headers[name]])) };
     const reply = await forward(`${native.host().url}${record.path}`, { method: 'POST', headers, body: record.body });
     return { status: reply.status, headers: Object.fromEntries(ANSWER_HEADERS.filter((name) => reply.headers.has(name)).map((name) => [name, reply.headers.get(name)])),
       body: Buffer.from(await reply.arrayBuffer()) };

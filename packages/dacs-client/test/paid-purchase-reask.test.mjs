@@ -57,7 +57,6 @@ const FAILED_READS = [
   ['its Deliverable cannot be read back', DELIVERABLE_READ, () => {}],
   ['its Deliverable cannot be read back, and the buyer restarts', DELIVERABLE_READ, (b) => b.restart()],
   ['its Deliverable cannot be read back, and the seller restarts', DELIVERABLE_READ, (b) => b.host.restart()],
-  ['the commitment cannot be read again for the answer', (address, earlier) => address.startsWith('dacs3:commit:') && earlier.some((read) => read.startsWith('dacs4:evidence:')), () => {}],
 ];
 for (const [name, matches, between] of FAILED_READS) {
   test(`a paid buyer receives its order after the seller answered the first claim with no result: ${name}`, async (t) => {
@@ -74,6 +73,19 @@ for (const [name, matches, between] of FAILED_READS) {
     assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
   });
 }
+
+test('a paid buyer whose seller cannot read the finished order\'s commitment again for its answer is told that the payment is in progress, and receives its order in the same call', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const restoreNode = failOneRead(b, PAYMENTS, (address, earlier) => address.startsWith('dacs3:commit:') && earlier.some((read) => read.startsWith('dacs4:evidence:')));
+  const report = p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  while (b.relayed(PAYMENTS).length === 0) await new Promise((resolve) => { setTimeout(resolve, 25); });
+  assert.equal(restoreNode(), true, 'the chosen read failed');
+  assert.deepEqual(sellerAnswers(b, PAYMENTS), ['200 held'], 'the seller signed that the payment is in progress');
+  b.advanceBoth(PAST_THE_LEASE_MS);
+  await report;
+  assertReceiptHeld(b, p);
+  assertAskedAgain(b, p, PAYMENTS);
+});
 
 test('a buyer whose seller answered the commitment with no result asks again and may then pay', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await plannedPaidPurchase(b);

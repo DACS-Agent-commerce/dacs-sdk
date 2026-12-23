@@ -59,7 +59,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, paidAndOpen, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { REASK_GAP_MS, answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, mayHaveReachedSeller, paidAndOpen, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -475,7 +475,8 @@ function recoveryDigest(binding, journal, buyer) {
 }
 
 // Compare both the reader's signed bytes and the retained pair against the first verified revision.
-function checkApproval(row, answer, binding, time, payment, journal) {
+// `readback` is a lookup of a payment already reported in the session: it asks for no new work, so only the session's end does not stop it.
+function checkApproval(row, answer, binding, time, payment, journal, readback) {
   const protocol = row.state.protocol, saved = approvalBaseline(protocol);
   const { sessionBegin: { scope }, sessionDelegation } = protocol;
   const { signedDelegation, rev, originalDeadline, currentDeadline, approvedAt, approvedAmountOs } = answer;
@@ -490,7 +491,7 @@ function checkApproval(row, answer, binding, time, payment, journal) {
   try { retained = approvalDigest({ payload, signature }); returned = approvalDigest(signedDelegation); }
   catch { throw unreadable(answer); }
   if (returned !== rev) throw unreadable(answer);
-  if (time >= Math.min(originalDeadline, currentDeadline, scope.expiresAt)) throw approvalError('session_key_expired');
+  if (!(payment && readback) && time >= Math.min(originalDeadline, currentDeadline, scope.expiresAt)) throw approvalError('session_key_expired');
   if (rev !== saved.signedRev || retained !== saved.signedRev) throw approvalError('approval_revision_changed');
   if (originalDeadline !== saved.originalDeadline || currentDeadline !== saved.currentDeadline || scope.expiresAt !== saved.expiresAt) {
     throw approvalError('approval_deadline_changed');
@@ -840,6 +841,8 @@ const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];
 const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
 const withheldResumeRefusal = (reason) => new OperationError('explicit_resume_unavailable', `${reason}; the withheld CREATE stays suspended and nothing was sent`);
+// The shortest seller timeout, for the buyer's own setting and for what is left of it when a payment is asked about again.
+const SELLER_TIMEOUT_MIN_MS = 1000;
 // A resume's deadline: the resume command's own 30 000 ms expiry and 5 000 ms, so a seller refusal made when its send approval
 // outlasts that expiry reaches the buyer on the same call.
 const RESUME_TIMEOUT_MS = 35000;
@@ -848,13 +851,12 @@ const RESUME_IN_FLIGHT_MS = RESUME_TIMEOUT_MS + 5000;
 // The seller's signed refusals that end a resume; any other refusal of a resume leaves its outcome unknown.
 const TERMINAL_RESUME_REFUSALS = new Set(['session_scope_refused', 'seller_session_request_conflict']);
 const SUSPENDED_FINISH = Object.freeze({ answerClass: SELLER_ANSWER_CLASS.SUSPENDED, cause: EXPLICIT_RESUME_REQUIRED });
-const LOST_PAID_ANSWER = 'the withheld payment was broadcast, as read back from the chain, but the seller\'s answer was lost';
-// The refusal of a buyer act after the resume window closed, told by the state of the resume chain's head `head`.
+// The refusal of a buyer act after the resume window closed, told by the state of the resume chain's head `head`, which was not read
+// back as broadcast.
 function closedResumeWindow(head) {
   if (!head) return withheldResumeRefusal('the resume window has closed');
   const told = head.refusedUnsent ? 'the seller refused the last resume before broadcasting the payment; the purchase stays suspended and nothing more is sent'
-    : head.resumeReadback === 'included' ? `${LOST_PAID_ANSWER}; nothing more is sent`
-      : 'a resume was saved for sending and its outcome is unknown; the purchase stays suspended, the chain is read again on each recheck, and nothing more is sent';
+    : 'a resume was saved for sending and its outcome is unknown; the purchase stays suspended, the chain is read again on each recheck, and nothing more is sent';
   return new OperationError('explicit_resume_unavailable', `the resume window has closed; ${told}`);
 }
 // D11: `store` is the host's PurchaseStore; `buyerAccess` is the host's
@@ -891,7 +893,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   if (readAgreementDelivery !== undefined && typeof readAgreementDelivery !== 'function') throw new TypeError('readAgreementDelivery must be a function');
   const sellerConnector = createSellerHttpsConnector();
   const sellerRequestTimeoutMs = dacsProtocol?.sellerRequestTimeoutMs ?? AUTHENTICATED_SELLER_TIMEOUT_MS;
-  if (!Number.isSafeInteger(sellerRequestTimeoutMs) || sellerRequestTimeoutMs < 1000 || sellerRequestTimeoutMs > 300000) throw new TypeError('sellerRequestTimeoutMs must be an integer from 1000 through 300000');
+  if (!Number.isSafeInteger(sellerRequestTimeoutMs) || sellerRequestTimeoutMs < SELLER_TIMEOUT_MIN_MS || sellerRequestTimeoutMs > 300000) throw new TypeError('sellerRequestTimeoutMs must be an integer from 1000 through 300000');
   const planWaitMs = dacsProtocol?.planWaitMs ?? PLAN_WAIT_MS;
   if (!Number.isSafeInteger(planWaitMs) || planWaitMs < 1000 || planWaitMs > 90000) throw new TypeError('planWaitMs must be an integer from 1000 through 90000');
   const sourceCapability = walletConfig?.sourceCapability ?? null;
@@ -973,7 +975,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   function delegatedClientOf(holder, { endpoint, approval }) {
     assertApprovalReader({ approval });
     const records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readBeginState: approval.readBeginState });
-    function assertNotStopped(path, route) {
+    function assertNotStopped(path, route, readback = false) {
       records.assertNotStopped(path);
       if (path === DACS_SELLER_SESSION_PATHS.begin) return;
       const row = holder.get(), answer = readApproval(approval.read, row.id, APPROVAL_FIELDS);
@@ -983,7 +985,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const saved = transaction(db, () => {
           const latest = ops.get(row.accountId, row.id);
           if (!latest) throw new StaleProtocolCheck(row);
-          const approvalSnapshot = checkApproval(latest, answer, admission.binding, time, payment, walletConfig?.journal);
+          const approvalSnapshot = checkApproval(latest, answer, admission.binding, time, payment, walletConfig?.journal, readback);
           // A rival may already have finished this request. Only a new save requires unchanged progress.
           if (!approvalSnapshot) return latest;
           if (!sameProgress(row, latest)) throw new StaleProtocolCheck(row);
@@ -1024,9 +1026,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }), // P303B02B-AMEND-1216 A1: preserve the signed CREATE bytes.
-      submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); return effect(payments, body); },
-      bundleRequest: (jobId) => effect(bundleRequest, { jobId }),
-      countersign: (jobId, buyerSignature) => effect(bundleCountersignature, { jobId, buyerSignature }),
+      submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); return paymentCommand(pipe, payments, body); },
+      bundleRequest: (jobId) => bundleCommand(pipe, bundleRequest, { jobId }),
+      countersign: (jobId, buyerSignature) => bundleCommand(pipe, bundleCountersignature, { jobId, buyerSignature }),
       confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
       // Its own failure record, so a detached early commitment never changes the cause the Agreement exchange reads.
       ...(commitOnSignature ? { commitOnSignature: (jobId, agreement, signedProjection) => signatureCommitment({ ...pipe, failures: commandFailures() }, jobId, agreement, signedProjection) } : {}),
@@ -1051,19 +1053,61 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (selected && pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected].stage === 'pending') return resendProposal(pipe, selected);
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
-  // An effect command on `route` with `payload`, selected as the proposal is. A commitment or payment first needs the seller's
-  // binding of the Agreement on the stored row. An answer that is not final (a commitment or payment refused without a result, a
-  // delivery still pending, or a re-ask left unanswered) is asked again under a new command ID, after a refusal without a result
-  // only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused.
-  async function effectCommand(pipe, route, payload) {
-    const p = pipe.holder.get().state.protocol, selected = selectedEffectEntry(p, route, payload);
-    if (BINDING_GATED_ROUTES.has(route)) pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
-    const payments = route === DACS_SELLER_HTTP_PATHS.payments, entry = selected === null ? undefined : p.delegatedCommandHandoffs[selected];
+  // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
+  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID, after a refusal without a
+  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. Once the session
+  // has ended the seller takes no new command, so an open payment is only looked up.
+  async function effectCommand(pipe, route, payload, timeoutMs) {
+    const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
+    pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (!answerOpen(entry)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload));
-    const reaskOf = entry.reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
-    return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }));
+    if (selected === null || !answerOpen(p, selected)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+    if (payments && sessionEnded(p)) return readPaymentBack(pipe, payload, timeoutMs);
+    const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
+    return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);
+  }
+  // The payment report on `route` of a transfer already on the chain. While the seller answers that the payment is still running, the
+  // same payload is asked about again after a pause, all within one seller timeout; a later call goes on from the saved commands.
+  async function paymentCommand(pipe, route, payload) {
+    const end = performance.now() + sellerRequestTimeoutMs;
+    for (let timeoutMs = sellerRequestTimeoutMs; ;) {
+      const answer = await effectCommand(pipe, route, payload, timeoutMs);
+      timeoutMs = Math.floor(end - performance.now()) - REASK_GAP_MS;
+      if (answer?.status !== 'held' || answer.reason !== 'payment_in_progress' || timeoutMs < SELLER_TIMEOUT_MIN_MS) return answer;
+      await new Promise((resolve) => { setTimeout(resolve, REASK_GAP_MS); });
+    }
+  }
+  // Whether the seller takes no new command under protocol state `p` any more: its capability, or the approval behind it, has ended.
+  function sessionEnded(p) {
+    const { originalDeadline, currentDeadline } = approvalBaseline(p);
+    return now() >= Math.min(p.sessionCommandCapability.expiresAt, p.sessionBegin.scope.expiresAt, originalDeadline, currentDeadline);
+  }
+  // The payment's answer after the session has ended: the seller looks up what it stored for a command this buyer sent during the
+  // session, newest first, and signs, sends and accepts nothing for it. A command the seller has no record of (its request was lost)
+  // is answered with an unauthenticated refusal, and an older one is looked up instead. No entry changes.
+  async function readPaymentBack({ holder, client, failures }, payload, timeoutMs) {
+    const p = holder.get().state.protocol, text = canonicalize(payload);
+    let unknown;
+    for (const [, entry] of routeEntries(p, DACS_SELLER_HTTP_PATHS.payments)) {
+      const body = savedCommandBody(entry);
+      if (canonicalize(body.body.payload) !== text) continue;
+      try {
+        const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs, replayOnly: true }));
+        return savedAnswer(answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status));
+      } catch (error) {
+        if (error?.code !== 'seller_command_answer_invalid') throw error;
+        unknown = error;
+      }
+    }
+    throw unknown;
+  }
+  // A bundle request or countersignature, asked again under a new request ID when the saved one ran out without a usable answer.
+  function bundleCommand(pipe, route, payload) {
+    const entryOf = (requestId) => pipe.holder.get().state.protocol.delegatedCommandHandoffs[requestId];
+    return runOrAskAgain({ requestId: selectedEffectEntry(pipe.holder.get().state.protocol, route, payload) ?? admitCommand(pipe, route, payload),
+      run: (requestId) => runCommand(pipe, requestId), refusalOf: (requestId) => entryOf(requestId).refusal, sentBefore: (requestId) => mayHaveReachedSeller(pipe.holder.get().state.protocol, requestId),
+      admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
   }
   // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
   function admitEffect(pipe, route, payload, options) {
@@ -1102,11 +1146,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
   const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
     && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
-  // Whether effect entry `entry` still waits for its final answer, so a recheck asks the seller again: a commitment or payment refused
-  // without a result, a payment the seller did not reject whose delivery is not ready, or a re-ask left unanswered. Any other saved
-  // refusal, a signed rejection, a commitment's answer and a ready delivery are final; an unanswered first command is sent again as it is.
-  function answerOpen(entry) {
-    if (entry?.stage !== 'answered') return entry?.reaskOf !== undefined;
+  // Whether the commitment or payment saved under `requestId` still waits for its final answer, so a recheck asks the seller again: one
+  // refused without a result, a payment the seller did not reject whose delivery is not ready, a re-ask left unanswered, or an
+  // unanswered payment that may have reached the seller. Any other saved refusal, a signed rejection, a commitment's answer and a ready
+  // delivery are final, and any other unanswered command is sent again as it is. A buyer's unanswered resume of a withheld payment is
+  // open only once the chain showed its Deliverable: until then only another explicit act sends it.
+  function answerOpen(p, requestId) {
+    const entry = p.delegatedCommandHandoffs[requestId];
+    if (entry.stage !== 'answered' && entry.resumeOf) return entry.resumeReadback === 'included';
+    if (entry.stage !== 'answered') return entry.reaskOf !== undefined || (entry.route === DACS_SELLER_HTTP_PATHS.payments && mayHaveReachedSeller(p, requestId));
     if (entry.refusal) return refusedWithoutResult(entry.route, entry.refusal);
     if (entry.route !== DACS_SELLER_HTTP_PATHS.payments) return false;
     const answer = savedAnswer(entry);
@@ -1165,7 +1213,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // Both commitment paths and payment claims wait for the seller's native writes.
     const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
     const body = savedCommandBody(entry);
-    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: sellerWrite ? sellerRequestTimeoutMs : timeoutMs }));
+    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: timeoutMs ?? (sellerWrite ? sellerRequestTimeoutMs : undefined) }));
     const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
     keepBinding(holder, saved);
     return finishAnswer(sent, requestRecords, saved);
@@ -1182,7 +1230,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // other call is answered with the suspension and sends nothing. One save ends the act and removes its in-flight mark: a paid or
   // terminal answer clears the suspension the entry stands for; the seller's signed refusal before broadcast closes the entry
   // (`refusedUnsent`) and restores it; any other outcome (a closed window, a lost, unauthenticated or retryable answer) marks the
-  // entry `unresolved`, restores it and throws the closed-window refusal or the error itself.
+  // entry `unresolved`, restores it and throws the closed-window refusal or the error itself. A resume sent once more whose signed
+  // request is over by then is looked up under the same ID, which resumes nothing; an ordinary payment command then asks for the rest.
   async function sendResume({ holder, client, requestRecords, failures }, requestId, entry) {
     const act = explicitResumeScope.getStore()?.act, ending = (change, restore) => (row) => resumeEnding(row, requestId, act, change, restore);
     if (!explicitResumeTaker()?.(DACS_SELLER_HTTP_PATHS.payments)) throw withheldPaymentError();
@@ -1191,10 +1240,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw resumeWindowClosed(holder.get()) ? closedResumeWindow(entry) : error;
     };
     if (resumeWindowClosed(holder.get())) unresolved();
-    const body = savedCommandBody(entry), p = holder.get().state.protocol;
+    const body = savedCommandBody(entry), p = holder.get().state.protocol, sentBefore = mayHaveReachedSeller(p, requestId);
+    const send = (options) => failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: RESUME_TIMEOUT_MS, ...options }));
     let sent, answered;
     try {
-      sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: RESUME_TIMEOUT_MS, explicitResumeScope: entry.explicitResumeScope }));
+      try { sent = await send({ explicitResumeScope: entry.explicitResumeScope }); }
+      catch (error) {
+        if (!sentBefore || !requestOutlived(error)) throw error;
+        sent = await send({ replayOnly: true });
+      }
       answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
     } catch (error) { return unresolved(error); }
     const { request, wireBodyHash, answer, refusal } = answered, withheld = refusal?.cause === EXPLICIT_RESUME_REQUIRED;
@@ -2784,16 +2838,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
   }
   // A buyer act naming the suspension of a delegated payment the seller withheld. A saved unanswered resume is read back from the
-  // chain first, and one read back as broadcast is never sent again. Inside the capability's window, an unanswered resume is sent
-  // again under the act's in-flight mark; otherwise the act reads the seller's retained-CREATE scope and admits one new resume
-  // entry, in one write with the suspension's clear and the mark. Refuses before anything is cleared or sent: with
-  // explicit_resume_unavailable once the window closed or after a broadcast whose answer was lost, and with seller_request_limit
-  // when the state read and the resume do not both fit.
+  // chain first, and one read back as broadcast is never sent again: nothing is withheld any more, so the act only clears the
+  // suspension, and the recheck then asks for the lost answer as it does for any payment, after the window by lookup. Inside the
+  // capability's window, an unanswered resume is sent again under the act's in-flight mark; otherwise the act reads the seller's
+  // retained-CREATE scope and admits one new resume entry, in one write with the suspension's clear and the mark. Refuses before
+  // anything is cleared or sent: with explicit_resume_unavailable once the window closed, and with seller_request_limit when the
+  // state read and the resume do not both fit.
   async function resumeWithheldPayment(holder, records, suspension, resume) {
     await readBackResume(holder);
     const p = holder.get().state.protocol, [headId, head] = resumeHead(p) ?? [];
+    if (head && unanswered(head) && head.resumeReadback === 'included') return void records.resume(suspension.id);
     if (resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
-    if (head?.resumeReadback === 'included') throw new OperationError('explicit_resume_unavailable', `${LOST_PAID_ANSWER}; the purchase stays suspended and nothing more is sent`);
     const act = randomUUID(), inFlight = { act, until: now() + RESUME_IN_FLIGHT_MS };
     if (head && unanswered(head)) {
       records.resume(suspension.id, { mark: { requestId: headId, inFlight } });
