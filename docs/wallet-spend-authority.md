@@ -111,6 +111,14 @@ signature is claimed. Release for `unpaid` ends it for good. A live lease,
 a possible checkpoint, a start of sending or a failed read prevents release.
 An authority using the buyer database also checks for a saved checkpoint.
 
+**The stored hold says how far signing got.** Its `demPreparation` is
+`unsigned` from the write that creates it, then `signing`, then `checkpoint`.
+A stored DEM hold without that field does not say whether its payment was
+signed. The authority does not release it, let it be taken again, prepare it
+for signing or begin it, and it does not add the field. An open one counts
+against the limits and ends only when its payment is found. One that is
+already stored as released is answered as held.
+
 **The deadline comes from the signed Agreement.** The buyer uses SQLite time
 in milliseconds. It remembers a passed deadline in its database even if the
 clock moves back. A forward jump can end the wait early. It cannot grant a
@@ -340,8 +348,8 @@ the DEM lane. In each case the hold stays.
   payee. That nonce paid for something else, and the wallet key should be
   treated as in use elsewhere.
 - `wallet-spend-dem-held-until-payment-found`: the service was asked to release
-  a DEM hold whose sending began, or without the evidence of a hold that never
-  began. It stays until its payment is found.
+  a DEM hold whose sending began, whose payment may be signed, or without the
+  evidence of a hold that never began. It stays until its payment is found.
 - `wallet-spend-dem-transfer-mismatch`: the transfer the buyer named does not
   move the hold's amount from the policy wallet to the hold's payee, or does
   not carry the hold's recorded nonce.
@@ -368,7 +376,8 @@ again in any of them, and no other purchase should start from this wallet:
 
 A `pay-dem` hold that was released is taken again only when it was ended for
 `retake`. Otherwise a new reservation for the same payment is refused with
-`wallet-spend-released`. While a DEM
+`wallet-spend-released`, or with `wallet-spend-reconciliation-required` when the
+stored hold does not say whether its payment was signed. While a DEM
 transfer or a record write of a wallet was saved for the node and is not found, or
 a DEM transfer is recorded as failed, each later Demos write of that wallet fails
 with `demos-write-unresolved` and is not sent. A saved entry without a transaction

@@ -15,6 +15,7 @@ import {
   settlementKey,
   type PayDemRail,
   type WalletSpendAuthorityV1,
+  type WalletSpendStoredReservationV1,
 } from "@kynesyslabs/dacs";
 import { contentHash } from "@kynesyslabs/dacs/canonical";
 import {
@@ -39,7 +40,9 @@ import {
 } from "../../src/payDemPayment.js";
 import { markDacsSdkPreparedPayDemRailV1 } from "../../src/payDemRailCapabilities.js";
 import { openDacsNodeSqliteDatabase, type DacsNodeSqliteDatabase } from "../../src/sqlite.js";
+import { openDacsWalletSpendFileAuthorityStoresV1 } from "../../src/walletSpendFileAuthorityStores.js";
 import { startDacsWalletSpendTestnetAuthorityV1 } from "../../src/walletSpendTestnetService.js";
+import { loadDacsWalletSpendTestnetAuthoritySettingsV1 } from "../../src/walletSpendTestnetSettings.js";
 import {
   PAY_DEM_BUYER as BUYER,
   PAY_DEM_SELLER as SELLER,
@@ -260,13 +263,12 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
   const settings = await serviceSettings({ rpcUrl: "https://base-sepolia.unused.example/" });
   cleanups.push(() => settings.remove());
   const lane = await demosLaneSettings({ root: settings.root, rpcUrl: DEMOS_NODE_URL });
+  const environment = { ...withoutX402Lane(settings.environment), ...lane.environment };
   let stopService: () => Promise<void> = async () => undefined;
   cleanups.push(() => stopService());
   const connectWallet = async (): Promise<Readonly<WalletSpendAuthorityV1>> => {
     if (options.hostAuthority !== undefined) return options.hostAuthority;
-    const authority = await startDacsWalletSpendTestnetAuthorityV1({
-      environment: { ...withoutX402Lane(settings.environment), ...lane.environment },
-    });
+    const authority = await startDacsWalletSpendTestnetAuthorityV1({ environment });
     stopService = () => authority.stop();
     return demosAuthorityClient({ authority, tokenFile: settings.tokenFile });
   };
@@ -458,6 +460,26 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
     wallet: () => wallet,
     hold,
     stopWalletAuthority: () => stopService(),
+    /** Stops the wallet authority, stores each hold as `change` makes it, and starts the authority again. */
+    async changeStoredHolds(change: (row: WalletSpendStoredReservationV1) => WalletSpendStoredReservationV1) {
+      await stopService();
+      const { settings: { payDem, authorityId, epoch }, witnessSeed } =
+        await loadDacsWalletSpendTestnetAuthoritySettingsV1(environment);
+      if (payDem === undefined) throw new Error("expected the settings of the DEM lane");
+      const stores = await openDacsWalletSpendFileAuthorityStoresV1({
+        directory: payDem.dataDirectory, policy: payDem.policy, authorityId, epoch, seed: witnessSeed,
+      });
+      try {
+        await stores.stateStore().transact(stores.lineageKey, (state) => {
+          if (state === null) throw new Error("expected a stored state");
+          const reservations = state.reservations.map(change);
+          return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
+        });
+      } finally {
+        await stores.close();
+      }
+      wallet = await connectWallet();
+    },
     /** Another database of the same buyer, on the same wallet authority. */
     secondDatabase: () => openBuyer("second.sqlite"),
     /** Moves the buyer's clock past the orders' deadline. */

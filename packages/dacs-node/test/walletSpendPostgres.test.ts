@@ -8,6 +8,7 @@ import {
   WALLET_SPEND_STATE_VERSION,
   createInMemoryWalletSpendStateStore,
   createWalletSpendAuthorityV1,
+  payDemUnbegunHoldEvidenceHash,
   type WalletSpendPolicyV1,
   type WalletSpendReservationV1,
   type WalletSpendStateV1,
@@ -1825,6 +1826,63 @@ describe("PostgreSQL wallet authority persistence", () => {
       reservationId: "serialized-clock",
       stage: "reserved",
     });
+  });
+
+  it("keeps a DEM hold stored without its preparation, and settles it by its payment", async () => {
+    const selected = policy("policy-a");
+    const pool = await fakePool(selected);
+    const store = createDacsPostgresWalletSpendStateStoreV1({
+      pool, wallet: selected.wallet, chainId: selected.chainId, continuity: pool.continuity,
+    });
+    const authority = createWalletSpendAuthorityV1(selected, {
+      store,
+      readBalance: async () => "1000",
+      authenticateRecovery: async () => true,
+      owner: "wallet-service",
+      leaseDurationMs: 100,
+    });
+    const hold: WalletSpendReservationV1 = {
+      reservationVersion: "1",
+      reservationId: "dem-hold",
+      jobId: "job-dem-hold",
+      phaseIndex: 0,
+      phase: "pay-dem",
+      agreementHash: "a".repeat(64),
+      settlementBindingHash: "b".repeat(64),
+      railId: "rail-a",
+      railDefinitionHash: "c".repeat(64),
+      wallet: selected.wallet,
+      chainId: selected.chainId,
+      payee: "payee-a",
+      finality: { model: "final" },
+      debits: [{ asset: "ASSET", purpose: "service", expectedAmount: "25", maximumAmount: "25" }],
+    };
+    const claim = await authority.reserve(hold);
+    if (claim.status !== "reserved") throw new Error("expected reservation");
+    expect(pool.row.state.reservations[0]).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
+    await store.transact(dacsWalletSpendLineageKeyV1(selected.wallet, selected.chainId), (state) => {
+      if (state === null) throw new Error("expected a stored state");
+      const reservations = state.reservations.map(({ demPreparation: _preparation, ...row }) => row);
+      return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
+    });
+    const before = structuredClone(pool.row.state);
+    expect(before.reservations[0]).not.toHaveProperty("demPreparation");
+
+    await expect(claim.permit.recordDemPreparation?.("signing")).rejects.toThrow("cannot authorize this preparation step");
+    await expect(claim.permit.beginEffect()).rejects.toThrow("cannot begin an effect");
+    pool.nowMs = 1_101;
+    for (const end of ["retake", "unpaid"] as const) {
+      await expect(authority.reconcile(hold, {
+        disposition: "not-invoked", evidenceHash: payDemUnbegunHoldEvidenceHash(hold.reservationId, end),
+      })).rejects.toThrow("prevents release");
+    }
+    await expect(authority.reserve(hold)).resolves.toMatchObject({ status: "held", stage: "reserved" });
+    expect(pool.row.state).toEqual(before);
+
+    const debits = [{ asset: "ASSET", purpose: "service" as const, amount: "25" }];
+    await expect(authority.reconcile(hold, { disposition: "settled", evidenceHash: "d".repeat(64), debits }))
+      .resolves.toBe("settled");
+    expect(pool.row.state.reservations[0]).toMatchObject({ stage: "settled", actualDebits: debits });
   });
 
   it("accepts equivalent authorization across advancing PostgreSQL timestamps", async () => {

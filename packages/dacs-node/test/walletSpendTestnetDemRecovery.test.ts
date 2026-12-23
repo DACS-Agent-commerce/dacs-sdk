@@ -424,7 +424,7 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
       disposition: "not-invoked" as const,
       evidenceHash: payDemUnbegunHoldEvidenceHash(hold.reservationId, end),
     });
-    const reservedRow = { ...plannedRow(hold), stage: "reserved" as const };
+    const reservedRow = { ...plannedRow(hold), stage: "reserved" as const, demPreparation: "unsigned" as const };
     const endedRow = (evidenceHash: string) => ({ ...reservedRow, stage: "released" as const, evidenceHash });
 
     it.each(["retake", "unpaid"] as const)("may end with the %s evidence, without a chain read", async (end) => {
@@ -438,16 +438,39 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
     });
 
     it.each([
-      { name: "whose payment has begun", stored: plannedRow(hold), claim: neverBegun("unpaid") },
+      { name: "whose payment has begun", stored: { ...reservedRow, stage: "effect-pending" as const }, claim: neverBegun("unpaid") },
       { name: "with a possible checkpoint", stored: { ...reservedRow, demPreparation: "checkpoint" as const }, claim: neverBegun("unpaid") },
       { name: "claimed again after signing", stored: { ...reservedRow, demPreparation: "signing" as const }, claim: neverBegun("retake") },
-      { name: "that is settled", stored: row(hold, CONFIRMED_HASH), claim: neverBegun("unpaid") },
+      { name: "that is settled", stored: { ...row(hold, CONFIRMED_HASH), demPreparation: "unsigned" as const }, claim: neverBegun("unpaid") },
       { name: "that ended another way", stored: endedRow(PREPARED_HASH), claim: neverBegun("unpaid") },
       { name: "claimed with other evidence", stored: reservedRow, claim: { ...neverBegun("unpaid"), evidenceHash: PREPARED_HASH } },
       { name: "claimed absent", stored: reservedRow, claim: { ...neverBegun("unpaid"), disposition: "terminal-absent" as const } },
     ])("stays when it is one $name", async ({ stored, claim }) => {
       const subject = await world(stateOf(stored));
       await expect(subject.rule.check(hold, claim)).resolves.toEqual({ accepted: false, reasonCode: HELD });
+    });
+
+    const { demPreparation: _preparation, ...unrecordedRow } = reservedRow;
+    it.each([
+      { name: "reserved", stored: unrecordedRow },
+      { name: "released for another try", stored: { ...unrecordedRow, stage: "released" as const, evidenceHash: neverBegun("retake").evidenceHash } },
+      { name: "released as unpaid", stored: { ...unrecordedRow, stage: "released" as const, evidenceHash: neverBegun("unpaid").evidenceHash } },
+    ])("stays, and is named to the operator once, when it is $name and its preparation is not recorded", async ({ stored }) => {
+      const subject = await world(stateOf(stored));
+      for (const end of ["retake", "unpaid"] as const) {
+        await expect(subject.rule.check(hold, neverBegun(end))).resolves.toEqual({ accepted: false, reasonCode: HELD });
+        await expect(subject.rule.authenticateRecovery(hold, neverBegun(end))).resolves.toBe(false);
+      }
+      expect(subject.calls).toEqual([]);
+      expect(subject.reports).toEqual([{
+        status: "hold-needs-operator", reasonCode: HELD, reservationId: hold.reservationId,
+      }]);
+    });
+
+    it("settles by its payment while its preparation is not recorded", async () => {
+      const subject = await world(stateOf(unrecordedRow));
+      await expect(subject.rule.check(hold, settled()))
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-paid" });
     });
 
     it("stays when its record is missing or cannot be read", async () => {

@@ -101,8 +101,11 @@ export interface WalletSpendStoredReservationV1 {
   reservation: Readonly<WalletSpendReservationV1>;
   stage: "reserved" | "effect-pending" | "settled" | "released";
   generation: number;
-  /** A signature has been claimed, or a signed checkpoint may exist in a buyer database. */
-  demPreparation?: "signing" | "checkpoint";
+  /**
+   * How far a DEM payment got under this hold: no signature claimed, one claimed, or a signed checkpoint may
+   * exist in a buyer database. A stored DEM hold without it does not say whether its payment was signed.
+   */
+  demPreparation?: "unsigned" | "signing" | "checkpoint";
   owner?: string;
   leaseExpiresAt?: number;
   authorizationValidBefore?: number;
@@ -924,7 +927,7 @@ function captureState(
     }
     const capturedReservation = captureReservation(row.reservation, policy);
     if (row.demPreparation !== undefined && (capturedReservation.phase !== "pay-dem" ||
-        (row.demPreparation !== "signing" && row.demPreparation !== "checkpoint"))) {
+        !["unsigned", "signing", "checkpoint"].includes(row.demPreparation))) {
       throw new DacsError("wallet spend state has invalid DEM preparation");
     }
     nonEmpty(row.reservationId, "stored wallet reservation id");
@@ -1096,6 +1099,11 @@ const sumFor = (values: Iterable<bigint>): bigint => {
 
 function active(row: Readonly<WalletSpendStoredReservationV1>): boolean {
   return row.stage === "reserved" || row.stage === "effect-pending";
+}
+
+/** Such a hold may already be signed for, so only its payment, proven on the chain, ends it. */
+function demPreparationUnknown(row: Readonly<WalletSpendStoredReservationV1>): boolean {
+  return row.reservation.phase === "pay-dem" && row.demPreparation === undefined;
 }
 
 function totalFor(
@@ -1379,7 +1387,7 @@ export function createWalletSpendAuthorityV1(
       // The service revalidates the completed request with the same permit before replying.
       if (row.stage === "reserved" && row.demPreparation === step) return row;
       if (reservation.phase !== "pay-dem" || row.stage !== "reserved" ||
-          row.demPreparation !== (step === "signing" ? undefined : "signing")) {
+          row.demPreparation !== (step === "signing" ? "unsigned" : "signing")) {
         throw new DacsError("DEM hold cannot authorize this preparation step");
       }
       return { ...row, demPreparation: step, updatedAt: timestamp };
@@ -1416,7 +1424,7 @@ export function createWalletSpendAuthorityV1(
             "wallet spend reservation cannot begin an effect");
           const rows = state.reservations.map((row) => {
             if (row.reservationId !== reservation.reservationId) return row;
-            if (row.stage !== "reserved") {
+            if (row.stage !== "reserved" || demPreparationUnknown(row)) {
               throw new DacsError("wallet spend reservation cannot begin an effect");
             }
             return { ...row, stage: "effect-pending" as const, updatedAt: timestamp };
@@ -1546,7 +1554,7 @@ export function createWalletSpendAuthorityV1(
       if (row.stage === "effect-pending") {
         return { state, value: undefined };
       }
-      if (row.stage !== "reserved" || (row.leaseExpiresAt ?? 0) < timestamp) {
+      if (row.stage !== "reserved" || demPreparationUnknown(row) || (row.leaseExpiresAt ?? 0) < timestamp) {
         throw new DacsError("wallet spend claimed begin operation is stale");
       }
       return {
@@ -1577,14 +1585,18 @@ export function createWalletSpendAuthorityV1(
       >;
       /**
        * The answer for a released row, or null when its hold may be taken again. A DEM payment takes it
-       * again only after a hold that was ended for another try because it was never begun.
+       * again only after a hold that was ended for another try because it was never begun. A DEM hold that
+       * may have been signed for when it was released is still answered as held.
        */
       const releasedClaim = (
         row: Readonly<WalletSpendStoredReservationV1>,
-      ): ExistingClaim | null => reservation.phase === "pay-dem" &&
-          unbegunDemHoldEnd(reservation, row.evidenceHash ?? "") !== "retake"
-        ? { status: "released", bindingHash: binding, evidenceHash: row.evidenceHash! }
-        : null;
+      ): ExistingClaim | null => {
+        if (demPreparationUnknown(row)) return { status: "held", bindingHash: binding, stage: "reserved" };
+        return reservation.phase === "pay-dem" &&
+            unbegunDemHoldEnd(reservation, row.evidenceHash ?? "") !== "retake"
+          ? { status: "released", bindingHash: binding, evidenceHash: row.evidenceHash! }
+          : null;
+      };
       const prior = await update<ExistingClaim | null>((state) => {
         const existing = state.reservations.find(({ reservationId }) =>
           reservationId === reservation.reservationId);
@@ -1773,6 +1785,7 @@ export function createWalletSpendAuthorityV1(
           reservation,
           stage: "reserved",
           generation,
+          ...(reservation.phase === "pay-dem" ? { demPreparation: "unsigned" as const } : {}),
           owner,
           leaseExpiresAt,
           ...(approvalHash === undefined ? {} : { approvalHash }),
@@ -1841,6 +1854,9 @@ export function createWalletSpendAuthorityV1(
         }
         if (existing.stage === "settled") {
           throw new DacsError("settled wallet spend reservation cannot be released");
+        }
+        if (demPreparationUnknown(existing)) {
+          throw new DacsError("DEM preparation prevents release of this hold");
         }
         if (existing.stage === "released") {
           if (existing.evidenceHash === observation.evidenceHash) {
