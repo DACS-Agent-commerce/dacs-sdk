@@ -247,7 +247,13 @@ export type DestinationBindingResolution =
 
 export type DemosTransferObservation =
   | { status: "pending" | "not-found" | "unavailable"; reason?: string }
-  | { status: "failed" | "invalid"; reason?: string }
+  | { status: "failed"; reason?: string }
+  | {
+      status: "invalid";
+      reason?: string;
+      /** The confirmed block that holds the transaction; absent until its status, body and block agree on one. */
+      blockNumber?: number;
+    }
   | {
       status: "included";
       /**
@@ -1368,7 +1374,9 @@ function isDemosTransferObservationValue(
   if (value.status === "pending" || value.status === "not-found" ||
       value.status === "unavailable" || value.status === "failed" ||
       value.status === "invalid") {
-    return hasOnlyKeys(value, ["status", "reason"]) &&
+    const placed = value.status === "invalid" && value.blockNumber !== undefined;
+    return hasOnlyKeys(value, ["status", "reason", ...(placed ? ["blockNumber"] : [])]) &&
+      (!placed || isSafeUint(value.blockNumber)) &&
       (value.reason === undefined || typeof value.reason === "string");
   }
   return value.status === "included" &&

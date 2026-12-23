@@ -102,7 +102,7 @@ test('the node-wallet entry and every composition it returns expose no raw trans
   assert.deepEqual(Object.keys(buyer.session).sort(), ['close', 'effectBoundary', 'effectPass', 'internalCauseOf', 'runInEffectPass', 'transport', 'wallet', 'walletFactory', 'withheldReopen']);
   for (const composition of [w.session, buyer.session]) {
     for (const wallet of [composition.wallet, composition.walletFactory({ anchorJournal: w.journal() })]) {
-      assert.deepEqual(Object.keys(wallet).sort(), ['actionsAdmitted', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
+      assert.deepEqual(Object.keys(wallet).sort(), ['actionsAdmitted', 'enforcesFeeCeiling', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
       await assert.rejects(wallet.request(w.request), refused);
     }
   }

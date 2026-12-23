@@ -2505,7 +2505,7 @@ describe("native DEM buyer payment track", () => {
       getTxByHash: async () => ({
         hash: TX_HASH, status: "confirmed", blockNumber: 42,
         content: {
-          type: "native", nonce: String(recordNonce), from: PAYER, to: PAYEE,
+          type: "native", nonce: String(recordNonce), from: PAYER, from_ed25519_address: PAYER, to: PAYEE,
           amount: payment.amountOs,
           data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
         },

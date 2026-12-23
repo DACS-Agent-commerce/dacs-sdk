@@ -64,12 +64,13 @@ async function withheldWorld(t, cut = () => false) {
 const lookup = (w, tx) => findIssuedNativeTransfer({ sourceCapability: w.transport(), operation: { id: 'TEST-purchase', status: 'payment_handoff' },
   coordinates: { from: w.address, expectedNonce: tx.content.nonce, target: tx.content.to, amountOs: tx.content.amount, reportedTxHash: null, payload: { content: tx.content } } });
 
-test('the payment lookup answers none for a transfer this transport withheld, also after a restart, and finds it once a reopen sent it', async t => {
+test('the payment lookup finds a transfer this transport withheld, also after a restart, and a reopen then sends the same bytes', async t => {
   const { w, tx } = await withheldWorld(t);
-  assert.deepEqual(await lookup(w, tx), { status: 'none' });
+  const withheld = async () => { const found = await lookup(w, tx); return [found.status, found.hash, found.journalStage]; };
+  assert.deepEqual(await withheld(), ['issued', tx.hash, 'failed']);
   const grants = createReopenGrants();
   await w.restart({}, { reopenGrants: { consume: grants.consume } });
-  assert.deepEqual(await lookup(w, tx), { status: 'none' });
+  assert.deepEqual(await withheld(), ['issued', tx.hash, 'failed']);
   assert.deepEqual(w.node.broadcasts, []);
   w.stopped = false;
   const { operationId, lane } = (await w.records(tx))[0];
@@ -81,10 +82,10 @@ test('the payment lookup answers none for a transfer this transport withheld, al
   assert.equal((await lookup(w, tx)).status, 'issued');
 });
 
-test('a withheld transfer cancelled after the payment lookup answered none is never sent by a reopen or a retry after a restart', async t => {
+test('a withheld transfer is found by the payment lookup, and one the source keeps as cancelled is never sent by a reopen or a retry after a restart', async t => {
   const { w, tx } = await withheldWorld(t);
   w.stopped = false;
-  assert.deepEqual(await lookup(w, tx), { status: 'none' });
+  assert.equal((await lookup(w, tx)).status, 'issued');
   const ended = await w.transport().cancelNativeTransfer({ address: w.address, operationId: 'TEST-purchase', payload: { content: tx.content }, unissued: async () => true });
   assert.deepEqual(ended, { cancelled: true, claimed: null });
   const grants = createReopenGrants();

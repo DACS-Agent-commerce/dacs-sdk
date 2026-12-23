@@ -158,6 +158,7 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
             type: "native",
             ...(nonce === undefined ? {} : { nonce }),
             from: payment.payer,
+            from_ed25519_address: payment.payer,
             to: payment.payee,
             amount: payment.amountOs,
             data: ["native", {

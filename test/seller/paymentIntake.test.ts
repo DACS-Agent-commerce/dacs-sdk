@@ -989,6 +989,31 @@ describe("verifySellerPaymentIntake", () => {
     });
   });
 
+  it("rejects an invalid Demos observation that names its block the same way", async () => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "invalid", reason: "transaction is not a native DEM transfer", blockNumber: 7 };
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "rejected",
+      fulfilment: "none",
+      reason: "demos-transfer-invalid",
+    });
+  });
+
+  it.each([
+    { status: "invalid", blockNumber: -1 }, { status: "invalid", blockNumber: "7" }, { status: "invalid", blockNumber: null },
+    { status: "failed", blockNumber: 7 }, { status: "pending", blockNumber: 7 },
+  ])("answers an invalid result for the Demos observation %j", async (observation) => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = observation as never;
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "error",
+      fulfilment: "none",
+      reason: "demos-observation-invalid-result",
+    });
+  });
+
   it("requires the authenticated FinalityCommitmentRecord signer", async () => {
     const ctx = makeContext("pay-dem");
     delete (ctx.committed.commitment as { signer?: string }).signer;

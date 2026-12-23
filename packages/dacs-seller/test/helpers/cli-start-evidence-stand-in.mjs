@@ -3,8 +3,10 @@
 // rail record and the reviewed build's evidence for the CLI fixture node's endpoint on the fixture clock. The packaged records are
 // signed for a public testnet node and a later clock than the fixture chain, so a start over the fixture node cannot use them.
 // Nothing imports this module but that redirect: it loads the composition, which must load after a test's own hooks.
-// It also records each capability factory start builds: its lease and its result.
+// It also records each capability factory start builds, its lease and its result, and hands the host that result with a free port of
+// the host's own choosing (listeningOnFreePort) in place of seller.json's.
 import { createSellerCapabilityFactory as realFactory } from '../../src/cli/seller-composition.mjs';
+import { listeningOnFreePort } from './cli-start-hooks.mjs';
 import { ENDPOINT, T0 } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
@@ -34,6 +36,6 @@ export function createSellerCapabilityFactory(config, options) {
     startEvidence.builds.push(run);
     run.result = await build(lease);
     await startEvidence.holdBuild;
-    return run.result;
+    return listeningOnFreePort(run.result);
   };
 }
