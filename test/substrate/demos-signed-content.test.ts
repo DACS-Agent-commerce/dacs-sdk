@@ -126,7 +126,7 @@ describe("withSignedReferenceBlock", () => {
 
 describe("rebuildDemosSignedTransaction", () => {
   const NETWORK = "testnet", CHAIN = "c".repeat(64);
-  type Answer = { hash: string; content: Content; signature: unknown; attrs?: unknown; blockNumber?: unknown };
+  type Answer = { hash: string; content: Content | null; signature: unknown; attrs?: unknown; blockNumber?: unknown };
   type Storage = Content & { metadata: { networkBinding?: { network: string; chainIdentity: string } } };
   const listing = (file: string) => (JSON.parse(readFileSync(new URL(
     `./fixtures/demos-node-replies/transactions/${file}`, import.meta.url,

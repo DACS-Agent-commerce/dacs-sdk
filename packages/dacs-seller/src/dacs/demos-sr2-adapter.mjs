@@ -407,11 +407,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
+    // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
     const served = sourceBoundStorageComparison({ network: expectedNetwork, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected });
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedReferenceBlock: signed.content.reference_block, transaction: tx, content: served,
       signedMessage: () => transactionSignatureMessage(domain, txHash, tx.blockNumber) });
     if (comparison === null) reject('indeterminate', 'executed transaction names two reference blocks');
-    if (signed.content.reference_block !== undefined && !demosTransactionContentMatches(signed.content, comparison, txHash)
+    const signedForSource = !expectedNetwork || (signed.content.network === expectedNetwork && signed.content.chainIdentity === expectedIdentity);
+    if (signedForSource && signed.content.reference_block !== undefined && !demosTransactionContentMatches(signed.content, comparison, txHash)
       && demosTransactionContentMatches(signed.content, { ...served, reference_block: signed.content.reference_block }, txHash)) reject('indeterminate', 'the node does not prove the signed reference block');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.
