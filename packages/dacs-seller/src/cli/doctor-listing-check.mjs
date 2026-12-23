@@ -16,7 +16,7 @@ const NODE_NETWORK = 'testnet';
 // The stage reader's refusals, shown as they are; any other refusal is listing_records_unavailable.
 const STAGE_READ_CODES = ['listing_records_disagree', 'seller_data_directory_unavailable'];
 // The readback's own reasons a Listing is unconfirmed, and the passive reader's codes for a failed read.
-const READBACK_DETAILS = ['listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs'];
+const READBACK_DETAILS = ['listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'reference-block-unproven'];
 const READ_CAUSES = ['writer-required', 'invalid', 'indeterminate', 'transport_closed'];
 
 const unconfirmed = (detail, evidence) => failedCheck(LISTING, 'listing_publication_unconfirmed', detail, evidence);

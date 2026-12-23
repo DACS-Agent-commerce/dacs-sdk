@@ -71,8 +71,8 @@ test('startWorld returns as `node` the same `replayNode()` instance that `startC
   assert.ok(sameNode(world.node), 'the world hands back the fixture node instance itself');
   assert.equal(typeof world.node.fetch, 'function');
   assert.ok(world.node.applied instanceof Map);
-  assert.deepEqual(world.node.applied.get(world.published.tx.hash), world.published.tx);
-  assert.deepEqual(world.node.applied.get(world.published.tx.hash).content.data[1].data, world.listing);
+  assert.deepEqual(world.node.applied.get(world.published.projection.hash), world.published.projection);
+  assert.deepEqual(world.node.applied.get(world.published.projection.hash).content.data[1].data, world.listing);
   for (const [label, substitute] of [['a copy', { ...world.node }], ['a wrapper', Object.create(world.node)], ['a fresh node', replayNode()],
     ['another fixture node', startCliFixtureNode(t).node]]) assert.equal(sameNode(substitute), false, label);
   const stages = await readListingPublication(world.dataDirectory, world.config.listing.listingId);

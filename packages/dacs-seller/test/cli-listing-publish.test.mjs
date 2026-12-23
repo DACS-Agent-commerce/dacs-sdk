@@ -46,7 +46,7 @@ const CHILD_TIMEOUT_MS = 60_000;
 const STAGE_MAX_BYTES = 131_072;
 // The reads the passive reader and the history scan make; anything else (a broadcast, a confirm, a nonce read) would be a
 // send or a write path.
-const READ_MESSAGES = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
+const READ_MESSAGES = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionHistory', 'getTxByHash', 'searchStoragePrograms']);
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 const identity = identityDouble(world.SELLER_SEED);
 
@@ -278,6 +278,7 @@ test('adoption and every stage-5 reader refuse an on-chain Listing with another 
     assert.equal(stdout, '');
     assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the records stay as they were');
     assertSentNothing(w);
+    return error;
   };
 
   const foreign = await publishWorld(t);
@@ -291,7 +292,8 @@ test('adoption and every stage-5 reader refuse an on-chain Listing with another 
   const changedOnChain = await publishWorld(t);
   await storeAdopted(changedOnChain);
   changedOnChain.node.published = publishedCreate(signedListing(changedOnChain.config, { listing: { title: 'TEST chain title' } }).listing);
-  await refusedRun(changedOnChain, { code: 'listing_publication_unconfirmed', detail: 'mismatch' });
+  const changedRead = await refusedRun(changedOnChain, { code: 'listing_publication_unconfirmed', detail: 'read-failed' });
+  assert.equal(changedRead.cause?.code, 'invalid', 'the program differs from the signed CREATE stage 5 keeps');
 
   const otherReference = await publishWorld(t);
   const fields = await adoptedStageFields(otherReference.node, otherReference.built.listing);
@@ -346,6 +348,9 @@ test('adoption and every stage-5 reader refuse an on-chain Listing with another 
   assert.equal((await authenticatedListingReadback({ ...input, reader: double(answer.demosEvidence.signedTransaction) })).receipt, answer.receipt, 'the control passes');
   const differing = await refusal(authenticatedListingReadback({ ...input, reader: double(JSON.stringify(projection)) }));
   assert.deepEqual({ code: differing.code, detail: differing.detail }, { code: 'listing_publication_unconfirmed', detail: 'mismatch' });
+  const otherListing = signedListing(real.config, { listing: { title: 'TEST chain title' } }).listing;
+  const listed = await refusal(authenticatedListingReadback({ ...input, reader: { readPublishedListing: async () => ({ ...answer, listing: otherListing }) } }));
+  assert.deepEqual({ code: listed.code, detail: listed.detail }, { code: 'listing_publication_unconfirmed', detail: 'mismatch' });
 });
 
 test('a Listing whose component signature is missing, malformed, by another signer or cryptographically invalid, inside an authentically signed CREATE served through the production passive reader\'s fixture transport, is refused listing_publication_unconfirmed by adoption with stage 5 left absent, and by a repeat over a stage 5 that holds it with stage 5 left unchanged; the CREATE receipt itself authenticates in each variant, and the valid control adopts', async (t) => {
@@ -468,6 +473,8 @@ test('the stage reader refuses a gap, a link, an oversized or malformed stage fi
   await refusedRead(withFiles(t, { '5-published.json': `${' '.repeat(STAGE_MAX_BYTES)}${text(5, adopted)}` }), 'oversized');
   await refusedRead(withFiles(t, { '5-published.json': '{"format":' }), 'malformed');
   await refusedRead(withFiles(t, { '5-published.json': text(5, adopted, 'TEST-another') }), 'another listingId');
+  await refusedRead(withFiles(t, { '5-published.json': text(5, { ...adopted, signedProjection: null }) }), 'an adopted Listing without its signed CREATE');
+  assert.equal((await readListingPublication(withFiles(t, { '5-published.json': text(5, adopted) }), LISTING_ID)).length, 1, 'the adopted control is accepted');
   await refusedRead(withFiles(t, { '5-published.json': (path) => mkdirSync(path) }), 'not a regular file');
   assert.deepEqual(await readListingPublication(recordDirectory(t), LISTING_ID), [], 'no stages is an empty publication');
   assert.throws(() => validateListingStageRecord({ format: 'dacs-seller-listing-stage/v1', stage: 4, listingId: LISTING_ID, signature: { ...built.signature, extra: true } }));
@@ -622,19 +629,20 @@ test('every listing publish refusal reaches stderr with its own code; readback r
   const differs = await publishWorld(t);
   await storeAdopted(differs);
   differs.node.published = publishedCreate(signedListing(differs.config, { listing: { tags: ['other'] } }).listing);
-  await refusedWith(differs, { code: 'listing_publication_unconfirmed', detail: 'mismatch' });
+  await refusedWith(differs, { code: 'listing_publication_unconfirmed', detail: 'read-failed' });
 
   const moved = await publishWorld(t);
   const fields = await adoptedStageFields(moved.node, moved.built.listing);
   await publishListingStage(moved.dataDirectory, LISTING_ID, 5, { ...fields, reference: { ...fields.reference, transactionRef: { ...fields.reference.transactionRef, value: 'f'.repeat(64) } } });
   await refusedWith(moved, { code: 'listing_publication_unconfirmed', detail: 'reference-differs' });
 
-  // The two readback answers the production reader never gives reach the dispatcher through the checker itself.
+  // Readback answers that no scripted chain above gives reach the dispatcher through the checker itself.
   const answered = await publishWorld(t);
   const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: answered.node.fetch });
   t.after(() => reader.close());
   const answer = await reader.readPublishedListing({ logicalAddress: answered.logicalAddress, writer: seller.claim });
-  for (const [detail, reply] of [['absent', { ...answer, status: 'absent' }], ['not-final', { ...answer, receipt: { ...answer.receipt, state: 'included' } }]]) {
+  const otherListing = signedListing(answered.config, { listing: { tags: ['other'] } }).listing;
+  for (const [detail, reply] of [['absent', { ...answer, status: 'absent' }], ['not-final', { ...answer, receipt: { ...answer.receipt, state: 'included' } }], ['mismatch', { ...answer, listing: otherListing }]]) {
     const run = () => authenticatedListingReadback({ reader: { readPublishedListing: async () => reply }, logicalAddress: answered.logicalAddress, listing: answered.built.listing,
       expectedReference: null, signedProjection: null });
     await refusedWith(answered, { code: 'listing_publication_unconfirmed', detail }, { commands: { 'listing publish': { run, effect: true } } });
@@ -767,7 +775,7 @@ test('an oversized, truncated or indeterminate history scan, and a late, oversiz
   assert.ok(Object.isFrozen(complete) && Object.isFrozen(complete.highest));
 });
 
-test('an authenticated equal Listing already on chain, with no local stages, no lane records and every local anchor, source and wallet journal empty, is adopted through the production passive reader: zero presentation, Listing and CREATE signatures, zero transmissions, no journal written, and a complete stage 5 tagged adopted with the Listing, its version, the authenticated reference and a null signedProjection', async (t) => {
+test('an authenticated equal Listing already on chain, with no local stages, no lane records and every local anchor, source and wallet journal empty, is adopted through the production passive reader: zero presentation, Listing and CREATE signatures, zero transmissions, no journal written, and a complete stage 5 tagged adopted with the Listing, its version, the authenticated reference and the signed CREATE that proved it', async (t) => {
   const w = await publishWorld(t);
   const expected = await adoptedStageFields(w.node, w.built.listing);
   w.node.calls.length = 0;
@@ -780,7 +788,7 @@ test('an authenticated equal Listing already on chain, with no local stages, no 
   // The receipt's observation time is when this read observed the CREATE, so only its form is fixed.
   assert.ok(Number.isSafeInteger(stages[0]?.observedAt) && stages[0].observedAt >= expected.observedAt);
   assert.deepEqual(stages, [{ format: 'dacs-seller-listing-stage/v1', stage: 5, listingId: LISTING_ID, ...expected, observedAt: stages[0].observedAt }]);
-  assert.deepEqual({ origin: stages[0].origin, signedProjection: stages[0].signedProjection, listingVersion: stages[0].listingVersion }, { origin: 'adopted', signedProjection: null, listingVersion: 1 });
+  assert.deepEqual({ origin: stages[0].origin, signedProjection: stages[0].signedProjection, listingVersion: stages[0].listingVersion }, { origin: 'adopted', signedProjection: w.published.projection, listingVersion: 1 });
   const listingEntries = ['listing', `listing/${LISTING_ID}`, `listing/${LISTING_ID}/5-published.json`];
   assert.deepEqual(directorySnapshot(w.dataDirectory).filter(([name]) => !listingEntries.includes(name)), before, 'every journal and record but the new stage is unchanged');
   assert.ok(w.node.calls.includes('getTxByHash'), 'the Listing was read back');
@@ -951,7 +959,7 @@ test('the reachable listing publish command under the state lock reads 32 valid 
   for (let index = 0; index < 31; index += 1) {
     const listingId = `TEST-pin-${index}`, { listing } = signedListing({ ...w.config, listing: { ...w.config.listing, listingId } });
     await publishListingStage(w.dataDirectory, listingId, 5, { origin: 'adopted', listing, logicalAddress: logicalListingAddress(listing), listingVersion: 1,
-      reference: { nativeAddress: `0x${sha256Hex(listingId)}`, transactionRef: { value: sha256Hex(`TEST ${listingId}`) } }, signedProjection: null, contentHash: contentHash(listing), observedAt: 0 });
+      reference: { nativeAddress: `0x${sha256Hex(listingId)}`, transactionRef: { value: sha256Hex(`TEST ${listingId}`) } }, signedProjection: { TEST: 'projection' }, contentHash: contentHash(listing), observedAt: 0 });
   }
   const repeat = await publish(w);
   assert.equal(repeat.error, null, repeat.error?.stack);

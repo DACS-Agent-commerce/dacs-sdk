@@ -47,10 +47,11 @@
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
 // `pending` with its cause kept. It never answers `absent`.
-import { canonicalize, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
+import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { classifyStorageWriteSubmission, rpcEnvelope, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
@@ -475,12 +476,22 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
 
   // The executed form of the original: successful, in the status's block, with the same signature and complete content. The node
-  // also reports an empty `ed25519_signature` and `attrs` beside the signed members; any other member refuses.
-  function executedMatches(executed, tx, blockNumber) {
+  // also reports an empty `ed25519_signature` and `attrs` beside the signed members; any other member refuses. A reference block
+  // it returns in `attrs` is compared as part of the content once the hash and the signer's signature prove it was signed.
+  async function executedMatches(executed, tx, blockNumber, signal) {
     const { ed25519_signature: dual = null, attrs, ...reported } = isObject(executed) ? executed : {};
-    return hasKeys(reported, ['hash', 'content', 'signature', 'status', 'blockNumber']) && (dual === null || dual === '') && (attrs === undefined || isObject(attrs))
+    const envelopeMatches = hasKeys(reported, ['hash', 'content', 'signature', 'status', 'blockNumber']) && (dual === null || dual === '') && (attrs === undefined || isObject(attrs))
       && reported.hash === tx.hash && reported.status === 'confirmed' && reported.blockNumber === blockNumber && sameJson(reported.signature, tx.signature)
-      && isObject(reported.content) && demosTransactionContentMatches(tx.content, comparedExecutedContent(tx.content, reported.content), tx.hash);
+      && isObject(reported.content);
+    if (!envelopeMatches) return false;
+    const content = await withSignedReferenceBlock({
+      hash: tx.hash, sender: signer, signedContent: tx.content, content: comparedExecutedContent(tx.content, reported.content), transaction: executed,
+      signedMessage: async () => {
+        const prefix = await readTransactionSignaturePrefix((message, data) => nodeRead(message, data, signal), blockNumber);
+        return prefix === null ? null : `${prefix}${tx.hash}`;
+      },
+    });
+    return content !== null && demosTransactionContentMatches(tx.content, content, tx.hash);
   }
   // The node's executed copy can omit the pinned network and chain identity the signed CREATE carries. Only when it omits both, and
   // the signed content names the pinned ones, are they taken from the signed content for the comparison, as the seller host's
@@ -533,7 +544,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const status = await nodeRead('getTransactionStatus', { hash: tx.hash }, signal);
     requireCommittedInclusion(status);
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
-    if (!executedMatches(executed, tx, status.blockNumber)) throw refuse('readback_unverified');
+    if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse('readback_unverified');
     await verifyStorageProgram(tx, signal);
   }

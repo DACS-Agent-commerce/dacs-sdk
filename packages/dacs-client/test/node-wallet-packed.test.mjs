@@ -98,6 +98,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
 test('in a fresh child in the consumer directory, the packed node-wallet entry constructs a wallet from a generated valid mnemonic, completes an offline native-send control and writes nothing to stdout or stderr', t => {
   const { app } = installed;
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
+  cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
@@ -108,6 +109,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
     import {entropyToMnemonic} from '@scure/bip39';
     import {wordlist} from '@scure/bip39/wordlists/english.js';
     import {installPurchaseAdmissionHook,loadAdmissionDouble} from './purchase-admission-hook.mjs';
+    import {nodeHistoryPage,nodeStorageAnswer,nodeTransactionAnswer} from './node-transaction-answer.mjs';
     installPurchaseAdmissionHook(); (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
     const api = await import('@kynesyslabs/dacs-client/node-wallet');
     const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');

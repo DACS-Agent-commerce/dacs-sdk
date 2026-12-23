@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import { createHostReadiness } from '../src/readiness.mjs';
 
 const CAUSES = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain',
-  'kit_operation_guard_off'];
+  'deployment_record_ending', 'kit_operation_guard_off'];
 
-/** Seven providers that answer from `answers`, a cause → answer map the test changes; `reads` counts each provider's calls. */
+/** Eight providers that answer from `answers`, a cause → answer map the test changes; `reads` counts each provider's calls. */
 function providersOver(answers) {
   const reads = Object.fromEntries(CAUSES.map((cause) => [cause, 0]));
   const providers = Object.fromEntries(CAUSES.map((cause) => [cause, () => { reads[cause]++; const answer = answers[cause]; return typeof answer === 'function' ? answer() : answer; }]));

@@ -84,7 +84,7 @@ import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
 import { JOURNAL_ACCOUNTING_FILE } from './dacs/journal-accounting-file.mjs';
-import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
+import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, newOrdersUntilOption, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
@@ -415,8 +415,8 @@ function admitListener(listener, listing) {
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (drain() or close() has begun), `kill_present`, `journal_unavailable` (the journal
-// directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
-// `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
+// directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain`,
+// `deployment_record_ending` (the time is past the factory's `newOrdersUntil`) and `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
 // The host serves the signed discovery document, cached and signed again when readiness changes, and the unsigned `/health`,
 // `/ready` and `/status` routes, which report that readiness and its causes.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
@@ -476,7 +476,7 @@ export async function startSellerHost(options) {
     // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
     const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
     // One early commitment setting for the capacity, the agent and the handler, checked here, before any state of the host's own.
-    const commitOnSignature = admitCommitOnSignature(capabilities.commitOnSignature);
+    const commitOnSignature = admitCommitOnSignature(capabilities.commitOnSignature), newOrdersUntil = newOrdersUntilOption(capabilities.newOrdersUntil);
     if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
     if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
     if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
@@ -622,6 +622,7 @@ export async function startSellerHost(options) {
       kit_journal_accounting_mismatch: () => reconciliation.ready !== true,
       // Runs the slot retirement first, unless a store transaction is open.
       kit_capacity_drain: () => !admission.fitsNewPurchase(),
+      deployment_record_ending: () => !(now() <= newOrdersUntil),
       kit_operation_guard_off: () => !kitOperationAdmitted(),
     });
     const hostReady = () => readiness.current().ready;
@@ -653,9 +654,9 @@ export async function startSellerHost(options) {
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
+      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
     // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
-    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess }), ...contextRoute };
+    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
@@ -681,7 +682,7 @@ export async function startSellerHost(options) {
     const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
     const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore, commitOnSignature });
+      capabilityStore, commitOnSignature, newOrdersUntil });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));

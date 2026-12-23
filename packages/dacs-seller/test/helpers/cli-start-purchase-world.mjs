@@ -17,6 +17,7 @@ import { canonicalize, contentHash, createFixedPriceAgreementSignatureContributi
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
 import { ENDPOINT, FIXTURE_MNEMONIC, T0, blockAfterPayments, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
+import { nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
 import { listeningOnFreePort } from './cli-start-hooks.mjs';
@@ -28,7 +29,7 @@ const { hostBuyer } = await import('./host-context-client.mjs');
 const { wireBuyer } = await import('./wire-buyer.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { startCliFixtureNode } = await import('./cli-fixture-node.mjs');
-const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, serveStorageProgram, TEST_ENROLLMENT_KEY } = await import('./cli-start-world.mjs');
+const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KEY } = await import('./cli-start-world.mjs');
 const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
 const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
 const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
@@ -113,10 +114,9 @@ function publishListing(node, listing, signer, binding) {
   const tx = buildStorageProgramCreatePayload({ from: signer.address, storageAddress, programName, logicalAddress, signedListing: listing, nonce: 1, timestamp: T0 });
   Object.assign(tx.content, { from_ed25519_address: signer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
   tx.content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)), networkBinding: structuredClone(binding) };
+  tx.content = signedCreateContent(tx.content, { referenceBlock: 0 });
   signHash(signer, tx);
-  node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
-  serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(listing),
-    metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  node.applied.set(tx.hash, structuredClone(tx));
   const programReads = { reads: 0 }, answerOthers = node.intercept;
   node.intercept = (row) => {
     if (row.body === null && new URL(row.url).pathname === `/storage-program/${storageAddress}`) programReads.reads += 1;
@@ -137,10 +137,8 @@ function agreementRecord(agreement, binding, blockNumber) {
   Object.assign(projection.content, { network: binding.network, chainIdentity: binding.chainIdentity, timestamp: T0 });
   projection.content.data[1].metadata.networkBinding = structuredClone(binding);
   signHash(buyer, projection);
-  const { storageAddress, programName, metadata } = projection.content.data[1];
-  return { projection, tx: { ...structuredClone(projection), status: 'confirmed', blockNumber }, state: { rows: [{ programName, storageAddress }] },
-    native: { success: true, storageAddress, owner: buyer.address, programName, data: structuredClone(agreement), metadata: structuredClone(metadata), createdByTx: projection.hash,
-      interactionTxs: [projection.hash] },
+  const native = nodeStorageAnswer(projection);
+  return { projection, tx: nodeTransactionAnswer(projection, { blockNumber }), state: { rows: [nodeSearchRow(native)] }, native,
     block: { number: blockNumber, status: 'confirmed', hash: sha256Hex(`TEST agreement block ${blockNumber}`), content: { timestamp: T0 / 1000, ordered_transactions: [projection.hash] },
       validation_data: { simulated: true } } };
 }
@@ -157,16 +155,17 @@ function transferReads(node) {
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
-    return jsonResponse(ok(message === 'getTransactionStatus' ? { state: 'included', blockNumber: transfer.blockNumber } : structuredClone(transfer)));
+    return jsonResponse(ok(message === 'getTransactionStatus' ? { state: 'included', blockNumber: transfer.blockNumber } : nodeTransactionAnswer(transfer, { blockNumber: transfer.blockNumber })));
   };
   node.intercept = async (row) => answer(row) ?? answerOthers(row);
   node.blockOf = blockAfterPayments;
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
-      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
+      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
     const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, blockNumber });
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };

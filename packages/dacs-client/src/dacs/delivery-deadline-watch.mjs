@@ -1,3 +1,4 @@
+import { PAY_DEM_UNCONFIRMED_AFTER_DEADLINE } from '@kynesyslabs/dacs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
@@ -9,6 +10,18 @@ export const DELIVERY_TIME_SOURCE = 'seller-recorded delivery SettlementEvidence
 export const verifiedDelivery = (p) => p?.delivery && ['verified', 'delivery-ready', 'delivered'].includes(p.delivery.status);
 const deadlineOf = (operation) => operation.state?.protocol?.agreement?.artifact?.terms?.deadline;
 const validDeadline = (deadline) => Number.isSafeInteger(deadline) && deadline >= 0 && deadline <= 8640000000000000;
+
+/** Return guidance for the current unresolved DEM hash, or null when the normal purchase guidance applies. */
+export function unconfirmedPayment(operation, coords, now) {
+  const txHash = coords?.reportedTxHash, read = coords?.observation;
+  if (operation.terms.rail !== 'demos-native:DEM' || !['broadcast_reported', 'payment_uncertain'].includes(operation.status)
+      || coords?.verifiedAt || !txHash || read?.txHash !== txHash) return null;
+  const status = read.observation?.status;
+  if (!['not-found', 'pending', 'unavailable'].includes(status) && !(status === 'included' && read.txNonce === null)) return null;
+  const deadline = deadlineOf(operation);
+  if (!validDeadline(deadline) || !(now() > deadline || read.paymentDeadlinePassed === true)) return null;
+  return { ...PAY_DEM_UNCONFIRMED_AFTER_DEADLINE, txHash };
+}
 
 export function deliveryDeadlineView(operation, { now = () => Date.now(), enabled = false } = {}) {
   const p = operation.state?.protocol, stored = p?.deliveryDeadline;

@@ -102,6 +102,17 @@ test('begin refuses a generated time outside the allowed window', async (t) => {
   }
 });
 
+test('begin refuses an order time past the last one for new orders, also inside the allowed window', async (t) => {
+  let given, last;
+  const w = await beginWorld(t, { routeOptions: (options) => { given = options.newOrdersUntil; return { ...options, newOrdersUntil: last }; } });
+  last = w.clock.time + 1000;
+  await w.start();
+  assert.equal(given, Infinity, 'the host passes its own limit, none by default');
+  const late = w.body({ requestId: 'TEST-past-last', challengeScope: { generatedAt: last + 1 } });
+  assertSignedRefusal(w, late, await w.post(late), 'context_generated_at');
+  assert.equal((await w.post(w.body({ requestId: 'TEST-at-last', jobId: jobOf(2), challengeScope: { generatedAt: last } }))).status, 200, 'the last time itself');
+});
+
 test('a refused begin replays the same signed refusal for the same request ID and bytes', async (t) => {
   const w = await started(t);
   const body = w.body(refusedTerms);

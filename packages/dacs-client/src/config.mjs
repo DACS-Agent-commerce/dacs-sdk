@@ -232,9 +232,10 @@ export function loadConfig(env = process.env) {
   const chainNetwork = env.DACS_CHAIN_NETWORK || 'demos-testnet';
   if (!NETWORK_LABEL.test(chainNetwork)) throw new ConfigError('DACS_CHAIN_NETWORK must be a network label ([a-z0-9._-], starting with a letter or digit, at most 64)');
   const dataDir = env.DACS_DATA_DIR || join(process.cwd(), '.data');
-  // How the node carries amounts. dem-number is for reading only: the wallet refuses a native payment prepared with it (transfer_unreadable).
+  // How the node carries amounts. dem-number is for reading only: the wallet refuses a native payment prepared with it (transfer_unreadable),
+  // and so also the self-transfer that would free a cancelled purchase.
   const demAmountEncoding = env.DACS_DEM_AMOUNT_ENCODING || 'os-string';
-  if (!['os-string', 'dem-number'].includes(demAmountEncoding)) throw new ConfigError('DACS_DEM_AMOUNT_ENCODING must be os-string (post denomination fork) or dem-number (pre-fork, for reading: native payments are refused with it)');
+  if (!['os-string', 'dem-number'].includes(demAmountEncoding)) throw new ConfigError('DACS_DEM_AMOUNT_ENCODING must be os-string (post denomination fork) or dem-number (pre-fork, for reading: native payments are refused with it, and a cancelled purchase cannot be freed)');
   const nonceSlotProof = env.DACS_NONCE_SLOT_PROOF || 'off';
   if (!['off', 'account'].includes(nonceSlotProof)) throw new ConfigError('DACS_NONCE_SLOT_PROOF must be off, or account on a network shown to count one account nonce for every key it accepts; set wrongly, a buyer can pay twice, or pay for a purchase that has already ended');
 

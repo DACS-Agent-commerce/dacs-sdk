@@ -82,7 +82,7 @@ async function assertPinCapacity(dataDirectory) {
 }
 
 // Adopts the highest version of the seller's complete on-chain history: its seller and terms must be the config's, and a fresh
-// authenticated readback yields the reference that stage 5 keeps. A history with no version is a new Listing: a full set of
+// authenticated readback yields the reference and the signed CREATE that stage 5 keeps. A history with no version is a new Listing: a full set of
 // pins refuses it, and otherwise it is published at the next version. Returns the published stage 5 after the stage barrier.
 async function adoptOrPublishListing(run) {
   const { dataDirectory, config, claim, reader } = run, { listingId } = config.listing;
@@ -96,9 +96,9 @@ async function adoptOrPublishListing(run) {
   }
   const { listing, logicalAddress } = highest;
   if (!sameTerms(listing, config, claim)) throw listingRefusal('listing_already_published');
-  const { reference, receipt } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
+  const { reference, receipt, signedProjection } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
   const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
-    listingVersion: listing.listingVersion, reference, signedProjection: null, contentHash: contentHash(listing), observedAt: receipt.observedAt });
+    listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
   await syncListingStages(dataDirectory, listingId);
   return published;
 }
