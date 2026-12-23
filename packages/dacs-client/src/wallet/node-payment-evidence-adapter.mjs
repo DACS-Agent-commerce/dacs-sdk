@@ -61,6 +61,7 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { nativeWalletLaneKey } from './devnet-native-transport.mjs';
 import { hasKeys } from './payload-helpers.mjs';
+import { storageFeeOs } from './signed-write-fees.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 
 const OPERATION = 'payment-evidence';
@@ -74,7 +75,6 @@ const NODE_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_BLOCK_TRANSACTIONS = 10_000;
 const OS_PER_DEM = 1_000_000_000n;
 const GAS_DEM = 1n;
-const STORAGE_FEE_CHUNK_BYTES = 10_240;
 const NODE_ADDRESS_PREFIX = 'did:demos:agent:';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const FINISHED_LANE_STAGES = ['observed', 'failed'];
@@ -113,7 +113,7 @@ function checkedInput(input, signer) {
 
 // The storage fee, gas, network and RPC fee of the CREATE in whole DEM, and its total debit in OS.
 function debitOf(operation, networkFeeDem, rpcFeeDem) {
-  const storageFeeDem = BigInt(Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(operation.data), 'utf8') / STORAGE_FEE_CHUNK_BYTES)));
+  const storageFeeDem = storageFeeOs(operation.data) / OS_PER_DEM;
   return { storageFeeDem, totalDebitOs: String((storageFeeDem + GAS_DEM + networkFeeDem + rpcFeeDem) * OS_PER_DEM) };
 }
 

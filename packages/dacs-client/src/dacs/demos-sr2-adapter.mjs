@@ -48,6 +48,14 @@ const exactHash = (v) => sha256Hex(canonicalize(v));
 const integer = (v) => Number.isSafeInteger(v) && v >= 0;
 const wireInteger = (v) => integer(v) ? v : typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && integer(Number(v)) ? Number(v) : null;
 
+/** Whether the signed content `c` is the CREATE of the retained `plan`: signer, address, nonce, time, amount 0, chain and data. The SDK adds the fees and four edits, whose values are not read here. */
+export function signedCreateMatchesPlan(c, plan) {
+  const initial = plan.payload.content;
+  return c.from === plan.owner && c.from_ed25519_address === plan.owner && c.to === plan.nativeAddress && c.nonce === plan.nonce
+    && c.timestamp === initial.timestamp && wireInteger(c.amount) === 0 && c.network === initial.network && c.chainIdentity === initial.chainIdentity
+    && canonicalize(c.data) === canonicalize(initial.data) && Array.isArray(c.gcr_edits) && c.gcr_edits.length === 4;
+}
+
 // Node2's confirmed storageProgram projection can omit the two source-binding
 // properties that remain present in the original signed CREATE. Restore that
 // exact pair only in a fresh comparison copy, and only when an authentic
@@ -657,10 +665,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || canonicalize(approved.transaction?.content) !== canonicalize(current.payload.content)
         || signed.hash !== walletRecord.hash || !HASH.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
         || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: signed.hash, signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
-      const initial = current.payload.content;
-      if (c.from !== current.owner || c.from_ed25519_address !== current.owner || c.to !== current.nativeAddress || c.nonce !== current.nonce
-        || c.timestamp !== initial.timestamp || wireInteger(c.amount) !== 0 || c.network !== initial.network || c.chainIdentity !== initial.chainIdentity
-        || canonicalize(c.data) !== canonicalize(initial.data) || !Array.isArray(c.gcr_edits) || c.gcr_edits.length !== 4) reject('invalid', 'the signed SDK CREATE differs from its retained scope or coordinate');
+      if (!signedCreateMatchesPlan(c, current)) reject('invalid', 'the signed SDK CREATE differs from its retained scope or coordinate');
       if (current.authorizedTransaction && canonicalize(current.authorizedTransaction) !== canonicalize(signed)) reject('invalid', 'retained wallet authorization cannot change');
       current.authorizedTransaction = clone(signed);
       current.authorizationMessage = signed.hash;
