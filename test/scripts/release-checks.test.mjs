@@ -56,7 +56,7 @@ test("the release inventory names all five packages and the next planned version
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
     "@kynesyslabs/dacs-seller", "create-dacs-agent",
   ]);
-  assert.equal(plannedVersion, "0.1.0-alpha.1");
+  assert.equal(plannedVersion, "0.1.0-alpha.2");
 });
 
 test("only the core SBOM consumer omits optional packages", () => {
@@ -1111,7 +1111,7 @@ test("table-driven generated offline and live projects pin core and dacs-node at
     if (["overrides", "resolutions"].includes(section)) pins.push(`${sectionOf}.outer = { [${JSON.stringify(core.name)}]: '9.9.9' };`,
       // The same internal pin under a version-qualified key, as a nested leaf of one, and as the "." leaf of the package itself.
       `${sectionOf}[${JSON.stringify(`${core.name}@^0.1.0`)}] = '9.9.9';`,
-      `${sectionOf}.outer = { [${JSON.stringify(`${packages[1].name}@0.1.0-alpha.1`)}]: '9.9.9' };`,
+      `${sectionOf}.outer = { [${JSON.stringify(`${packages[1].name}@0.1.0-alpha.2`)}]: '9.9.9' };`,
       `${sectionOf}[${JSON.stringify(core.name)}] = { ".": '9.9.9' };`);
     for (const pin of pins) {
       const artifacts = await generatorConsumer(root, inMode(mode, pin));
