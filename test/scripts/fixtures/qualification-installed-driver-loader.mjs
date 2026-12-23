@@ -17,7 +17,7 @@ function wrapImports(source, loader) {
   for (const [path, names] of Object.entries(bindings)) {
     const target = "@kynesyslabs/dacs-client" + path;
     for (const name of names) {
-      if (!loader.traceFile && !(loader.fixture && name === "createListingVerifier")) continue;
+      if (!loader.traceFile) continue;
       let found = 0;
       source = source.replace(/import \{([^}]+)\} from "([^"]+)";/g, (statement, list, specifier) => {
         if (specifier !== target) return statement;
@@ -155,15 +155,11 @@ export function install(loader) {
       if (name === "createNativeDemDeliveryCapability") capability = result;
       if (name === "createProtocolPurchases") trace("protocolReady", { available: result.available });
       if (name === "createListingVerifier") {
-        verifier = result;
-        if (loader.fixture) verifier = Object.freeze({ async verify(request) {
+        // Records the verifier's own answer and returns it unchanged.
+        verifier = Object.freeze({ async verify(request) {
           const answer = await result.verify(request);
-          const held = !answer.transactable && answer.checks.some(check => !check.ok && /rail/i.test(check.detail));
-          trace("verify", { held });
-          if (!["listingId", "version", "seller"].every(key => request[key] === launch.listing[key])) return answer;
-          assert.ok(held, JSON.stringify(answer.checks.filter(row => !row.ok)));
-          const listing = await options.directory.getListingDetail(request);
-          return { ...answer, listing, transactable: true, eligibility: "transactable", checks: [] };
+          trace("verify", { transactable: answer.transactable, refused: answer.checks.filter(check => !check.ok).map(check => check.name) });
+          return answer;
         } });
         return verifier;
       }
@@ -189,7 +185,8 @@ export function install(loader) {
         catch (error) {
           if (error.code === "write-fee-cap") trace("fee-refused", { code: error.code });
           if (name === "prepare" && error.code === "listing_not_transactable") {
-            await event("held", error.details.checks.some(row => !row.ok && /rail/i.test(row.detail)));
+            const refused = error.details.checks.filter(row => !row.ok);
+            await event("held", refused.length === 1 && /rail/i.test(refused[0].detail));
           }
           throw error;
         }

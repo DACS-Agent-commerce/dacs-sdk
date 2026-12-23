@@ -32,6 +32,7 @@ const P = PATHS.proposals;
 const CHECKED_AT = Date.UTC(2026, 2, 1);
 // The Directory's catalog observation, one minute before the check: fresh.
 const OBSERVED_AT = CHECKED_AT - 60_000;
+const TESTNET = wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 // A fixed price in a currency other than DEM: the Listing is valid and stays unsupported for purchase in either state.
 const OTHER_CURRENCY = Object.freeze({ kind: 'fixed', price: Object.freeze({ amount: '2.5', currency: 'USD' }) });
 const KIT_TIMEOUT_MS = 120_000;
@@ -64,7 +65,8 @@ const fixture = JSON.parse(readFileSync(new URL('./listings.json', import.meta.u
 report.verified = {};
 for (const [name, { listing, summary, owner, request }] of Object.entries(fixture.listings)) {
   const directory = { findSummary: async () => summary, getListingDetail: async () => listing };
-  const chain = { readStorageProgram: async () => ({ status: 'found', owner, data: listing }) };
+  const { chainIdentity } = TP1_APPROVED_IDENTITY_RECORD;
+  const chain = { pinnedIdentity: chainIdentity, networkIdentity: async () => ({ identity: chainIdentity }), readStorageProgram: async () => ({ status: 'found', owner, data: listing }) };
   const verified = await createListingVerifier({ admission, directory, chain, now: () => fixture.now }).verify(request);
   report.verified[name] = { checks: verified.checks, price: verified.price, payee: verified.payee, transactable: verified.transactable, disposition: verified.disposition };
 }
@@ -155,11 +157,9 @@ test('from the packed admitted client, the Listing verifier\'s v0.1-purchase-sup
   const { supported, otherCurrency } = packedApp().verified;
   assert.deepEqual(supported.checks.find((check) => check.name === 'v0.1-purchase-support'), { name: 'v0.1-purchase-support', ok: true });
   assert.ok(supported.price && supported.payee, 'price and payee are set');
-  // Every other check passes but the standard reader's: the in-code DEM rail names an availability the reader does not accept,
-  // so a Listing with a payment phase stays indeterminate at its rail step, and the result is not transactable, in either state.
-  for (const check of supported.checks.filter(({ name }) => name !== 'standard-reader-verified')) assert.equal(check.ok, true, `${check.name}: ${check.detail ?? ''}`);
-  assert.match(supported.checks.find(({ name }) => name === 'standard-reader-verified').detail, /^indeterminate at step 8: /);
-  assert.equal(supported.transactable, false);
+  // The packed client resolves the DEM rail from the steward-signed record it carries, so the standard reader's check passes with the others.
+  for (const check of supported.checks) assert.equal(check.ok, true, `${check.name}: ${check.detail ?? ''}`);
+  assert.deepEqual([supported.transactable, supported.disposition], [true, 'verified']);
   const control = otherCurrency.checks.find((check) => check.name === 'v0.1-purchase-support');
   assert.deepEqual([control.ok, otherCurrency.transactable], [false, false], 'a listing priced in another currency is not supported');
   assert.ok(!control.detail.includes(HOLD_REASON), `the control's detail names its own reason: ${control.detail}`);
@@ -280,7 +280,7 @@ test('Listing support carries the hold reason only while held, and caller rail a
   const other = fixtureListing(seller, { now: CHECKED_AT, listingId: 'TEST-switch-other', pricing: OTHER_CURRENCY });
   const verifierFor = (forListing, railAuthority) => {
     const directory = { findSummary: async () => summaryFor(forListing, locator, { observedAt: OBSERVED_AT }), getListingDetail: async () => forListing };
-    const chain = { readStorageProgram: async () => ({ status: 'found', owner: seller.address, data: forListing }) };
+    const chain = { pinnedIdentity: TESTNET, networkIdentity: async () => ({ identity: TESTNET }), readStorageProgram: async () => ({ status: 'found', owner: seller.address, data: forListing }) };
     return createListingVerifier({ directory, chain, ...(railAuthority === undefined ? {} : { railAuthority }), now: () => CHECKED_AT });
   };
   const verify = async (forListing, railAuthority) => {
