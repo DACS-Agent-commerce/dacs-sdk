@@ -171,7 +171,8 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     });
     const authority = 'TEST-RUN-wire000000';
     config.nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
-    config.walletAgreement = { sourceCapability, rpcUrl: w.local.endpoint, journal, bridgeFor: () => ({}), network: 'testnet' };
+    // The stand-in bridge sends nothing, so no write of it can cost more than the limit.
+    config.walletAgreement = { sourceCapability, rpcUrl: w.local.endpoint, journal, bridgeFor: () => ({ keepsFeeLimit: () => true }), network: 'testnet' };
     config.nativeAgreementPayment = sourceCapability;
     config.nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: w.local.endpoint, sourceCapability });
     Object.assign(terms.protocol, {

@@ -26,13 +26,14 @@ const { OperationError } = await import('../src/client-errors.mjs');
 const { createDemosSr2Adapter, DemosSr2Error } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { openDurableWalletJournal, walletLane, walletLaneKey, DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
 const { createPurchaseWalletBridge } = await import('@kynesyslabs/dacs-client/purchase/wallet-bridge');
-const { DemosSr2BridgeError } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+const { DemosSr2BridgeError, createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../src/devnet-demo/commitment-consumer.mjs');
 const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await import('./helpers/keystore-world.mjs');
 const { agreementRequestHash, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { bindRequestFeeCeiling, requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 
 const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
 const bridgeCode = code => error => error instanceof DemosSr2BridgeError && error.code === code;
@@ -85,11 +86,11 @@ async function paidWalletWorld(t) {
 // The packaged wallet one operation's bridge requests. It records each request with the options passed beside it and forwards
 // every argument. With `loseAnswer` the node takes the CREATE but the answer is lost; with `withholdSend` the answer is unknown,
 // nothing reaches the wallet and `saveRequest`, when given, takes the request; with `inPass` the request runs in a plain effect pass
-// at the exported paid-write ceiling.
-function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, saveRequest, inPass = false } = {}) {
+// at `passCeilingOs`, by default the exported paid-write ceiling.
+function recordingWallet(w, operation, { loseAnswer = false, withholdSend = false, saveRequest, inPass = false, passCeilingOs = () => PAID_WRITE_FEE_CEILING_OS, ...members } = {}) {
   return options => {
     const wallet = w.session.walletFactory(options);
-    const own = { ...wallet, request: async (input, ...rest) => {
+    const own = { ...wallet, ...members, request: async (input, ...rest) => {
       operation.requests.push(input);
       operation.options.push(rest);
       if (withholdSend) {
@@ -97,7 +98,7 @@ function recordingWallet(w, operation, { loseAnswer = false, withholdSend = fals
         return { success: false, error: { code: 'outcome_unknown' } };
       }
       const send = () => wallet.request(input, ...rest);
-      const answer = await (inPass ? inPlainPass(w, send, PAID_WRITE_FEE_CEILING_OS) : send());
+      const answer = await (inPass ? inPlainPass(w, send, passCeilingOs()) : send());
       return loseAnswer && answer.success ? { success: false, error: { code: 'outcome_unknown' } } : answer;
     } };
     operation.wallets.push(own);
@@ -119,13 +120,14 @@ function operationBridge(w, walletAgreement, { extra = {}, ...sending } = {}) {
 }
 
 // A host paid-write callback. `answer(approve, request, members)` decides what it returns; `approve(approved = request)` previews
-// `approved` through the given members at the exported paid-write ceiling and authorizes the complete preview content.
+// `approved` through the given members at the limit they carry, or at the exported paid-write ceiling when they carry none, and
+// authorizes the complete preview content. `host.ceilingOs()` is that limit, for the pass the send runs in.
 function paidHost(answer = approve => approve()) {
-  const host = { calls: [], previews: [], permits: [] };
+  const host = { calls: [], previews: [], permits: [], ceilingOs: () => host.calls.at(-1)?.members.feeCeilingOs ?? PAID_WRITE_FEE_CEILING_OS };
   host.obtain = (request, members) => {
     host.calls.push({ request, members });
     const approve = async (approved = request) => {
-      const preview = await members.preparePaidWrite(approved, { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+      const preview = await members.preparePaidWrite(approved, { feeCeilingOs: host.ceilingOs() });
       host.previews.push(preview);
       const permit = await members.authorizePaidWrite(preview.prepared, preview.content);
       host.permits.push(permit);
@@ -136,7 +138,7 @@ function paidHost(answer = approve => approve()) {
   return host;
 }
 
-const paidBridge = (w, walletAgreement, host, sending = {}) => operationBridge(w, walletAgreement, { inPass: true, ...sending, ...(host ? { extra: { obtainPaidWritePermit: host.obtain } } : {}) });
+const paidBridge = (w, walletAgreement, host, sending = {}) => operationBridge(w, walletAgreement, { inPass: true, ...(host ? { passCeilingOs: host.ceilingOs, extra: { obtainPaidWritePermit: host.obtain } } : {}), ...sending });
 const planOf = async (w, input) => (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
 // The execute effects the node saw; the readback's storage-program reads carry no body.
 const executed = w => w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra);
@@ -167,7 +169,7 @@ test('the installed purchase wallet bridge subpath exports createPurchaseWalletB
       transportOwner: { getContext: refuse, acquireConnectionFence: refuse } });
     const wallet = { request: refuse, getPublicAccount: refuse, getWriteProfile: refuse };
     const bridge = entry.createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: pins.endpoint, network: pins.network, journal, sourceCapability, requestWallet: () => wallet }) });
-    assert.deepEqual(Object.keys(bridge), ['anchor', 'resume', 'verifyReceipt']);
+    assert.deepEqual(Object.keys(bridge), ['keepsFeeLimit', 'anchor', 'resume', 'verifyReceipt']);
     assert.ok(Object.isFrozen(bridge));
   `);
   run(process.execPath, ['bridge.mjs'], app);
@@ -269,8 +271,9 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
 // anchors through the service's own anchor adapter and then reads the CREATE back through it. `share` (the `share` of an
 // earlier call) reads that call's row instead of creating one. `allowRefusal` hands an anchor answer other than `submitted`
 // back to the service; `reconcileFirst` reads the anchor back before anchoring, as the SDK exchange does, and hands any answer
-// other than `absent` back. `feeReads()` counts the service's fee reads.
-function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} } } = {}) {
+// other than `absent` back. `feeCeilingOs` is the purchase's fee limit and `quotedFeeOs` the fee it reads for one write.
+// `feeReads()` counts the service's fee reads.
+function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} }, feeCeilingOs = '50000000000', quotedFeeOs = 1n } = {}) {
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
   // The exchange below stands in for the seller, and the seller command client answers the commit command offline.
   const sessionKey = 'a'.repeat(64);
@@ -304,7 +307,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   // The exchange above also stands in for the Listing reads: none is made.
   const listingVerifier = { verify: () => assert.fail('no Listing read') };
   const service = createProtocolPurchases({ db, ops, admission, coordinates, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport },
-    listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess, now: () => T0, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => { feeReads += 1; return 1n; } } });
+    listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess, now: () => T0, feeCeilingOs, chain: { getTransactionFees: async () => { feeReads += 1; return quotedFeeOs; } } });
   return { service, ops, share, coordinates, feeReads: () => feeReads, get: () => ops.get(op.accountId, op.id) };
 }
 
@@ -382,6 +385,35 @@ test('an Agreement send through a paid-approval wallet reaches the host callback
   assert.equal(canonicalize(w.node.broadcasts[0].content), canonicalize(host.previews[0].signedContent));
   assert.equal(host.previews[0].content.content.feeCeilingOs, PAID_WRITE_FEE_CEILING_OS, 'the host approved the pass ceiling the send runs under');
   assert.equal(approvals.length, asked, 'the host approve callback is not asked for the scoped CREATE');
+});
+
+test('a purchase CREATE limit reaches the host callback, its approval and the pass: at the limit it is sent once, and a fee that rose above it, or a host that ignores it, signs and sends nothing', async t => {
+  const limit = '2000000000';
+  const cases = [
+    { name: 'at the limit', networkFee: 1, sent: true },
+    { name: 'the fee rose', networkFee: 2, code: 'write-fee-cap' },
+    { name: 'the host approves at the full ceiling', networkFee: 1, ignore: true },
+    { name: 'the pass runs at the full ceiling', networkFee: 1, passCeilingOs: () => PAID_WRITE_FEE_CEILING_OS, code: 'paid_approval_mismatch' },
+  ];
+  for (const { name, networkFee, sent, code, ignore, passCeilingOs } of cases) {
+    const { w, counts, walletAgreement } = await paidWalletWorld(t), input = await agreementInput(w), prior = w.node.intercept;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    const paid = paidHost(ignore ? async (_approve, request, members) => {
+      const preview = await members.preparePaidWrite(request, { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+      return members.authorizePaidWrite(preview.prepared, preview.content);
+    } : undefined);
+    const operation = paidBridge(w, walletAgreement, paid, passCeilingOs ? { passCeilingOs } : {});
+    if (ignore) {
+      await assert.rejects(operation.bridge.anchor(input, limit), error => bridgeCode('paid-write-permit-required')(error) && error.cause?.code === 'paid_approval_mismatch', name);
+    } else {
+      const result = await operation.bridge.anchor(input, limit);
+      assert.equal(paid.previews[0].content.content.feeCeilingOs, limit, name);
+      if (sent) assert.equal(result.status, 'native-read-visible', JSON.stringify(result));
+      else assert.equal(result.code, code, name);
+    }
+    assert.equal(paid.calls[0].members.feeCeilingOs, limit, name);
+    assert.deepEqual({ signed: counts.inSign, broadcasts: w.node.broadcasts.length }, sent ? { signed: 1, broadcasts: 1 } : { signed: 0, broadcasts: 0 }, name);
+  }
 });
 
 test('a wallet without a host callback refuses before the handoff, any signature or any send', async t => {
@@ -475,6 +507,130 @@ test('an unknown send outcome is read back and never sent again without a new pe
   }
 });
 
+test('a wallet without paid approval keeps the purchase CREATE limit up to the signature, and one that does not say so is refused before the handoff', async t => {
+  const limit = '2000000000';
+  for (const networkFee of [1, 2]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    const silent = operationBridge(w, walletAgreement, { enforcesFeeCeiling: undefined });
+    await assert.rejects(silent.bridge.anchor(input, limit), bridgeCode('paid-write-limit-unsupported'));
+    assert.deepEqual([silent.requests.length, (await planOf(w, input)).stage], [0, 'prepared']);
+    const operation = operationBridge(w, walletAgreement);
+    const result = await operation.bridge.anchor(input, limit);
+    assert.deepEqual(operation.options, [[{ feeCeilingOs: limit }]]);
+    assert.equal(w.node.broadcasts.length - before, networkFee === 1 ? 1 : 0);
+    if (networkFee === 1) assert.equal(result.status, 'native-read-visible', JSON.stringify(result));
+    else {
+      assert.equal(result.code, 'write-fee-cap');
+      assert.deepEqual(executed(w), [], 'nothing reached the node');
+      assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), false, 'no signed bytes were kept');
+    }
+  }
+});
+
+test('the limit bound to the request holds when a host wallet gives another limit or drops it', async t => {
+  const limit = '2000000000';
+  for (const [networkFee, given, sent] of [[1, undefined, true], [2, undefined, false], [2, { feeCeilingOs: '18000000000' }, false], [1, { feeCeilingOs: '18000000000' }, false]]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept, label = `${networkFee} DEM, ${JSON.stringify(given)}`;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    const bridge = createPurchaseWalletBridge({ walletFactory: () => ({ ...walletAgreement, requestWallet: options => {
+      const wallet = w.session.walletFactory(options);
+      return { ...wallet, request: request => (given ? wallet.request(request, given) : wallet.request(request)) };
+    } }) });
+    const result = await bridge.anchor(input, limit);
+    assert.deepEqual([result.status, result.code], sent ? ['native-read-visible', undefined] : ['rejected', 'write-fee-cap'], label);
+    assert.equal(w.node.broadcasts.length - before, sent ? 1 : 0, label);
+    assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), sent, label);
+  }
+});
+
+test('a wallet that says it keeps the limit and signs above it cannot save the CREATE, so it is not sent', async t => {
+  for (const [networkFee, limit, fits] of [[1, '2000000000', true], [1, '1999999999', false]]) {
+    const { w, walletAgreement } = await walletWorld(t), prior = w.node.intercept;
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    w.node.intercept = row => row.body?.params?.[0]?.message === 'getNetworkParameters' ? reply(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : prior(row);
+    // This wallet copies the request and drops the limit, so nothing in the wallet itself knows it.
+    const bridge = createPurchaseWalletBridge({ walletFactory: () => ({ ...walletAgreement, requestWallet: options => {
+      const wallet = w.session.walletFactory(options);
+      return { ...wallet, request: request => wallet.request(structuredClone(request)) };
+    } }) });
+    const result = await bridge.anchor(input, limit);
+    assert.deepEqual([result.status, result.code], fits ? ['native-read-visible', undefined] : ['rejected', 'write-fee-cap']);
+    assert.equal(w.node.broadcasts.length - before, fits ? 1 : 0);
+    assert.equal((await w.journal.entries()).some(([key, value]) => key.startsWith('sr2/wallet/') && value?.signedTransaction), fits, 'a CREATE above its limit is not kept');
+  }
+});
+
+test('a host bridge that passes on only the input still gives the wallet the limit bound to it', async t => {
+  const { w, walletAgreement } = await walletWorld(t), input = await agreementInput(w), operation = operationBridge(w, walletAgreement);
+  bindRequestFeeCeiling(input, '1999999999');
+  const result = await operation.bridge.anchor(input);
+  assert.deepEqual([result.status, result.code, operation.options], ['rejected', 'write-fee-cap', [[{ feeCeilingOs: '1999999999' }]]]);
+});
+
+// Known fault, not wanted behaviour: after a refusal that comes later than the handoff, nothing is signed or sent, but the wallet stays
+// held and the purchase service offers no way to free it. When that is fixed, the "still holds the wallet" check below must go.
+test('a CREATE refused for its fee after the handoff keeps and sends nothing (known fault, to be fixed: the wallet stays held)', async t => {
+  const limit = '2000000000';
+  for (const [path, code = 'write-fee-cap'] of [['with a permit'], ['with a permit, the fee rose after the approval', 'paid_approval_mismatch'], ['direct']]) {
+    const permit = path.startsWith('with a permit'), late = code === 'paid_approval_mismatch';
+    const { w, reads, counts, walletAgreement } = await (permit ? paidWalletWorld(t) : walletWorld(t));
+    const input = await agreementInput(w), before = w.node.broadcasts.length;
+    reads.networkFee = late ? 1 : 2;
+    const host = paidHost(async approve => {
+      const given = await approve();
+      if (late && host.calls.length === 1) reads.networkFee = 2;
+      return given;
+    });
+    const operation = permit ? paidBridge(w, walletAgreement, host) : operationBridge(w, walletAgreement);
+    const nothingLeft = async label => {
+      assert.deepEqual([w.node.broadcasts.length - before, executed(w), counts?.inSign ?? 0], [0, [], 0], label);
+      assert.equal((await w.journal.entries()).some(([, value]) => value?.signedTransaction), false, label + ': no signed bytes were kept');
+    };
+    const result = await operation.bridge.anchor(input, limit);
+    assert.deepEqual([result.status, result.code, (await planOf(w, input)).stage], ['rejected', code, 'handoff-issued'], path);
+    await nothingLeft(path);
+    const nextInput = await agreementInput(w, SECOND_JOB);
+    const next = () => (permit ? paidBridge(w, walletAgreement, host) : operationBridge(w, walletAgreement)).bridge.anchor(nextInput, '3000000000');
+    await assert.rejects(next(), { code: 'wallet-fenced' }, path + ': known fault, the refused CREATE still holds the wallet');
+    // The purchase bridge has no member for this: only the SDK's own bridge retires a denied handoff, on proof that the lane holds no signed record.
+    await createDemosSr2WalletBridge({ ...walletAgreement, walletFactory: options => w.session.walletFactory(options) }).retireDenied(input);
+    assert.equal((await planOf(w, input)).stage, 'denied-unsigned', path);
+    await nothingLeft(path + ', retired');
+    const sent = await next();
+    assert.equal(sent.status, 'native-read-visible', path + ': ' + JSON.stringify(sent));
+    assert.equal(w.node.broadcasts.length - before, 1, path + ': only the next CREATE was sent');
+  }
+});
+
+test('the limit of a CREATE is not part of the request, so a release compares the same request hash with and without it', async t => {
+  const { w, walletAgreement } = await paidWalletWorld(t), input = await agreementInput(w), requests = [];
+  // Each host declines, so both see the one prepared plan.
+  for (const limit of ['2000000000', undefined]) {
+    const host = paidHost(() => null);
+    await assert.rejects(paidBridge(w, walletAgreement, host).bridge.anchor(input, limit), bridgeCode('paid-write-permit-required'));
+    assert.deepEqual([host.calls[0].members.feeCeilingOs, requestFeeCeilingOf(host.calls[0].request)], [limit, limit]);
+    requests.push(host.calls[0].request.params[0]);
+  }
+  assert.equal(agreementRequestHash(requests[0]), agreementRequestHash(requests[1]));
+});
+
+test('a CREATE sent without a limit is read back through a wallet that keeps none, and the wallet is not asked again', async t => {
+  const { w, walletAgreement } = await walletWorld(t);
+  const input = await agreementInput(w), before = w.node.broadcasts.length;
+  const sent = operationBridge(w, walletAgreement, { loseAnswer: true, enforcesFeeCeiling: undefined });
+  const lost = await sent.bridge.anchor(input);
+  assert.deepEqual([lost.status, lost.code], ['indeterminate', 'outcome_unknown']);
+  const later = operationBridge(w, walletAgreement, { enforcesFeeCeiling: undefined });
+  for (const read of [() => later.bridge.anchor(input, '2000000000'), () => later.bridge.resume(input)]) {
+    const again = await read();
+    assert.equal(again.status, 'native-read-visible', JSON.stringify(again));
+  }
+  assert.deepEqual([sent.requests.length, later.requests.length, w.node.broadcasts.length - before], [1, 0, 1]);
+});
+
 test('a wallet session without paid approval sends with one argument and needs no callback', async t => {
   const { w, walletAgreement } = await walletWorld(t);
   const nonceReads = () => w.node.calls.filter(row => row.body?.params?.[0]?.message === 'getAddressNonce').length;
@@ -515,7 +671,7 @@ test('a purchase refused for a missing permit keeps no intent and a later submis
 test('the purchase service passes the callback in its wallet configuration to the bridge it builds', async t => {
   const { w, counts, walletAgreement } = await paidWalletWorld(t);
   const input = await agreementInput(w), host = paidHost(), operation = newOperation();
-  const purchase = purchaseService(t, { ...walletAgreement, walletFactory: recordingWallet(w, operation, { inPass: true }), obtainPaidWritePermit: host.obtain }, input);
+  const purchase = purchaseService(t, { ...walletAgreement, walletFactory: recordingWallet(w, operation, { inPass: true, passCeilingOs: host.ceilingOs }), obtainPaidWritePermit: host.obtain }, input);
   await purchase.service.submitAgreement(purchase.get());
   assert.deepEqual({ calls: host.calls.length, ...sendMarks(w, counts, operation) }, { calls: 1, requests: 1, signed: 1, effects: ['confirmTx', 'broadcastTx'], broadcasts: 1 });
   assert.equal(host.calls[0].request, operation.requests[0]);
@@ -642,6 +798,32 @@ async function secondCapture(t, first, fenced = false) {
     assert.deepEqual(second.host.calls.map(c => c.request.params[0].logicalAddress), [second.input.logicalAddress]);
     assert.deepEqual(sendMarks(second.w, second.counts, second.operation), NOTHING_SENT);
   };
+}
+
+for (const route of ['the bridge the service builds', "the host's bridge for each purchase"]) {
+  test(`through ${route}, a fee that rises after the quote cannot take the CREATE above what the purchase has left`, async t => {
+    t.mock.method(Date, 'now', () => T0);
+    // Of 18 DEM, the quote keeps 3 for the payment's fee and 3 for storage, so 12 are left for the CREATE: its network fee and 1 DEM of gas.
+    for (const [networkFee, sent] of [[2, true], [11, true], [12, false]]) {
+      const { w, counts, reads, walletAgreement } = await paidWalletWorld(t), input = await agreementInput(w);
+      const host = paidHost(approve => { reads.networkFee = networkFee; return approve(); });
+      const operation = route.startsWith('the bridge') ? newOperation() : paidBridge(w, walletAgreement, host);
+      const config = operation.bridge ? { bridgeFor: () => operation.bridge }
+        : { walletFactory: recordingWallet(w, operation, { inPass: true, passCeilingOs: host.ceilingOs }), obtainPaidWritePermit: host.obtain };
+      const purchase = purchaseService(t, { ...walletAgreement, ...config }, input, { allowRefusal: true, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, quotedFeeOs: 3_000_000_000n });
+      await purchase.service.submitAgreement(purchase.get());
+      const name = `network fee ${networkFee} DEM`, row = purchase.get();
+      assert.equal(host.calls[0].members.feeCeilingOs, '12000000000', name);
+      assert.equal(host.previews[0].content.content.feeCeilingOs, '12000000000', name);
+      assert.deepEqual(sendMarks(w, counts, operation), sent
+        ? { requests: 1, signed: 1, effects: ['confirmTx', 'broadcastTx'], broadcasts: 1 } : { ...NOTHING_SENT, requests: 1 }, name);
+      if (sent) continue;
+      assert.equal(row.status, 'agreement_pending');
+      assert.match(row.state.protocol.attempts.at(-1).reason, /write-fee-cap/);
+      const ended = await purchasesFor(purchase).cancel({ accountId: row.accountId, operationId: row.id });
+      assert.equal(ended.cancelled, true, 'the refused purchase can still be cancelled');
+    }
+  });
 }
 
 test('a declined Agreement page frees the wallet once the purchase is cancelled, and a second purchase reaches its own capture', async t => {
