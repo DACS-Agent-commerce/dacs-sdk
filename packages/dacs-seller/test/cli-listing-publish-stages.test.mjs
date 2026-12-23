@@ -322,6 +322,7 @@ async function dispatch(argv, options = {}) {
 }
 // What the command prints for a Listing that was not sent and that no later run sends.
 const NOT_SENT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
+const NOT_SENT_HELD = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
 /** Runs `w`'s command: `{ stdout, error }`. */
 async function runCommand(w, options) {
   const stdout = sink();
@@ -952,4 +953,53 @@ test('a repeat after success confirms through the production passive reader alon
   assert.deepEqual(journals(recovered).map(([name]) => name), before.map(([name]) => name));
   assert.deepEqual(approvalLines(recovered), ledger, 'the recovery adds no approval record');
   assert.deepEqual(effectsOf(recovered), { presentation: 0, listing: 0, creates: 0, ...chainSends(recovered) });
+});
+
+test('when a Listing was not sent and the wallet is free a new listingId publishes; when a withheld broadcast\'s later confirmation fails, the command says the wallet stays held and a new listingId is refused', async (t) => {
+  // Case 1: first-run confirmation-unknown leaves the wallet free, so publishing a new listingId succeeds.
+  const free = await commandWorld(t);
+  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  assert.notEqual((await runCommand(free)).error, null);
+  free.node.reply = null;
+  const unresolvedFree = await runCommand(free);
+  assert.deepEqual({ code: unresolvedFree.error?.code, detail: unresolvedFree.error?.detail, stdout: unresolvedFree.stdout },
+    { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT });
+  writeConfig(free.dataDirectory, { ...free.config, listing: { ...free.config.listing, listingId: `${LISTING_ID}-next` } });
+  const publishedNext = await runCommand(free);
+  assert.equal(publishedNext.error, null, `a new listingId publishes when the wallet is free: ${publishedNext.error?.message}`);
+
+  // Case 2: a publish stopped after `demo/wallet/...` reached `broadcast-started` and before the transport lane row was written.
+  // When its rerun's fresh confirmation then fails (`confirmation-unknown` or `confirmation-not-usable`), the next rerun prints
+  // NOT_SENT_HELD and publishing a new listingId is refused because the unsent write still holds the wallet.
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
+  for (const [label, detail, confirmReply] of [
+    ['lost fresh confirmation', 'confirmation-unknown', () => { throw new Error('TEST fresh confirm lost'); }],
+    ['refused fresh confirmation', 'confirmation-not-usable', (call) => jsonResponse(ok({ data: { valid: false, message: 'TEST-refused', gas_operation: null, transaction: call.data } }))],
+  ]) {
+    const w = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+    const history = await createHistory(w), tx = history.signed.tx;
+    const artifactJournal = openDurableWalletJournal({ path: join(w.dataDirectory, SELLER_ISSUANCE_JOURNALS[1]), mode: 'open' });
+    try {
+      await artifactJournal.put(`demo/wallet/${JSON.stringify([tx.content.network, tx.content.chainIdentity, tx.content.from])}`,
+        { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx });
+    } finally {
+      await artifactJournal.close();
+    }
+    // Rerun dispatches the retained CREATE and hits the failing fresh confirmation.
+    w.node.reply = (row) => (row.body?.params[0].extra === 'confirmTx' ? confirmReply(row.body.params[0]) : undefined);
+    const failedDispatch = await runCommand(w);
+    assert.equal(failedDispatch.error?.code, 'listing_publication_held', `${label}: ${failedDispatch.error?.code}`);
+    w.node.reply = null;
+    // Next rerun hits confirmation-unknown / confirmation-not-usable while the wallet is still held.
+    const rerun = await runCommand(w);
+    assert.deepEqual({ code: rerun.error?.code, detail: rerun.error?.detail, stdout: rerun.stdout },
+      { code: 'listing_publication_unresolved', detail, stdout: NOT_SENT_HELD }, label);
+    // Attempting a new listingId is refused because the unsent write still holds the wallet, with zero new creates or broadcasts.
+    const before = effectsOf(w);
+    writeConfig(w.dataDirectory, { ...w.config, listing: { ...w.config.listing, listingId: `${LISTING_ID}-blocked` } });
+    const blocked = await runCommand(w);
+    assert.equal(blocked.error?.code, 'listing_publication_unresolved', `${label}: a new listingId is refused while held`);
+    assert.deepEqual({ creates: effectsOf(w).creates, broadcasts: effectsOf(w).broadcasts }, { creates: before.creates, broadcasts: before.broadcasts }, label);
+  }
 });

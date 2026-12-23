@@ -2095,13 +2095,20 @@ with no detail or with `broadcast-not-accepted` means that the CREATE may have r
 the node: run the same command again, ten minutes after the first run and then at longer
 gaps. It reads the Listing back and sends the same bytes again when they are due. Do not
 publish under a new `listingId` meanwhile: the new Listing would wait behind the first
-one. Detail `not-sent` means that the command ended before the wallet sent the CREATE. The
-command prints `This Listing was not sent, and no later run sends it.`, and the wallet is
-free: publish with a new `listingId`. A CREATE held with `outcome_unknown` may also have reached the node: investigate it,
-then publish with a new `listingId`. A `confirmation-unknown` or
+one. Detail `not-sent` means that the command ended before the wallet sent the CREATE. When no
+unsent write holds the wallet, the command prints `This Listing was not sent, and no later run
+sends it. Set a new listingId in seller.json, then run the command again.`, and the wallet is
+free for that new Listing. A CREATE held with `outcome_unknown` may also have reached the node:
+investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it.
-The command prints the same sentence: publish with a new `listingId`. Detail `retained-signature` is a presentation or
+When confirmation failed before any broadcast attempt left a blocking wallet or transport row,
+the wallet is free and the command prints the same sentence asking for a new `listingId`.
+When an unsent write still holds the wallet (for example, a broadcast withheld at the last check
+whose later confirmation also failed `confirmation-unknown` or `confirmation-not-usable`, or a
+wallet row left at `broadcast-started` before the transport recorded a send), the command says
+plainly that the wallet stays held by the unsent write and a new `listingId` cannot be published
+while it holds the wallet; there is no automatic release for that state. Detail `retained-signature` is a presentation or
 Listing signature that was held back after it was made while a CREATE is already
 stored, one that no longer matches its stored step, or a signature record that
 cannot be read: the outcome is unknown, so do not publish again; read the Listing
@@ -2166,8 +2173,12 @@ the last try ended:
 | `resend_not_confirmed` | the node did not confirm the same bytes at the same fee | check the wallet's balance and the node's fees |
 | `not_sent_again` | something else ended the try, such as a stop, a changed connection or a failed read; payment evidence always shows this | read the host's log |
 | `saved_before_resend_rule` | the stored write does not say when it was sent, so its bytes are never sent again | look the write up by its hash; the wallet is free once it is on the chain |
+| `withheld_before_send` | the write was stopped at the last check before it was sent; its bytes are not sent again automatically | for a Listing that can still be dispatched, run `dacs-seller listing publish` again; for a paid order, resume it through the buyer's explicit resume once the stop is cleared; if a later confirmation also failed, the wallet stays held |
+| `stopped_before_send` | the write stopped after the wallet recorded it as started and before the transport recorded a send; its bytes are not sent again automatically | the wallet stays held by this unsent write |
 
-`wallet: free` means that no write holds the wallet. `wallet: closed` means that no seller has the wallet
+`wallet: free` means that neither the transport journal nor the wallet's own row in the artifact journal holds a
+write that blocks the next write (a write observed on the chain, or a failed write whose execution on the chain is
+proven, does not hold the wallet). `wallet: closed` means that no seller has the wallet
 journals open: start the seller and run `status` again. `wallet: unreadable{<cause>}` means that a journal
 is damaged or cannot be read. The section reads the journals and changes nothing.
 

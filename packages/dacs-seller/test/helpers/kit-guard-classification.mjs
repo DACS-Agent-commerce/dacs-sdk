@@ -510,7 +510,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // The publisher, the presentation signature and both sends of the retained CREATE each run in a pass of the guarded effect boundary;
   // the history read and close only read and close.
   'src/cli/listing-publish-effects.mjs#openListingPublication': { role: [], effect: { publisher: ['createDevnetDemoListingPublisher', 'effectBoundary'],
-    signPresentation: ['effectBoundary'], dispatchRetained: ['effectBoundary'], sendAgainIfDue: ['artifactAnchor.resend'] }, pure: ['readCreateHistory', 'keptForSend', 'close'] },
+    signPresentation: ['effectBoundary'], dispatchRetained: ['effectBoundary'], sendAgainIfDue: ['artifactAnchor.resend'] }, pure: ['readCreateHistory', 'keptForSend', 'heldWrite', 'close'] },
   'src/devnet-demo/create-pass.mjs#createSellerCreatePass': { role: [], effect: { runCreate: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/create-pass.mjs#lateSellerCreatePass': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },
   'src/seller-key.mjs#openSellerKey': { effect: { sign: ['sellerKey.sign'] }, role: ['readOnlyAnswerSigner', 'integritySigner.sign'], pure: ['close'] },
