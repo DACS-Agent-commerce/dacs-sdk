@@ -757,6 +757,15 @@ The `job_id` column of `operations` and its unique index `operations_job_id_uniq
 
 The nullable `withdrawn_at` column of `operations` is NULL on every new purchase, and nothing in this package sets it. The delegated approval reader answers `approval_withdrawn` for any other value. Applying the schema again does not add the column to an existing table. Without it `createPurchaseService` refuses with code `schema_migration_required`, and `createPurchaseOperations` and `createDelegatedPurchaseApprovalReader` throw SQLite's own error. Start from a new database.
 
+A host that lets a buyer take an approval back sets this column itself:
+
+- Write it once, as the UTC time in ISO 8601 form (`new Date(now).toISOString()`), with an update that also requires `withdrawn_at IS NULL`. Never clear or change it.
+- Read and write in one transaction that holds the database's write lock (`BEGIN IMMEDIATE`). First check that the purchase belongs to the account that asks.
+- Write it only while no payment has been handed out: the purchase has no row in `write_coordinates`, and its status is `agreement_pending`, `awaiting_approval` or `approved`. Refuse in every other case, also when the state is unclear. A withdrawal does not undo a payment.
+- Refuse an approval or a handoff that is saved afterwards, for example with a `BEFORE INSERT` trigger on `approvals` and one on `write_coordinates` that abort when the purchase has a `withdrawn_at`. A check in the application alone misses a withdrawal that arrives between the check and the write.
+
+From then on the delegated approval reader answers `approval_withdrawn`, also after a restart. The purchase keeps its status, and nothing is refunded.
+
 | Kind | Name |
 | --- | --- |
 | table | `accounts` |

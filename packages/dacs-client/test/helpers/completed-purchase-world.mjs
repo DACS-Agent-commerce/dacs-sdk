@@ -22,7 +22,8 @@ const { signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
-const { DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, nativeWalletLaneKey } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
 const { createDevnetDemoDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { purchaseSupport } = await import('../../src/dacs/listing.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
@@ -51,7 +52,7 @@ function closers() {
   return { after, close: () => closing ??= dispose() };
 }
 
-function buyerWallet({ events, node, source, journal, after }) {
+function buyerWallet({ events, node, source, journal, now, after }) {
   const issued = new Map(), spent = new Set();
   after(() => { issued.clear(); spent.clear(); });
   const authorizePaidSend = async request => {
@@ -80,6 +81,26 @@ function buyerWallet({ events, node, source, journal, after }) {
     const content = { ...payload.content, from_ed25519_address: buyer.address };
     const hash = sha256Hex(JSON.stringify(content));
     const signed = { content, hash, signature: { type: 'ed25519', data: '0x' + signature(hash) } };
+    if (events.withholdPayment) {
+      const { passes = [['p1', 'signed'], ['p1', 'signed-held']], claimMs = 0, code = 'writes_stopped' } = events.withholdPayment;
+      delete events.withholdPayment;
+      events.withheldHash = hash;
+      const history = createEffectHistory({ journal }), text = JSON.stringify(signed);
+      const laneKey = nativeWalletLaneKey(source.pins, buyer.address), artifactHash = sha256Hex(text);
+      for (const [passId, state] of passes) {
+        await history.append({ lane: laneKey, artifactHash, passId, state, operationId: 'withheld-payment',
+          pinVersion: source.pins.pinVersion, ...(state === 'signed' ? { bytes: Buffer.from(text).toString('base64') } : {}) });
+      }
+      if (claimMs > 0) {
+        const { network, chainIdentity } = source.pins;
+        await journal.put(`devnet/transfer-claims/${JSON.stringify([network, chainIdentity, buyer.address])}`, {
+          transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1',
+          claims: [{ leaseId: 'withheld-lease', nonce: content.nonce, to: content.to, amountOs: content.amount,
+            payloadDigest: 'd'.repeat(64), expiresAt: new Date(now() + claimMs).toISOString() }],
+        });
+      }
+      throw failure(code);
+    }
     const row = { stage: 'broadcast-accepted', signedTransaction: signed, hash, nonce: content.nonce, networkBinding: await source.observeBinding() };
     node.receive(JSON.stringify(signed));
     await journal.put('devnet/native-wallet/' + lane, row);
@@ -138,7 +159,7 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
   const journal = openDurableWalletJournal({ path: join(directory, 'wallet.sqlite'), mode });
   register('wallet journal', () => journal.close());
   const source = readSource({ node, now, journal, register });
-  const { wallet, authorizePaidSend } = buyerWallet({ events, node, source, journal, after: fn => register('permits', fn) });
+  const { wallet, authorizePaidSend } = buyerWallet({ events, node, source, journal, now, after: fn => register('permits', fn) });
   const chain = { ...source.chainReader(), network: TP1_APPROVED_IDENTITY_RECORD.network, pinnedIdentity: node.chainIdentity,
     networkIdentity: async () => ({ identity: (await source.observeBinding()).chainIdentity, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => events.fee ?? 1000000000n,
@@ -211,12 +232,12 @@ async function build(options = {}) {
       const response = await node.fetch(node.expected.endpoint, { signal, body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber: 0 } }] }) });
       return (await response.json()).response.hash;
     };
-    const seller = await createCompletedSellerPorts({ t, node, binding, observeIdentity, now });
-    const { events, buildCapabilities } = seller;
+    let seller = await createCompletedSellerPorts({ t, node, binding, observeIdentity, now });
+    const { events } = seller;
     Object.assign(events, options, { closed, leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
     t.after(() => assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse()));
-    const host = await startSellerHost({ dataDirectory: directory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
-      buildCapabilities: async lease => ({ ...await buildCapabilities(lease), ...options.hostChanges }) });
+    let host = await startSellerHost({ dataDirectory: directory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+      buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
     t.after(track('host', async () => {
       await host.close();
       assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse());
@@ -290,6 +311,21 @@ async function build(options = {}) {
       loseAnswer: name => { events.lose = name; },
       holdDelivery(on) { events.holdDelivery = on; },
       expireToken() { advance += 86400001; },
+      advanceTime(ms) { advance += ms; },
+      withholdPayment(setting = {}) { events.withholdPayment = setting; },
+      async nextListing(version = 2) {
+        await host.close();
+        assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse());
+        const nextDir = realpathSync(mkdtempSync(join(directory, 'seller-')));
+        seller = await createCompletedSellerPorts({ t, node, binding, observeIdentity, now, version, events });
+        Object.assign(events, { leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
+        host = await startSellerHost({ dataDirectory: nextDir, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+          buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
+        seller.host = host;
+        seller.dataDirectory = nextDir;
+        world.seller = seller;
+        await world.reopen();
+      },
       invalidate(fault) {
         const op = world.operation(), p = op.state.protocol;
         if (fault === 'retire') {

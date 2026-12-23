@@ -640,9 +640,9 @@ export async function startSellerHost(options) {
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
-    // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
-    // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope. A delegated
-    // host's requests all come from its own dispatched commands, each signed under the buyer's delegation, so it requires one.
+    // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and answer reads the
+    // wallet session's connection again through it, under its own bootstrap scope, and reads authority fresh through `binding` (at most 10,000 ms for each
+    // read, `tp1_authority_timeout`). A delegated host's requests all come from its own dispatched commands, each signed under the buyer's delegation, so it requires one.
     const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: delegatedKey !== null, signedListing, readCommitmentReceipt, capacity, reservations, completion });
     // The discovery document is signed through the read-only role and cached; its closer runs on a failed start and in close().
     const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
