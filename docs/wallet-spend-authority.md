@@ -121,6 +121,9 @@ for signing or begin it, and it does not add the field. An open one counts
 against the limits and ends only when its payment is found. One that is
 already stored as released is answered as held.
 
+Finish open DEM purchases before you update from a build that did not store the
+field, and update every process that opens the same wallet state together.
+
 **The deadline comes from the signed Agreement.** The buyer uses SQLite time
 in milliseconds. It remembers a passed deadline in its database even if the
 clock moves back. A forward jump can end the wait early. It cannot grant a
