@@ -823,6 +823,7 @@ state lock and the capability factory, and before any socket or state of the hos
 A host that cannot listen on its address refuses with `listener_unavailable`, once it has closed what it opened and released
 the state lock. Its `reason` is `address-in-use` (another process holds the port), `not-permitted`, `address-not-available`
 (this machine does not have the address) or `other`. `dacs-seller start` prints the code and the reason and exits 1.
+If something it opened cannot be closed, the start refuses with `host_start_unsettled` instead and keeps the state lock.
 
 The host serves a request only under the `Host` that `publicOrigin` names (its authority, compared without regard to
 letter case, and with `:443` added when the authority names no port). A missing, repeated or other `Host` is answered
