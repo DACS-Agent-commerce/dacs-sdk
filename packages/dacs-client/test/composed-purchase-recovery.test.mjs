@@ -3,11 +3,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { delegatedCommandBody } from '../src/dacs/delegated-commands.mjs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
 import { load } from './helpers/composed-recovery-hooks.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
+
+const { createWalletJournalRoom } = await import('../../dacs-seller/src/devnet-demo/wallet-journal-room.mjs');
 
 const MODES = [false, true];
 const modeName = (commitOnSignature) => (commitOnSignature ? 'commitment on signature' : 'payment-commit mode');
@@ -20,6 +26,9 @@ const DRAINING = { ready: false, causes: ['kit_capacity_drain'] };
 // A first context request is charged as one general unit after its purchase's allocation, so the exact limit holds one more.
 const CONTEXT_REQUEST_UNIT = 1;
 const CUTS = 17;
+// The dispatch history rows a seller keeps for one order: five writes of eighteen.
+const ORDER_HISTORY_ROWS = 90;
+const SELLER_ARTIFACT_KINDS = ['Listing', 'CompositeVerificationRecord', 'FinalityCommitmentRecord', 'Deliverable', 'SettlementEvidence'];
 
 /** Prepares a purchase and completes its signed begin exchange. */
 async function begin(world, key) {
@@ -29,8 +38,8 @@ async function begin(world, key) {
   return purchase;
 }
 /** Accepts the wallet delegation and identity; returns the purchase and presentation signature. */
-async function start(world, key) {
-  const purchase = await begin(world, key);
+const start = async (world, key) => identify(world, await begin(world, key));
+async function identify(world, purchase) {
   const { delegation } = await world.protocol().identityRequest(purchase.get(), world.buyer.address);
   const { message } = await world.protocol().agreementDelegation(purchase.get(), walletSign(delegation.message));
   const presentation = walletSign(message);
@@ -196,6 +205,33 @@ test('the buyer\'s test wallet signs a CREATE only within the fee limit it is gi
   assert.deepEqual(limits, ['13000000000'], '18 DEM less the 3 DEM storage reserve and the 2 DEM a payment costs in this world, gas included');
   assert.equal(stage(a), 'seller-committed');
   assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1);
+});
+
+test('a purchase from a seller whose wallet journals have no room is refused before the buyer signs anything, and completes once there is room', { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'TEST-seller-journals-')), journals = [];
+  const close = () => { for (const journal of journals.splice(0)) journal.close(); };
+  const open = (mode, maxRecords) => { for (const name of ['transport', 'artifacts']) journals.push(openDurableWalletJournal({ path: join(directory, `${name}.sqlite`), mode, maxRecords })); };
+  open('create', ORDER_HISTORY_ROWS);
+  await journals[0].put('eb/TEST-other/1', 'TEST');
+  const world = await composedWorld(t, { commitOnSignature: false,
+    journalRoom: () => createWalletJournalRoom({ transportJournal: journals[0], artifactJournal: journals[1], dataDirectory: directory, artifactKinds: SELLER_ARTIFACT_KINDS }) });
+  t.after(() => { close(); rmSync(directory, { recursive: true, force: true }); });
+  assert.deepEqual(await world.ready(), DRAINING);
+  const purchase = await begin(world, 'TEST-a');
+  await assert.rejects(world.protocol().identityRequest(purchase.get(), world.buyer.address), { ...NOT_READY, message: /the seller is not ready; nothing was signed/ });
+  assert.equal(purchase.get().state.protocol.delegationMessage, undefined, 'the purchase holds no wallet message');
+  assert.deepEqual([world.sent(PATHS.contextChallenge).length, (await world.sellerCapacity()).report.allocations.length], [0, 0], 'the seller got no request and holds nothing');
+
+  close();
+  open('open', ORDER_HISTORY_ROWS + 1);
+  await world.restartSeller();
+  const a = await identify(world, purchase);
+  await plan(world, a);
+  assert.deepEqual(await world.ready(), DRAINING, 'the order keeps its room');
+  await submit(world, a);
+  assert.equal(stage(a), 'seller-committed');
+  await pay(world, a);
+  await deliver(world, a);
 });
 
 for (const commitOnSignature of MODES) {

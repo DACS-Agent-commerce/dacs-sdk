@@ -20,6 +20,7 @@ import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.
 import { runAheadApproval } from './create-operation.mjs';
 import { assertQualifiedDeployment } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
+import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
 // The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
 const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
@@ -348,6 +349,7 @@ async function composeWallet(options, opened) {
     effectPass: passWithRequestCheck(composition.effectPass, approvalAttempt.signingCheck),
     runInEffectPass: composition.runInEffectPass,
     artifactJournal,
+    journalRoom: createWalletJournalRoom({ transportJournal: compositionJournal, artifactJournal, dataDirectory, artifactKinds: publications?.demoArtifactPublication?.artifactKinds ?? [] }),
     paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter),
     withheldReopen: kitGuardedReopen(composition.withheldReopen),
     qualify,
@@ -385,8 +387,8 @@ async function composeWallet(options, opened) {
  * call it last before each signer and transport call (see createNodeSellerComposition).
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
- * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
- * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
+ * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, journalRoom, paymentEvidenceAdapter,
+ * withheldReopen, qualify, readBalance(), close()}`; `journalRoom` is the room of the two journals (createWalletJournalRoom); `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
  * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, registerListingSignedHeld, reopen, eligibility}`
  * for the artifact anchor and the Listing command's retained send only: `register`, `registerListingSignedHeld` and `reopen` check the

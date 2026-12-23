@@ -37,7 +37,9 @@ function assertApprovalHold(approval) {
  * pass's or the adapter's own error.
  */
 export function createPaymentEvidencePass({ runCreate, adapter }) {
-  const passFor = (operationId, lane, authorize, approval) => ({ operationId, lane, operationClass: OPERATION_CLASS, currentAuthorization: authorize, approvalRef: approval });
+  // The payment evidence has a journal file of its own. In the wallet journals these passes only overwrite the signer reservation, whose
+  // row is always kept, so they need no room there.
+  const passFor = (operationId, lane, authorize, approval) => ({ operationId, lane, operationClass: OPERATION_CLASS, currentAuthorization: authorize, approvalRef: approval, addsNoRow: true });
   // An operator ask made ahead of the pass belongs to the caller's call: it ends once `signal` aborts or `authorize` stops answering true.
   const askedAhead = (signal, authorize, ask) => runAheadOperation({ operationId: null, operationClass: OPERATION_CLASS, currentAuthorization: authorize },
     () => runAheadApproval({ signal }, ask));
