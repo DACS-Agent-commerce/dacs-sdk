@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
-import { jsonResponse, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval, setPurchaseAdmission, spyRpcSignatures,
+import { blockAfterPayments, jsonResponse, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval, setPurchaseAdmission, spyRpcSignatures,
   spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 
 const { createSellerWalletSession, mnemonicSigner, portOptions } = await import('./seller-wallet-session-world.mjs');
@@ -26,7 +26,7 @@ const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wall
 
 // The kind the client's payment-evidence adapter asks the operator with.
 const EVIDENCE_ASK_KIND = 'payment-evidence-storage-create';
-// Each buyer transfer is included in its own block from here on, above block 1, where the node includes every CREATE it applies.
+// Each buyer transfer is included in its own block from here on, above block 1 and below the block of what the seller writes after it.
 const FIRST_TRANSFER_BLOCK = 100;
 const SELLER_STATE = join('seller', 'seller-state.sqlite');
 // A lapse row moves the host at most this far while a read is held: well inside the binder's 10 s deadline and the 300 s lease.
@@ -263,6 +263,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
   const signer = await mnemonicSigner(liveRun?.sellerMnemonic);
   const roles = await openKeyRoles(t, signer, liveRun?.sellerMnemonic);
   const node = liveRun ? liveNode({ fetch: globalThis.fetch, endpoint: liveRun.endpoint }) : replayNode();
+  node.blockOf = blockAfterPayments;
   // A live row passes only when the live endpoint answered it: a row built on a live world that the test's own seams answered in full fails.
   if (liveRun) t.after(() => assertLiveNodeUsed(node));
   const events = [], trace = [];

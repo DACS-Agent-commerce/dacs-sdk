@@ -43,6 +43,7 @@ const { createDevnetNativeCommitmentCapability } = await import('../../src/devne
 const { createDevnetDemoDeliveryCapability: clientDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
+const { signedGasAndFeesOs } = await import('../../src/wallet/signed-write-fees.mjs');
 const transport = await import('../../src/wallet/devnet-native-transport.mjs');
 const { contextHostFixture } = await import('../../../dacs-seller/test/helpers/host-context-client.mjs');
 const { NOW, buyer, seller, testWallet } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
@@ -50,7 +51,7 @@ const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/
 const { FIXTURE_ENDPOINT } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { fetchAsHost } = await import('../../../dacs-seller/test/helpers/listener-host.mjs');
 const { anchorFixture, signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor-isolated-fixture.mjs');
-const { hostAuthority } = await import('../../../dacs-seller/test/helpers/kit-wallet-session.mjs');
+const { hostAuthority, testWalletSession } = await import('../../../dacs-seller/test/helpers/kit-wallet-session.mjs');
 const { integrityRoleOf, readOnlyRoleOf } = await import('../../../dacs-seller/test/helpers/agent-signing.mjs');
 const kit = {
   ...await import('../../../dacs-seller/src/dacs/listing.mjs'),
@@ -84,6 +85,9 @@ const CHAIN_NETWORK = 'demos-devnet';
 const OS_PER_DEM = 1_000_000_000n;
 // The chain's fees in DEM, which every world signer stamps; the client's fee read is (1 + network + rpc) DEM.
 const CHAIN_FEES = Object.freeze({ networkFee: 1, rpcFee: 0 });
+// The fee members the chain requires in every signed transaction, and what they cost with gas.
+const SIGNED_FEES = Object.freeze({ network_fee: String(BigInt(CHAIN_FEES.networkFee) * OS_PER_DEM), rpc_fee: String(BigInt(CHAIN_FEES.rpcFee) * OS_PER_DEM), additional_fee: '0', rpc_address: null });
+const WRITE_COST_OS = signedGasAndFeesOs(SIGNED_FEES);
 const TRANSPORT_AUTHORITY = 'TEST-owned-devnet-demo';
 const PUBLICATION_AUTHORITY = 'TEST-RUN-composed-demo-001';
 const CLIENT_AUTHORITY = 'TEST-RUN-composed';
@@ -310,7 +314,7 @@ function queuingFenceOwner(context) {
 
 /**
  * The buyer's test wallet over `world.buyer`: the wallet factory the client's Agreement bridge takes (it signs the Agreement CREATE and
- * sends it through the client source), the commitment-on-signature hook, and `payTransfer`, which signs and sends the handoff's transfer.
+ * sends it through the client source, and refuses one without a fee limit or above it before signing), the commitment-on-signature hook, and `payTransfer`, which signs and sends the handoff's transfer.
  */
 function buyerWallet(world) {
   const { chain } = world;
@@ -339,10 +343,12 @@ function buyerWallet(world) {
     await started.catch(() => {});
   }
   const factory = ({ anchorJournal }) => ({
+    enforcesFeeCeiling: true,
     getPublicAccount: () => ({ address: world.buyer.address }),
     getWriteProfile: () => ({ profile: transport.DEVNET_AGREEMENT_PROFILE, network: CHAIN_NETWORK, transactionKinds: [transport.DEVNET_AGREEMENT_KIND] }),
-    async request({ method, params: [approved] = [] }) {
+    async request({ method, params: [approved] = [] }, { feeCeilingOs } = {}) {
       if (method !== 'sendTransaction' || approved?.kind !== transport.DEVNET_AGREEMENT_KIND || approved.owner !== world.buyer.claim) return refused('TEST-request-refused');
+      if (typeof feeCeilingOs !== 'string' || WRITE_COST_OS > BigInt(feeCeilingOs)) return refused('write-fee-cap');
       const signed = await signSdkCreate(approved.transaction, { postFork: true, writer: world.buyer });
       const record = { stage: 'broadcast-started', approved, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
       await anchorJournal.put(lane, record);
@@ -371,7 +377,7 @@ function buyerWallet(world) {
     const content = { type, from, to, amount, data, nonce, timestamp, from_ed25519_address: from,
       gcr_edits: [{ type: 'balance', operation: 'remove', account: from, amount, isRollback: false }, { type: 'balance', operation: 'add', account: to, amount, isRollback: false },
         { type: 'balance', operation: 'remove', account: from, amount: String(OS_PER_DEM), isRollback: false }, { type: 'nonce', operation: 'add', account: from, amount: 1, isRollback: false }],
-      transaction_fee: { network_fee: String(BigInt(CHAIN_FEES.networkFee) * OS_PER_DEM), rpc_fee: String(BigInt(CHAIN_FEES.rpcFee) * OS_PER_DEM), additional_fee: '0', rpc_address: null } };
+      transaction_fee: { ...SIGNED_FEES } };
     const hash = sha(JSON.stringify(content));
     world.counts.buyerTransferSignatures++;
     const signed = { content, hash, signature: { type: 'ed25519', data: `0x${world.buyer.signBytes(Buffer.from(hash)).toString('hex')}` } };
@@ -505,6 +511,7 @@ function sellerMembers(world, f, { artifactAnchor, wallet, signer }) {
   const schemaUrl = listing.offering.deliverable.schemaUrl;
   return {
     signer, now: world.clock, ...hostAuthority([buyer.claim, world.otherBuyer.claim]), artifactAnchor,
+    ...(world.journalRoom ? { walletSession: testWalletSession({ finalize: async (input) => ({ input, journalRoom: world.journalRoom(), close: async () => {} }) }).walletSession } : {}),
     agreementAnchor: { source: agreementSource, readAgreement },
     readCommitmentReceipt: Object.assign(async (commitment) => artifactAnchor.verifyReceipt({ logicalAddress: commitment.anchorReceipt.logicalAddress, artifact: commitment.record,
       artifactKind: 'FinalityCommitmentRecord', receipt: commitment.anchorReceipt,
@@ -525,8 +532,9 @@ function sellerMembers(world, f, { artifactAnchor, wallet, signer }) {
 /**
  * Builds the composed world for test `t`, with commitment on signature on both sides or neither. See the members below; every
  * process restart is in process, over the same files, and every file and server is closed and removed when `t` ends.
+ * `journalRoom()`, when given, answers the wallet journals' room the seller's session has from its next start.
  */
-export async function composedWorld(t, { commitOnSignature }) {
+export async function composedWorld(t, { commitOnSignature, journalRoom = null }) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   if (commitOnSignature) withCommitmentOnSignature(t);
@@ -536,7 +544,7 @@ export async function composedWorld(t, { commitOnSignature }) {
   let time = NOW;
   const hooks = { proofReads: [], kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [] };
   const world = {
-    commitOnSignature, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
+    commitOnSignature, journalRoom, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
     proofReads: hooks.proofReads, signatureCommitments: new Map(), kinds: hooks.kinds, stateHandlerCalls: hooks.stateHandlerCalls,
     counts: { buyerTransferSignatures: 0, sellerEvidenceSignatures: 0, challengesIssued: 0, sellerContributionSignatures: new Map() },
     clock: () => time,
@@ -642,7 +650,8 @@ export async function composedWorld(t, { commitOnSignature }) {
     const chain = world.chain.capability.chainReader();
     const shipped = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
     const challenges = { issue: (...args) => { world.counts.challengesIssued++; return shipped.issue(...args); }, verifyAndConsume: (...args) => shipped.verifyAndConsume(...args) };
-    const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal, walletFactory: world.buyerWallet.factory,
+    const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal,
+      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }),
       ...(commitOnSignature ? { onCreateAuthorized: world.buyerWallet.onCreateAuthorized } : {}) };
     const deliveryReader = clientSr2Adapter({ rpcUrl: world.chain.httpsUrl, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now, journal: clientSr2Journal() });
     const deliveryAnchor = { authority: CLIENT_AUTHORITY, writer: seller.claim,

@@ -30,11 +30,13 @@ async function assertNothingRegistered(w, { effects, snapshot }, label) {
 }
 const before = async (w) => ({ effects: w.effects(), snapshot: await w.snapshot() });
 
+const startStep = (_phase, start) => start();
+
 // A withheld Listing in this process: the world, its retained bytes, and the effects and approvals at the start.
-async function withheldListing(t, options) {
-  const w = await listingResumeWorld(t, options);
-  const outcome = await w.withhold();
-  const retained = await assertWithheld(w, outcome);
+async function withheldListing(t, options, run = startStep) {
+  const w = await run('world setup', (controls) => listingResumeWorld(t, options ?? controls));
+  const outcome = await run('withhold', (controls) => controls ? publishWithCancellableHold(w, controls) : w.withhold());
+  const retained = await run('check withheld', () => assertWithheld(w, outcome));
   return { w, outcome, retained, start: w.effects(), approvals: w.approvals() };
 }
 
@@ -49,28 +51,156 @@ test('the real Listing publisher re-held as confirmation answers leaves the sign
   assert.equal(await w.eligibility(), 'never-transmitted');
 });
 
-test('a repeated Listing resume, two concurrent Listing resumes and a resume after the resumed CREATE is included make no second broadcast: a resume while another of the same CREATE runs refuses resume_in_progress, and one after it refuses once the row is verified', async (t) => {
-  const { w, retained, start, approvals } = await withheldListing(t);
-  const first = await w.resume();
-  assertSentOnce(w, first, { retained, before: start, approvals, confirms: start.confirmTx });
-  assert.equal((await w.rows()).intent.stage, 'verified');
-  const again = await w.resume();
-  assert.deepEqual([again.code, again.error?.reason], ['not_resumable', 'already-verified'], again.error?.message);
-  assert.equal(w.node.broadcasts.length, 1, 'a repeat after inclusion makes no second broadcast');
+const OVERLAP_LIMIT_MS = 10_000;
 
-  const { hookRequest } = await calibratedPoints(t);
-  const race = await withheldListing(t);
-  let release, requests = 0, held = false;
-  const gate = new Promise((resolve) => { release = resolve; });
-  // The winner waits at the reopen hook point (its last node request before the broadcast) until the loser is queued.
-  race.w.onNode(() => (++requests === hookRequest ? (held = true, gate.then(() => undefined)) : undefined));
-  const winner = race.w.resume();
-  for (let turn = 0; turn < 500 && !held; turn++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(held, true, 'the winner reached the reopen hook point');
-  const loser = race.w.resume();
-  for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-  release();
-  const [won, lost] = await Promise.all([winner, loser]);
+// Unlike withhold(), the overlap case can end before publish() settles.
+// Only the active confirmation hook owns the hold, never a late completion.
+async function publishWithCancellableHold(w, { signal, stopped }) {
+  let armed = true, held = false;
+  function disarm() {
+    if (!armed) return;
+    armed = false;
+    w.onNode(null);
+    if (held) setPurchaseAdmission('testnet-tp1');
+  }
+  signal.addEventListener('abort', disarm, { once: true });
+  try {
+    w.onNode((message) => {
+      if (message !== 'confirmTx' || !armed || held || stopped()) return;
+      held = true;
+      setPurchaseAdmission('held');
+    });
+    return await w.publish();
+  } finally {
+    signal.removeEventListener('abort', disarm);
+    disarm();
+  }
+}
+
+// Only the calibrated request and the second resume's refusal advance the test.
+// One deadline covers the whole case, including calibration and any cleanup.
+async function concurrentResumes(t, checkRepeat) {
+  const deadline = performance.now() + OVERLAP_LIMIT_MS;
+  const controller = new AbortController();
+  const cutoff = Promise.withResolvers();
+  const timeout = Promise.withResolvers();
+  const arrived = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const calls = [];
+  const status = { winner: 'not started', loser: 'not started' };
+  let step, currentPhase, race, hookRequest, held, earlyWinner;
+  let requests = 0, released = false;
+  const pending = () => step !== undefined || Object.values(status).includes('pending');
+
+  function release() {
+    if (!race || released) return;
+    released = true;
+    race.w.onNode(null);
+    gate.resolve();
+  }
+  function stop() {
+    cutoff.resolve();
+    controller.abort();
+  }
+  const expired = () => controller.signal.aborted || t.signal.aborted || performance.now() >= deadline;
+  const controls = { signal: controller.signal, stopped: expired, checkSetup: () => check('world setup') };
+  const progress = () => [
+    `request ${requests}/${hookRequest ?? '?'} (${held?.message ?? 'not held'})`,
+    `winner ${status.winner}`, `loser ${status.loser}`,
+    `broadcasts ${race?.w.node.broadcasts.length ?? 'unknown'}`,
+  ].join(', ');
+  function check(phase) {
+    if (earlyWinner) throw earlyWinner;
+    if (expired()) {
+      const why = t.signal.aborted ? 'cancelled' : 'deadline exceeded';
+      throw new Error(`${phase}: ${why}, ${progress()}`, { cause: t.signal.reason });
+    }
+  }
+  async function run(phase, start) {
+    check(phase);
+    // Steps are sequential. Keep the current operation even if cancellation wins.
+    currentPhase = phase;
+    step = Promise.resolve(start(controls));
+    const done = () => { step = undefined; };
+    step.then(done, done);
+    const result = await Promise.race([step, cutoff.promise]);
+    check(phase);
+    return result;
+  }
+  function assertHeld(phase) {
+    check(phase);
+    assert.equal(held?.request, hookRequest, 'the winner reached the reopen hook point');
+    assert.equal(status.winner, 'pending', 'the first resume holds its reopen pass');
+    assert.equal(race.w.node.broadcasts.length, 0, 'nothing sent while the winner is held');
+  }
+  function resume(side) {
+    const call = race.w.resume();
+    calls.push(call);
+    status[side] = 'pending';
+    function record(kind, error, code) {
+      status[side] = [kind, code ?? error?.code, error?.reason].filter(Boolean).join(' ');
+      if (side === 'winner' && !released && !expired()) {
+        earlyWinner = new Error(`winner finished before release: ${progress()}`, { cause: error });
+      }
+    }
+    call.then(
+      (result) => record('fulfilled', result?.error, result?.code),
+      (error) => record('rejected', error),
+    );
+    return call;
+  }
+
+  const timer = setTimeout(() => {
+    timeout.resolve();
+    stop();
+  }, deadline - performance.now());
+  t.signal.addEventListener('abort', stop);
+  try {
+    if (checkRepeat) await checkRepeat(run);
+    ({ hookRequest } = await calibratedPoints(t, run));
+    race = await withheldListing(t, undefined, run);
+    race.w.onNode((message) => {
+      if (++requests !== hookRequest) return;
+      held = { request: requests, message };
+      arrived.resolve();
+      return gate.promise;
+    });
+
+    check('winner launch');
+    const winner = resume('winner');
+    await run('arrival', () => Promise.race([arrived.promise, winner]));
+    assertHeld('loser launch');
+    const lost = await run('refusal', () => Promise.race([resume('loser'), winner]));
+    assertHeld('release');
+    assert.equal(lost.code, 'resume_in_progress', lost.error?.message);
+    release();
+    const [won] = await run('settlement', () => Promise.all(calls));
+    check('settlement');
+    return { race, won, lost };
+  } finally {
+    release();
+    // Cancellation stops new work immediately. Only the original deadline ends the drain.
+    if (pending()) {
+      controller.abort();
+      const work = step ? [...calls, step] : calls;
+      if (performance.now() < deadline) await Promise.race([Promise.allSettled(work), timeout.promise]);
+    }
+    clearTimeout(timer);
+    t.signal.removeEventListener('abort', stop);
+    if (pending()) t.diagnostic(`cleanup at cutoff: ${currentPhase}${step ? ' pending' : ''}, ${progress()}`);
+  }
+}
+
+test('a repeated Listing resume, two concurrent Listing resumes and a resume after the resumed CREATE is included make no second broadcast: a resume while another of the same CREATE runs refuses resume_in_progress, and one after it refuses once the row is verified', async (t) => {
+  const { race, won, lost } = await concurrentResumes(t, async (run) => {
+    const { w, retained, start, approvals } = await withheldListing(t, undefined, run);
+    const first = await run('first resume', () => w.resume());
+    assertSentOnce(w, first, { retained, before: start, approvals, confirms: start.confirmTx });
+    assert.equal((await run('verified row', () => w.rows())).intent.stage, 'verified');
+    const again = await run('repeat resume', () => w.resume());
+    assert.deepEqual([again.code, again.error?.reason], ['not_resumable', 'already-verified'], again.error?.message);
+    assert.equal(w.node.broadcasts.length, 1, 'a repeat after inclusion makes no second broadcast');
+  });
   assertSentOnce(race.w, won, { retained: race.retained, before: race.start, approvals: race.approvals, confirms: race.start.confirmTx });
   assert.equal(lost.code, 'resume_in_progress', lost.error?.message);
   assert.equal(race.w.node.broadcasts.length, 1, 'one broadcast for two concurrent resumes');
@@ -152,12 +282,18 @@ test('an isolated Listing resume asks for a new approval of exactly the recorded
 });
 
 // The reopen hook point and the boundary's final stop check, found on a traced control resume of its own withheld Listing.
-async function calibratedPoints(t) {
-  const control = await withheldListing(t);
-  const trace = traceResume(control.w);
-  await trace.start();
-  assert.equal((await control.w.resume()).error, undefined, 'the control resume sends');
-  return resumePoints(trace.events);
+async function calibratedPoints(t, run = startStep) {
+  const { w } = await withheldListing(t, undefined, run);
+  try {
+    const trace = traceResume(w);
+    await run('trace baseline', () => trace.start());
+    const result = await run('control resume', () => w.resume());
+    assert.equal(result.error, undefined, 'the control resume sends');
+    return resumePoints(trace.events);
+  } finally {
+    w.onNode(null);
+    w.onStop(null);
+  }
 }
 
 test('a Listing resume refused by a purchase hold applied inside the final stopped check leaves a paired dispatch-started and dispatch-withheld history; after the hold is lifted, one explicit Listing resume sends the identical retained transaction once and passes the publisher\'s receipt and independent readback checks', async (t) => {
@@ -411,19 +547,8 @@ test('a host stop that answers stopped as the resume\'s pass opens refuses selle
 });
 
 test('a Listing resume started while another resume of the same CREATE holds its reopen pass refuses resume_in_progress and sends nothing, and the other resume sends once', async (t) => {
-  const { hookRequest } = await calibratedPoints(t);
-  const { w, retained, start, approvals } = await withheldListing(t);
-  let release, requests = 0, held = false;
-  const gate = new Promise((resolve) => { release = resolve; });
-  w.onNode(() => (++requests === hookRequest ? (held = true, gate.then(() => undefined)) : undefined));
-  const winner = w.resume();
-  for (let turn = 0; turn < 500 && !held; turn++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(held, true, 'the first resume holds its reopen pass');
-  const waiting = await w.resume();
-  assert.equal(waiting.code, 'resume_in_progress', waiting.error?.message);
-  assert.equal(w.node.broadcasts.length, 0, 'the queued resume sent nothing');
-  release();
-  assertSentOnce(w, await winner, { retained, before: start, approvals, confirms: start.confirmTx });
+  const { race: { w, retained, start, approvals }, won } = await concurrentResumes(t);
+  assertSentOnce(w, won, { retained, before: start, approvals, confirms: start.confirmTx });
 });
 
 test('an isolated Listing resume whose pass refuses before its work runs releases the new approval\'s unused hold and registers nothing', async () => {

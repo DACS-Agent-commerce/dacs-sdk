@@ -49,10 +49,10 @@ const ROOT = {
     'canonicalize', 'contentHash', 'normalizeDemAmount', 'logicalListingAddress', 'verifyComponent', 'buildUnsignedIdentityBundle', 'normalizeDemosAddress', 'fundingHelpSentence',
     'createDemDeliveryContext', 'createDemDeliveryContextRouteCaller', 'createNativeDemDeliveryCapability', 'createNativePaymentEvidenceConsumer', 'createSourceDemoSellerTransport',
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
-    'driveCompletedPublicPurchase',
-    'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId',
+    'driveCompletedPublicPurchase', 'paymentFeeCeilingOs',
+    'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId', 'agreementRequestHash',
     'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
-    'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment'],
+    'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment', 'createDelegatedPurchaseApprovalReader'],
   classes: ['NotConfiguredError', 'OutboundError', 'OperationError', 'NotWiredError', 'StaleProtocolCheck',
     'SellerRefusedError', 'SellerUnavailableError', 'SellerTlsUnusableError', 'DemosSr2BridgeError', 'DemosSr2Error', 'NetworkBindingError', 'BuyerChainReadbackUnsupported', 'WalletFormatError'],
   values: ['PURCHASE_STATE_SCHEMA', 'PURCHASE_STATUS_HELP', 'DEM_DECIMAL', 'OS_INTEGER', 'vetNotPerformedRef', 'AGREEMENT_CONTEXT_SOURCE', 'DEM_DELIVERY_CONTEXT_SOURCE',
@@ -66,7 +66,7 @@ const modules = {
   "seams/purchase-store-not-wired.mjs": "createSqlitePurchaseStore",
   "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel",
   "dacs/protocol-purchases.mjs": "createProtocolPurchases protocolView usesAgreementContext usesNativeDemDelivery StaleProtocolCheck OFFLINE_AGREEMENT_MODE isOfflineWalletAgreement readAnchorReservedWriteId",
-  "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS",
+  "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS paymentFeeCeilingOs",
   "dacs/delivery-deadline-watch.mjs": "createDeliveryDeadlineWatch",
   "dacs/wallet-transactions.mjs": "createCoordinateStore deriveStorageAddress",
   "dacs/directory.mjs": "createDirectoryClient",
@@ -81,7 +81,7 @@ const modules = {
   "dacs/native-dem-delivery-consumer.mjs": "createNativeDemDeliveryCapability",
   "dacs/source-demo-seller-transport.mjs": "createSourceDemoSellerTransport",
   "devnet-demo/commitment-consumer.mjs": "createDevnetNativeCommitmentCapability DEVNET_NATIVE_COMMITMENT_MARKER",
-  "dacs/demos-sr2-wallet-bridge.mjs": "SR2_WALLET_KIND DemosSr2BridgeError",
+  "dacs/demos-sr2-wallet-bridge.mjs": "SR2_WALLET_KIND DemosSr2BridgeError agreementRequestHash",
   "wallet/devnet-native-transport.mjs": "rpcAuthRefusal transferRefusal DEVNET_AGREEMENT_KIND DEVNET_AGREEMENT_PROFILE DEVNET_NATIVE_BINDING_PATH DEVNET_NATIVE_RPC_PATH",
   "dacs/seller-session-lifecycle.mjs": "sellerSessionTransitionState",
   "util/purchase-readback-cache.mjs": "createPurchaseReadbackCache",
@@ -104,6 +104,7 @@ const modules = {
   "host/approval-channel.mjs": "openHostApprovalChannel",
   "host/paid-send-authorizer.mjs": "createPaidSendAuthorizer",
   "host/buyer-enrollment.mjs": "openBuyerEnrollment",
+  "host/delegated-approval-reader.mjs": "createDelegatedPurchaseApprovalReader",
   "wallet/keyless-signed-relay.mjs": "createKeylessSignedRelayTransport",
   "wallet/effect-history.mjs": "withCheckedOperationHistory",
   "dacs/purchase-completion.mjs": "PURCHASE_CREATE_CHECKPOINTS",
@@ -148,7 +149,7 @@ test('the root exports no seller session key creator and no package path reaches
   }
 });
 
-test('the root exports the testnet per-write fee ceiling as the positive decimal OS amount string 18000000000', async () => {
+test('the root exports the testnet fee ceiling as the positive decimal OS amount string 18000000000', async () => {
   const { PAID_WRITE_FEE_CEILING_OS } = await import('@kynesyslabs/dacs-client');
   assert.equal(typeof PAID_WRITE_FEE_CEILING_OS, 'string');
   assert.equal(PAID_WRITE_FEE_CEILING_OS, '18000000000');
@@ -189,7 +190,7 @@ test('read-only Listing subpath exports exactly its factory and its error', asyn
 
 test('durable journal subpath exports exactly its factory, error, format, version and the wallet-lane view', async () => {
   const journal = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
-  assert.deepEqual(Object.keys(journal).sort(), ['DURABLE_WALLET_JOURNAL_FORMAT', 'DURABLE_WALLET_JOURNAL_VERSION', 'DurableWalletJournalError', 'openDurableWalletJournal', 'createWalletLaneView', 'walletLane', 'walletLaneKey'].sort());
+  assert.deepEqual(Object.keys(journal).sort(), ['DURABLE_WALLET_JOURNAL_FORMAT', 'DURABLE_WALLET_JOURNAL_VERSION', 'DurableWalletJournalError', 'openDurableWalletJournal', 'readDurableWalletJournalUsage', 'createWalletLaneView', 'walletLane', 'walletLaneKey'].sort());
   for (const name of ['createWalletLaneView', 'walletLane', 'walletLaneKey']) assert.equal(typeof journal[name], 'function');
   assert.equal(typeof journal.openDurableWalletJournal, 'function');
   assert.equal(typeof journal.DurableWalletJournalError, 'function');
@@ -224,11 +225,11 @@ test('the client manifest is public, carries the release metadata and declares t
   assert.match(client.homepage, /packages\/dacs-client#readme$/);
 });
 
-test('the client manifest declares exactly demosdk 4.0.34 and dacs-node and @scure/bip39 exact; the root import loads neither demosdk nor the loading hooks', () => {
+test('the client manifest declares exactly demosdk 4.0.35 and dacs-node and @scure/bip39 exact; the root import loads neither demosdk nor the loading hooks', () => {
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
   assert.deepEqual(Object.keys(client.dependencies).sort(), ['@kynesyslabs/dacs-node', '@kynesyslabs/demosdk', '@scure/bip39']);
-  assert.equal(client.dependencies['@kynesyslabs/demosdk'], '4.0.34');
+  assert.equal(client.dependencies['@kynesyslabs/demosdk'], '4.0.35');
   assert.equal(client.dependencies['@kynesyslabs/dacs-node'], core.version);
   assert.match(client.dependencies['@scure/bip39'], /^\d+\.\d+\.\d+$/);
   assert.deepEqual(Object.keys(client.exports), ['.', './wallet/durable-journal', './node-wallet', './substrate/demos', './purchase/evidence-recorder', './rpc-endpoint', './purchase/wallet-bridge', './wallet/effect-history', './wallet/devnet-delivery-transport', './dacs/sr2-receipts', './listing/read-only', './effect-sources', './host/verified-enrollment-reader', './host/buyer-protocol-inputs'], 'no export is added for the loading modules');
@@ -263,7 +264,7 @@ test('root import never loads SQLite', () => {
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
-// The per-write fee ceiling and the chain fee reader both purchase factories require.
+// The ceiling for one write and the purchase total and the chain fee reader both purchase factories require.
 const FEE_CEILING = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
 
 test('public refusals retain the exported error identity', async () => {

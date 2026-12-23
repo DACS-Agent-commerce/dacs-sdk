@@ -21,7 +21,8 @@ export const ok = response => ({ result: 200, response, require_reply: false, ex
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
 export function scriptedNode() {
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null };
+  // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1 };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
@@ -64,8 +65,8 @@ export function scriptedNode() {
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
       else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-      else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 }) : { result: 400, response: 'error' };
+      else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: node.blockOf(node.applied.get(data.hash)) }) : { result: 400, response: 'error' };
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));

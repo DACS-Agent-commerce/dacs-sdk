@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import {
+  DacsError,
   canonicalWalletSpendWalletV1,
   captureWalletSpendPolicyV1,
   resumeWalletSpendAuthorityOperationV1,
@@ -114,6 +115,17 @@ export interface DacsWalletSpendRemoteOperationStoreV1 {
     operationId: string;
     requestHash: string;
     response: Readonly<RemoteResponse>;
+  }>): Promise<void>;
+  /**
+   * Reports a run that ended without a response. `refused` means the wallet
+   * authority refused the operation and changed nothing; otherwise the outcome
+   * is unknown. A store without this method keeps both as unresolved.
+   */
+  failed?(input: Readonly<{
+    roleId: string;
+    operationId: string;
+    requestHash: string;
+    refused: boolean;
   }>): Promise<void>;
 }
 
@@ -1182,6 +1194,19 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
   };
 }
 
+/** The wallet authority refused an operation, so nothing changed. */
+class RefusedOperationError extends Error {}
+
+/** The authority raises `DacsError` only before it commits; any other failure may follow a commit. */
+async function namingRefusals<T>(operation: Promise<T>): Promise<T> {
+  try {
+    return await operation;
+  } catch (error) {
+    if (error instanceof DacsError) throw new RefusedOperationError(error.message, { cause: error });
+    throw error;
+  }
+}
+
 /** V2-only funded service boundary with required current-head attestation. */
 export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
   authenticate(token: string): Promise<string | null> | string | null;
@@ -1283,27 +1308,27 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
       status = result as Readonly<WalletSpendStatusV1>;
     } else if (body.operation === "reserve") {
       if (!exact(payload, ["reservation", "options"])) throw new Error("request-shape");
-      result = serializeClaim(await authority.reserve(
+      result = serializeClaim(await namingRefusals(authority.reserve(
         payload.reservation as Readonly<WalletSpendReservationV1>,
         payload.options as Readonly<{ operatorApproval?: string }>,
-      ));
+      )));
     } else if (body.operation === "reconcile") {
       if (!exact(payload, ["reservation", "observation"])) throw new Error("request-shape");
-      result = await authority.reconcile(
+      result = await namingRefusals(authority.reconcile(
         payload.reservation as Readonly<WalletSpendReservationV1>,
         payload.observation as Readonly<WalletSpendRecoveryObservationV1>,
-      );
+      ));
     } else {
       const expected = body.operation === "settle" ? ["permit", "observation"] : ["permit"];
       if (!exact(payload, expected)) throw new Error("request-shape");
       const retained = permitData(payload.permit);
-      await resumeWalletSpendAuthorityOperationV1(authority, {
+      await namingRefusals(resumeWalletSpendAuthorityOperationV1(authority, {
         operation: body.operation,
         permit: retained,
         ...(body.operation === "settle"
           ? { observation: payload.observation as WalletSpendAuthorityReplayV1["observation"] }
           : {}),
-      });
+      }));
       result = null;
     }
     return currentResponse(resolved, body, requestHash, result, status);
@@ -1397,6 +1422,10 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
     } catch (error) {
       const recovered = await reloadCompletedResponse(roleId, body, requestHash);
       if (recovered !== undefined) return recovered;
+      await input.operations.failed?.({
+        roleId, operationId: body.operationId, requestHash,
+        refused: error instanceof RefusedOperationError,
+      });
       throw error;
     }
     const completed = await reloadCompletedResponse(roleId, body, requestHash);

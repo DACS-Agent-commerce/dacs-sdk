@@ -60,7 +60,10 @@ function isUtcTime(text) {
   const match = typeof text === 'string' ? UTC_TIME.exec(text) : null;
   if (!match) return false;
   const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
-  const time = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  // setUTCFullYear takes the year literally; Date.UTC would map years 0-99 onto 1900-1999.
+  const time = new Date(0);
+  time.setUTCFullYear(year, month - 1, day);
+  time.setUTCHours(hour, minute, second, 0);
   return time.getUTCFullYear() === year && time.getUTCMonth() === month - 1 && time.getUTCDate() === day
     && time.getUTCHours() === hour && time.getUTCMinutes() === minute && time.getUTCSeconds() === second;
 }

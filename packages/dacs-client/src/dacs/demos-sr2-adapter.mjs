@@ -30,7 +30,14 @@ import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
 // The reply limit of each source read made under a caller's `signal`, enforced before the reply is decoded.
 const SIGNALLED_REPLY_MAX_BYTES = 1048576;
-// Terminal stage for an explicitly denied, provably unsigned handoff only.
+// Plans with this version save and read back the issued stage before either handoff returns.
+const HANDOFF_MARK = 1;
+const PURCHASE_ENDED = 'purchase-ended-before-handoff';
+// The handoff was issued to the host, whose own record proves the request never left it.
+const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
+// The wallet refused the write in the call that handed it over, before its key was called.
+const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
+// Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -184,6 +191,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const sourceInputs=(raw)=>{const i=inputs(raw);i.metadata.networkBinding=clone(sourceCapability.transportBinding);return i;};
   const walletKey = (writer) => canonicalize([scope, writer]);
   const ownRecords = async () => (await journal.records()).filter((r) => r.scope === scope);
+  const holdsLane = (record, writer) => record.writer === writer && !['verified', DENIED_UNSIGNED].includes(record.stage);
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
     await journal.put(record);
@@ -427,7 +435,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         await persist(complete);
         return descriptor(complete);
       }
-      if ((await ownRecords()).some((r) => r.writer === requested.writer && !['verified', DENIED_UNSIGNED].includes(r.stage))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
+      if ((await ownRecords()).some((r) => holdsLane(r, requested.writer))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
       const current = await nodeCall('getAddressNonce', { address: requested.owner });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
@@ -440,9 +448,46 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       payload.content.from_ed25519_address = requested.owner;
       const authorizationMessage = sha256Hex(JSON.stringify(payload.content));
       const record = { ...requested, scope, planId: exactHash([scope, requested.writer, requested.logicalAddress]), nativeAddress, nonce,
-        stage: 'prepared', payload, authorizationMessage,...({evidenceMode:mode}) };
+        stage: 'prepared', handoffMark: HANDOFF_MARK, payload, authorizationMessage,...({evidenceMode:mode}) };
       await persist(record);
       return descriptor(record);
+    });
+  }
+
+  // Under the handoff lock, record non-issuance before releasing the lane. A retry can finish either step.
+  // With `hostRecord`, `recordNotIssued` gets the plan of an issued handoff and must throw unless the host's record proves it unfetched.
+  // A plan its own refused call already retired is kept as it is; the answer still needs every other condition, on each call.
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, recordNotIssued, hostRecord = false }) {
+    return journal.withWalletLock(walletKey(writer), async () => {
+      const planId = exactHash([scope, writer, logicalAddress]);
+      const current = await journal.get(planId);
+      if (!current || current.scope !== scope || current.planId !== planId || current.writer !== writer
+        || current.owner !== addressForClaim(writer) || current.logicalAddress !== logicalAddress
+        || current.artifactKind !== 'Agreement' || current.hash !== agreementHash
+        || !object(current.artifact) || contentHash(current.artifact) !== agreementHash) {
+        reject('agreement_plan_missing', 'no matching Agreement plan for this wallet');
+      }
+      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED].includes(current.retirement?.reason)) return { retired: true };
+      const heldByHost = hostRecord && current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create'
+        && !('authorizedTransaction' in current);
+      const refused = current.stage === DENIED_UNSIGNED && current.retirement?.reason === REFUSED_BEFORE_SIGNATURE && !('authorizedTransaction' in current);
+      if (!heldByHost && !refused && (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
+        || 'authorizationProfile' in current || 'authorizedTransaction' in current)) {
+        reject('agreement_handoff_issued', 'the Agreement handoff has already been issued');
+      }
+      if ((!heldByHost && !refused && current.stage !== 'prepared') || current.handoffMark !== HANDOFF_MARK) {
+        reject('agreement_handoff_unproven', 'the saved plan cannot prove that no handoff was issued');
+      }
+      const record = await walletRecord(current.owner);
+      if (record?.approved?.logicalAddress === logicalAddress || record?.signedTransaction?.content?.to === current.nativeAddress) {
+        reject('agreement_signed_record_present', 'the wallet holds a record for this Agreement');
+      }
+      const open = async () => (await ownRecords()).filter(plan => holdsLane(plan, writer));
+      if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
+      recordNotIssued(heldByHost ? clone(current) : undefined, refused);
+      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason: heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED } });
+      if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
+      return { retired: true };
     });
   }
 
@@ -457,8 +502,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce)) reject('indeterminate', 'account nonce is unavailable');
       if (nonce + 1 !== current.nonce) reject('stale-plan', 'wallet nonce changed after planning');
-      // Persist before returning. Unknown outcomes remain fenced forever until
-      // authenticated readback; there is no reset/re-send method here.
+      // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
       current.stage = 'handoff-issued';
       await persist(current);
       return { ...descriptor(current), request: { method: 'sign', params: [current.authorizationMessage] },
@@ -508,8 +552,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // artifact, its kind, delivery scope or content hash. Anything else that
   // depends on a node answer is `indeterminate`: a node answer that does not
   // authenticate or is missing or unconfirmed, another chain identity, block
-  // facts that differ from the receipt, an observation time before the
-  // containing block, a local fault, or any foreign error.
+  // facts that differ from the receipt, a local fault, or any foreign error.
   async function checkReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact), signedProjection }) {
     const unestablished = { verdict: 'indeterminate' };
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
@@ -524,11 +567,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
     if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
     if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
-    // No observation precedes the block that included the CREATE.
-    if (receipt.observedAt < record.demosEvidence.blockTimestamp) return unestablished;
     // observedAt is the original observation, not this reauthentication's
     // wall clock: only a copy's observation time changes. Every other field
-    // must match fresh inclusion/native facts.
+    // must match fresh inclusion/native facts. It is the reader's own clock,
+    // which can be behind the chain, so it is not compared with the block's time.
     const evidence = { ...record.demosEvidence, nativeRead: { ...record.demosEvidence.nativeRead, observedAt: receipt.observedAt } };
     if (!demosWriteEvidenceBindsReceiptContent(evidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
     // The rest of the receipt (block, proof hashes, nonce) is compared with
@@ -564,7 +606,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // authorizer is unchanged; it never accepts SDK-added fields implicitly.
   // With `issue` false it is a read-only preview: the same checks and payload,
   // nothing persisted, and the plan stays prepared.
-  async function storageAnchorHandoff({ planId, walletAddress, network }, issue) {
+  // `claim(handoff)`, when given, is the caller's synchronous last decision on
+  // the exact handoff, under the lane lock and after every other check: a throw
+  // there issues nothing.
+  async function storageAnchorHandoff({ planId, walletAddress, network }, issue, claim) {
     if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) reject('invalid', 'an explicit fixture network label is required');
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
@@ -579,14 +624,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if(sourceCapability && network!==sourceCapability.pins.network) reject('invalid-chain','the CREATE network differs from the opaque source capability');
       current.payload.content.chainIdentity = expectedIdentity;
       current.authorizationProfile = 'embedded-storage-anchor-create';
+      const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
+        claim?.(handoff());
+        // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
         current.stage = 'handoff-issued';
         await persist(current);
       }
-      return { ...descriptor(current), unsignedTransaction: clone(current.payload) };
+      return handoff();
     });
   }
-  const takeStorageAnchorHandoff = (request) => storageAnchorHandoff(request, true);
+  const takeStorageAnchorHandoff = (request, claim) => storageAnchorHandoff(request, true, claim);
   const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
 
   // The caller must supply the exact signed/approved envelope retained by the
@@ -620,7 +668,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
 
   // Terminal retirement of one explicitly denied, never-authorized embedded
-  // handoff. Under the writer's lane lock it requires: the exact retained plan
+  // handoff; `refusedInCall` says that the call which issued it saw the refusal. Under the writer's lane lock it requires: the exact retained plan
   // at `handoff-issued` with no adopted authorization, the caller's proof that
   // no signed wallet record exists for it (read inside this lock), an empty
   // exact name index for its program, and an account nonce that has not
@@ -628,7 +676,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // never both apply). Any
   // other state, or any unavailable observation, rejects and stays fenced. The
   // record is kept (never deleted) and can never issue, adopt or write again.
-  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned }) {
+  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned, refusedInCall = false }) {
     if (typeof provesUnsigned !== 'function') reject('invalid', 'an unsigned-lane proof is required');
     return journal.withWalletLock(walletKey(writer), async () => {
       const current = await retained(logicalAddress, writer);
@@ -642,12 +690,22 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       current.stage = DENIED_UNSIGNED;
-      current.retirement = { reason: 'explicit-wallet-denial-without-signed-record', observedAccountNonce: nonce };
+      current.retirement = { reason: refusedInCall ? REFUSED_BEFORE_SIGNATURE : 'explicit-wallet-denial-without-signed-record', observedAccountNonce: nonce };
       await persist(current);
       return descriptor(current);
     });
   }
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt,
+  // The retained plan `planId` when it is exactly this CREATE, or null. It never plans.
+  async function retainedPlan(planId, input) {
+    const wanted = { ...sourceInputs(input), scope }, saved = await journal.get(planId);
+    return saved && ['scope', 'writer', 'logicalAddress', 'hash', 'envelopeHash', 'artifactKind'].every((name) => saved[name] === wanted[name]) ? descriptor(saved) : null;
+  }
+
+  // This writer's Agreement plans still prepared, as they stand under the lane lock. Whether one may be retired is retireUnsentPlan's decision.
+  const preparedPlans = (writer) => journal.withWalletLock(walletKey(writer), async () =>
+    (await ownRecords()).filter((plan) => plan.writer === writer && plan.artifactKind === 'Agreement' && plan.stage === 'prepared').map(clone));
+
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

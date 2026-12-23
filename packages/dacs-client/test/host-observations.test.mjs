@@ -273,7 +273,7 @@ for (const [label, unverified] of [
   ['pending', w => { w.chain.observeTransfer = async () => ({ status: 'pending' }); }],
   ['unavailable', w => { w.chain.observeTransfer = async () => { throw new Error('TEST-down'); }; }],
   ['body unavailable', w => { w.chain.getTransaction = async () => { throw new Error('TEST-body-down'); }; }],
-  ['body hash differs', w => { w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, nonce: 7 } }); }],
+  ['body hash differs', w => { w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } }); }],
 ]) {
   test(`re-reporting an unproven mismatch's hash on an unverified read (${label}) leaves the approved payment's hash reportable`, async t => {
     const w = world(t, WRONG_AMOUNT);
@@ -283,7 +283,7 @@ for (const [label, unverified] of [
     assert.notEqual(again.verification.outcome, 'mismatch_unproven');
     assert.notEqual(w.coordinates.get(w.op.id).observation?.slotConsumedCarried, true);
     w.chain.observeTransfer = async () => ({ ...INCLUDED, txHash: PAYMENT_HASH });
-    w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, nonce: 7 } });
+    w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } });
     const paid = await w.purchases.verifyDeal({ accountId: w.op.accountId, operationId: w.op.id, txHash: PAYMENT_HASH });
     assert.equal(paid.verification.outcome, 'verified');
     assert.equal(paid.operation.status, 'settled_verified');

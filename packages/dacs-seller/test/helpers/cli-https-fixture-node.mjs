@@ -17,18 +17,16 @@ import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
+import { recordedNetworkInfo } from './recorded-testnet-node.mjs';
 import { replayNode, T0 } from './seller-node-wallet-world.mjs';
 import { hasExactFields } from './seller-user-child.mjs';
 
-const { QUALIFIED_NODE_BUILDS } = await import('../../src/devnet-demo/deployment-qualification.mjs');
 const { LISTING_HISTORY_SCAN_LIMIT } = await import('../../src/cli/listing-publication-record.mjs');
 const { logicalListingAddress } = await import('../../src/dacs/listing.mjs');
 const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
 const { deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
 
 const APPROVED_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-// The reviewed node build of the approved chain, whose `reportedVersion` the fixture's getNetworkInfo reports.
-const REVIEWED_NODE_BUILD = QUALIFIED_NODE_BUILDS.find((build) => build.chainIdentity === APPROVED_CHAIN);
 // The history scanner reads one page of its bound plus one, from the start.
 const HISTORY_PAGE = Object.freeze({ offset: 0, limit: LISTING_HISTORY_SCAN_LIMIT + 1 });
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -262,7 +260,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     getParticipantEnrollmentProof: (data) => signFixtureEnrollmentAnswer(data),
     getNetworkInfo: async (data, scripted) => {
       const base = await (await scripted()).json();
-      return rpc({ ...base.response, nodeVersion: { version: REVIEWED_NODE_BUILD.reportedVersion } });
+      return rpc({ ...base.response, nodeVersion: recordedNetworkInfo().nodeVersion });
     },
   };
 

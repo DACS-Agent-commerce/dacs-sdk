@@ -9,8 +9,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,12 +23,13 @@ import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 // Registered before the composition module is first imported, as cli-start-factory.test.mjs does.
 installFactoryStandIns();
 
-const { runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { readRecords, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { commandWorld } = await import('./helpers/listing-publish-command-world.mjs');
 const { writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { approvalPaths } = await import('../src/cli/approval-files.mjs');
 const { parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../src/cli/config.mjs');
+const { appendApprovalLedgerLine } = await import('../src/devnet-demo/approval-ledger-append.mjs');
 const { SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
@@ -48,9 +50,10 @@ const nullApproval = (config) => ({ ...config, sellerApproval: null });
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const ledgerPath = (world) => join(world.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
-const ledgerLines = (world) => (existsSync(ledgerPath(world)) ? readFileSync(ledgerPath(world), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
-const policyLines = (world) => ledgerLines(world).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === 'policy');
-const manualLines = (world) => ledgerLines(world).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === undefined);
+// The ledger's lines, each whole. A read that can meet a child's append in progress passes 'live', which leaves out the unfinished line.
+const ledgerLines = (world, phase = 'final') => (existsSync(ledgerPath(world)) ? readRecords(ledgerPath(world), phase) : []);
+const policyLines = (world, phase) => ledgerLines(world, phase).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === 'policy');
+const manualLines = (world, phase) => ledgerLines(world, phase).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === undefined);
 const signLines = (world) => ledgerLines(world).filter((line) => line.format === SIGN_FORMAT);
 // The transactions the child broadcast to the fixture node: a write is sent only once signed.
 const sentWrites = (world) => world.node.broadcasts;
@@ -96,6 +99,29 @@ function assertManualLine(line, { attemptId = undefined } = {}) {
   assert.ok(Number.isSafeInteger(line.recordedAt), 'recorded when decided');
   if (attemptId !== undefined) assert.equal(line.attemptId, attemptId);
 }
+
+test('a ledger read during an append leaves out the unfinished line, and a whole read refuses it', (t) => {
+  const world = { dataDirectory: mkdtempSync(join(tmpdir(), 'TEST-unfinished-line-')) }, { writeSync } = fs;
+  const append = (approvalHash) => appendApprovalLedgerLine(ledgerPath(world), { format: DECISION_FORMAT, approvalHash });
+  const hashes = (phase) => manualLines(world, phase).map(({ approvalHash }) => approvalHash);
+  const restore = () => { fs.writeSync = writeSync; syncBuiltinESMExports(); };
+  t.after(() => { restore(); rmSync(world.dataDirectory, { recursive: true, force: true }); });
+  append('TEST-first');
+  // The second line's first write stops half-way, and the ledger is read before the rest follows.
+  let reads = 0;
+  fs.writeSync = (descriptor, bytes, offset, length) => {
+    if (offset === 0) return writeSync(descriptor, bytes, offset, Math.floor(length / 2));
+    assert.deepEqual(hashes('live'), ['TEST-first']);
+    assert.throws(() => hashes('final'), /final line 2: unterminated record/);
+    reads += 1;
+    return writeSync(descriptor, bytes, offset, length);
+  };
+  syncBuiltinESMExports();
+  append('TEST-second');
+  restore();
+  assert.equal(reads, 1, 'the ledger was read once inside the append');
+  assert.deepEqual([hashes('live'), hashes('final')], [['TEST-first', 'TEST-second'], ['TEST-first', 'TEST-second']], 'the finished line is read');
+});
 
 test('seller.json null approval resolves seller policy defaults before any effect and the factory uses one policy mode', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
   const world = await startChildWorld(t, { config: nullApproval });
@@ -150,8 +176,9 @@ test('noninteractive manual approval uses the seller approval channel and return
   assert.notEqual(approved, declined, 'two concurrent asks, each for its own bytes');
   await answer(world, 'approve', approved);
   await answer(world, 'decline', declined);
+  const decisions = (phase) => manualLines(world, phase).filter((line) => [approved, declined].includes(line.approvalHash));
   const decided = await eventually(() => {
-    const lines = manualLines(world).filter((line) => [approved, declined].includes(line.approvalHash));
+    const lines = decisions('live');
     return lines.length === 2 && lines;
   }, 'both manual decisions');
   assert.deepEqual(Object.fromEntries(decided.map((line) => [line.approvalHash, line.decision])), { [approved]: 'approved', [declined]: 'rejected' },
@@ -159,6 +186,7 @@ test('noninteractive manual approval uses the seller approval channel and return
   for (const line of decided) assertManualLine(line);
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
+  assert.deepEqual(decisions('final'), decided, 'the whole ledger holds the same two decisions');
 });
 
 test('a held policy write reaches one exact public manual ask and one attempt decision', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
@@ -167,15 +195,15 @@ test('a held policy write reaches one exact public manual ask and one attempt de
   await requestContext(buyer, HELD_JOB);
   const ask = await child.recorded('manualAsk');
   await answer(world, 'approve', ask.approvalHash);
-  const [decision] = await eventually(() => manualLines(world).length > 0 && manualLines(world), 'the manual decision');
-  const holds = policyLines(world).filter((line) => line.policyReason === 'seller-record-missing');
+  const [decision] = await eventually(() => manualLines(world, 'live').length > 0 && manualLines(world, 'live'), 'the manual decision');
+  const holds = policyLines(world, 'live').filter((line) => line.policyReason === 'seller-record-missing');
   assert.equal(holds.length, 1, 'one hold line');
   const [hold] = holds;
   assertManualLine(decision, { attemptId: hold.attemptId });
   assert.deepEqual([decision.approvalHash, decision.requestBytes, decision.decision], [hold.approvalHash, hold.requestBytes, 'approved'], 'the decision is for the held bytes');
-  assert.equal(manualLines(world).length, 1, 'one manual decision');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
+  assert.equal(manualLines(world).length, 1, 'one manual decision in the whole ledger');
 });
 
 test('a switched-off public write has no line and a non-waivable policy refusal has no ask', { timeout: CHILD_TIMEOUT_MS }, async (t) => {

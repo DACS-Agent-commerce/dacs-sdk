@@ -142,7 +142,8 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
   it.each([
     ["confirmed", "7", "completed"],
     ["confirmed", "8", "operator-action"],
-    ["confirmed", undefined, "operator-action"],
+    // A number that can't be read says nothing about the payment, so the buyer reads again.
+    ["confirmed", undefined, "indeterminate"],
     ["included", "7", "indeterminate"],
     ["finalized", "7", "indeterminate"],
     ["failed", "7", "operator-action"],
@@ -158,6 +159,7 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
             type: "native",
             ...(nonce === undefined ? {} : { nonce }),
             from: payment.payer,
+            from_ed25519_address: payment.payer,
             to: payment.payee,
             amount: payment.amountOs,
             data: ["native", {
@@ -189,7 +191,8 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
       } });
     } else {
       expect(result).not.toHaveProperty("settlement");
-      expect(result).toHaveProperty("reasonCode", status === "indeterminate"
+      expect(result).toHaveProperty("reasonCode", nonce === undefined
+        ? "pay-dem-prepared-transfer-pending" : status === "indeterminate"
         ? "pay-dem-chain-execution-unconfirmed" : nonce === "8"
           ? "pay-dem-chain-observation-conflict" : "pay-dem-prepared-transfer-invalid");
     }
@@ -220,42 +223,22 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
     });
   });
 
-  it("asks for a release only after the account nonce is past the prepared nonce", async () => {
-    const pending = { status: "indeterminate", reasonCode: "pay-dem-prepared-transfer-pending" };
+  it("keeps a transfer that is not found pending on every read", async () => {
     const notFound = vi.fn(async () => ({ status: "not-found" as const, reason: "not indexed" }));
-    const readAccountNonce = vi.fn<() => Promise<number>>();
-    const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1(notFound, readAccountNonce);
-
-    for (const accountNonce of [prepared.nonce - 1, prepared.nonce]) {
-      readAccountNonce.mockResolvedValueOnce(accountNonce);
-      await expect(reconcile({ payment, prepared, fence } as never)).resolves.toEqual(pending);
+    const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1(notFound);
+    for (let read = 0; read < 3; read += 1) {
+      await expect(reconcile({ payment, prepared, fence } as never))
+        .resolves.toEqual({ status: "indeterminate", reasonCode: "pay-dem-prepared-transfer-pending" });
     }
-    readAccountNonce.mockResolvedValueOnce(prepared.nonce + 1);
+  });
+
+  it.each([
+    { status: "failed" as const, reason: "transaction state is failed" },
+    { status: "invalid" as const, reason: "failed record" },
+  ])("stops a transfer observed as $status for an operator", async (observation) => {
+    const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1(async () => observation);
     await expect(reconcile({ payment, prepared, fence } as never))
-      .resolves.toEqual({ status: "absent", absenceProofHash: prepared.txHash });
-    readAccountNonce.mockRejectedValueOnce(new Error("wallet-spend-demos-rpc-deadline-exceeded"));
-    await expect(reconcile({ payment, prepared, fence } as never)).resolves.toEqual(pending);
-
-    // Without the reader, a missing transfer stays pending whatever the nonce.
-    await expect(createDacsFixedPricePayDemBuyerReconciliationV1(notFound)({ payment, prepared, fence } as never))
-      .resolves.toEqual(pending);
-
-    // Every other observation answers as before and never reads the nonce.
-    readAccountNonce.mockClear();
-    const otherObservations = [
-      { status: "failed" as const, reason: "transaction state is failed" },
-      { status: "invalid" as const, reason: "failed record" },
-      { status: "included" as const, execution: "executed" as const, nonce: prepared.nonce, txHash: prepared.txHash,
-        payer: payment.payer, payee: payment.payee, amountOs: payment.amountOs, blockNumber: 42, includedAt: 1_000 },
-    ];
-    for (const observation of otherObservations) {
-      const answer = await createDacsFixedPricePayDemBuyerReconciliationV1(async () => observation, readAccountNonce)(
-        { payment, prepared, fence } as never,
-      );
-      expect(answer.status).not.toBe("absent");
-    }
-    await expect(reconcile({ payment, fence } as never)).resolves.toMatchObject({ status: "operator-action" });
-    expect(readAccountNonce).not.toHaveBeenCalled();
+      .resolves.toEqual({ status: "operator-action", reasonCode: "pay-dem-prepared-transfer-invalid" });
   });
 
   it("fails closed when the observed transfer tuple differs", async () => {
