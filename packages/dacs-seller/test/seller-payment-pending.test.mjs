@@ -17,7 +17,7 @@ import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.m
 const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 
 // The seller's own effects; the world counts the buyer's transfer only once a block holds it.
-const sellerEffects = (w) => { const { transfers: _transfers, ...own } = w.effects(); return own; };
+const sellerEffects = (w) => { const own = { ...w.effects() }; delete own.transfers; return own; };
 const NONE = Object.freeze({ evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
 // A world whose buyer's transfer the node holds in no block yet. `mining()` starts the blocks and keeps making them, so the payment is
 // shown as executed and the seller's own CREATEs land. A block shows whole seconds, so the clock first moves to one: no block is then

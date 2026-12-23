@@ -135,7 +135,8 @@ test('a paid order whose saved commands are full sends nothing, stays open and s
     assertPaidAndOpen(b, p, 'the total is full');
   }
   // One command fits again; the total is full while it is in flight, and its answer is taken.
-  const { [added.at(-1)]: _removed, ...kept } = protocolOf(b, p).sellerRequests;
+  const kept = { ...protocolOf(b, p).sellerRequests };
+  delete kept[added.at(-1)];
   b.seedProtocol(p.id, { sellerRequests: kept });
   const held = b.holdNext(PAYMENTS), asking = p.call('protocolRecheck');
   await held.reached;
@@ -149,7 +150,8 @@ test('a paid order whose saved commands are full sends nothing, stays open and s
 
 test('a paid order saved with such an answer before the times of its sends were kept is asked again at the next check', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, 503, 'operation_uncertain'));
-  const [[firstId, first]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), { sentAt: _sentAt, ...stored } = sellerRequests[sessionRequestKey(firstId)];
+  const [[firstId, first]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), stored = { ...sellerRequests[sessionRequestKey(firstId)] };
+  delete stored.sentAt;
   b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [sessionRequestKey(firstId)]: stored } });
   b.restart();
   await p.call('protocolRecheck');
