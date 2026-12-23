@@ -1,6 +1,7 @@
 // A separate opener of the purchase database and wallet journal. A first message names the stores and it answers `ready`; a second starts
-// its one call on them. It then closes the stores and waits for the next pair of messages. `mode` is `retire` (the default), `end`
-// (cancels the purchase, then frees its wallet from the host's delivery record) or `fetch` (the host hands the request out).
+// its one call on them. It then closes the stores and waits for the next pair of messages. `mode` is `retire` (the default), `cancel`
+// (cancels the purchase), `end` (cancels it, then frees its wallet from the host's delivery record) or `fetch` (the host hands the
+// request out).
 import { setPurchaseAdmission, T0 } from './tp1-node-fixture.mjs';
 import { openDatabase, transaction, isUniqueViolation } from './purchase-integrity-database.mjs';
 import { createOperationStore } from './purchase-integrity-operations.mjs';
@@ -19,10 +20,10 @@ function openStores({ path, dbPath, expected, lockTimeoutMs, request, mode = 're
   const durable = openDurableWalletJournal({ path, mode: 'open', lockTimeoutMs });
   let writes = 0;
   const journal = { ...durable, put: (key, value) => { writes++; return durable.put(key, value); } };
-  const offline = () => { throw new Error('retirement reached the wallet or node'); };
+  const offline = () => { throw new Error(mode + ' reached the wallet or node'); };
   const transportOwner = { acquireConnectionFence: offline, getContext: offline };
   const sourceCapability = createDevnetAgreementTransport({ expected, transportOwner, journal, fetchImpl: offline, boundary: readOnlyBoundary });
-  const delivery = mode === 'retire' ? null : hostDelivery({ db });
+  const delivery = mode === 'retire' || mode === 'cancel' ? null : hostDelivery({ db });
   const walletAgreement = { network: expected.network, rpcUrl: expected.endpoint, journal, sourceCapability, bridgeFor: offline,
     ...(delivery ? { readAgreementDelivery: delivery.read } : {}) };
   const ops = createOperationStore({ db, handoffSecret: 'TEST'.repeat(10), now: () => T0 });
@@ -32,6 +33,7 @@ function openStores({ path, dbPath, expected, lockTimeoutMs, request, mode = 're
   const service = createPurchaseService({ ...shared, protocol, config: {}, purposes: { APPROVE_PURCHASE: 'TEST' } });
   const calls = {
     retire: async () => ({ answer: await service.retireUnsentAgreementPlan(request), writes }),
+    cancel: async () => ({ answer: await service.cancel(request), writes }),
     end: async () => { await service.cancel(request); await service.retireUnsentAgreementPlan(request); return { won: true }; },
     fetch: async () => { delivery.fetch(request.operationId); return { won: true }; },
   };

@@ -606,7 +606,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // authorizer is unchanged; it never accepts SDK-added fields implicitly.
   // With `issue` false it is a read-only preview: the same checks and payload,
   // nothing persisted, and the plan stays prepared.
-  async function storageAnchorHandoff({ planId, walletAddress, network }, issue) {
+  // `claim(handoff)`, when given, is the caller's synchronous last decision on
+  // the exact handoff, under the lane lock and after every other check: a throw
+  // there issues nothing.
+  async function storageAnchorHandoff({ planId, walletAddress, network }, issue, claim) {
     if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) reject('invalid', 'an explicit fixture network label is required');
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
@@ -621,15 +624,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if(sourceCapability && network!==sourceCapability.pins.network) reject('invalid-chain','the CREATE network differs from the opaque source capability');
       current.payload.content.chainIdentity = expectedIdentity;
       current.authorizationProfile = 'embedded-storage-anchor-create';
+      const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
+        claim?.(handoff());
         // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
         current.stage = 'handoff-issued';
         await persist(current);
       }
-      return { ...descriptor(current), unsignedTransaction: clone(current.payload) };
+      return handoff();
     });
   }
-  const takeStorageAnchorHandoff = (request) => storageAnchorHandoff(request, true);
+  const takeStorageAnchorHandoff = (request, claim) => storageAnchorHandoff(request, true, claim);
   const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
 
   // The caller must supply the exact signed/approved envelope retained by the
@@ -691,6 +696,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, read, recheck, write, verifyReceipt,
+  // The retained plan `planId` when it is exactly this CREATE, or null. It never plans.
+  async function retainedPlan(planId, input) {
+    const wanted = { ...sourceInputs(input), scope }, saved = await journal.get(planId);
+    return saved && ['scope', 'writer', 'logicalAddress', 'hash', 'envelopeHash', 'artifactKind'].every((name) => saved[name] === wanted[name]) ? descriptor(saved) : null;
+  }
+
+  // This writer's Agreement plans still prepared, as they stand under the lane lock. Whether one may be retired is retireUnsentPlan's decision.
+  const preparedPlans = (writer) => journal.withWalletLock(walletKey(writer), async () =>
+    (await ownRecords()).filter((plan) => plan.writer === writer && plan.artifactKind === 'Agreement' && plan.stage === 'prepared').map(clone));
+
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

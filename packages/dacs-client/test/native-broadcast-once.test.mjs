@@ -153,6 +153,31 @@ test('an accepted native send is broadcast once; its lane stays readback-only ac
  assert.deepEqual(w.node.broadcasts,[hash]);assert.equal(w.count('sign'),1);
 });
 
+test('reading an older payment back, also after a restart, leaves the wallet on the newer one, which is not sent again',async t=>{
+ const w=await world(t),first=await w.send();
+ const readFirst=()=>w.wallet.request({method:'readNativeTransfer',params:[{hash:first.data.hash}]});
+ const {receipt}=(await readFirst()).data;
+ assert.equal(receipt.hash,first.data.hash);
+ const second=buildNativeTransferPayload({from:w.address,to:PAYEE,amountOs:'1500000000',nonce:2,timestamp:Date.now(),encoding:'os-string'});
+ const sendSecond=()=>w.wallet.request({method:'sendTransaction',params:[second]});
+ const sent=await sendSecond();
+ assert.equal(sent.success,true,JSON.stringify(sent));
+ const lane=await w.lane();
+ assert.equal(lane.hash,sent.data.hash);
+ assert.equal(lane.stage,'broadcast-accepted');
+ for(const restart of [false,true]){
+  if(restart)await w.restart();
+  assert.deepEqual((await readFirst()).data.receipt,receipt);
+  assert.deepEqual(await w.lane(),lane);
+  const again=await sendSecond();
+  assert.equal(again.error.code,'outcome_unknown',JSON.stringify(again));
+  assert.equal(again.data.hash,sent.data.hash);
+ }
+ assert.deepEqual(w.node.broadcasts,[first.data.hash,sent.data.hash]);
+ assert.equal(w.approvals.length,2);
+ assert.equal(w.count('sign'),2);
+});
+
 test('a native send keeps no reference block on its lane row, its result or its pending readback',async t=>{
  const w=await world(t),sent=await w.send();
  assert.equal(sent.success,true,JSON.stringify(sent));

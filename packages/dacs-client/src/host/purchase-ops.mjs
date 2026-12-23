@@ -36,6 +36,20 @@ function checkOptions(handoffSecret, handoffTtlMs) {
   if (!Number.isSafeInteger(handoffTtlMs) || handoffTtlMs < 1) throw new TypeError('handoff_ttl_invalid');
 }
 
+/**
+ * The clock approvals expire on: the later of the service clock `now()` and the wall clock. The wall clock is read directly, as for
+ * handoff expiry, so an injected clock cannot hold an elapsed approval open.
+ */
+export const expiryClock = (now) => Math.max(now(), Date.now());
+
+/** Whether `operation` waits in an approval window that has passed; reaching the exact expiry counts as passed. */
+export const approvalWindowElapsed = (operation, now) => (operation.status === 'awaiting_approval' || operation.status === 'agreement_pending')
+  && Date.parse(operation.expiresAt) <= expiryClock(now);
+
+/** Saves the expiry of an operation whose approval window has passed and returns it; any other operation is returned as it is. */
+export const expireElapsed = (ops, operation, now) => (approvalWindowElapsed(operation, now)
+  ? ops.transition(operation.id, operation.status, 'expired', { data: { reason: 'approval window elapsed' } }) : operation);
+
 /** Create the purchase operations store the purchase service and the protocol factory take as `ops`.
  * Every write runs in `store.transaction`; a portal handoff token is HMAC(handoffSecret, id), never stored,
  * and a purchase's handoff lifetime is `handoffTtlMs` from creation, never extended.
