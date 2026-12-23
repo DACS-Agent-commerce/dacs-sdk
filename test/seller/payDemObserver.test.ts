@@ -759,4 +759,68 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     })).toThrow(/maxResponseBytes must be a positive integer/);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("maps both older and current unknown status envelopes to not-found, rejects near misses, and finds an inclusion after two current misses", async () => {
+    const older = { result: 200, response: { state: "unknown" }, extra: "", require_reply: false };
+    const current = {
+      result: 404,
+      response: { state: "unknown", checkedThroughBlock: 12 },
+      extra: { reason: "not_found" },
+      require_reply: false,
+    };
+    const statusObserver = (body: unknown) => createPayDemSellerObserver({
+      rpc: "https://node.example",
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })),
+    });
+
+    for (const body of [older, { ...older, extra: null }, current]) {
+      await expect(statusObserver(body).observeDemosTransfer(HASH)).resolves.toMatchObject({
+        status: "not-found",
+      });
+    }
+
+    const nearMisses: Array<[string, unknown]> = [
+      ["extra member", { ...current, unexpected: true }],
+      ["checkedThroughBlock as text", { ...current, response: { state: "unknown", checkedThroughBlock: "12" } }],
+      ["negative checkedThroughBlock", { ...current, response: { state: "unknown", checkedThroughBlock: -1 } }],
+      ["another reason", { ...current, extra: { reason: "other" } }],
+      ["result 200 with checkedThroughBlock", { result: 200, response: { state: "unknown", checkedThroughBlock: 12 }, extra: "", require_reply: false }],
+      ["result 404 with null", { result: 404, response: null, extra: { reason: "not_found" }, require_reply: false }],
+    ];
+    for (const [label, body] of nearMisses) {
+      await expect(statusObserver(body).observeDemosTransfer(HASH), label).resolves.toMatchObject({
+        status: "unavailable",
+      });
+    }
+
+    const fixture = includedFixture();
+    let statusCalls = 0;
+    let bodyCalls = 0;
+    const observer = createPayDemSellerObserver({
+      rpc: "https://node.example",
+      fetchImpl: vi.fn(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body)) as { params: Array<{ message: string }> };
+        const message = parsed.params[0]!.message;
+        if (message === "getTransactionStatus") {
+          statusCalls += 1;
+          const body = statusCalls <= 2 ? current : { result: 200, response: fixture.status, extra: null, require_reply: false };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (message === "getTxByHash") {
+          bodyCalls += 1;
+          return new Response(JSON.stringify({ result: 200, response: fixture.transaction }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ result: 200, response: fixture.block }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    });
+
+    await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "not-found" });
+    await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "not-found" });
+    await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "included", blockNumber: 42 });
+    expect(statusCalls).toBe(3);
+    expect(bodyCalls).toBe(1);
+  });
 });

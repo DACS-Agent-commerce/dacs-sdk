@@ -47,7 +47,7 @@
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
 // `pending` with its cause kept. It never answers `absent`.
-import { canonicalize, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -527,7 +527,6 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
   // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
   function requireCommittedInclusion(status) {
-    if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
     if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
     const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
     if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
@@ -541,7 +540,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
-    const status = await nodeRead('getTransactionStatus', { hash: tx.hash }, signal);
+    const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
+    signal.throwIfAborted();
+    if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
+    if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
+    const status = statusAnswer.response;
     requireCommittedInclusion(status);
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
     if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');

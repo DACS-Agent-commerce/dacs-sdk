@@ -24,21 +24,33 @@ export const createReadbackDue = ({ status, state }) => status !== 'agreement_pe
  * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's prepared Agreement plans, and `retire(row, currentId)` releases
  * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
+export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const latest = (operation) => ops.get(operation.accountId, operation.id);
   const saveStep = (row, patch, event, data) => ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch, ...nextProgress(row) } }, event, data });
   // The saved claim's data, or null when this CREATE was never claimed. The event is saved with the row's walletAnchorClaimed mark.
   const claimOf = (row) => ops.history(row.id).find((event) => event.type === CREATE_CLAIMED)?.data ?? null;
+  // A stop or suspension check that throws or answers anything other than boolean false refuses.
+  const checkRefuses = (check, arg) => {
+    try {
+      const answer = check(arg);
+      if (typeof answer?.then === 'function') Promise.resolve(answer).catch(() => {});
+      return answer !== false;
+    } catch { return true; }
+  };
+  const stopped = () => checkRefuses(isStopped);
+  const suspended = (row) => checkRefuses(isSuspended, row);
 
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
-  // purchase must still be able to ask: open, inside its approval window and never claimed before. A claim is never taken back:
-  // from then on its CREATE is only read back. A throw issues nothing.
+  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, not suspended and never claimed
+  // before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
   function claim(operation, { planId, nonce, nativeAddress, requestHash, feeCeilingOs, scope }) {
     return transaction(db, () => {
       const row = latest(operation), intent = row.state.protocol.walletAnchor;
       const saved = intent && { jobId: intent.jobId, writer: intent.writer, logicalAddress: intent.logicalAddress, agreementHash: intent.receiptContentHash,
         envelopeHash: sha256Hex(canonicalize(intent.artifact)), network: pins.network, chainIdentity: pins.chainIdentity };
-      const refusal = row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
+      const refusal = stopped() ? 'purchases are stopped'
+        : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
+        : suspended(row) ? 'the purchase is suspended'
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
           : !saved || canonicalize(scope) !== canonicalize(saved) ? 'it differs from the saved intent' : null;
       if (refusal) throw new DemosSr2BridgeError('create-not-claimed', `${refusal}; the Agreement CREATE was not issued`);
@@ -59,25 +71,30 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
     });
   }
 
-  // The closed purchase in this store that `plan` belongs to and that never claimed it, or null. An approval window that has passed is
-  // first saved as the ordinary expiry; a clock alone closes nothing.
+  // The closed purchase in this store that `plan` (still prepared) belongs to, or null. A purchase that claimed this exact plan
+  // still qualifies because `retire` verifies under the wallet lane lock that no handoff was issued; a claim naming another plan
+  // releases nothing. An approval window that has passed is first saved as the ordinary expiry; a clock alone closes nothing.
   const closedPurchaseOf = (plan) => transaction(db, () => {
-    const key = db.prepare('SELECT id, account_id FROM operations WHERE job_id = ?').get(plan.artifact.jobId), row = key && ops.get(key.account_id, key.id);
+    if (stopped() || plan?.stage !== 'prepared' || typeof plan.planId !== 'string' || !plan.planId) return null;
+    const key = db.prepare('SELECT id, account_id FROM operations WHERE job_id = ?').get(plan.artifact?.jobId), row = key && ops.get(key.account_id, key.id);
     const { planned, walletAnchor: intent } = row?.state.protocol ?? {};
     if (!planned || claimForAddress(row.terms.buyer.wallet) !== plan.writer || plan.logicalAddress !== fixedPriceAgreementLogicalAddress(row.terms.protocol.jobId)
       || plan.hash !== planned.plan.agreementHash || (intent && sha256Hex(canonicalize(intent.artifact)) !== plan.envelopeHash)) return null;
-    const current = expireElapsed(ops, row, now);
-    return isEnded(current) && !claimOf(current) ? current : null;
+    const current = expireElapsed(ops, row, now), claimed = claimOf(current);
+    const claimMatches = claimed ? claimed.planId === plan.planId : !current.state.protocol.walletAnchorClaimed;
+    return isEnded(current) && claimMatches ? current : null;
   });
 
-  // Asks for the release of each prepared plan of `writer` whose purchase closed without a claim. `retire` alone decides. A plan it
-  // refuses keeps the wallet, and that answer is saved once. Any other failure is thrown and leaves the release to a later submission.
-  // While purchases are stopped or held nothing is saved or released.
+  // Asks for the release of each prepared plan of `writer` whose purchase has closed. `retire` alone decides, under the wallet lane
+  // lock. A plan it refuses keeps the wallet, and that answer is saved once. Any other failure is thrown and leaves the release to a
+  // later submission. While purchases are stopped or held nothing is saved or released.
   async function releaseUnusedPlans(writer, currentId) {
-    if (isStopped()) return;
+    if (stopped()) return;
     for (const plan of await preparedPlans(writer)) {
+      if (stopped()) return;
       const row = closedPurchaseOf(plan);
       if (!row || ops.history(row.id).some(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId)) continue;
+      if (stopped()) return;
       try { await retire(row, currentId); } catch (error) {
         if (!recordedRefusal(error)) throw error;
         transaction(db, () => saveStep(latest(row), {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code }));

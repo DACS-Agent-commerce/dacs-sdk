@@ -802,4 +802,95 @@ describe("Demos write outcome from recorded testnet answers", () => {
     expect(broadcast).not.toHaveBeenCalled();
     await lease.release();
   });
+
+  const currentUnknownStatus = (checkedThroughBlock: unknown) => ({
+    result: 404,
+    response: { state: "unknown", checkedThroughBlock },
+    extra: { reason: "not_found" },
+    require_reply: false,
+  });
+
+  it.each([
+    ["older envelope", { result: 200, response: { state: "unknown" }, extra: "", require_reply: false }],
+    ["current 404 envelope", currentUnknownStatus(74_919)],
+  ])("stops an unknown journalled write on %s without freeing or resending it", async (_label, status) => {
+    const { writes, rounds } = late;
+    const { adapter, broadcast } = await scriptedAdapter({
+      reads: [{ getTransactionStatus: status, getTxByHash: null }],
+      nonces: [rounds.B1.getAddressNonce],
+      lastBlock: rounds.B1.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(writes.L);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), writes.L);
+    expect(error.message).toContain(`account nonce ${rounds.B1.getAddressNonce}`);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("rejects a result 200 unknown envelope with checkedThroughBlock as unrecognised", async () => {
+    const { write, rounds } = pending;
+    const { adapter } = await scriptedAdapter({
+      reads: [{
+        getTransactionStatus: { result: 200, response: { state: "unknown", checkedThroughBlock: 74_919 }, extra: "", require_reply: false },
+        getTxByHash: null,
+      }],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain("status answer");
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    await lease.release();
+  });
+
+  it.each([
+    ["extra member", { ...currentUnknownStatus(74_919), extraMember: true }],
+    ["checkedThroughBlock as text", currentUnknownStatus("74919")],
+    ["negative checkedThroughBlock", currentUnknownStatus(-1)],
+    ["another reason", { ...currentUnknownStatus(74_919), extra: { reason: "other" } }],
+    ["result 404 with null", { result: 404, response: null, extra: { reason: "not_found" }, require_reply: false }],
+  ])("treats malformed 404 status (%s) as a transport failure rather than unknown", async (_label, status) => {
+    const { write, rounds } = pending;
+    const { adapter, broadcast } = await scriptedAdapter({
+      reads: [{ getTransactionStatus: status, getTxByHash: null }],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain("only transport failures:");
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("confirms a write once after two current unknown misses", async () => {
+    const { write, rounds } = pending;
+    const { adapter, reads, broadcast } = await scriptedAdapter({
+      reads: [
+        { getTransactionStatus: currentUnknownStatus(74_918), getTxByHash: null },
+        { getTransactionStatus: currentUnknownStatus(74_919), getTxByHash: null },
+        rounds.C,
+      ],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+      block: blockListing(74_920, write.hash),
+      accountNonce: rounds.C.getAddressNonce,
+    });
+    const lease = await journalledTransfer(write);
+
+    expectUnresolved(await reconcile(adapter, lease), write);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(reads.filter((read) => read === "getTransactionStatus")).toHaveLength(2);
+
+    expect(await reconcile(adapter, lease)).toBeUndefined();
+    expect(stages(lease)).toEqual(["canonical-confirmed"]);
+    expect(reads.filter((read) => read === "getTransactionStatus")).toHaveLength(3);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
 });
