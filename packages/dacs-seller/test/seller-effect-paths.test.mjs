@@ -26,6 +26,7 @@ const { countedKeyRoles } = await import('./helpers/counted-key-roles.mjs');
 const { proposalWireWorld } = await import('./helpers/proposal-wire-world.mjs');
 const { resumeAllSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
 const { PATHS } = await import('./helpers/wire-routes-world.mjs');
+const { contestSettlement } = await import('./helpers/settlement-contest.mjs');
 const { MONOTONIC_CLOCK, TEST_BINDING, TEST_PASS_SESSION, integrityRoleOf, readOnlyRoleOf, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { createSellerCreatePass, isSellerCreatePass, lateSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { signInPass, signRetainedInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
@@ -324,10 +325,7 @@ test('durable and non-durable simulated fixture anchoring awaits the shared auth
 
   assert.equal((await w.agent.commit({ jobId: JOBS[1] })).status, 'committed');
   const writes = w.anchors.writes.length, authorized = anchorSignatures();
-  hook.beforeAnchor = async () => {
-    const session = w.store.loadSession(JOBS[1]), settlementId = session.paymentWork?.intake?.settlementId ?? session.payment?.settlementId;
-    await w.store.withJob(JOBS[0], () => w.store.bindSettlement(settlementId, JOBS[0], { jobId: JOBS[0], phaseIndex: 2 }));
-  };
+  hook.beforeAnchor = async () => { contestSettlement({ path: join(w.dir, 'seller-state.sqlite'), sign: roles.integritySigner.sign }, JOBS[1]); };
   const contested = await pay(JOBS[1], 'b'.repeat(64)).catch((error) => ({ status: error.code }));
   hook.beforeAnchor = null;
   assert.notEqual(contested.status, 'delivered');

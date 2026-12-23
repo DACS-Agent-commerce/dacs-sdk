@@ -1203,7 +1203,7 @@ must send the public `Host`, or it is answered 421.
   the Deliverable's current delivery binding (which must equal the retained one), the
   job's Agreement for the evidence, the admitted context scope for a Vet. A payments
   request for a job with such a CREATE gets the withheld answer instead of a pending
-  one, unless another job has claimed its transfer (`503 operation_uncertain`).
+  one. Another order's claim of the same transfer is refused and does not change this answer.
 - A context start whose Vet is withheld keeps its admission running, until a resume or
   the admission sweep, only when `demDeliveryContext` is built with the provider's
   `withheldVet` and `resumeWithheldVet`; without them the failed start ends as before.

@@ -25,7 +25,7 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
-import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { MAX_STORAGE_ARTIFACT_BYTES, assertStorageJsonDepth } from './wallet-transactions.mjs';
@@ -401,15 +401,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const sessions = new Map(); // jobId -> session
   const signatures = new Map(); // planHash -> seller signature
   const contributions = new Map(); // proposalHash -> contribution
-  const settlementJobs = new Map(); // canonical settlement id -> all admissible claims
-  const bindSettlement = (id, jobId, candidate = null) => {
-    const claims = settlementJobs.get(id) ?? new Map();
-    claims.set(jobId, candidate); settlementJobs.set(id, claims);
-    const local = claims.size === 1;
-    const retained = durable ? durable.bindSettlement(id, jobId, candidate) : true;
-    return local && retained;
+  const settlementJobs = new Map(); // canonical settlement id -> the receipt claim of the one job that keeps the payment
+  const keptByAnother = (id, jobId) => {
+    const kept = (durable ? durable.keptSettlementClaim(id) : settlementJobs.get(id)) ?? null;
+    return kept !== null && kept.jobId !== jobId ? kept : null;
   };
-  const hasSettlementCredit = (id, jobId) => (!settlementJobs.has(id) || (settlementJobs.get(id).size === 1 && settlementJobs.get(id).has(jobId))) && (!durable || durable.settlementJob(id) === jobId);
+  // The job whose verified claim binds a payment first keeps it: another job's claim changes neither the durable row nor this map.
+  const bindSettlement = (id, jobId, candidate = null) => {
+    const retained = durable ? durable.bindSettlement(id, jobId, candidate) : true;
+    if (keptByAnother(id, jobId)) return false;
+    if (candidate !== null && !settlementJobs.has(id)) settlementJobs.set(id, candidate);
+    return retained;
+  };
+  const hasSettlementCredit = (id, jobId) => (!settlementJobs.has(id) || settlementJobs.get(id).jobId === jobId) && (!durable || durable.settlementJob(id) === jobId);
+  // What a refused payment claim answers. The intake claims the receipt only after the payer is this job's buyer,
+  // so the job that keeps the payment is named to its own buyer only.
+  const refusedPayment = (intake, txHash, jobId) => {
+    const kept = intake.reason === 'settlement-identity-replay' ? keptByAnother(canonicalSellerSettlementId({ kind: 'demos', txHash }), jobId) : null;
+    if (kept === null) return { status: 'rejected', reason: intake.reason };
+    return { status: 'rejected', reason: 'payment_belongs_to_another_order', otherJobId: kept.jobId,
+      message: `This payment already belongs to your order ${kept.jobId}. It cannot pay for this order too.` };
+  };
   const assertSettlementCredit = (jobId) => {
     // A read snapshot can predate intake, and another holder can discover a
     // collision. Neither an absent cached payment nor a cached success grants
@@ -422,17 +434,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
     for (const id of ids) if (!hasSettlementCredit(id, jobId)) throw new SellerAgentError('settlement_collision', 'competing admissible settlement claims require binding authority', 503);
   };
-  // A Deliverable past its final signing check holds its settlement until its submission returns: another
-  // job's claim binds that settlement only afterwards, so credit cannot be contested between check and broadcast.
+  // A Deliverable past its final signing check holds its settlement until its submission returns: a claim of
+  // that settlement is bound or refused only afterwards, so credit cannot be contested between check and broadcast.
   const signingGates = new Map(); // settlement id -> promise settled when that submission returns
   // The SDK calls claim only after authenticating the complete payment tuple.
-  // Keep that tuple before the primitive's provisional election, including a loser.
+  // Keep that tuple before the primitive's provisional election. A payment another job keeps never reaches the primitive.
   // The delivery runner inspects and consumes the permit before it prepares or sends the Deliverable.
-  // Each call re-checks the settlement credit: a permit whose settlement another job also claims is invalid,
+  // Each call re-checks the settlement credit: a permit whose settlement is contested is invalid,
   // never a thrown store failure (which the runner would hold as an ambiguous, retryable read).
   const permitCredit = (permit) => !['available', 'already-consumed'].includes(permit?.status) || !permit.claim || hasSettlementCredit(permit.claim.settlementId, permit.claim.jobId);
   const receiptStore = {
-    claim: async candidate => { await bindWhenNoSigningGate(signingGates, candidate.settlementId, () => bindSettlement(candidate.settlementId, candidate.jobId, structuredClone(candidate))); return rawReceiptStore.claim(candidate); },
+    claim: async candidate => {
+      await bindWhenNoSigningGate(signingGates, candidate.settlementId, () => bindSettlement(candidate.settlementId, candidate.jobId, structuredClone(candidate)));
+      const existing = keptByAnother(candidate.settlementId, candidate.jobId);
+      return existing ? { status: 'conflict', reason: 'lower-priority', existing } : rawReceiptStore.claim(candidate);
+    },
     inspectPermit: async permitId => { const permit = await rawReceiptStore.inspectPermit(permitId); return permitCredit(permit) ? permit : { status: 'invalid' }; },
     consumePermit: async (permitId, handoff) => permitCredit(await rawReceiptStore.inspectPermit(permitId)) ? rawReceiptStore.consumePermit(permitId, handoff) : { status: 'invalid' },
   };
@@ -1954,7 +1970,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
 
   const fixtureSettlement=nativeProfile?null:createFixtureSettlement({listing,validation,sellerBundle,claim,anchors,observer:observeDemosTransfer,receiptStore,
-    sessionFor,commit,sign,signEvidence,reportFor:deliveryReport,persist,durable,bindSettlement,assertCredit:assertSettlementCredit,heldFor,now,
+    sessionFor,commit,sign,signEvidence,reportFor:deliveryReport,persist,durable,bindSettlement,refusedPayment,assertCredit:assertSettlementCredit,heldFor,now,
     error:(code,message,status=503)=>{throw new SellerAgentError(code,message,status);},
     unavailable:(cause)=>sourceUnavailable(typeof cause==='string'?cause:sourceCauseOf(cause))});
   const settlementOperations=Object.freeze(nativeProfile?{commit:()=>{},payment:submitNativePaymentEvidence}:{commit:()=>{},payment:fixtureSettlement.submitPayment});
@@ -2221,8 +2237,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
-      if ([...settlementJobs].some(([id,claims]) => claims.has(jobId) && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
-      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: { status: intake.disposition === 'indeterminate' ? 'indeterminate' : 'rejected', reason: intake.reason } };
+      if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
+      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'indeterminate' ? { status: 'indeterminate', reason: intake.reason } : refusedPayment(intake, hash, jobId) };
       paymentVerified = true;
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };

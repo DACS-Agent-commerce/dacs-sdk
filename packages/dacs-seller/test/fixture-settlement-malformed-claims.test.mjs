@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
+import {refusedForAnotherOrder} from './helpers/settlement-contest.mjs';
 
 const [FIRST_JOB, SECOND_JOB] = JOBS;
 const TX_HASH = 'a'.repeat(64);
@@ -88,7 +89,7 @@ test('fixture settlement refuses a missing or malformed payer paying key with no
   }
 });
 
-test('fixture settlement refuses a transfer a second live job claims and keeps no work for it', async () => {
+test('fixture settlement refuses a transfer another live job keeps, keeps no work for the second job and leaves the first delivered', async () => {
   const w = await agentFixture();
   try {
     for (const jobId of [FIRST_JOB, SECOND_JOB]) await w.agent.commit({jobId});
@@ -96,10 +97,10 @@ test('fixture settlement refuses a transfer a second live job claims and keeps n
     assert.equal((await w.agent.submitPayment(claim(FIRST_JOB))).status, 'delivered');
     const writesBefore = w.anchors.writes.length;
     const refused = await w.agent.submitPayment(claim(SECOND_JOB));
-    assert.equal(refused.status, 'rejected', 'the second job is refused');
+    assert.deepEqual(refused, refusedForAnotherOrder(FIRST_JOB), 'the second job is refused');
     assertNothingRetained(w, SECOND_JOB, writesBefore);
-    await assert.rejects(w.agent.submitPayment(claim(FIRST_JOB)), {code: 'settlement_collision'}, 'the contested transfer gives the first job no credit either');
-    assert.equal(w.agent.stageOf(FIRST_JOB), 'settlement-indeterminate');
+    assert.equal((await w.agent.submitPayment(claim(FIRST_JOB))).status, 'delivered', 'the first job still reads its delivery');
+    assert.equal(w.agent.stageOf(FIRST_JOB), 'delivered');
     assert.equal(w.anchors.writes.length, writesBefore, 'no further anchor write for either job');
   } finally {
     w.close();
