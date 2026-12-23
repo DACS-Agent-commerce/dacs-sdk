@@ -313,7 +313,7 @@ test('a listen failure after the wallet and journals are built closes them and t
   const signalListeners = { added: 0, removed: 0 };
   t.mock.method(AbortSignal.prototype, 'addEventListener', function added(...args) { signalListeners.added++; return EventTarget.prototype.addEventListener.apply(this, args); });
   t.mock.method(AbortSignal.prototype, 'removeEventListener', function removed(...args) { signalListeners.removed++; return EventTarget.prototype.removeEventListener.apply(this, args); });
-  await assert.rejects(f.start({ walletSession: port.walletSession, listener: proxyListener({ port: taken.address().port }) }), { code: 'EADDRINUSE' });
+  await assert.rejects(f.start({ walletSession: port.walletSession, listener: proxyListener({ port: taken.address().port }) }), { code: 'listener_unavailable', reason: 'address-in-use' });
   assert.deepEqual(adoptions(), ['lease:1', 'wallet-session', 'store', 'agent', 'host-work', 'readiness', 'listener']);
   assertReleasedInReverse('a refused listen');
   assert.ok(before('close:listener', 'release:state-lock') && before('close:lease:1', 'close:store'), 'the server and the journal closed before the lock was released');
@@ -2270,7 +2270,7 @@ test('ordinary startup failure through the step wrapper waits for registered sto
   await flush();
   assert.deepEqual([records.steps.at(-1), stops, closes(), lockPresent(f.dataDirectory)], ['listen', 1, [], true], 'a pending stop holds every closer and the lock');
   stopping.resolve();
-  assert.equal((await starting)?.code, 'EADDRINUSE', 'the startup error, unchanged');
+  assert.equal((await starting)?.code, 'listener_unavailable', 'the startup error, unchanged');
   assertReleasedInReverse('a stop that resolved');
 
   // A stop that rejects, after a failure at the agent step: the stores and the lock stay.

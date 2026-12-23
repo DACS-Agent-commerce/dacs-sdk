@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { answer, createListingEligibilityReader, discoveryWorld, FIXED_TEXT, ListingIneligibleError, refusedResult, serveDiscovery, T0, transactableResult } from './helpers/discovery-fixture.mjs';
-import { fixtureLocator, summaryFor } from './fixtures/listings.mjs';
+import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
 import { createListingVerifier } from '../src/dacs/verification.mjs';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../src/util/http.mjs';
 
@@ -132,7 +132,9 @@ test('a service option outside the two TP-1 shapes is refused at construction', 
 
 test('the Base verifier\'s non-transactable result throws ListingIneligibleError retaining failed checks', async () => {
   const world = await discoveryWorld();
-  const { chainListing } = world;
+  // A second accepted rail, which the client does not implement: no admission state makes this Listing transactable.
+  const chainListing = fixtureListing(world.seller, { now: T0, publicEndpoint: world.listing.publicEndpoint,
+    acceptedRails: [{ railId: 'demos-native:DEM', railVersion: 1 }, { railId: 'x402:default', railVersion: 1 }] });
   const locator = fixtureLocator('eligibility-reader');
   const verifier = createListingVerifier({
     now: () => T0,

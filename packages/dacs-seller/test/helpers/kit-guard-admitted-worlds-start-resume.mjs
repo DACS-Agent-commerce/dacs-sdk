@@ -11,6 +11,7 @@ import { get } from 'node:http';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { listeningOnFreePort } from './cli-start-hooks.mjs';
 import { privateDirectory, target } from './kit-guard-world-target.mjs';
 
 const JOB = '01J8N4YV7YVYQ4DB7M8T4C7W0A';
@@ -35,9 +36,13 @@ const countingStandIn = (realUrl, name, effect, effectsFile) => `import { ${name
 
 // The entry preload of a start child: the pinned clock, the copy's guard served at `initial` (or, with `initial` null, left as
 // shipped), a stand-in for start that writes the refusal it rejects with to `refusalFile`, so the test sees the error the bin
-// prints only as its closed projection, and the counting of what start reads and signs: each line of `effectsFile` is one counted call.
+// prints only as its closed projection, a stand-in for the host's start that listens on a free port of the host's own choosing, and
+// the counting of what start reads and signs: each line of `effectsFile` is one counted call.
 function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
-  const startUrl = JSON.stringify(new URL('src/cli/start.mjs', kitUrl).href);
+  const startUrl = JSON.stringify(new URL('src/cli/start.mjs', kitUrl).href), hostUrl = JSON.stringify(new URL('src/host.mjs', kitUrl).href);
+  const hostStandIn = `import { startSellerHost as real } from ${hostUrl};\nexport * from ${hostUrl};\n`
+    + `import { listeningOnFreePort } from ${JSON.stringify(helperUrl('cli-start-hooks.mjs'))};\n`
+    + 'export const startSellerHost = (options) => real({ ...options, buildCapabilities: async (lease) => listeningOnFreePort(await options.buildCapabilities(lease)) });\n';
   const standIn = `import * as real from ${startUrl};\nexport * from ${startUrl};\nimport { writeFileSync } from 'node:fs';\n`
     + 'export const runStart = (options) => real.runStart(options).catch((error) => {\n'
     + `  writeFileSync(${JSON.stringify(refusalFile)}, JSON.stringify({ name: error.name, code: error.code, entry: error.entry }));\n  throw error;\n});\n`;
@@ -49,6 +54,7 @@ function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
     "import { appendFileSync } from 'node:fs';\nimport crypto from 'node:crypto';\nimport { syncBuiltinESMExports } from 'node:module';",
     ...guardFixture,
     redirect('/src/cli/start.mjs', standIn, '/src/cli/main.mjs'),
+    redirect('/src/host.mjs', hostStandIn, '/src/cli/start.mjs'),
     ...COUNTED_CALLS.map(([target, name, effect]) => redirect(target, countingStandIn(new URL(`.${target}`, kitUrl).href, name, effect, effectsFile), '/src/cli/start.mjs')),
     `const realSign = crypto.sign;\ncrypto.sign = (...args) => { appendFileSync(${JSON.stringify(effectsFile)}, ${JSON.stringify('signature\n')}); return realSign(...args); };\nsyncBuiltinESMExports();`,
     ''].join('\n');
@@ -161,7 +167,7 @@ async function cliFactoryGroup(context) {
         readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }), enrollmentSourceFactory: createSellerEnrollmentSource,
         fetchImpl: world.node.fetch });
       let built = null;
-      const host = await startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => (built = await build(lease)) });
+      const host = await startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => listeningOnFreePort(built = await build(lease)) });
       try { return { phase: host.phase(), members: Object.keys(built).sort() }; } finally { await host.close(); }
     }),
     createSellerEnrollmentSource: await measured('createSellerEnrollmentSource', purchaseWorld, async (world) => {

@@ -59,8 +59,13 @@ for (const shared of [false, true]) {
     const record = JSON.parse(await readFile(result, 'utf8'));
     assert.ok(prepared.spawnImpl.lastChild.pid > 0);
     assert.ok(record.steps.some((step) => step.step === 'seller-ready' && step.outcome === 'ok'), `${JSON.stringify(record)} ${await readFile(join(root, 'buyer', 'seller-stderr.log'), 'utf8')}`);
-    assert.ok(record.steps.some((step) => step.step === 'listing-verify' && step.code === 'listing_verification_failed'));
-    assert.equal(record.steps.some((step) => step.step === 'prepare'), false);
+    // With its own chain state the buyer finds no such Listing. Over the seller's chain state it verifies, and the purchase stops at
+    // prepare because this fixture's buyer and seller use one wallet. Neither run signs or sends anything.
+    const ok = (step) => ({ step, outcome: 'ok' });
+    assert.deepEqual(record.steps, shared
+      ? [...['seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify'].map(ok), { step: 'prepare', outcome: 'refused', code: 'self_purchase' }, ok('seller-stop')]
+      : [...['seller-start', 'seller-ready', 'seller-stop'].map(ok), { step: 'listing-verify', outcome: 'refused', code: 'listing_verification_failed' }]);
+    assert.deepEqual(record.transactions, []);
     assert.ok(buyerReads.some((read) => read.path === `/storage-program/${retained.reference.nativeAddress}`), 'the buyer read the chain-backed Listing');
     assert.ok(prepared.fixtureNode.requests.some((read) => read.path === `/storage-program/${retained.reference.nativeAddress}`), 'the packaged seller read the same retained Listing');
     assert.equal(prepared.spawnImpl.lastChild.exitCode, 0);

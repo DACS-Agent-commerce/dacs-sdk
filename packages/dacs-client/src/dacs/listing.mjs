@@ -1,10 +1,11 @@
-// Listing construction (for wallet signing) and the purchase-support policy.
+// Listing construction (for wallet signing), the purchase-support policy and the DEM rail a purchase uses.
 // Standard validation lives in ./listing-read-only.mjs and is re-exported here.
 //
 // Contracts: DACS-Standard d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20,
 // CORE CF-1 / CF-2 / SIG-1 and DACS-1 Listing reader. Implementation imports
 // resolve to this repository's SDK workspace; no historical demo is authority.
-import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal } from '@kynesyslabs/dacs/canonical';
+import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal, stripSignature } from '@kynesyslabs/dacs/canonical';
+import { evaluateRailAvailabilitySelection } from '@kynesyslabs/dacs/registry';
 import {
   signedBytes,
   identityBundleHash,
@@ -28,6 +29,16 @@ export const SDK_PROVENANCE = Object.freeze({
   standardPin: DACS_STANDARD_PIN,
 });
 
+/**
+ * The steward-signed DEM rail record a purchase uses: the exact text of the seller package's `vectors/testnet-records/rail-record.json`,
+ * its SHA-256 and the steward's Ed25519 key. Only a reviewed release changes them; no option, file or network reply does.
+ */
+export const DEM_RAIL_RECORD = Object.freeze({
+  text: '{"production":false,"rail":{"asset":{"decimals":9,"kind":"native-dem","symbol":"DEM"},"availability":"live","governance":{"acceptedAt":1795392000,"anchoring":"in-code","proposedBy":"did:demos:agent:b394613ff268d1148f7d51dbab06264a20442db085fe2aaa014e8031b17f0793"},"network":{"kind":"demos"},"parameters":{},"phaseHandler":"pay-dem","railId":"demos-native:DEM","railType":"demos-native","railVersion":1,"signature":{"algorithm":"ed25519","signer":"did:demos:agent:b394613ff268d1148f7d51dbab06264a20442db085fe2aaa014e8031b17f0793","value":"iTXdLiD1HUnI0vEwldUmKUlRIFuWTW4Q_MonVYiNmcm1MXLRIUnsy4hW_Ni5m3QB3TtlFOlOlL83SpeXcf0VDQ"}},"railRegistryVersion":1,"stewardClaim":"did:demos:agent:b394613ff268d1148f7d51dbab06264a20442db085fe2aaa014e8031b17f0793","stewardPublicKey":"s5RhP_Jo0RSPfVHbqwYmSiBELbCF_iqqAU6AMbF_B5M"}',
+  sha256: '952fc8ea90c84bf9625d452fd975d70706605f5158a7c6c7e7cc0c677e898d0b',
+  stewardPublicKey: 's5RhP_Jo0RSPfVHbqwYmSiBELbCF_iqqAU6AMbF_B5M',
+});
+
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
 const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 const SESSION_NONCE = /^[0-9a-f]{64}$/;
@@ -40,6 +51,12 @@ export function utf8(bytes) {
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
+}
+
+/** Whether `value` is a whole signed Listing. It says nothing about who signed it or whether its signature verifies. */
+export function isSignedListing(value) {
+  const { signature, ...draft } = value ?? {};
+  return typeof signature?.value === 'string' && isListingDraft(draft);
 }
 
 /**
@@ -196,6 +213,30 @@ export function purchaseSupport(listing) {
     price: amount ? { amount: amount.amount, currency: 'DEM', amountOs: amount.amountOs } : null,
     payee,
   };
+}
+
+// The SDK passes a rail only in its signed shape, where the type demos-native means native DEM on the demos network through pay-dem.
+const isLiveDemRail = (rail) => rail.railId === DEM_RAIL.railId && rail.railVersion === DEM_RAIL.railVersion && rail.railType === 'demos-native'
+  && rail.governance.anchoring === 'in-code' && rail.availability === 'live';
+
+/**
+ * Returns the `loadRailResolution` a purchase verdict gives validateListing, or undefined, which keeps the held default. It returns one only
+ * while purchase actions are admitted and `record` (`{ text, sha256, stewardPublicKey }`, normally DEM_RAIL_RECORD) matches both of its pins,
+ * is a testnet record and holds the DEM rail this client implements, signed by that steward and live for a new session.
+ */
+export function purchaseRailResolution(record) {
+  if (!purchaseActionsAdmitted() || sha256Hex(record.text) !== record.sha256) return undefined;
+  const { rail, stewardClaim, stewardPublicKey, production } = JSON.parse(record.text);
+  // Testnet only: a production record releases nothing here.
+  if (production !== false || stewardPublicKey !== record.stewardPublicKey) return undefined;
+  // The SHA-256 above pins the whole record, so the rail's own digest is the pinned one.
+  const { decision } = evaluateRailAvailabilitySelection(rail, {
+    stewardClaim, stewardPublicKey, pinnedRailDigest: contentHash(stripSignature(rail)), sessionState: 'new',
+    operatorContext: { source: 'local-operator-policy', production }, operatorPreflightOk: false,
+  });
+  if (decision !== 'pass' || !isLiveDemRail(rail)) return undefined;
+  const definition = { railId: rail.railId, railVersion: rail.railVersion, phaseHandler: rail.phaseHandler, governanceAnchoring: rail.governance.anchoring, signatureValid: true };
+  return () => ({ trustPhase: 'PA-1', trustPolicyAcceptsPA1: true, registry: { state: 'not-used', entries: [], definitions: [] }, inCodeDefinitions: [definition] });
 }
 
 export { contentHash, canonicalize };

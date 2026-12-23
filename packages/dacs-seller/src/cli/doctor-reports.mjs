@@ -1,7 +1,9 @@
 // The doctor's read-only reports of the seller's transport store at <dataDirectory>/transport/transport.sqlite: the admission rows
-// whose cleanup is still open, and the purchase capacity with its reconciliation and exhaustion holds. The store is opened read-only
-// after no-follow checks; nothing is created, written, locked, migrated or recovered. Each result set is read to at most one row past
-// MAX_REPORT_ROWS and each report to MAX_REPORT_BYTES of projection; past either, the report is `report-limit` and carries no rows.
+// whose cleanup is still open, the purchase capacity with its reconciliation and exhaustion holds, and the open orders, which
+// `listing publish` reads too. The store is opened read-only after no-follow checks; nothing is created, written, locked, migrated or
+// recovered. Each result set is read to at most one row past MAX_REPORT_ROWS and each report to MAX_REPORT_BYTES of projection; past
+// either, the report is `report-limit` and carries no rows. The open orders alone are read whole, since each keeps room in the wallet
+// journals.
 import { lstatSync, opendirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -27,6 +29,7 @@ const STORE_BUSY_TIMEOUT_MS = 1_000;
 const STORE_TABLES = ['kit_context_admissions', 'kit_reservations', 'kit_slot_retirements'];
 const RECONCILIATION_CAUSES = ['kit_journal_accounting_mismatch', 'operation_uncertain', 'peer_reconciliation_conflict'];
 const VISIBLE_TEXT = /^[\x21-\x7e]+$/;
+const NO_OPEN_ORDERS = deepFreeze({ status: 'ok', orders: [] });
 
 // A report that ends before it is whole: its status and, for `dirty`, the fixed reason.
 class ReportStop extends Error {
@@ -108,14 +111,14 @@ function missingStoreReport(dataDirectory) {
 
 // Opens the store, checks its tables and runs `project(db)`, closing the handle whatever happens. An SQL error is a store this
 // reader does not understand (`dirty`); any other failure, a busy or hot-journal store among them, is `unreadable`.
-function readStoreReport(dataDirectory, project) {
+function readStoreReport(dataDirectory, project, maxBytes = MAX_REPORT_BYTES) {
   const opened = openStore(dataDirectory);
   if (opened.status === 'missing') return missingStoreReport(dataDirectory);
   if (opened.db === undefined) return ended(opened.status);
   try {
     if (!STORE_TABLES.every((name) => hasTable(opened.db, name))) return ended('dirty', 'store_schema_unknown');
     const report = project(opened.db);
-    return Buffer.byteLength(JSON.stringify(report)) > MAX_REPORT_BYTES ? ended('report-limit') : deepFreeze(report);
+    return Buffer.byteLength(JSON.stringify(report)) > maxBytes ? ended('report-limit') : deepFreeze(report);
   } catch (error) {
     if (error instanceof ReportStop) return ended(error.status, error.reason);
     return error?.code === 'SQLITE_ERROR' ? ended('dirty', 'store_row_invalid') : ended('unreadable');
@@ -188,6 +191,23 @@ function projectCapacity(db, maxRecords, nowMs) {
   const allotted = allocations.reduce((units, allocation) => units + allocation.allotted, 0);
   return { status: 'ok', used, allotted, accountingMismatch: used + allotted > maxRecords || allocations.some((allocation) => allocation.overspent),
     reconciliation: readReconciliation(db), exhausted: capacityTables ? exhaustedRows(db) : [], allocations: allocations.map(({ jobId, ageMs }) => ({ jobId, ageMs })) };
+}
+
+function projectOpenOrders(db) {
+  if (!hasTable(db, 'kit_allocations')) return NO_OPEN_ORDERS;
+  const orders = db.prepare("SELECT jobId, record FROM kit_allocations WHERE state = 'live' ORDER BY rowid").all().map((row) => ({ jobId: text(row.jobId),
+    openRoutes: storedSlots(row.record).filter(([, state]) => state === 'open').map(([route]) => route) }));
+  return { status: 'ok', orders };
+}
+
+/**
+ * Reports every open order of the transport store under `dataDirectory`, read only: frozen `{ status: 'ok', orders }`, each order's
+ * `{ jobId, openRoutes }` as the live capacity gives them, with no orders before the first start. Otherwise it returns frozen
+ * `{ status, reason }` as readAdmissionCleanupReport does. Never throws.
+ */
+export function readOpenOrders(dataDirectory) {
+  const report = readStoreReport(dataDirectory, projectOpenOrders, Infinity);
+  return report.status === 'missing' ? NO_OPEN_ORDERS : report;
 }
 
 /**

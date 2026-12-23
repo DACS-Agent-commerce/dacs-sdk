@@ -262,7 +262,8 @@ A charge for a retained purchase stage spends a unit of its route's open slot
 while one is left; any other charge spends a general unit and is refused `peer_store_capacity` (503)
 when none is free. Signed reads and the signed challenge reserve nothing. The context route's admission allots a new purchase its
 allocation and refuses `seller_not_ready` (503) while the whole allotment is not
-free. While it is not, the host's readiness is false too: its discovery document says
+free or the wallet journals have no room for the order (see [Room in the wallet
+journals](#room-in-the-wallet-journals)). While that is so, the host's readiness is false too: its discovery document says
 `ready: false` and new challenges are refused `seller_not_ready`, while purchases
 that already hold an allocation go on. Terminal allocation cleanup
 runs at startup and when a store reader observes a terminal session through
@@ -819,6 +820,11 @@ must equal the Listing's `seller.publicEndpoint` byte for byte; otherwise start 
 `listener_origin_mismatch`. A malformed `listener` refuses with `listener_invalid`. Both refusals come after the
 state lock and the capability factory, and before any socket or state of the host's own is opened.
 
+A host that cannot listen on its address refuses with `listener_unavailable`, once it has closed what it opened and released
+the state lock. Its `reason` is `address-in-use` (another process holds the port), `not-permitted`, `address-not-available`
+(this machine does not have the address) or `other`. `dacs-seller start` prints the code and the reason and exits 1.
+If something it opened cannot be closed, the start refuses with `host_start_unsettled` instead and keeps the state lock.
+
 The host serves a request only under the `Host` that `publicOrigin` names (its authority, compared without regard to
 letter case, and with `:443` added when the authority names no port). A missing, repeated or other `Host` is answered
 421 `host_not_served` before the body is read; `X-Forwarded-Host` and the other forwarding headers are never read. A
@@ -841,7 +847,8 @@ these causes holds:
   holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
   release of its hold.
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
-- `kit_capacity_drain`: a new purchase's whole allotment does not fit.
+- `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
+  records of one more order. `doctor` shows which journal is short.
 - `kit_operation_guard_off`: the operation guard was switched off after the host started.
 
 While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host
@@ -858,6 +865,34 @@ Once the requests in progress have settled, `close()` closes the host's effect g
 requests and closes the effect gate at once, before it waits for discovery or for any request. The host's effect boundary and its wallet check that gate last before every signature and
 transmission, so from then on each effect is refused `seller_stopped` with `reason` `'host-closed'`. That refusal records
 no suspension, and a send it stopped before the request went out is recorded withheld, not unknown.
+
+### Room in the wallet journals
+
+The seller keeps room in its wallet journals (`node2-transport.sqlite` and `seller-artifacts.sqlite` in the data
+directory) for the orders it has accepted: every record an open order may still need, with a resend of each. A new order
+is accepted only while all the records of one more order fit beside that room, in rows and in bytes, and the disk has
+space for them. Otherwise it is refused `seller_not_ready` (503) before anything is signed, readiness gives
+`kit_capacity_drain`, and the seller writes one line to stderr when that starts. Open orders go on. The buyer has signed
+and paid nothing and can ask again later. Payment evidence for a paid order needs no free room and is always accepted.
+
+The room is worked out from the stored rows each time it is needed, so it is the same after a restart. A record that needs
+more than the room kept for it is written only in room that no other open order and no Listing holds. Until there is some,
+it is refused `seller_wallet_journal_full` with nothing signed, and can be asked for again.
+
+`doctor` reports this in its `wallet-journals` check: `ordersFit` (how many more whole orders fit), `short` (what limits
+that number: `history`, `native`, `artifact` or `disk`), `freeDisk` in bytes, and one `item` line per store with its used,
+kept, free and allowed rows and bytes. It reads the journals and changes nothing, also while the seller runs.
+
+- `PASS`: ten or more orders fit.
+- `PASS` with `few_new_orders_fit`: fewer than ten fit. Answer the open approval questions and let the open orders finish.
+  When `short` is `disk`, free some disk space.
+- `FAIL` with `not_accepting_new_orders`: no order fits. The seller takes no new order until room is free again; the same
+  steps apply.
+- `FAIL` with `wallet_journals_unreadable` or `open_orders_unavailable`: the journals or the stored orders could not be read; the
+  detail names why.
+
+Never delete, edit or replace a journal file to make room. The journals are what keeps a record from being signed or sent
+twice.
 
 ## Discovery and health routes
 
@@ -1867,8 +1902,10 @@ must send the public `Host`, or it is answered 421.
   session has `effectPass`, `runInEffectPass`,
   `walletFactory`, `transport` (with `recoverStorageWrite`),
   `acquireConnectionFence` (the fence its passes need), `address`,
-  `observer`, `artifactJournal`, `paymentEvidence`, `nativePaymentEvidence`,
-  `endApprovalWaits`, `readBalance` and `close`. `paymentEvidence` is the
+  `observer`, `artifactJournal`, `journalRoom`, `paymentEvidence`,
+  `nativePaymentEvidence`, `endApprovalWaits`, `readBalance` and `close`.
+  `journalRoom` is the [room in the wallet journals](#room-in-the-wallet-journals),
+  which `startSellerHost` asks before it accepts an order. `paymentEvidence` is the
   session's payment-evidence journal, which signs and sends only in the
   session's passes and asks the operator's approval before each pass;
   `nativePaymentEvidence` is the payment-evidence consumer that anchors
@@ -2007,6 +2044,11 @@ package carries in `vectors/testnet-records/`: the DEM rail record signed by the
 steward and the deployment record. Each must match its digest file and the release's pins.
 Once the deployment record is more than 30 days old, publishing a new Listing refuses
 `deployment_unqualified` until a release carries a newer record.
+
+A Listing never takes the room kept for open orders (see [Room in the wallet journals](#room-in-the-wallet-journals)). Without room
+for the Listing and one resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the
+CREATE; nothing of the CREATE is signed or sent, so run it again once there is room. It refuses `seller_not_ready` when the open
+orders stored in the data directory cannot be read; `doctor` names the cause.
 
 ### Seller approval
 

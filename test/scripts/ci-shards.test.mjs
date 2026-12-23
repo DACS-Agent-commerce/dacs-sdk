@@ -8,8 +8,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan,
-  checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
+  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
+  checkPlan, checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -153,13 +153,35 @@ test("this checkout: the plan has every seller shard on both legs and the split 
 // the shard that held several of them past the job time limit.
 test("the seller files that take over a minute are planned at their measured time, not the default", () => {
   const slow = {
-    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
+    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100,
     "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
     "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
   };
   for (const [file, atLeast] of Object.entries(slow)) {
     assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
     assert.ok(WEIGHTS.seller[file] >= atLeast, `${file} is planned at ${WEIGHTS.seller[file]} s`);
+  }
+  // seller-delivery-resume is split, so its time is that of its tests.
+  const resume = Object.values(TEST_WEIGHTS["seller-delivery-resume.test.mjs"]).reduce((sum, seconds) => sum + seconds, 0);
+  assert.ok(resume >= 600, `seller-delivery-resume.test.mjs is planned at ${resume} s`);
+});
+
+// A weight whose test is gone, or a test whose weight is missing, would plan the split file at the wrong time.
+test("this checkout: every test of seller-delivery-resume is planned at its own time", () => {
+  const file = "seller-delivery-resume.test.mjs";
+  assert.deepEqual(Object.keys(TEST_WEIGHTS[file]), splitTests("seller", [file], sellerDir)[file]);
+});
+
+test("the client files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "test/completed-public-purchase-guards.test.mjs": 125, "test/completed-public-purchase.test.mjs": 145,
+    "test/composed-purchase-recovery.test.mjs": 169, "test/package-contents.test.mjs": 210,
+    "test/packed-consumer.test.mjs": 175, "test/public-api.test.mjs": 60, "test/purchase-wallet-bridge.test.mjs": 79,
+    "test/seller-session-command-handoff.test.mjs": 238, "test/seller-session-resume.test.mjs": 327,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.client, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.client[file] >= atLeast, `${file} is planned at ${WEIGHTS.client[file]} s`);
   }
 });
 

@@ -698,15 +698,14 @@ describe("native DEM buyer payment track", () => {
     });
 
     it("keeps a recorded payment unconfirmed, not failed, when the node finds no such transfer", async () => {
-      const reconcile = vi.fn(() => ({
-        status: "absent" as const,
-        absenceProofHash: "7".repeat(64),
+      const { replay, settle, walletReconcile } = await completedPayment(() => ({
+        status: "indeterminate",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       }));
-      const { replay, settle, walletReconcile } = await completedPayment(reconcile);
 
       await expect(replay()).resolves.toMatchObject({
         status: "indeterminate",
-        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       });
       expect(settle).toHaveBeenCalledTimes(1);
       expect(walletReconcile).not.toHaveBeenCalled();
@@ -730,7 +729,6 @@ describe("native DEM buyer payment track", () => {
         await input.assertCurrentBeforeBroadcast!();
         return RAIL_RESULT as PayDemRailResult;
       });
-      // The transfer landed, so the wallet's nonce is past the prepared nonce.
       let nodeReply: "unavailable" | "included" = "unavailable";
       const observe = vi.fn(async (): Promise<DemosTransferObservation> =>
         nodeReply === "included"
@@ -746,7 +744,6 @@ describe("native DEM buyer payment track", () => {
               includedAt: 1_000,
             }
           : { status: "unavailable" });
-      const readAccountNonce = vi.fn(async () => 8);
       const wallet = createAccountingTestWalletSpendAuthorityV1({
         wallet: PAYER_WALLET,
         chainId: "demos",
@@ -759,7 +756,7 @@ describe("native DEM buyer payment track", () => {
         workerId,
         rail: markDacsSdkPreparedPayDemRailV1<PayDemRail>({ address: PAYER, settle }),
         resolveAuthority: () => AUTHORITY,
-        reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observe, readAccountNonce),
+        reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observe),
         publishNotice: vi.fn(),
         retryDelayMs: 1,
       });
@@ -793,11 +790,10 @@ describe("native DEM buyer payment track", () => {
       });
       await secondCoordinator.runPending({ limit: 1 });
       expect(observe).toHaveBeenCalledTimes(1);
-      expect(readAccountNonce).toHaveBeenCalledTimes(1);
       const held = (await secondCoordinator.getOrderStatus(JOB_ID))?.tracks.payment;
       expect(held).toMatchObject({
         state: "indeterminate",
-        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       });
 
       // The next read succeeds: the order completes without a second payment.
@@ -2508,7 +2504,7 @@ describe("native DEM buyer payment track", () => {
       getTxByHash: async () => ({
         hash: TX_HASH, status: "confirmed", blockNumber: 42,
         content: {
-          type: "native", nonce: String(recordNonce), from: PAYER, to: PAYEE,
+          type: "native", nonce: String(recordNonce), from: PAYER, from_ed25519_address: PAYER, to: PAYEE,
           amount: payment.amountOs,
           data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
         },

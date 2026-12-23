@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ARTIFACT_SEPARATORS, contentHash, signComponentArtifact } from '@kynesyslabs/dacs';
 import { PASSPHRASE, addressOfFixture, keystoreDir } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
-import { scriptedNode, setPurchaseAdmission } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { ok, scriptedNode, setPurchaseAdmission } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { purchaseSupport } from '../../packages/dacs-client/src/dacs/listing.mjs';
+import { OFFLINE_AGREEMENT_MODE } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { fixtureListing, fixtureLocator, summaryFor } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
 import { composeTestnetBuyer } from '../../scripts/testnet-buy/buyer.mjs';
@@ -70,6 +71,9 @@ export async function createPassiveBuyerWorld(t, { verifierCell }) {
   const listing = await signedListing(now);
   const locator = fixtureLocator('testnet-buy-passive-listing');
   const node = scriptedNode();
+  // The funds check of an Agreement purchase reads the buyer's balance, which the scripted node does not answer itself.
+  node.intercept = ({ body }) => body?.params[0]?.message === 'getAddressInfo'
+    ? new Response(JSON.stringify(ok({ balance: '1000000000000' })), { headers: { 'content-type': 'application/json' } }) : null;
   node.applied.set('TEST-listing-anchor', { content: { to: locator, from: SELLER.address,
     data: ['storageProgram', { operation: 'CREATE_STORAGE_PROGRAM', programName: 'TEST-listing', data: listing }] } });
   const summary = { ...summaryFor(listing, locator, { observedAt: now }), transactionReadiness: { disposition: 'unassessed', reason: 'not assessed' }, catalogObservedAt: now };
@@ -94,7 +98,7 @@ export async function createPassiveBuyerWorld(t, { verifierCell }) {
   verifierCell.verified = verification;
   buyer.registerVerifiedSeller(verification, { publicOrigin: PUBLIC_ORIGIN });
   const request = { accountId: buyer.accountId, listingId: listing.listingId, version: listing.listingVersion, seller: SELLER.claim,
-    idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.walletAddress };
+    idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.walletAddress, protocol: OFFLINE_AGREEMENT_MODE };
   return Object.freeze({
     buyer, node, keystore,
     prepare: (changes = {}) => buyer.service.prepare({ ...request, ...changes }),

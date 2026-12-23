@@ -4,6 +4,7 @@
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { readPackagedDeploymentRecord } from "../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { recordedNetworkInfo } from "../../packages/dacs-seller/test/helpers/recorded-testnet-node.mjs";
 
 // The observer DID the fixture gives the test seam; it is not the reviewed release observer.
 const TEST_OBSERVER_CLAIM = `did:demos:agent:${"7e".repeat(32)}`;
@@ -18,7 +19,7 @@ function blockAnswer(number, observedAt) {
 
 /**
  * Resolves `{fetchImpl, clock, sellerClaim, reads, expectedNode}`: a fetch that answers `getBlockByNumber` (block 0 is the
- * approved chain identity) and `getNetworkInfo` (with the record's node version), recording each message in `reads`; a clock
+ * approved chain identity) and `getNetworkInfo` (as recorded from the testnet node), recording each message in `reads`; a clock
  * fixed 60 s after the record's `observedAt`; the test observer DID; and the node fields a release read of this node returns.
  */
 export async function createReleaseNodeFixture() {
@@ -28,9 +29,7 @@ export async function createReleaseNodeFixture() {
     const { message, data } = JSON.parse(init.body).params[0];
     reads.push(message);
     if (message === "getBlockByNumber") return blockAnswer(data.blockNumber, payload.observedAt);
-    if (message === "getNetworkInfo") {
-      return answer({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: payload.reportedVersion } });
-    }
+    if (message === "getNetworkInfo") return answer(recordedNetworkInfo());
     throw new Error(`TEST-unscripted-node-read:${message}`);
   };
   const expectedNode = { version: payload.reportedVersion, buildIdentity: payload.artifactSha256, chainIdentity: payload.chainIdentity,
