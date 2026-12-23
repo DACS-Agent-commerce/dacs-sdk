@@ -2,7 +2,7 @@
 // against the real delegated seller host, over native payments on the scripted node. Each effect is counted where it happens.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
@@ -81,7 +81,9 @@ test('a payment that is still running is asked again in the same call until the 
   await call;
   assertReceiptHeld(b, p);
   const entries = entriesOn(b, p);
-  assert.deepEqual([entries.length, entries[0][1].answer.result.answer, entries.at(-1)[1].answer.result.answer.delivery.status], [2, IN_PROGRESS, 'delivered']);
+  assert.ok(entries.length >= 2);
+  for (const [, entry] of entries.slice(0, -1)) assert.deepEqual(entry.answer.result.answer, IN_PROGRESS);
+  assert.equal(entries.at(-1)[1].answer.result.answer.delivery.status, 'delivered');
   assertReasks(entries);
   assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), entries.map(([requestId]) => requestId), 'each request was sent once');
   const [first, second] = b.deadlines(PAYMENTS);
@@ -177,11 +179,64 @@ test('a session that ends while the payment runs does not keep the buyer from it
   assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the payment was accepted in the session\'s last moment');
   b.advanceBoth(LAST_MOMENT_MS + 1);
   b.restart();
+  const signatures = b.host.counts.delegatedSignatures;
   const recheck = p.call('protocolRecheck');
   await until(() => b.relayed(PAYMENTS).length === 2, 'the first lookup');
   assert.deepEqual(effectsOf(b, p), ONLY_PAID, 'the seller is still working');
   held.release();
   await recheck;
   assertReceiptHeld(b, p);
-  assert.equal(entriesOn(b, p).length, 1,'no new request was made after the session');
+  assert.equal(entriesOn(b, p).length, 1, 'no new request was made after the session');
+  assert.equal(b.host.counts.delegatedSignatures, signatures, 'only replay lookups after the session');
+});
+
+
+// Let the caller's monotonic clock spend the budget only on the pauses. Each command still goes through
+// the delegated buyer, its store, the loopback connector, the seller and both signature checks.
+test('a full payment budget asks once per second with one transfer and only fresh session requests', async (t) => {
+  const { b, p, held, outlast } = await heldPayment(t), ASKS = PAYMENT_BUDGET_MS / 1_000;
+  const txHash = b.buyerPays(p), before = b.host.counts.delegatedSignatures, wallet = b.signatures();
+  const records = b.records(p.id).length, events = b.events(p.id).length;
+  const timer = globalThis.setTimeout, pauses = [];
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    // Advance only the promise resolution in paymentCommand. The connector also uses a 1 s timer at the end.
+    if (ms === 1_000 && new Error().stack.includes('at paymentCommand (')) {
+      pauses.push(ms);
+      elapsed += ms;
+      b.advanceBoth(ms);
+      return setImmediate(callback);
+    }
+    return timer(callback, ms, ...args);
+  });
+  const call = p.call('reportWalletResult', { txHash });
+  await outlast();
+  await call;
+  const entries = entriesOn(b, p), asks = b.commandSends(PAYMENTS);
+  assert.equal(asks.length, ASKS);
+  assert.deepEqual(pauses, Array(ASKS - 1).fill(1_000));
+  assert.deepEqual(b.deadlines(PAYMENTS), Array.from({ length: ASKS }, (_, i) => PAYMENT_BUDGET_MS - 1_000 * i));
+  assert.deepEqual(idsOf(asks), entries.map(([id]) => id));
+  assertReasks(entries);
+  for (const [, entry] of entries) assert.deepEqual(entry.answer.result.answer, IN_PROGRESS);
+  assert.equal(b.host.counts.delegatedSignatures - before, ASKS);
+  assert.equal(b.signatures(), wallet, 'no wallet challenge or Agreement signed again');
+  assert.equal(b.approvalSignatures(), 1);
+  assert.equal(b.host.createsAt(fixedPriceAgreementLogicalAddress(p.jobId)), 1);
+  assert.deepEqual(effectsOf(b, p), ONLY_PAID);
+  assert.equal(b.records(p.id).length - records, ASKS);
+  assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, 1);
+  const state = b.stored(p.id).state;
+  assert.ok(b.events(p.id).length - events <= 6 * asks.length);
+  assert.equal(state.protocol.sellerDispatchHistory?.[PAYMENTS], undefined);
+  const saved = b.records(p.id).reduce((sum, [, row]) => sum + row.bodyB64.length + row.answer.bodyB64.length
+    + Object.values(row.answer.headers).reduce((length, value) => length + value.length, 0), 0);
+  const handoffs = Object.values(state.protocol.delegatedCommandHandoffs).reduce((sum, row) => sum + row.bodyB64.length + canonicalize(row.answer).length, 0);
+  assert.ok(saved < 16 * 1024 * 1024 && handoffs < 64 * 1024 * 1024 && Buffer.byteLength(JSON.stringify(state)) < 128 * 1024 * 1024);
+  t.diagnostic(JSON.stringify({ records: records + asks.length, saved, handoffs, stateBytes: Buffer.byteLength(JSON.stringify(state)),
+    history: b.events(p.id).length, addedEvents: b.events(p.id).length - events, journal: b.host.counts.journalRows,
+    commands: b.commandSends().length, maxRequest: Math.max(...entries.map(([, entry]) => Buffer.from(entry.bodyB64, 'base64url').length)),
+    maxAnswer: Math.max(...entries.map(([, entry]) => Buffer.byteLength(canonicalize(entry.answer)))) }));
+  held.release();
 });

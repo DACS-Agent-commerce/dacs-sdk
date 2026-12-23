@@ -59,7 +59,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { REASK_GAP_MS, answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, mayHaveReachedSeller, paidAndOpen, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, mayHaveReachedSeller, paidAndOpen, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -843,6 +843,8 @@ const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
 const withheldResumeRefusal = (reason) => new OperationError('explicit_resume_unavailable', `${reason}; the withheld CREATE stays suspended and nothing was sent`);
 // The shortest seller timeout, for the buyer's own setting and for what is left of it when a payment is asked about again.
 const SELLER_TIMEOUT_MIN_MS = 1000;
+/** The pause before a payment that the seller answered is still running is asked about again. */
+const PAYMENT_PROGRESS_PAUSE_MS = 1000;
 // A resume's deadline: the resume command's own 30 000 ms expiry and 5 000 ms, so a seller refusal made when its send approval
 // outlasts that expiry reaches the buyer on the same call.
 const RESUME_TIMEOUT_MS = 35000;
@@ -1073,9 +1075,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const end = performance.now() + sellerRequestTimeoutMs;
     for (let timeoutMs = sellerRequestTimeoutMs; ;) {
       const answer = await effectCommand(pipe, route, payload, timeoutMs);
-      timeoutMs = Math.floor(end - performance.now()) - REASK_GAP_MS;
+      timeoutMs = Math.floor(end - performance.now()) - PAYMENT_PROGRESS_PAUSE_MS;
       if (answer?.status !== 'held' || answer.reason !== 'payment_in_progress' || timeoutMs < SELLER_TIMEOUT_MIN_MS) return answer;
-      await new Promise((resolve) => { setTimeout(resolve, REASK_GAP_MS); });
+      await new Promise((resolve) => { setTimeout(resolve, PAYMENT_PROGRESS_PAUSE_MS); });
     }
   }
   // Whether the seller takes no new command under protocol state `p` any more: its capability, or the approval behind it, has ended.

@@ -365,7 +365,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing }) };
   // Start reads the seller's signed discovery document at the Listing's endpoint; this world's host serves it.
   answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, signer: { claim: seller, sign: native.sellerKey.signBytes }, listingPin: listingPinOf, publicEndpoint: endpoint, now: () => native.clock() });
-  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, proofCalls = 0, jobs = FIRST_JOB;
+  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, approvals = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
@@ -513,6 +513,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const handOff = async (p) => {
     const request = { operationId: p.id, token: p.token };
     const challenge = await current.service.issueApprovalChallenge({ ...request, address: buyerKey.address });
+    approvals++;
     const handoff = await current.service.approve({ ...request, challengeId: challenge.challengeId, signature: buyerKey.signWallet(challenge.message) });
     if (!handoff.payload) throw new Error(`TEST the approval was refused: ${handoff.refused ?? handoff.operation?.status}`);
     if (stored(p.id).status !== 'payment_handoff') throw new Error(`TEST the approval left the purchase ${stored(p.id).status}`);
@@ -549,7 +550,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
-    signatures: () => signed,
+    signatures: () => signed, approvalSignatures: () => approvals,
     endpointProofCalls: () => proofCalls,
     walletSign: (message) => { signed++; return buyerKey.signBytes(Buffer.from(message, 'utf8')).toString('base64url'); },
     gate: (path, kind) => gates.set(path, kind),
