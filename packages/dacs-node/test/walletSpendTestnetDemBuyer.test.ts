@@ -350,7 +350,7 @@ describe("pay-dem buyer against the testnet wallet-spend authority", { timeout: 
   it("the generated pay-dem buyer reserves, begins and settles on the service", async () => {
     const paid = await purchase(CONFIRMED_FEE);
     expect(paid.events).toEqual([
-      "prepared-checkpoint", "service-reserve", "service-begin", "broadcast", "service-settle",
+      "service-reserve", "prepared-checkpoint", "service-begin", "broadcast", "service-settle",
     ]);
     expect(paid.reserveRequests).toHaveLength(1);
     expect(paid.reserveRequests[0]?.options).toEqual({});

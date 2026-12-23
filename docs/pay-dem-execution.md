@@ -325,6 +325,19 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
+With the SDK's own rail, the dacs-node buyer takes its wallet hold before it
+stores or signs the payment, and it saves the signed hash and nonce before the
+node gets the transfer. After claiming execution,
+the buyer never signs again. Once the signed deadline has passed, an order
+can end unpaid only if the wallet confirms that sending never began. A
+possible checkpoint keeps the hold. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+
+When a check still cannot confirm the saved transfer after the signed
+deadline, the buyer track stays `indeterminate`. Its reason is
+`pay-dem-unconfirmed-after-deadline`. The service shows the saved hash,
+and the buyer can check the same transfer again. An executed transfer
+can settle on a later check. No second signature or broadcast is needed.
+
 The default observer reads the amount from the native send itself
 (`content.data[1].args[1]`). Canonical decimal text there is that many OS, and
 `content.amount` must name the same amount, as OS text, as an OS number or as a

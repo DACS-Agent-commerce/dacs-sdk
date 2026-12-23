@@ -21,6 +21,7 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { DacsPayDemDeadlinePassedError } from "./payDemOrderDeadline.js";
 import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import type {
   DacsPayDemBuyerChainReconciliationV1,
@@ -170,7 +171,6 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             agreement.agreementHash !== contentHash(
               artifact as unknown as Record<string, unknown>,
             ) || commitment.agreementHash !== agreement.agreementHash ||
-            context.database.readTime() > artifact.terms.deadline ||
             plan.listingRef !== application.listingRef ||
             plan.buyerAuthority !== operation.order.buyer ||
             plan.sellerAuthority !== operation.order.seller ||
@@ -183,7 +183,7 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             "pay-dem-payment-authority-invalid",
           );
         }
-        return Object.freeze({
+        const authority = Object.freeze({
           authorityVersion: "1" as const,
           jobId: operation.order.jobId,
           phaseIndex,
@@ -199,6 +199,10 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
           termsHash: sha256Hex(canonicalize(artifact.terms)),
           payoutBindingHash: sha256Hex(canonicalize(binding)),
         }) satisfies Readonly<DacsPayDemBuyerPaymentAuthorityV1>;
+        if (context.database.readTime() > artifact.terms.deadline) {
+          throw new DacsPayDemDeadlinePassedError(authority);
+        }
+        return authority;
       } catch (cause) {
         if (cause instanceof DacsLiveEffectInputControlError) throw cause;
         throw new DacsLiveEffectInputControlError(

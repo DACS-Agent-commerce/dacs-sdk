@@ -204,6 +204,8 @@ export {
   type WalletSpendExecutionResultV1,
   type WalletSpendExecutionInputV1,
 } from "./walletSpendAuthority.js";
+export { payDemUnbegunHoldEnd, payDemUnbegunHoldEvidenceHash } from "./payDemUnbegunHold.js";
+export { PAY_DEM_UNCONFIRMED_AFTER_DEADLINE } from "./payDemUnconfirmed.js";
 export { canonicalWalletSpendWalletV1 } from "./walletSpendWallet.js";
 export {
   createFsWalletSpendStateStoreV1,
