@@ -1,5 +1,5 @@
 // Unshipped test helper: the moments of a paid order's claim in the resume host world (seller-resume-host-world.mjs). One order that
-// nothing stops shows how many node requests come before each signature and send of a claim; a later order can then be stopped right
+// nothing stops shows which node request comes before each signature and send of a claim; a later order can then be stopped right
 // before the same one. It also reads, over every restart, what the orders signed and sent.
 import assert from 'node:assert/strict';
 import { ARTIFACT_SEPARATORS, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
@@ -25,11 +25,16 @@ export const evidenceSignatureId = (hash) => `signature-${sha256Hex(signedBytes(
 /** An answer's status and the parts of its body that say how far the order is. */
 export const brief = ({ status, body }) => JSON.stringify({ status, error: body?.error, cause: body?.cause, order: body?.status, delivery: body?.delivery?.status, reason: body?.anchorError?.code ?? body?.reason ?? body?.delivery?.reason });
 
-// Where `events` stands since its first read of the buyer's transfer (since its start when it has none): how many steps, and how many
-// node reads since the last step.
+// Where `events` stands since its first read of the buyer's transfer (since its start when it has none): how many steps, and which node
+// read since the last step. The wallet keeps network values from an earlier order, so a later order makes fewer reads before the block
+// height it signs over. Once the height has been read, the place is therefore how often it was read, how many blocks were read after
+// the last time, and the read itself; without a height read it is the number of reads.
 function placeOf(events) {
   const claim = events.slice(Math.max(0, events.findIndex(isPaymentRead)));
-  return `${claim.some(isPaymentRead) ? 'claim' : 'start'}: ${claim.filter(isStep).length} steps, ${claim.length - 1 - claim.findLastIndex(isStep)} reads`;
+  const reads = claim.slice(claim.findLastIndex(isStep) + 1), height = reads.lastIndexOf('node:getLastBlockNumber');
+  const read = height < 0 ? `${reads.length} reads` : `${reads.filter((event) => event === 'node:getLastBlockNumber').length} heights, `
+    + `${reads.slice(height).filter((event) => event === 'node:getBlockByNumber').length} blocks, ${reads.at(-1)}`;
+  return `${claim.some(isPaymentRead) ? 'claim' : 'start'}: ${claim.filter(isStep).length} steps, ${read}`;
 }
 
 // The world's node includes every CREATE in block 1, at the world's start time. This reply gives each CREATE applied after the clock
