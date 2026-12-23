@@ -1862,7 +1862,8 @@ describe("PostgreSQL wallet authority persistence", () => {
     expect(pool.row.state.reservations[0]).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
     await store.transact(dacsWalletSpendLineageKeyV1(selected.wallet, selected.chainId), (state) => {
       if (state === null) throw new Error("expected a stored state");
-      const reservations = state.reservations.map(({ demPreparation: _preparation, ...row }) => row);
+      const reservations = structuredClone(state.reservations);
+      for (const row of reservations) delete row.demPreparation;
       return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
     });
     const before = structuredClone(pool.row.state);
