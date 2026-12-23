@@ -164,6 +164,22 @@ const HANDOFF_NOT_ISSUED_HELP = 'Your wallet did not make this payment, and no p
 // is never offered for signing (prepareHandoffCore); the portal shows this.
 export const PAYMENT_TERMS_CANCELLED = 'This payment would carry the same terms as a cancelled purchase\'s payment (this wallet, its nonce, the payee and the amount), so it was not offered to your wallet for signing and nothing was sent. Cancel this purchase (cancel_wallet_handoff) and prepare it again: the new purchase pays at a new nonce.';
 
+// A listing recheck without a clear answer is asked again: this many reads, this far apart, and no new one after this long.
+const RECHECK_READS = 3;
+const RECHECK_GAP_MS = 1000;
+const RECHECK_WINDOW_MS = 10_000;
+
+// What a recheck of the listing says about the agreed terms: 'same', 'changed' or 'unanswered'. Only the listing as the chain
+// holds it can show a change: other content, price, payee or owner, or a final verdict on it (its validity ended, it was
+// revoked). "Not found", an incomplete answer and an open verdict show nothing.
+function recheckOutcome(recheck, terms) {
+  if (!recheck.transactable && recheck.chainAnswered !== true) return 'unanswered';
+  if (recheck.contentHash !== terms.listing.contentHash) return 'changed';
+  if (recheck.transactable) return recheck.price?.amountOs === terms.price.amountOs && recheck.payee === terms.seller.payee ? 'same' : 'changed';
+  const otherOwner = recheck.checks.some((check) => check.name === 'chain-anchor-owner-is-seller' && !check.ok);
+  return otherOwner || ['rejected', 'revoked'].includes(recheck.disposition) ? 'changed' : 'unanswered';
+}
+
 // Never let fixture evidence read as live chain settlement.
 export function purchaseHelp(status, chainMode) {
 
@@ -391,6 +407,19 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw new OperationError('network_identity_mismatch', 'the configured Demos RPC is not the network this purchase is bound to; nothing was signed or sent', { bound: operation.terms.domain ?? null, current });
     }
     return current;
+  }
+
+  // Rechecks the listing of a purchase and asks again while there is no clear answer.
+  async function recheckListing({ id, terms }, options) {
+    const { listing: { listingId, version }, seller: { claim: seller } } = terms, until = performance.now() + RECHECK_WINDOW_MS;
+    for (let reads = 1; ; reads += 1) {
+      const recheck = await verifier.verify({ listingId, version, seller, purchaseId: id, ...options });
+      assertPurchaseOpen();
+      const outcome = recheckOutcome(recheck, terms);
+      if (outcome !== 'unanswered' || reads === RECHECK_READS || performance.now() >= until) return { outcome, recheck };
+      await new Promise((resolve) => setTimeout(resolve, RECHECK_GAP_MS));
+      assertPurchaseOpen();
+    }
   }
 
   // Any unresolved wallet handoff (purchase or publication) from this sender
@@ -649,11 +678,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
     // Preflight: never ask for a signature on terms the listing no longer
     // offers. Handoff re-verification below remains the authoritative check.
-    const t = operation.terms;
-    const recheck = await verifier.verify({ listingId: t.listing.listingId, version: t.listing.version, seller: t.seller.claim, purchaseId: operation.id });
-    const unavailable = recheck.checks?.some((c) => !c.ok && /unavailable/.test(c.detail ?? ''));
-    if (unavailable) throw new OperationError('listing_recheck_unavailable', 'the listing could not be re-checked right now; nothing was signed, try again shortly');
-    if (!recheck.transactable || recheck.contentHash !== t.listing.contentHash || recheck.price?.amountOs !== t.price.amountOs || recheck.payee !== t.seller.payee) {
+    const { outcome, recheck } = await recheckListing(operation);
+    if (outcome === 'unanswered') throw new OperationError('listing_recheck_unavailable', 'the listing could not be re-checked right now; nothing was signed, try again shortly');
+    if (outcome === 'changed') {
       operation = move(operation, 'terms_changed', { stage: 'pre-approval', checks: recheck.checks });
       throw new OperationError('terms_changed', 'the listing changed or no longer verifies; nothing was signed. Prepare a new purchase to see the current terms.', { status: operation.status });
     }
@@ -661,7 +688,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       await assertBoundDomain(operation);
     } catch (error) {
-      if (!(error instanceof OperationError)) throw error;
+      // Only another network ends the purchase. A node that names none leaves it as it is.
+      if (error?.code !== 'network_identity_mismatch') throw error;
       operation = move(operation, 'terms_changed', { stage: 'pre-approval', reason: error.code, details: error.details ?? null });
       throw new OperationError(error.code, `${error.message}. Prepare a new purchase on the configured network.`, { status: operation.status });
     }
@@ -672,6 +700,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // DACS_READBACK_CACHE=1 its Agreement read re-checks the current program
     // state but reuses this purchase's authenticated transaction and block.
     await protocolGate(operation, 'pre-approval');
+    // The reads above can take a while: an approval that ended meanwhile is not asked for.
+    operation = portalOperation(operationId, token);
+    if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: approvalBinding(operation) });
   }
 
@@ -709,6 +740,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return { operation, payload: null, refused: 'native_payment_already_issued' };
   }
 
+  // No payment is handed out now, and the purchase stays approved, so the same step can be asked again.
+  function heldHandoff(operation, reason) {
+    ops.record(operation.id, 'handoff_refused', { reason });
+    return { operation, payload: null, refused: reason };
+  }
+
   // Re-verify the listing and the bound network, fence the buyer nonce, and
   // save coordinates BEFORE the payload leaves the server, once per purchase.
   async function prepareHandoff({ operationId, token }) {
@@ -730,8 +767,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const limit = paymentFeeCeilingOs(operation, feeCeilingOs);
     assertWithinFeeCeiling(limit, networkFeeOs);
     // Authoritative: always a fresh chain readback, never the preflight's.
-    const recheck = await verifier.verify({ listingId: t.listing.listingId, version: t.listing.version, seller: t.seller.claim, purchaseId: operation.id, fresh: true });
-    if (!recheck.transactable || recheck.contentHash !== t.listing.contentHash || recheck.price?.amountOs !== t.price.amountOs || recheck.payee !== t.seller.payee) {
+    const { outcome, recheck } = await recheckListing(operation, { fresh: true });
+    if (outcome === 'unanswered') return heldHandoff(operation, 'listing_recheck_unavailable');
+    if (outcome === 'changed') {
       operation = move(operation, 'terms_changed', { checks: recheck.checks });
       return { operation, payload: null };
     }
@@ -739,6 +777,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       await assertBoundDomain(operation);
     } catch (error) {
       if (!(error instanceof OperationError)) throw error;
+      if (error.code !== 'network_identity_mismatch') return heldHandoff(operation, error.code);
       operation = move(operation, 'terms_changed', { reason: error.code, details: error.details ?? null });
       return { operation, payload: null };
     }

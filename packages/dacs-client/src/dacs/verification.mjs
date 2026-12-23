@@ -3,11 +3,20 @@ import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // A listing is transactable only when every check passes; each check is
 // reported explicitly so the model (and user) can see exactly what held.
 import { canonicalize, contentHash, validateListing, purchaseSupport, SDK_PROVENANCE } from './listing.mjs';
-import { addressForClaim } from '../signatures.mjs';
+import { addressForClaim, normalizeDemosAddress } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
 
 export { checkCatalogObservation } from './listing-read-only.mjs';
+
+// The address a node answer names, or null when there is none that can be read.
+function readableOwner(owner) {
+  try {
+    return normalizeDemosAddress(owner);
+  } catch {
+    return null;
+  }
+}
 
 export class NotConfiguredError extends Error {
   constructor(dependency) {
@@ -67,7 +76,8 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const readbackMatches = onChain && canonicalize(readback.data) === canonicalize(detail);
     add('chain-readback-equals-directory-detail', readbackMatches);
     const ownerMatches = onChain && readback.owner === sellerAddress;
-    add('chain-anchor-owner-is-seller', ownerMatches, onChain && !ownerMatches ? 'anchor owner differs from the seller key' : undefined);
+    const ownerRead = onChain && readableOwner(readback.owner) !== null;
+    add('chain-anchor-owner-is-seller', ownerMatches, ownerMatches || !onChain ? undefined : ownerRead ? 'anchor owner differs from the seller key' : 'the node named no anchor owner');
 
     // From here on only the chain bytes are trusted, never directory bytes.
     const listing = onChain ? readback.data : detail;
@@ -108,6 +118,8 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       standardReaderInput,
       revocation: standard.revocation ?? null,
       transactable,
+      // True once the node returned the stored listing with its owner. Without that, nothing here shows that the listing changed.
+      chainAnswered: ownerRead,
       checks,
       validity: listing.validity ?? null,
       price: support.price,
