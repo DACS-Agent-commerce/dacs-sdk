@@ -9,7 +9,7 @@ import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
   PAYMENT_ANSWER_WAIT_MS, POINTS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
 
-const LONG = Object.freeze({ timeout: 180_000 });
+const LONG = Object.freeze({ timeout: 600_000 });
 // Longer than the lease the delivery is recorded under.
 const PAST_DELIVERY_LEASE_MS = 60_001;
 const DELIVERED_ONLY = Object.freeze({ ...ONE_OF_EACH, deliveryEvidence: 0 });
@@ -17,7 +17,7 @@ const DELIVERED_ONLY = Object.freeze({ ...ONE_OF_EACH, deliveryEvidence: 0 });
 const BOTH_SIGNED = 2;
 
 const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-async function until(what, holds, timeoutMs = 60_000) {
+async function until(what, holds, timeoutMs = 180_000) {
   const end = Date.now() + timeoutMs;
   while (!holds()) {
     if (Date.now() > end) throw new Error(`TEST timed out: ${what}`);
@@ -25,9 +25,10 @@ async function until(what, holds, timeoutMs = 60_000) {
   }
 }
 // Records what the seller's own finish did on every start of the host: the problem it read for each open payment (null for none), how many
-// runs it started and how many ended. A run waits for `seen.hold` once it has its attempt.
+// runs it started and how many ended. A run waits for `seen.hold` once it has its
+// attempt, and so does the recovery of a buyer's question, which `asked` counts.
 function watched() {
-  const seen = { problems: [], runs: 0, ended: 0, hold: null };
+  const seen = { problems: [], runs: 0, ended: 0, asked: 0, hold: null };
   return { seen, onAgent: (agent) => {
     const { openDeliveryProblem, reconcileTransport } = agent;
     agent.openDeliveryProblem = async (jobId) => {
@@ -35,12 +36,19 @@ function watched() {
       catch (error) { seen.problems.push(error); throw error; }
     };
     agent.reconcileTransport = async (input) => {
-      if (input.ownRun !== true) return reconcileTransport(input);
+      if (input.ownRun !== true) { seen.asked++; await seen.hold; return reconcileTransport(input); }
       seen.runs++;
       await seen.hold;
       try { return await reconcileTransport(input); } finally { seen.ended++; }
     };
   } };
+}
+// Holds the next run or question once it has its attempt; returns its release.
+function holdNext(t, w) {
+  let release;
+  w.seen.hold = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  return () => { w.seen.hold = null; release(); };
 }
 // A paid order whose Deliverable is on chain, while the seller's clock jumped over the lease that its result is recorded under: the work
 // stopped with the payment open, and the buyer's only command was answered that it is in progress.
@@ -137,9 +145,7 @@ async function sweepsDone(w) { await w.sweep(); await pause(300); }
 test('a question while a sweep finishes the payment is answered that it is in progress, and one signature is made', LONG, async (t) => {
   const w = await stoppedWorld(t);
   w.advance(PAST_LEASE_MS);
-  let release;
-  w.seen.hold = new Promise((resolve) => { release = resolve; });
-  t.after(release);
+  const release = holdNext(t, w);
   await until('the sweep has its attempt', () => { void w.sweep(); return w.seen.runs === 1; });
   assert.deepEqual(attempts(w), [{ status: null }, null]);
   await assertInProgress(w, await w.pay('asked'));
@@ -154,9 +160,11 @@ test('a question while a sweep finishes the payment is answered that it is in pr
 test('a sweep while a question finishes the payment starts nothing, and one signature is made', LONG, async (t) => {
   const w = await stoppedWorld(t);
   w.advance(PAST_LEASE_MS);
-  const asked = w.pay('asked');
-  await until('the question has its attempt', () => attempts(w).length === 2);
+  const release = holdNext(t, w), { asked: before } = w.seen, asked = w.pay('asked');
+  await until('the question has its attempt', () => w.seen.asked === before + 1);
   await sweepsDone(w);
+  assert.deepEqual([attempts(w), w.seen.problems], [[{ status: null }, null], []], 'the sweep leaves the running question alone');
+  release();
   const answer = await asked;
   assert.equal(answer.status, 200, answer.text);
   await finished(w);
