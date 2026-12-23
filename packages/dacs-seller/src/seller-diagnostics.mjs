@@ -38,6 +38,8 @@ const DIAGNOSTIC_CODES = new Set([
   'approval_terminal_closed',
   // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
+  // A listener the host refuses, such as a certificate and key that are no pair (host.mjs), and an address it cannot listen on (host-listen.mjs).
+  'listener_invalid', 'listener_unavailable',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
   // A backup's refused output, a failure before its manifest was published, and one after (cli/backup.mjs).
@@ -70,12 +72,13 @@ const CONTEXT_VALUES = Object.freeze({
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
   capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
     'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
-  // The step a backup failed at, its bounded cause, and why its output was refused.
+  // The step a backup failed at, its bounded cause, and why its output was refused or the host could not listen.
   step: ['mkdir', 'copy', 'sqlite-backup', 'sqlite-close', 'chmod', 'file-sync', 'hash', 'dir-sync', 'manifest', 'rename', 'output-sync',
     'parent-sync', 'lock-release', 'response'],
   cause: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO', 'filesystem-error', 'sqlite-readonly-rollback', 'sqlite-error',
     'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
-  reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent'],
+  reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent',
+    'address-in-use', 'not-permitted', 'address-not-available', 'other'],
 });
 // Context reported as a positive integer: a ledger line, and the sizes a Listing refused listing_too_large has and may have.
 const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes'];

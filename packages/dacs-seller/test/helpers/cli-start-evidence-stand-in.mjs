@@ -16,8 +16,9 @@ export * from '../../src/cli/seller-composition.mjs';
  * The control of the two stand-ins: `loads` lists each packaged evidence load's `{ signal }`, `builds` each factory run's
  * `{ lease, result }` (`result` once the factory resolved); setting `refuseLoad` to an error makes the next loads reject with it,
  * and setting `holdBuild` to a promise makes the next factory runs await it, ignoring the start's cancellation, before they resolve.
+ * With `keepConfiguredPort`, the next starts listen on the port seller.json names.
  */
-export const startEvidence = { loads: [], builds: [], refuseLoad: null, holdBuild: null };
+export const startEvidence = { loads: [], builds: [], refuseLoad: null, holdBuild: null, keepConfiguredPort: false };
 
 /** The fixture evidence: `{ railAuthority, readDeploymentEvidence }`, as the packaged loader resolves it. */
 export async function readPackagedListingEvidence({ signal } = {}) {
@@ -36,6 +37,6 @@ export function createSellerCapabilityFactory(config, options) {
     startEvidence.builds.push(run);
     run.result = await build(lease);
     await startEvidence.holdBuild;
-    return listeningOnFreePort(run.result);
+    return startEvidence.keepConfiguredPort ? run.result : listeningOnFreePort(run.result);
   };
 }

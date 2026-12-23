@@ -210,6 +210,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/host-connections.mjs': { effect: {}, pure: ['trackConnections'] },
   // The gate only refuses; the owned work and the phases track, wait and abort, and sign or send nothing.
   'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate', 'isHostClosed'] },
+  'src/host-listen.mjs': { effect: {}, pure: ['listenOrRefuse'] },
   'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
   'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
   'src/host-startup-abort.mjs': { effect: {}, pure: ['watchStartupAbort'] },

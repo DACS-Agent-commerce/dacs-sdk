@@ -203,6 +203,8 @@ test('start refuses an unsupported runtime before any file opens', async (t) => 
 test('every startup failure logs only the closed diagnostic projection', async (t) => {
   const world = await purchaseWorld(t);
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE), reserved = join(world.dataDirectory, 'seller-wallet.sqlite');
+  const notPem = join(world.dataDirectory, '..', 'TEST-not-a-certificate.pem');
+  writeFileSync(notPem, 'TEST\n');
   const failures = [
     ['incomplete seller.json', () => rewriteConfig(world, withoutEnrollmentPin), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
     ['another data directory', () => rewriteConfig(world, (config) => ({ ...config, dataDirectory: `${config.dataDirectory}-other`, keyPath: join(`${config.dataDirectory}-other`, SELLER_KEY_FILE) })),
@@ -213,6 +215,8 @@ test('every startup failure logs only the closed diagnostic projection', async (
       { code: 'deployment_unqualified', detail: 'node_build_unverified' }],
     ['missing key', () => renameSync(keyFile, `${keyFile}.moved`), { code: 'seller_key_unavailable' }],
     ['wallet journal that no port opens', () => writeFileSync(reserved, ''), { code: 'seller_capability_unavailable', capability: 'walletSession' }],
+    ['certificate and key that are no pair', () => rewriteConfig(world, (config) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port: config.listener.port, certificatePath: notPem, privateKeyPath: notPem } })),
+      { code: 'listener_invalid' }],
   ];
   const restore = () => {
     writeConfig(world.dataDirectory, world.config);
@@ -234,6 +238,20 @@ test('every startup failure logs only the closed diagnostic projection', async (
     assert.ok(!stderr.includes(FIXTURE_MNEMONIC.split(' ')[0]) && !stderr.includes('PRIVATE KEY'), `${label}: no key material`);
     assert.deepEqual(listenerCounts(), counts, `${label}: start's signal handlers were removed`);
   }
+});
+
+test('a start on a port in use exits 1 with listener_unavailable and address-in-use, signs and sends nothing and releases the lock; a start on a free port then serves', async (t) => {
+  const world = await purchaseWorld(t, { config: listeningAt(await takenPort(t)) });
+  const effects = () => ({ signatures: world.signatures.length, broadcasts: world.node.broadcasts.length }), before = effects();
+  startEvidence.keepConfiguredPort = true;
+  let refused;
+  try { refused = await dispatchStart(t, world); } finally { startEvidence.keepConfiguredPort = false; }
+  assert.deepEqual(refused, { status: 1, stdout: '', stderr: '{"code":"listener_unavailable","reason":"address-in-use"}\n' });
+  assert.deepEqual(effects(), before, 'nothing was signed or sent');
+  assert.equal(existsSync(lockPath(world)), false, 'the state lock is released');
+  const run = await runStartOver(t, world);
+  assert.equal(await routeStatus(run.host, '/ready'), 200, 'the refused start left nothing that stops the next one');
+  assert.deepEqual(await run.stop(), { error: null });
 });
 
 test('a seller.json naming another data directory is refused before the lock is taken', async (t) => {
