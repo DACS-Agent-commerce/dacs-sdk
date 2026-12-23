@@ -17,6 +17,8 @@ const PAST_REQUEST_MS = 30_001;
 const PAYMENT_ANSWER_WAIT_MS = 10_000;
 // How long before the session's end the last payment is reported.
 const LAST_MOMENT_MS = 25_000;
+// As long as the test Listing allows: this session ends just before the Agreement's deadline.
+const SESSION_TO_DEADLINE_MS = 6 * 60 * 60 * 1000;
 const IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
 /** The buyer's budget for one call on the payments route. */
 const PAYMENT_BUDGET_MS = 240_000;
@@ -30,12 +32,12 @@ const stopAtNextCommand = (b) => b.failWrites(({ event }) => event === 'protocol
 /** Before any effect of the seller's payment work. */
 const ONLY_PAID = Object.freeze({ transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
 /** An approved purchase whose seller holds the payment from its observation on; `held.release()` lets it finish. */
-async function heldPayment(t) {
+async function heldPayment(t, options = {}) {
   const observation = observationHold();
   let held = null;
   // Registered before the world, so a failed test lets the seller finish before the world closes it.
   t.after(() => held?.release());
-  const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { capabilities: observation.capabilities } }), p = await approvedPaidPurchase(b);
+  const b = await delegatedBuyerWorld(t, { ...options, paid: true, paidHost: { capabilities: observation.capabilities } }), p = await approvedPaidPurchase(b);
   held = observation.hold();
   // The seller answers a payment that runs longer than its wait, on the clock both sides share here.
   const outlast = () => held.reached.then(() => b.advanceBoth(PAYMENT_ANSWER_WAIT_MS));
@@ -188,6 +190,27 @@ test('a session that ends while the payment runs does not keep the buyer from it
   assertReceiptHeld(b, p);
   assert.equal(entriesOn(b, p).length, 1, 'no new request was made after the session');
   assert.equal(b.host.counts.delegatedSignatures, signatures, 'only replay lookups after the session');
+});
+
+test('a payment made before the Agreement deadline is delivered once after it, and the receipt carries the later delivery time', async (t) => {
+  const { b, p, held, outlast } = await heldPayment(t, { sessionLifetimeMs: SESSION_TO_DEADLINE_MS }), { deadline } = b.native.agreementOf(p.jobId).terms;
+  b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() - LAST_MOMENT_MS);
+  const txHash = b.buyerPays(p);
+  b.changeNext(PAYMENTS, (answer) => { stopAtNextCommand(b); return answer; });
+  await Promise.all([outlast(), p.call('reportWalletResult', { txHash }).catch(() => {})]);
+  b.failWrites(null);
+  assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the seller accepted the payment');
+  assert.ok(b.now() < deadline, 'the payment was made and accepted before the deadline');
+  b.advanceBoth(deadline - b.now() + 1);
+  b.restart();
+  const recheck = p.call('protocolRecheck');
+  await until(() => b.relayed(PAYMENTS).length === 2, 'the first lookup');
+  assert.deepEqual(effectsOf(b, p), ONLY_PAID, 'the seller is still working when the deadline passes');
+  held.release();
+  await recheck;
+  assertReceiptHeld(b, p);
+  assert.ok(protocolOf(b, p).delivery.deliveredAt > deadline, 'the receipt says that the delivery came after the deadline');
+  assert.deepEqual([entriesOn(b, p).length, b.approvalSignatures()], [1, 1], 'no new request and no new approval');
 });
 
 
