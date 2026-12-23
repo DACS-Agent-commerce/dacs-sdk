@@ -175,7 +175,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
   'src/devnet-demo/wallet-lane-hold.mjs': { effect: {}, pure: ['artifactRowSuppression', 'blockingSourceRows', 'findHeldWrite', 'isBlockingWalletLaneRow', 'isFreeTransportRow', 'isProvenOnChainFailure', 'isWithheldTransportRow'] },
   'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'withheldCreatesOf'] },
-  'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf'] },
+  'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf', 'untriedReason', 'replacementIdOf', 'operationOf'] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
   // The operation scope only carries the caller's checks; running them signs and sends nothing.

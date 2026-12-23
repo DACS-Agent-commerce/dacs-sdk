@@ -7,7 +7,7 @@
 import { statfsSync } from 'node:fs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../operations.mjs';
-import { recoveryKeyOf } from './retained-create-recovery.mjs';
+import { recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
 
 const STORES = Object.freeze(['history', 'native', 'artifact']);
 const HISTORY = 0, NATIVE = 1, ARTIFACT = 2;
@@ -74,7 +74,7 @@ function storedAmounts({ transport, artifacts }) {
   for (const { key, facts } of artifacts.rows.filter((row) => row.key.startsWith(ARTIFACT_KEY))) {
     const write = { key, ...facts, used: NONE };
     writes.push(write);
-    for (const name of [key, ...facts.hashes.flatMap((hash) => [NATIVE_TRANSFER_KEY + hash, recoveryKeyOf(hash)])]) byName.set(name, write);
+    for (const name of [key, ...facts.hashes.flatMap((hash) => [NATIVE_TRANSFER_KEY + hash, recoveryKeyOf(hash), replacementIdOf(hash)])]) byName.set(name, write);
   }
   for (const { key, history, facts, amount } of rows) {
     const write = byName.get(history ? facts : key);

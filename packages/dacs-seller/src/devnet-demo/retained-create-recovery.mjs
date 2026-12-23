@@ -6,8 +6,10 @@ import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 
-/** The recovery row while no resend of the CREATE can have been sent: the transport reported each as never dispatched. */
-export const UNSENT_RECOVERY_STAGE = 'unsent';
+/** The recovery row's reason for a write whose used account number does not free the wallet: its kind, or a row without its tries. */
+export const RELEASE_NOT_ALLOWED = 'release_not_allowed';
+/** The reason to show for a write that names no tries: RELEASE_NOT_ALLOWED once its `recovery` row says so, else `otherwise`. */
+export const untriedReason = (recovery, otherwise) => (recovery?.reason === RELEASE_NOT_ALLOWED ? RELEASE_NOT_ALLOWED : otherwise);
 // The codes a stop gives inside runCreate: the kit boundary and the pass (seller_stopped), the client boundary (writes_stopped).
 const STOP_REFUSALS = new Set(['seller_stopped', 'writes_stopped']);
 // The kinds of CREATE only a paid order has.
@@ -16,15 +18,18 @@ const fail = (code, message) => { throw Object.assign(new Error(message), { code
 
 /** The anchor journal key and kit operation id of the resends of the retained CREATE `hash`. Never throws. */
 export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
+/** The kit operation id of the CREATE that replaces the released CREATE `hash`: one operation signs once, so one replacement. */
+export const replacementIdOf = (hash) => `demo/replacement/${hash}`;
+/** The operation of the publication `key`'s CREATE, by its row's `supersedes`; a replacement also consults the publication's own. */
+export const operationOf = (key, supersedes) => (supersedes ? { operationId: replacementIdOf(supersedes.hash), suspensionOf: [key] } : { operationId: key });
 
 /**
  * The read-time resend over the artifact anchor's own parts: `journal`, `sourceCapability`, `runCreate` (createSellerCreatePass's,
  * with its `recordStoppedBeforePass`), `stopped`, `qualify`, `signRpc`, `claim`, `keyFor`, `projectionAuthentic`, `lane` and `now`.
- * Returns `{ waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, refused, authorizeResend, currentAuthorization }) }`. The latter
- * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending (or
- * absent for a CREATE the node `refused`), there is an RPC signer and `projection` is a storage CREATE, and unless the next time
- * the readback names for a try has come (`tries.nextAt`; null: never). A stop, or the guard switched off, then also resolves
- * false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
+ * Returns `{ waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) }`. The latter
+ * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending, there is an
+ * RPC signer and `projection` is a storage CREATE, and unless the next time the readback names for a try has come (`tries.nextAt`;
+ * null: never). A stop, or the guard switched off, then also resolves false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
  * order's CREATE, which a read after the stop resends). Otherwise it runs the resend step and resolves true, so the caller reads back again; the
  * step rejects `indeterminate` for a CREATE that does not authenticate for `hash` or belongs to no operation it can consult,
  * `invalid` for a recovery row of other bytes, and with the caller's check's or runCreate's own error.
@@ -73,21 +78,21 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   // nothing. The host's stop is read again after it, with no await before runCreate. The pass's current-authorization check
   // (publish's own, or for a read the caller's resend check) is asked synchronously before each RPC-authentication signature and
   // transmission. The intent is recorded inside the pass, so a refusal before it leaves the row as it was. A stop refusal from
-  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. The row says whether a resend may
-  // have been sent, and once it may have, it stays so. A stop that appears after the intent counts as sent, except for a paid order's
-  // CREATE while the transport had not yet announced its resend: it announces one after it has durably counted it and before the
-  // first byte. A transport that cannot announce counts as having sent. The row also keeps the reason of the last try.
+  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. The row keeps the reason of the
+  // last try.
   async function recoverExactRetainedCreate({ hash, signedTransaction, authorizeResend, currentAuthorization }) {
     const recoveryKey = recoveryKeyOf(hash);
     await journal.withWalletLock(recoveryKey, async () => {
       const prior = await journal.get(recoveryKey), projectionHash = sha256Hex(canonicalize(signedTransaction));
       if (prior && prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
       const suspensionOf = operationsOf(hash, signedTransaction), resumesAfterStop = ofPaidOrder(hash, signedTransaction);
+      // A replacement was signed under its own operation, so a suspension of that one refuses its resend too.
+      const { supersedes } = await journal.get(suspensionOf[0]) ?? {};
+      if (supersedes && supersedes.hash !== hash) suspensionOf.push(replacementIdOf(supersedes.hash));
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
       if (stoppedBeforeRecovery(hash, signedTransaction)) return;
-      let answer, announced = typeof sourceCapability.onStorageWriteResend !== 'function';
-      const stopListening = announced ? () => {} : sourceCapability.onStorageWriteResend((notice) => { if (notice.hash === hash) announced = true; });
+      let answer;
       try {
         answer = await runCreate({ operationId: recoveryKey, lane, operationClass: 'job-create', currentAuthorization, suspensionOf, resumesAfterStop }, async ({ guardedSigner }) => {
           await journal.put(recoveryKey, { ...prior, stage: 'intent', projectionHash });
@@ -96,12 +101,8 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       } catch (error) {
         if (STOP_REFUSALS.has(error?.code)) return;
         throw error;
-      } finally {
-        stopListening();
       }
-      const stoppedUnsent = resumesAfterStop && !announced && readStopPredicate(stopped).stopped;
-      const unsent = (answer?.resent === false || stoppedUnsent) && (!prior || prior.stage === UNSENT_RECOVERY_STAGE);
-      await journal.put(recoveryKey, { stage: unsent ? UNSENT_RECOVERY_STAGE : 'issued', projectionHash, ...(answer?.reason ? { reason: answer.reason } : {}) });
+      await journal.put(recoveryKey, { stage: 'issued', projectionHash, ...(answer?.reason ? { reason: answer.reason } : {}) });
     });
   }
 
@@ -110,11 +111,11 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
     // go out again and why the last try left it pending. A write without a count was saved before the tries were kept.
     async waitsFor(hash, { tries }) {
       if (!tries) return `; write ${hash}`;
-      const reason = tries.count === null ? 'saved_before_resend_rule' : (await journal.get(recoveryKeyOf(hash)))?.reason ?? 'none';
+      const recovery = await journal.get(recoveryKeyOf(hash)), reason = tries.count === null ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
       return `; write ${hash}; ${tries.nextAt === null ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
     },
-    async resendIfEligible(hash, projection, observed, { resend, refused, authorizeResend, currentAuthorization }) {
-      if (!(resend && (observed.disposition === 'pending' || (refused && observed.disposition === 'absent')) && signRpc && projection?.content?.type === 'storageProgram')) return false;
+    async resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) {
+      if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;
       // An early read opens no pass, so it records and costs nothing.
       if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;

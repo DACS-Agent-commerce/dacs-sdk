@@ -4,7 +4,8 @@
 // rerun resumes at the first missing stage from the stored bytes, and once the Listing signature is stored it first reads the
 // Listing CREATE's dispatch history (listing-create-history.mjs): when a send may have reached the node it reads back, and a
 // CREATE the node does not have goes out again as the same signed bytes once it is due; it sends the retained CREATE when nothing
-// may have reached the node or after a usable confirmation, and refuses otherwise. It never signs a second CREATE. With a stored
+// may have reached the node or after a usable confirmation, and refuses otherwise. It signs a second CREATE only for a first one
+// that can never land, because another transaction used its account number, and only with a new approval. With a stored
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.
@@ -153,7 +154,7 @@ function stopOr(error, refusal) {
 // address, the wallet reads its kept CREATE back itself and sends the same bytes again if they are due; it signs nothing. Throws
 // listing_publication_unresolved (`broadcast-not-accepted` when the node's answer to the send did not prove acceptance) with the
 // refusal as cause, which names the time of the next try, detail `not-sent` when the wallet holds no send of the CREATE, or
-// seller_stopped.
+// seller_stopped. Resolves null when that read proved that the CREATE can never land, so the Listing may be published again.
 async function readBackRetained({ reader, dataDirectory }, effects, { listing, logicalAddress, history }) {
   const unresolved = (cause) => listingRefusal('listing_publication_unresolved', { cause, ...(history.submission === 'not-accepted' ? { detail: 'broadcast-not-accepted' } : {}) });
   const readBack = () => authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: publicProjection(history.signed.tx) });
@@ -163,6 +164,7 @@ async function readBackRetained({ reader, dataDirectory }, effects, { listing, l
   try {
     earlyPublicationRunning(dataDirectory);
     const { status, reason } = await effects.sendAgainIfDue(logicalAddress);
+    if ((await effects.readCreateHistory(logicalAddress)).signed === null) return null;
     if (status !== 'present') {
       if (!await effects.keptForSend(history.signed.tx.hash)) throw listingRefusal('listing_publication_unresolved', { detail: 'not-sent', cause: new Error(reason) });
       throw new Error(reason);
@@ -172,7 +174,7 @@ async function readBackRetained({ reader, dataDirectory }, effects, { listing, l
 }
 
 // Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
-// then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held. A
+// then the history again decides. Resolves readBackRetained's answer; throws listing_publication_unresolved or listing_publication_held. A
 // CREATE the client held right after its signature, with nothing after that held pass, is sent through the client's signed-held
 // grant; any other history holding a held signature stays held with detail `outcome_unknown`.
 async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
@@ -213,7 +215,7 @@ async function publishStoredStages(run, effects) {
     const history = await effects.readCreateHistory(logicalAddress);
     if (history.signed !== null || history.records.length > 0) {
       const readback = await settleRetainedCreate(run, effects, { listing, logicalAddress, history });
-      return { listing, logicalAddress, readback };
+      if (readback !== null) return { listing, logicalAddress, readback };
     }
   }
   earlyPublicationRunning(dataDirectory);

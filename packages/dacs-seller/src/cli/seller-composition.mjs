@@ -268,7 +268,7 @@ function submissionOf(rows, lane, tx) {
 
 /**
  * Resolves the Listing CREATE history of `address` at `logicalAddress` from one `transport.journal.entries()` read:
- * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained, otherwise
+ * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones, otherwise
  * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }`, where `records` are every dispatch record of that
  * artifact in commit order, checked by the client's history reader, and `submission` is 'not-accepted', 'accepted' or null
  * from the transaction's lane and intent rows. Reads nothing else and writes nothing. Rejects
@@ -278,11 +278,13 @@ function submissionOf(rows, lane, tx) {
 export async function readListingCreateHistory({ transport, address, logicalAddress }) {
   let rows;
   try { rows = await transport.journal.entries(); } catch (cause) { throw historyUnavailable(cause); }
-  const signed = new Map();
+  const signed = new Map(), kept = new Map(rows);
+  // A CREATE whose account number another transaction used can never land: it is left out, and its replacement has its own history.
+  const released = ({ hash }) => kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`)?.failure?.supersededByHash !== undefined;
   for (const [key, record] of rows) {
     if (!key.startsWith('eb/') || record?.state !== 'signed') continue;
     const tx = signedTransactionOf(record);
-    if (isListingCreateOf(tx, address, logicalAddress)) signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
+    if (isListingCreateOf(tx, address, logicalAddress) && !released(tx)) signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
   }
   if (signed.size === 0) return Object.freeze({ signed: null, records: [], submission: null });
   if (signed.size > 1) throw historyUnavailable(new TypeError('the journal holds more than one Listing CREATE for this address'));
@@ -291,7 +293,7 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   try { records = await createEffectHistoryReader({ entries: async () => rows }).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
   const operations = new Set(records.map((record) => record.operationId));
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
-  const submission = submissionOf(new Map(rows), lane, tx);
+  const submission = submissionOf(kept, lane, tx);
   return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId: records[0].operationId }), records, submission });
 }
 

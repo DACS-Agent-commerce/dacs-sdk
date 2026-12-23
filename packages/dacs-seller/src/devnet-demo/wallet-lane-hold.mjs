@@ -1,5 +1,7 @@
 // Pure read-only rules for when a seller wallet is held by a retained write in its transport or artifact journal.
 // Shared by the artifact anchor's lane reconciliation and the read-only status/publish reports, with no I/O or writes.
+import { untriedReason } from './retained-create-recovery.mjs';
+
 const HASH = /^[0-9a-f]{64}$/;
 const broadcastRejected = (row) => row?.error === 'broadcast_rejected';
 const laneTuple = (tx) => JSON.stringify([tx?.content?.from, tx?.content?.nonce, tx?.content?.data?.[1]?.metadata?.logicalAddress]);
@@ -16,6 +18,9 @@ export function isProvenOnChainFailure(row) {
   return HASH.test(failure.supersededByHash ?? '')
     || (failure.supersededByHash === undefined && Number.isSafeInteger(failure.nonceFence) && failure.nonceFence >= 0);
 }
+
+/** Whether a transport row is a write that can never land: the chain proved that the transaction it names used its account number. */
+export const isReleasedRow = (row) => row?.stage === 'failed' && HASH.test(row.failure?.supersededByHash ?? '');
 
 /** Whether a transport row leaves the wallet free for the next write (observed on chain, or proven failed on chain). */
 export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row);
@@ -61,8 +66,8 @@ export function blockingSourceRows(sourceRows, walletRows, { owner, isNativeWall
 function sourceReasonOf(row, recovery) {
   if (isWithheldTransportRow(row)) return 'withheld_before_send';
   if (row.stage === 'failed') return 'not_sent_again';
-  if (row.signedTransaction?.content?.data?.[1]?.metadata?.artifactBinding === undefined) return 'not_sent_again';
-  return row.storageWriteTries === undefined ? 'saved_before_resend_rule' : recovery?.reason ?? 'none';
+  if (row.signedTransaction?.content?.data?.[1]?.metadata?.artifactBinding === undefined) return untriedReason(recovery, 'not_sent_again');
+  return row.storageWriteTries === undefined ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
 }
 
 /**
@@ -88,7 +93,9 @@ export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey,
       },
     };
   }
-  const walletEntry = artifactRows.find(([key, row]) => isBlockingWalletLaneRow(key, row));
+  // The next write finishes the wallet row of a released write itself.
+  const released = new Set(sourceRows.filter(([, row]) => isReleasedRow(row)).map(([, row]) => row.hash));
+  const walletEntry = artifactRows.find(([key, row]) => isBlockingWalletLaneRow(key, row) && !released.has(row.hash));
   if (walletEntry !== undefined) {
     const [, walletRow] = walletEntry;
     return {

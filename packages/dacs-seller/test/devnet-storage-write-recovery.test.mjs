@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
-import {countTries} from './helpers/transport-tries.mjs';
+import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
@@ -57,9 +57,10 @@ const retainedReads={
 };
 async function signedFailureWorld(code='broadcast_rejected'){
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
- w.source.binding=async()=>({disposition:code==='broadcast_rejected'?'absent':'pending'});
+ w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
  countTries(w.source);
+ const {use}=releaseUsedNumbers(w);
  w.controls.request=async request=>{
   const signedTransaction=await signSdkCreate(request.transaction),hash=signedTransaction.hash;
   await w.journal.put(`demo/wallet/${request.jobId}`,{stage:'broadcast-started',hash,signedTransaction});
@@ -68,26 +69,32 @@ async function signedFailureWorld(code='broadcast_rejected'){
  };
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
- return {...w,key,input:row.input,resends};
+ return {...w,use,key,input:row.input,resends};
 }
-for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once until the next try is due, never signed again, and stays rejected through ${method}, retries and reopened anchors`,async()=>{
+// The next write waits for the lost one, and is asked for at the next number once another transaction used the lost one's.
+async function nextWriteWaitsForRelease(w){
+ await assert.rejects(w.publish(w.open(),JOBS[1]),{code:'indeterminate',message:/requires readback \(pending\)/});
+ assert.equal(w.captured.length,1);
+ w.use(1);
+ assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,1);
+}
+for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once until the next try is due, never signed again, and holds the next write through ${method}, retries and reopened anchors until its number is used`,async()=>{
  const w=await signedFailureWorld();
  for(let i=0;i<3;i++){
   const result=await read(w.open(),w.input);
-  assert.equal(result.status,'rejected');assert.match(result.reason,/broadcast_rejected/);assert.equal(result.noResend,true);
+  assert.equal(result.status,'indeterminate');assert.match(result.reason,/\(pending: /);assert.equal(result.noResend,true);
   assert.equal((await w.journal.get(w.key)).stage,'rejected');
  }
  assert.equal(w.captured.length,1);
  assert.deepEqual(w.resends,[(await w.sourceJournal.get(`source/${JOBS[0]}`)).signedTransaction]);
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
- assert.equal(w.captured.length,2);assert.equal(w.resends.length,1);
+ await nextWriteWaitsForRelease(w);
 });
-test('a rejection promoted by an older retained read can release its wallet lane',async()=>{
+test('a rejection promoted by an older retained read releases its wallet lane by the same proof',async()=>{
  const w=await signedFailureWorld(),row=await w.journal.get(w.key);
  await w.journal.put(w.key,{...row,stage:'issued',hash:(await w.sourceJournal.get(`source/${JOBS[0]}`)).hash});
- for(const read of Object.values(retainedReads))assert.equal((await read(w.open(),w.input)).status,'rejected');
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
- assert.equal(w.captured.length,2);assert.equal(w.resends.length,1);
+ for(const read of Object.values(retainedReads))assert.equal((await read(w.open(),w.input)).status,'indeterminate');
+ await nextWriteWaitsForRelease(w);
 });
 for(const [method,read] of Object.entries(retainedReads))test(`an ambiguous signed CREATE remains fenced after ${method} and restart`,async()=>{
  const w=await signedFailureWorld('internal_error');
@@ -116,8 +123,9 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'});
  let requested,finish,bindingCalls=0,resends=0;
  const inWallet=new Promise(resolve=>requested=resolve),answer=new Promise(resolve=>finish=resolve);
- w.source.binding=async()=>{bindingCalls++;return {disposition:'absent'};};
+ w.source.binding=async()=>{bindingCalls++;return {disposition:'pending'};};
  w.source.recoverStorageWrite=async()=>{resends++;};
+ const {use}=releaseUsedNumbers(w);
  w.controls.request=async request=>{
   const signedTransaction=structuredClone(request.transaction),hash=core.sha256Hex(JSON.stringify(signedTransaction.content));
   signedTransaction.hash=hash;signedTransaction.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(hash)).toString('hex')};
@@ -133,8 +141,9 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  await new Promise(resolve=>setImmediate(resolve));
  const callsWhilePending=bindingCalls;finish();
  await publication;const result=await observation;
- assert.equal(callsWhilePending,0);assert.equal(result.status,'rejected');assert.equal(resends,1);
+ assert.equal(callsWhilePending,0);assert.equal(result.status,'indeterminate');assert.equal(resends,1);
  assert.equal((await w.journal.get(key)).stage,'rejected');
+ use(1);
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured.length,2);
 });
 // The lane is held from the reservation scan until the intent is stored, and released while the operator decides; a writer that
@@ -408,6 +417,28 @@ test('operator refusal is stable across publication and both read methods after 
  const request={...input,reaskDenied:false};
  for(const read of Object.values(retainedReads))assert.equal((await read(w.open(),request)).status,'rejected');
  assert.equal(w.captured.length,1);
+});
+
+test('the Listing history counts the replacement and not the released CREATE',async()=>{
+ const {readListingCreateHistory}=await import('../src/cli/seller-composition.mjs');
+ const address=`0x${'a'.repeat(64)}`,logicalAddress='dacs1:listing:TEST-listing:1',lane='devnet/native-wallet/TEST';
+ const create=nonce=>{
+  const content={type:'storageProgram',from:address,nonce,data:['storageProgram',{operation:'CREATE_STORAGE_PROGRAM',metadata:{logicalAddress,artifactKind:'Listing'}}]};
+  return {hash:core.sha256Hex(JSON.stringify(content)),content};
+ };
+ const signed=(tx,operationId)=>{
+  const bytes=Buffer.from(JSON.stringify(tx)),record={operationId,lane,artifactHash:core.sha256Hex(bytes),bytes:bytes.toString('base64'),passId:'TEST-pass',state:'signed'};
+  return [`eb/${encodeURIComponent(lane)}/${record.artifactHash}/TEST-pass/signed`,record];
+ };
+ const lost=create(1),replacement=create(2),history=[signed(lost,'demo/artifact/TEST'),signed(replacement,`demo/replacement/${lost.hash}`)];
+ const kept=(tx,fields)=>[`devnet/native-transfer/${tx.hash}`,{hash:tx.hash,nonce:tx.content.nonce,signedTransaction:tx,...fields}];
+ const sent=kept(replacement,{stage:'broadcast-accepted',storageWriteSubmission:'accepted',storageWriteSubmissionProfile:'hash-or-validator-relay/v3'});
+ const releasedRow=kept(lost,{stage:'failed',failure:{supersededByHash:'b'.repeat(64),blockNumber:7}});
+ const read=rows=>readListingCreateHistory({transport:{journal:{entries:async()=>rows}},address,logicalAddress});
+ const found=await read([...history,releasedRow,sent,[lane,sent[1]]]);
+ assert.deepEqual([found.signed.tx,found.signed.operationId,found.records.length,found.submission],[replacement,`demo/replacement/${lost.hash}`,1,'accepted']);
+ assert.deepEqual(await read([history[0],releasedRow]),{signed:null,records:[],submission:null},'a released CREATE alone is no publication');
+ for(const failure of [undefined,{withheld:true}])await assert.rejects(read([...history,kept(lost,{stage:'failed',failure}),sent,[lane,sent[1]]]),{code:'listing_publication_unresolved',detail:'history-unavailable'},'two CREATEs of which none is released');
 });
 
 // A signed CREATE the node accepted but has not included: the seller's intent row holds no hash, and only the source journal

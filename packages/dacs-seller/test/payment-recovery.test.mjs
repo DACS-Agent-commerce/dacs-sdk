@@ -743,6 +743,12 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
     if (readback === 'stopped') throw new Error('TEST process stopped before the readback');
     return { disposition: 'pending' };
   };
+  // A node that does not show the CREATE does not count it in the account number either.
+  const readRpc = w.anchors.source.readRpc;
+  w.anchors.source.readRpc = async (...args) => {
+    const answer = await readRpc(...args), hidden = w.node.applied.some((entry) => entry.logicalAddress.startsWith(prefix));
+    return readback === 'pending' && hidden ? { ...answer, response: answer.response - 1 } : answer;
+  };
   countTries(w.anchors.source);
   // The artifact anchor takes its source when it opens, so the seller reopens over the changed source before the payment starts.
   await w.restart();
