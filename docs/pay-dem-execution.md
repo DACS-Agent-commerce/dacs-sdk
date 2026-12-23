@@ -69,9 +69,9 @@ the save.
 
 Until the node's record shows that transfer as executed or failed, no rail of the
 process signs another transfer for the same payer and node URL. The rail reads the
-record only once the node gives the transfer's status as included. When the status
-itself says failed, the record is not read and the payer stays held until the
-process restarts. The next `settle`
+record once the node gives the transfer's status as included or failed, with its
+block. A failed status frees the payer only when the record binds this transfer
+and says failed too. The next `settle`
 looks the transfer up first and, without a clear result, throws a transient error
 that names the hash; nothing is signed. The rail keeps this in memory only. After
 a restart it is not known, so a direct caller must check its own journal before it
@@ -372,7 +372,7 @@ which the seller's deployment check accepts next to 61b8e75:
 
 | Behaviour | Source |
 |---|---|
-| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
+| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced there; later nodes answer it, with the block, for a failed row. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
 | A failure of the node's own status lookup is answered `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk hands back only `response`. The Demos adapter's write wait reads exactly that answer as no information for that poll, like a transport failure, so it still reads the row in the same poll and keeps polling to its deadline. Other `error` answers, such as `Missing or invalid 'hash' field` or `Unknown message`, still stop the write as `demos-write-unresolved`. | `src/libs/network/routines/nodecalls/getTransactionStatus.ts` at e6af8f4 |
 | A transaction record's `status` is `confirmed`, `failed` or `pending`. | `src/utilities/constants.ts` (`TRANSACTION_STATUS`) |
 | `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail and the default observer accept both, beside the send's own amount as decimal text. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
@@ -418,7 +418,7 @@ shapes before treating another deployment as compatible.
 
 A bound terminal failed record maps to `permanent`, as §9.5.9's failure modes
 require for a transaction that reaches terminal `failed` on-chain. The SDK takes
-`failed` from the transaction record, because the status index never reports it,
+`failed` from the transaction record, also when the status index reports it,
 and preserves `permanent` through the rail result and the durable outcome. The
 proof is an authenticated node observation under the rail's existing trust
 model; the bridge refuses a malformed or mismatched proof. Failure

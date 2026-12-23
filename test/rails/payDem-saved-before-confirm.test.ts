@@ -30,6 +30,7 @@ const sdk = vi.hoisted(() => ({
   confirm: vi.fn(),
   broadcast: vi.fn(),
   getNetworkInfo: vi.fn(),
+  nodeCall: vi.fn(),
   order: [] as string[],
 }));
 
@@ -41,7 +42,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connect = async () => undefined;
     readonly connectWallet = async () => undefined;
     readonly getNetworkInfo = sdk.getNetworkInfo;
-    readonly nodeCall = async () => ({ state: "included", blockNumber: BLOCK });
+    readonly nodeCall = sdk.nodeCall;
     readonly transfer = sdk.transfer;
     readonly waitForNonce = async () => undefined;
 
@@ -87,6 +88,7 @@ beforeEach(() => {
     response: { ...recorded(), status: "confirmed", blockNumber: BLOCK },
   })));
   sdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: true } } });
+  sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
   sdk.transfer.mockImplementation(async () => {
     sdk.order.push("sign");
     return signedTransfer();
@@ -240,6 +242,31 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
 
     silent = false;
     await expect(second.settle({ recipient: PAYEE, amount: AMOUNT_OS })).resolves.toMatchObject({ ok: true });
+    expect(sdk.transfer).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { shown: "a failed status and a failed record of the transfer", record: { status: "failed" }, signsAgain: true },
+    { shown: "a failed status and a confirmed record", record: { status: "confirmed" }, signsAgain: false },
+    { shown: "a failed status and a failed record at another block", record: { status: "failed", blockNumber: BLOCK + 1 }, signsAgain: false },
+    { shown: "a failed status and no record", record: null, signsAgain: false },
+  ])("after a lost answer and $shown, signs the payer's next transfer: $signsAgain", async ({ shown, record, signsAgain }) => {
+    const rpc = `https://node.test/${encodeURIComponent(shown)}`;
+    const journal = vi.fn(async () => undefined);
+    sdk.confirm.mockRejectedValueOnce(new Error("connection reset"));
+    await expect((await rail(journal, rpc)).settle({ recipient: PAYEE, amount: AMOUNT_OS })).rejects.toThrow(/connection reset/);
+
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({
+      result: 200, response: record === null ? null : { ...recorded(), blockNumber: BLOCK, ...record },
+    })));
+    sdk.nodeCall.mockResolvedValueOnce({ state: "failed", blockNumber: BLOCK });
+    const next = (await rail(journal, rpc)).settle({ recipient: PAYEE, amount: AMOUNT_OS });
+    if (!signsAgain) {
+      await expect(next).rejects.toThrow(new RegExp(`earlier transfer ${TX_HASH}.*nothing was signed or broadcast`));
+      expect(sdk.transfer).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await next;
     expect(sdk.transfer).toHaveBeenCalledTimes(2);
   });
 
