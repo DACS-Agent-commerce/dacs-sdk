@@ -3,7 +3,7 @@
 // wallet is imported first, because it installs the client's hooks before any client module links.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { journalRows, setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
 import { roomShop } from './helpers/wallet-journal-room-shop.mjs';
@@ -50,6 +50,8 @@ async function doctorOver(t, from) {
   const world = await doctorWorld(t);
   for (const name of readdirSync(from).filter((entry) => entry.startsWith(COMPOSITION_JOURNAL) || entry.startsWith(ARTIFACT_JOURNAL) || entry === 'transport')) {
     cpSync(join(from, name), join(world.dataDirectory, name), { recursive: true });
+    // Node 22 gives a copied directory the process's default mode, and the doctor reads only a private one.
+    if (name === 'transport') chmodSync(join(world.dataDirectory, name), 0o700);
   }
   return { ...world, check: async () => {
     const { result: run, signatures } = await countingSignatures(() => runDoctorWith({ dataDirectory: world.dataDirectory, identity: identityDouble(SELLER_SEED), runDoctor }));
