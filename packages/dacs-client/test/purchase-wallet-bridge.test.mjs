@@ -726,7 +726,8 @@ test('a refusal keeps the wallet held while the history or the permit cannot pro
     ['a history record under a broken key', ({ w }) => w.journal.put('eb/' + encodeURIComponent(lane(w)) + '/TEST', {})],
     ['signed bytes that cannot be read', ({ w }) => signed(w, 'TEST')],
     ['signed bytes for its program', async ({ w, plan }) => signed(w, bytesOf({ to: (await plan()).nativeAddress, nonce: 9 }))],
-    ['signed bytes at its account number', async ({ w, plan }) => signed(w, bytesOf({ to: 'stor-' + '0'.repeat(40), nonce: (await plan()).nonce }))],
+    ['signed bytes for its Agreement', async ({ w, input }) => signed(w, bytesOf({ to: 'stor-' + '0'.repeat(40), nonce: 9, data: ['storageProgram', { metadata: { logicalAddress: input.logicalAddress } }] }))],
+    ['signed bytes at its account number',async ({ w, plan }) => signed(w, bytesOf({ to: 'stor-' + '0'.repeat(40), nonce: (await plan()).nonce }))],
     ['a permit this wallet session did not make', () => {}, { extra: { obtainPaidWritePermit: () => Object.freeze({}) } }],
   ];
   for (const [label, afterRefusal, sending] of rows) {
