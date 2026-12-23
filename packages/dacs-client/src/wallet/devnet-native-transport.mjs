@@ -62,6 +62,11 @@ export const DEVNET_AGREEMENT_SOURCE = 'devnet-agreement-transport/v1';
 const sha = (v) => createHash('sha256').update(v).digest('hex');
 const ADDRESS = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
+// The stages in which a lost artifact CREATE may be sent again, and the first and the longest gap between two tries. A gap only
+// spaces the sends: a passed one never proves that a write is dead.
+const RESENDABLE_STAGES = new Set(['broadcast-started', 'broadcast-answered', 'broadcast-accepted']);
+const RESEND_GAP_MS = 10 * 60_000;
+const RESEND_GAP_MAX_MS = 24 * 60 * 60_000;
 const CONTEXT = ['network', 'endpoint', 'transportAuthority', 'connectionId'];
 const sameContext = (a,b) => CONTEXT.every((k) => a?.[k] === b?.[k]);
 // RPC auth headers are fresh and single-use. Wallets stamp them with their own
@@ -242,7 +247,7 @@ export const nativeTransferTerms = (content) => {
 // refusal leaves `dispatch-withheld`. A refusal at the last check, after the lane record is written and
 // before the request, finishes the lane as `failed` (withheld): nothing was sent, and a new lease may confirm
 // and broadcast the same bytes. CREATE recovery holds the boundary's fence for the
-// artifact's own operation and runs its confirmation and sole resend as the
+// artifact's own operation and runs its confirmation and resend as the
 // `recovery-confirm` and `recovery-dispatch` stages. Every effectful request is made by
 // `transmit`, which finishes all its awaits (the transport context included) first and then
 // calls the boundary's final check and `fetchImpl` in one synchronous run; the check includes
@@ -1036,6 +1041,23 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // A storage write's kept reference block for a caller, or nothing for a native transfer, which keeps none.
   const keptReferenceBlock = (row) => row.signedTransaction.content.type === 'storageProgram' ? { referenceBlock:row.storageWriteReferenceBlock ?? null } : {};
+  const isPaymentEvidence = (op) => op?.metadata?.artifactKind==='SettlementEvidence' && op?.data?.phase==='pay-dem';
+  // The seller's own artifact CREATE (its Listing, Vet record, commitment, delivery or delivery evidence), never payment evidence.
+  const sellerArtifactCreate = (content) => Boolean(demo) && content?.type==='storageProgram'
+    && content.data?.[1]?.metadata?.artifactBinding?.authority===demoDeclaration.authority && !isPaymentEvidence(content.data[1]);
+  // `storageWriteTries` of such a CREATE's row: how often its same bytes were tried again, and when a send or try last started. A
+  // row without exactly these two integers has no mark, and its bytes are never sent again.
+  const triesOf = ({ storageWriteTries:tries }) => tries && Object.keys(tries).length===2 && [tries.count,tries.lastAt].every((value) => Number.isSafeInteger(value) && value>=0) ? tries : null;
+  // When the bytes of a row may go out again: the gap doubles with each try, up to a day. A last time in the future gives now, so
+  // that a try can save the new time. Null when they may never go out again.
+  const nextTryAt = (row) => {
+    const tries=triesOf(row),at=now();
+    if(!tries || !RESENDABLE_STAGES.has(row.stage)) return null;
+    return tries.lastAt>at ? at : tries.lastAt+Math.min(RESEND_GAP_MS*2**tries.count,RESEND_GAP_MAX_MS);
+  };
+  // The tries a pending readback names. Only the intent row decides a resend: a write that has none keeps no next time.
+  const keptTries = (row,intentKept) => sellerArtifactCreate(row.signedTransaction.content)
+    ? { tries:{ count:triesOf(row)?.count ?? null,nextAt:intentKept ? nextTryAt(row) : null } } : {};
   // The fees a signed transaction commits the sender to, in OS: the SDK's fixed gas charge plus the three fees of its
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
@@ -1169,7 +1191,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return fenced(() => laneLock(address, async () => {
       await clearDeadReservationLock(address);
       const latest=await journal.get(lane(address));
-      const r=await journal.get(intent(hash)) ?? (latest?.hash === hash ? latest : null);
+      const kept=await journal.get(intent(hash)),r=kept ?? (latest?.hash === hash ? latest : null);
       if (!r || r.hash !== hash || r.signedTransaction?.content?.from !== address) fail('not_issued','this hash is not the retained native transfer by this writer');
       if(!agreement && r.signedTransaction.content.type!=='native') fail('native_only','the native-only capability does not read or release Agreement CREATE');
       if(consumedByHash!==undefined){
@@ -1216,7 +1238,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         }
         if (status?.state !== 'included' || !Number.isSafeInteger(status.blockNumber)) {
           // A broadcast withheld at its last check was never sent: it is finished, and an interrupted lane write is repaired.
-          if (!withheldBroadcast(r)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r) };
+          if (!withheldBroadcast(r)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,Boolean(kept)) };
           if (latest?.hash === hash && latest.stage !== 'failed') await retain(lane(address),r);
           return { disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true };
         }
@@ -1289,13 +1311,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   }
   // Server-only recovery: never exposed through binding() or the wallet RPC.
   // The original operator authority supplies fresh RPC auth, not a new CREATE.
+  // The same signed bytes of the seller's own artifact go out again, one growing gap after the last try, while the node clearly does
+  // not know them and their account number is the next one; the answer names a `reason`. Payment evidence goes out again once at most.
   async function recoverStorageWrite({ signedTransaction:tx, signRpc }) {
     const address=tx?.content?.from,hash=tx?.hash,op=tx?.content?.data?.[1];
     const operatorArtifact=demo && op?.metadata?.artifactBinding?.authority===demoDeclaration.authority;
-    const sellerEvidence=settlement && op?.metadata?.artifactKind==='SettlementEvidence' && op?.data?.phase==='pay-dem';
+    const sellerEvidence=settlement && isPaymentEvidence(op),own=sellerArtifactCreate(tx?.content);
     if(tx?.content?.type!=='storageProgram' || (!operatorArtifact&&!sellerEvidence) || typeof signRpc!=='function'
       || !ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('storage_recovery_only','only an original operator storage CREATE may be recovered');
-    const pass=currentPassContext(), pending={disposition:'pending',hash,noResend:true};
+    const answered=(reason) => ({disposition:'pending',hash,noResend:true,...(own ? { reason } : {})});
+    const pass=currentPassContext(), pending=answered('not_sent_again');
     // Recovery is a pass of the artifact's own operation, read from its signed record: it holds
     // the boundary's fence, and its confirmation and resend are boundary passes. An artifact the history does
     // not hold is read back only.
@@ -1306,11 +1331,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       let r=await journal.get(intent(hash));
       const latest=await journal.get(lane(address));
       if(!r || JSON.stringify(r.signedTransaction)!==JSON.stringify(tx) || latest?.hash!==hash
-        || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || r.nonce!==tx.content.nonce
-        || r.stage!=='broadcast-accepted' || r.storageWriteSubmission!=='accepted'
-        || r.storageWriteSubmissionProfile!==STORAGE_WRITE_SUBMISSION_PROFILE
-        || (r.storageWriteResends ?? 0)!==0 || !Object.hasOwn(r,'storageWriteGas')) return pending;
-        let binding;
+        || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || r.nonce!==tx.content.nonce || !Object.hasOwn(r,'storageWriteGas')) return pending;
+      if(!own && (r.stage!=='broadcast-accepted' || r.storageWriteSubmission!=='accepted'
+        || r.storageWriteSubmissionProfile!==STORAGE_WRITE_SUBMISSION_PROFILE || (r.storageWriteResends ?? 0)!==0)) return pending;
+      // The intent row first: it decides, also after a crash between the two.
+      const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
+      if(own) {
+        const tries=triesOf(r),due=nextTryAt(r),at=now();
+        if(due===null) return tries ? pending : answered('saved_before_resend_rule');
+        // The clock was set back: the gap starts now, and that is saved, or it would start again at every read.
+        if(tries.lastAt>at) await save({ storageWriteTries:{ count:tries.count,lastAt:at } });
+        if(tries.lastAt>at || due>at) return answered('resend_not_due');
+      }
+        let binding,sent=false;
         const originalContext=await context();
         const readNonce=async()=>{
           const answer=await raw({method:'nodeCall',params:[{message:'getAddressNonce',data:{address}}]});
@@ -1329,7 +1362,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // getNetworkInfo read for the signature-domain check, made only when the kept answer is older than a minute.
           // That read never changes the kept reference block.
           binding=await storageRecoveryBinder.recover(r.networkBinding);
-          if(!await absent()) return pending;
+          if(!await absent()) return answered('write_not_clearly_unknown');
+          // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
+          // process starts a try in it.
+          if(own) await save({ storageWriteTries:{ count:r.storageWriteTries.count+1,lastAt:now() } });
           const headers=async()=>{
             const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
             return {identity,timestamp,signature:await boundary.signAuthentication(()=>signRpc(sha(`${identity}:${timestamp}`)))};
@@ -1342,8 +1378,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             && storageConfirmationShapeMatches(answer.response.data)
             && JSON.stringify(answer.response.data.transaction)===JSON.stringify(tx)
             && canonicalize(answer.response.data.gas_operation ?? null)===canonicalize(r.storageWriteGas);
-          const confirmation=await boundary.dispatchPass(signed,(bytes,final) => transmit(confirmBody,auth,{ final,pass }),{ explicit:true,stage:'recovery-confirm',material:(answer) => confirms(answer) ? {} : undefined });
-          if(!confirms(confirmation)) return pending;
+          const confirmation=await boundary.dispatchPass(signed,(bytes,final) => transmit(confirmBody,auth,{ final,pass }),{ explicit:true,stage:'recovery-confirm',repeat:own,material:(answer) => confirms(answer) ? {} : undefined });
+          if(!confirms(confirmation)) return answered('resend_not_confirmed');
           const broadcastAuth=await headers();
           if(!sameContext(originalContext,await context())) return pending;
           const resendOnce=async(bytes,final)=>{
@@ -1351,31 +1387,31 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // is checked again here, on a fresh read once the kept answer is past its lifetime, with nothing awaited
             // between that check and the reservation. A refusal reserves and sends nothing.
             await verifyTransactionSignature(tx);
-            // Reserve the sole attempt before dispatch. A crash consumes it too;
-            // reopening the journal can never start another retransmission loop.
-            // The reservation also keeps the reference block of this exact-byte reconfirmation.
-            r={...r,storageWriteResends:1,networkBinding:binding,storageWriteReferenceBlock:referenceBlockOf(confirmation)};
-            await retain(intent(hash),r); await retain(lane(address),r);
+            // Count the send before dispatch, with the reference block of this exact-byte reconfirmation. A crash after it leaves a
+            // counted send: payment evidence never gets another, and an own artifact waits for its next gap.
+            await save({ storageWriteResends:(r.storageWriteResends ?? 0)+1,networkBinding:binding,storageWriteReferenceBlock:referenceBlockOf(confirmation) });
             if(!sameContext(originalContext,await context())) fail('recovery_not_resendable','the connection changed after the resend was reserved');
-            // Still under this lane's lock, just before the sole dispatch: report
+            // Still under this lane's lock, just before the dispatch: report
             // the resent bytes' own signed job. Telemetry only; it cannot stop or
             // change the resend.
             const notice={hash,writer:address,jobId:op?.metadata?.artifactBinding?.jobId ?? op?.data?.jobId ?? null,artifactKind:op?.metadata?.artifactKind ?? null};
             // An async listener runs here too; its rejection is consumed, never left unhandled.
             for(const listener of resendListeners) { try { const result=listener({...notice}); void Promise.resolve(result).catch(()=>{}); } catch { /* telemetry cannot authorize or interrupt a write */ } }
-            return transmit({method:'execute',params:[{extra:'broadcastTx',data:confirmation}]},broadcastAuth,{ final,pass });
+            return transmit({method:'execute',params:[{extra:'broadcastTx',data:confirmation}]},broadcastAuth,{ final:(check,effect) => final(check,() => { sent=true; return effect(); }),pass });
           };
           // The resend's fee ceiling reads the debit of the signed transaction it resends, as the broadcast's does;
           // a refusal there comes before the attempt is reserved, and nothing is sent.
-          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',confirmedDebitOs:signedDebitOs(tx.content.transaction_fee) });
-          r={...r,storageWriteSubmission:classifyStorageWriteSubmission(answer,hash)};
-          await retain(intent(hash),r); await retain(lane(address),r);
-          return pending;
+          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',repeat:own,confirmedDebitOs:signedDebitOs(tx.content.transaction_fee) });
+          const submission=classifyStorageWriteSubmission(answer,hash);
+          // Only an accepted answer changes the rows of an own artifact: any other proves nothing about the write.
+          if(!own) await save({ storageWriteSubmission:submission });
+          else if(submission==='accepted') await save({ stage:'broadcast-accepted',storageWriteSubmission:submission,storageWriteSubmissionProfile:STORAGE_WRITE_SUBMISSION_PROFILE });
+          return answered('sent_again');
         } catch(error) {
           // Journal failures must reach the caller; uncertain reads/dispatch
           // leave the original nonce lane fenced for authenticated readback.
           if(error?.code?.startsWith('journal')) throw error;
-          return pending;
+          return sent && !wasNotSent(error) ? answered('sent_again') : pending;
         }
     }));
   }
@@ -1553,6 +1589,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             if(tx.content.type==='native' && nonceFromNode(await node('getAddressNonce',{address:tx.content.from}))>=tx.content.nonce) fail('nonce_consumed','the bound sender nonce was already consumed; no native intent was issued');
             const issued=rowsKept ? clone(previous) : { stage:'broadcast-started',hash:tx.hash,nonce:tx.content.nonce,signedTransaction:clone(tx),networkBinding:clone(binding) };
             if(!rowsKept && create) { issued.storageWriteGas=clone(call.data?.response?.data?.gas_operation ?? null); issued.storageWriteReferenceBlock=referenceBlockOf(call.data); }
+            if(!rowsKept && sellerArtifactCreate(tx.content)) issued.storageWriteTries={ count:0,lastAt:now() };
             // The one transmission, with the lane's intent retained just before it.
             const dispatch=async(bytes,final)=>{
               // Before the rows: in the send of a signed-held Listing CREATE they would be the first sign of a dispatch.

@@ -129,7 +129,8 @@ async function closeInOrder(steps) {
  * clock of the wallet, the approval and the stages. The Listing takes no room of the wallet journals that an open order of the
  * stopped seller keeps. `openKey`, `isStopped` and `policyApproval` replace the key opener, the KILL check and the policy approval
  * slot. Resolves `{ publisher, signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history,
- * { signedHeldListingCreate }), close() }` (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held right after its signature); `close()` stops
+ * { signedHeldListingCreate }), sendAgainIfDue(logicalAddress), close() }` (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held
+ * right after its signature; `sendAgainIfDue` is the wallet's own read of its kept CREATE, which signs nothing); `close()` stops
  * the approval, closes the stages and the port, then the key, each once. Rejects listing_input_invalid for a `now` that is not a
  * function, listing_evidence_invalid for a rail record that does not verify and seller_not_ready for a store whose open orders
  * cannot be read (doctor's readiness check says why), all before anything opens; otherwise the first opening step's error, after
@@ -177,6 +178,7 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
       readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
       dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
         currentAuthorization: publicationRunning, signedHeldListingCreate }),
+      sendAgainIfDue: (logicalAddress) => port.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'Listing' }, { resend: true, authorizeResend: publicationRunning }),
       close: () => closeInOrder([() => opened.exact.stop(), () => opened.stages.close(), () => opened.key.close()]),
     });
   } catch (error) {

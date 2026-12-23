@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries} from './helpers/transport-tries.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
@@ -58,6 +59,7 @@ async function signedFailureWorld(code='broadcast_rejected'){
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
  w.source.binding=async()=>({disposition:code==='broadcast_rejected'?'absent':'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
+ countTries(w.source);
  w.controls.request=async request=>{
   const signedTransaction=await signSdkCreate(request.transaction),hash=signedTransaction.hash;
   await w.journal.put(`demo/wallet/${request.jobId}`,{stage:'broadcast-started',hash,signedTransaction});
@@ -68,7 +70,7 @@ async function signedFailureWorld(code='broadcast_rejected'){
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
  return {...w,key,input:row.input,resends};
 }
-for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once, never signed again, and stays rejected through ${method}, retries and reopened anchors`,async()=>{
+for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once until the next try is due, never signed again, and stays rejected through ${method}, retries and reopened anchors`,async()=>{
  const w=await signedFailureWorld();
  for(let i=0;i<3;i++){
   const result=await read(w.open(),w.input);
@@ -99,7 +101,7 @@ for(const method of ['read','readRetained'])test(`${method} with resend:false on
  for(let i=0;i<3;i++)assert.equal((await w.open()[method](w.input,{resend:false})).status,'indeterminate');
  assert.equal(w.resends.length,0);assert.equal(w.captured.length,1);assert.equal(await w.journal.get(`demo/recovery/${hash}`),null);
 });
-for(const method of ['read','readRetained'])test(`a passive ${method} does not use up the one authorized resend`,async()=>{
+for(const method of ['read','readRetained'])test(`a passive ${method} does not use up the authorized resend`,async()=>{
  const w=await signedFailureWorld('internal_error');
  await w.open()[method](w.input,{resend:false});assert.equal(w.resends.length,0);
  await w.open()[method](w.input,RESEND);await w.open()[method](w.input,RESEND);
@@ -163,6 +165,7 @@ test('retained readback never resends through an unqualified deployment; qualifi
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
+ countTries(w.source);
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
  const signedTransaction=await signSdkCreate(row.transaction);
@@ -176,7 +179,7 @@ test('retained readback never resends through an unqualified deployment; qualifi
  w.controls.qualify=qualified;
  assert.equal((await w.open().readRetained(retainedInput,RESEND)).status,'indeterminate');
  for(let i=0;i<3;i++)await w.open().readRetained(retainedInput,RESEND);
- assert.deepEqual(resends,[signedTransaction],'at most one resend, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
+ assert.deepEqual(resends,[signedTransaction],'one resend until the next try is due, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
 });
 
 test('RPC submission and absence envelopes require exact fields and matching transaction hashes',()=>{
@@ -414,6 +417,7 @@ async function pendingAcceptedWorld(){
  const w=await anchorFixture({signRpc:async()=>{counts.rpcSignatures++;return 'rpc-auth';}});
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{counts.recoveries++;resends.push(structuredClone(signedTransaction));return {};};
+ countTries(w.source);
  w.controls.request=async request=>{
   const signedTransaction=await signSdkCreate(request.transaction);
   await w.sourceJournal.put(`source/${request.jobId}`,{stage:'signed',hash:signedTransaction.hash,signedTransaction});
@@ -501,7 +505,8 @@ test('native passive read and readRetained never recover a pending accepted CREA
  // A reopened anchor over the same journals reads the same way.
  assert.equal((await w.open().readRetained({...w.retainedInput,fresh:true},PASSIVE)).status,'indeterminate');
  noEffects(w);
- // The explicitly authorized control resends the retained bytes once, through the same journals.
+ // The explicitly authorized control resends the retained bytes once until the next try is due, through the same journals.
+ countTries(w.source);
  await w.journal.rows.delete(recoveryKey);
  const active=w.open();
  for(let reads=0;reads<2;reads++)await active.readRetained(w.retainedInput,{resend:true,authorizeResend:async()=>true});

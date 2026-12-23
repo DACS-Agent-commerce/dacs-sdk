@@ -687,8 +687,8 @@ the signed transaction before sending it. The party Vet provider also passes
 `awaitInclusion: true`: a CREATE that call sends and that still reads back as
 pending is read again every five seconds while `authorize()` still answers
 `true`. The additional polls never sign, ask the wallet or send the CREATE
-again; the first pending read can still run the existing one-time recovery send
-(`recoverStorageWrite`) of the retained CREATE, as without `awaitInclusion`. In
+again; the first pending read can still run a recovery send
+(`recoverStorageWrite`) of the retained CREATE when one is due, as without `awaitInclusion`. In
 the reference anchor the wait ends 30 minutes after the wallet's answer, or
 earlier once the node can no longer include the CREATE. That is decided only
 from the reference block R the transport hands back on the pending readback:
@@ -713,7 +713,8 @@ retained transaction again). The seller passes `{ resend: true, authorizeResend 
 only where the read has authority to write (delivery evidence publication on, a
 commitment that is not readback-only), with `authorizeResend` the same seller-state
 check that authorized signing; the capability asks it again right before the send
-and sends the original bytes only when it answers exactly `true`. A `resend` that
+and sends the original bytes only when it answers exactly `true` and they are due
+(see [A write the node lost](#a-write-the-node-lost)). A `resend` that
 is not a boolean, or `true` without an `authorizeResend` function, is refused.
 A passive read (the default) writes nothing before the source authenticates the
 transaction's inclusion: a seller intent that holds no hash keeps the hash and
@@ -724,7 +725,7 @@ once, under the recovery lock and after the node qualification check, so authori
 closed during that check sends and records nothing.
 `read` takes the same options. The seller's restart of a submitted Deliverable
 passes them (with the same check) to the native delivery `read`, so a Deliverable
-CREATE kept before a crash that is still pending is sent again once; every other
+CREATE kept before a crash that is still pending is sent again when it is due; every other
 read of it is passive. The agent durably records `commitmentPublishAsked` before calling `publish`.
 
 `retainedSignedCreate({ logicalAddress, artifactKind })` is optional. It returns
@@ -976,8 +977,9 @@ must send the public `Host`, or it is answered 421.
   A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
   returns readback only; the record may still be pending when that read answers. For a paid order's payment evidence, Deliverable
   or delivery evidence only the guard switched off is recorded (`demo/recovery/<hash>`): KILL or a failed stop check delays that
-  resend, and a later claim sends the same bytes once. A stop that comes after the transport has durably reserved the
-  resend, right before it transmits, uses up that one resend, and the CREATE is then only read back.
+  resend, and a later claim sends the same bytes when they are due. A stop that comes after the transport has saved the try,
+  before it transmits, uses up that try: the next one waits for its gap. Payment evidence is sent again at most once, so it is
+  then only read back.
   Removing KILL, restarting or switching the guard back on resumes nothing by itself: a suspended operation stays suspended until an
   explicit resume, or the one claim named below, clears it, a withheld CREATE included. Passive readback stays available; an
   Agreement co-signature read or replay that observed a stop stays refused.
@@ -1176,7 +1178,7 @@ must send the public `Host`, or it is answered 421.
   client's purchase admission. `publish` and the recovery resend run the wallet's `qualify`
   as a preflight; the effect gate runs it again. It also needs `runCreate` from
   `createSellerCreatePass` (`src/devnet-demo/create-pass.mjs`): each wallet
-  CREATE, and the one resend of a retained CREATE, runs after the kit effect
+  CREATE, and each resend of a retained CREATE, runs after the kit effect
   boundary's checks, under its fence, inside one effect pass of the wallet
   session. That pass asks the lane's synchronous `currentAuthorization` check
   last before the signature and before each transmission, so `publish` needs
@@ -2063,13 +2065,14 @@ the stop it may be `stop_check_failed` with that refusal as its cause). Such a s
 suspends no operation: run the command again in a new process to resume from the
 stored steps, except that a stop that lands in the wallet's last check before the
 CREATE's confirmation or its send is recorded as an unknown outcome, because that
-check cannot show that nothing was sent: a rerun sends nothing and refuses, as
-described below, and the Listing needs a new `listingId`. A `KILL` entry is
+check cannot show that nothing was sent: a rerun then goes by what may have
+reached the node, as described below. A `KILL` entry is
 different: it is recorded as the operation's suspension, which stays after `KILL`
 is removed and follows the suspension rules above. A stop that lands after the
-CREATE was sent is reported the same way. A rerun never signs or sends a second
-CREATE: when a send may have
-reached the node it only reads the Listing back. When nothing may have reached
+CREATE was sent is reported the same way. A rerun never signs a second CREATE.
+When a send may have reached the node, it reads the Listing back and, if the node
+does not have it, sends the same signed bytes again once they are due (see
+[A write the node lost](#a-write-the-node-lost)). When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
 more before it sends them; an earlier confirmation is not reused. The same holds
@@ -2087,9 +2090,15 @@ the Listing's text in seller.json and run the command again),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
 detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,
-`listing_evidence_invalid` and `deployment_unqualified`. A `broadcast-not-accepted`
-CREATE, or one held with `outcome_unknown`, may still have reached the node:
-investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
+`listing_evidence_invalid` and `deployment_unqualified`. `listing_publication_unresolved`
+with no detail or with `broadcast-not-accepted` means that the CREATE may have reached
+the node: run the same command again, ten minutes after the first run and then at longer
+gaps. It reads the Listing back and sends the same bytes again when they are due. Do not
+publish under a new `listingId` meanwhile: the new Listing would wait behind the first
+one. If the command keeps refusing and `dacs-seller status` shows `wallet: free` while the
+seller runs, the wallet holds no such CREATE and never sends it: investigate, then publish
+with a new `listingId`. A CREATE held with `outcome_unknown` may also have reached the node: investigate it,
+then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
 publish with a new `listingId`. Detail `retained-signature` is a presentation or
@@ -2104,7 +2113,7 @@ Once the deployment record is more than 30 days old, publishing a new Listing re
 [The deployment record's 30 days](#the-deployment-records-30-days).
 
 A Listing never takes the room kept for open orders (see [Room in the wallet journals](#room-in-the-wallet-journals)). Without room
-for the Listing and one resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the
+for the Listing and a resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the
 CREATE; nothing of the CREATE is signed or sent, so run it again once there is room. It refuses `seller_not_ready` when the open
 orders stored in the data directory cannot be read; `doctor` names the cause.
 
@@ -2123,6 +2132,48 @@ Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a wai
 undecided, with nothing signed, and the next start asks again. A paid order's write that is not
 answered in time is also left undecided, and the buyer's next claim asks again.
 
+### A write the node lost
+
+A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one
+storage write at a time, so a write whose result is not known holds the wallet: the seller's next
+Listing, Vet record, commitment or delivery waits for it. The seller then sends the same signed bytes
+again until the write is on the chain. It makes no new signature, approval or account number for that.
+
+There is no timer. A try starts only when something reads that write or needs the wallet: an order's
+next request, the next write, or `dacs-seller listing publish`. The first try may start ten minutes after
+the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
+Each try asks the node again first. The node must clearly not know the write, the write's account number
+must be the next one, and the node must confirm the same bytes at the same fee. Otherwise nothing is
+sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: it is sent again
+at most once.
+
+`dacs-seller status` shows the write in its last section:
+
+```text
+wallet: held write=<hash> kind=Listing number=7 tries=3 last-try=5400s reason=sent_again
+```
+
+`number` is the account number the write uses, `tries` counts the tries after the first send, and
+`last-try` is the time since the last one, or since the first send while `tries` is 0. `reason` says how
+the last try ended:
+
+| `reason` | Meaning | What helps |
+| --- | --- | --- |
+| `none` | the bytes were not tried again yet | wait |
+| `sent_again` | a send was started; the node has not shown the write yet | wait |
+| `resend_not_due` | the gap is not over | wait |
+| `write_not_clearly_unknown` | the node did not answer clearly, still holds the write, or the account number is not the next one | wait; if it stays, look the write up by its hash |
+| `resend_not_confirmed` | the node did not confirm the same bytes at the same fee | check the wallet's balance and the node's fees |
+| `not_sent_again` | something else ended the try, such as a stop, a changed connection or a failed read; payment evidence always shows this | read the host's log |
+| `saved_before_resend_rule` | the stored write does not say when it was sent, so its bytes are never sent again | look the write up by its hash; the wallet is free once it is on the chain |
+
+`wallet: free` means that no write holds the wallet. `wallet: closed` means that no seller has the wallet
+journals open: start the seller and run `status` again. `wallet: unreadable{<cause>}` means that a journal
+is damaged or cannot be read. The section reads the journals and changes nothing.
+
+Do not delete `node2-transport.sqlite` or `seller-artifacts.sqlite` to free the wallet. They hold the signed
+bytes and the account numbers in use, and without them a later write can take a number that is already used.
+
 ### Payments to check
 
 A buyer can report a transfer that the node shows as included without an amount this seller can
@@ -2131,7 +2182,7 @@ amount is missing or malformed. The seller answers `indeterminate` with reason
 `demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
 paid, rejected or failed. A later request for the same transfer is judged on a new read.
 
-`dacs-seller status` lists these payments in its last section, oldest first:
+`dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
 ```text
 payments-to-check: ok

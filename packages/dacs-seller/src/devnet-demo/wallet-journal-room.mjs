@@ -12,9 +12,9 @@ import { recoveryKeyOf } from './retained-create-recovery.mjs';
 const STORES = Object.freeze(['history', 'native', 'artifact']);
 const HISTORY = 0, NATIVE = 1, ARTIFACT = 2;
 const NONE = Object.freeze([0, 0, 0, 0, 0, 0]);
-// What one pass adds to the history: a write that goes through, or its one resend.
+// What one pass adds to the history: a write that goes through, or one resend of it.
 const ROWS_PER_PASS = 6;
-// An order's write keeps room for the write, its resend and one more pass; a Listing for the write and its resend.
+// An order's write keeps room for the write and two more passes; a Listing for the write and one more. A resend beyond that takes free room.
 const PASSES_PER_WRITE = 3, PASSES_PER_LISTING = 2;
 // The artifact row of a write and its recovery row, and how many of its largest row a write keeps in the native and artifact rows.
 const ARTIFACT_ROWS_PER_WRITE = 2, ROW_SIZES_PER_WRITE = 3;

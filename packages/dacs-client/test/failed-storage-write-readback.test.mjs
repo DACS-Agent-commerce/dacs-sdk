@@ -66,9 +66,11 @@ test('a storage CREATE the node status calls failed reads back as failed, carrie
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(failedBody(tx));
   answers.getBlockByNumber = confirmedBlock(tx.hash);
+  // With its signed bytes in the history, the recovery gets as far as reading the node.
+  await world.retain(tx, 'broadcast-accepted', { signed: true });
   const before =await journal.get(`devnet/native-transfer/${tx.hash}`);
   assert.deepEqual(await world.readback(tx.hash), expectedFailure(tx));
-  assert.deepEqual(await world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, 'recovery reads the failed write and sends nothing');
+  assert.deepEqual(await world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'write_not_clearly_unknown' }, 'recovery reads the failed write and sends nothing');
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
   assert.deepEqual(await journal.get(`devnet/native-transfer/${tx.hash}`), before, 'the retained intent is kept as it was');
 });
@@ -122,7 +124,7 @@ test('a storage CREATE whose status is failed but whose body is pending stays pe
   const tx = await retainedCreate(world);
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(nodeTransactionAnswer(tx, { status: 'pending' }));
-  assert.deepEqual(await world.readback(tx.hash), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null });
+  assert.deepEqual(await world.readback(tx.hash), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null, tries: { count: 0, nextAt: 10 * 60_000 } });
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });
 

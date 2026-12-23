@@ -254,7 +254,7 @@ test('a retained CREATE whose metadata names a TEST label is not recovered under
   t.after(() => controlWorld.capability.close());
   const ownCreate = await controlWorld.makeCreate(JOB_IDS[0], 1);
   await controlWorld.retain(ownCreate, 'broadcast-accepted', { signed: true });
-  assert.deepEqual(await controlWorld.recover(ownCreate), { disposition: 'pending', hash: ownCreate.hash, noResend: true }, 'a create under its own declaration is read back, not refused');
+  assert.deepEqual(await controlWorld.recover(ownCreate), { disposition: 'pending', hash: ownCreate.hash, noResend: true, reason: 'sent_again' }, 'a create under its own declaration is recovered, not refused');
 });
 
 test('reopened composition reconstructs token and refuses old serialized capability authority', async t => {

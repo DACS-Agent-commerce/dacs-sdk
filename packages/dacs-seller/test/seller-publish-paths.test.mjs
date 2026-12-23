@@ -230,7 +230,8 @@ test('a connection swap between transmit and recovery leaves seller recovery rea
     const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize: () => { asked += 1; return true; } }));
     assertOwnRefusal(outcome, 'tp1_local_binding_changed', { trace: world.trace, since });
     assert.equal(asked, 1, `publish ${attempt}: the recovery preflight passed and the resend check was asked once`);
-    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, `publish ${attempt}: the one resend is unused`);
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, `publish ${attempt}: no recovery row`);
+    assert.equal((await session.transport.journal.get(`devnet/native-transfer/${hash}`)).storageWriteTries.count, 0, `publish ${attempt}: no try is counted`);
   }
   assert.equal(kitReadsSince(world.trace, since), 0, 'S = 0: the pre-check refused before its read');
 });

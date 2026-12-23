@@ -136,10 +136,12 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
 
   return {
     capability, wallet, owner, sent, laneKey, reservationKey, makeCreate,
-    /** Seeds the lane and intent rows of an issued `tx` as a prior run left them; with `signed` the boundary's history also holds its signed bytes. */
-    async retain(tx, stage, { signed = false } = {}) {
+    /** Seeds the lane and intent rows of an issued `tx` as a prior run left them; with `signed` the boundary's history also holds its signed bytes.
+     * `tries` is the rows' `storageWriteTries`, by default one that is due at once; `null` leaves it out, as rows from before the member have it. */
+    async retain(tx, stage, { signed = false, tries = { count: 0, lastAt: 0 } } = {}) {
       const row = { hash: tx.hash, nonce: tx.content.nonce, stage, signedTransaction: structuredClone(tx), networkBinding: await binding(),
-        storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null };
+        storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null,
+        ...(tries === null ? {} : { storageWriteTries: tries }) };
       await journal.put(laneKey, row);
       await journal.put(`devnet/native-transfer/${tx.hash}`, row);
       // Recovery resends only what the boundary's history holds as signed; without `signed` it reads back only.

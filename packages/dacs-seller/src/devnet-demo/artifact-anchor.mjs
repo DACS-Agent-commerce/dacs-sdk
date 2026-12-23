@@ -14,10 +14,9 @@ import { createWriteExclusionRule } from './write-exclusion.mjs';
 // approval: stage 'closing'; the wallet answered without signing: 'unsigned';
 // the process died while the wallet was asked: 'intent'), and only while no
 // signed CREATE for its address is retained by the source or the seller's
-// wallet; an accepted, absent operator CREATE may resend its original bytes,
-// but only when the caller asks for it and its own authorization check, asked
-// again right before the send, says yes. Reads never resend by default.
-// So may a node-refused one while its nonce is free; once the account nonce has
+// wallet; a lost operator CREATE may resend its original bytes, one growing gap after the last
+// try, but only when the caller asks for it and its own authorization check, asked again right
+// before the send, says yes. Reads never resend by default. So may a node-refused one while its nonce is free; once the account nonce has
 // passed it and a complete readback finds it absent, publish replaces it once
 // (the new intent's `supersedes`) and asks the wallet for one new signature. Such
 // a read answers `rejected`, marked dead (deadRefusedCreate), so a caller with the
@@ -185,7 +184,7 @@ export function createDevnetDemoArtifactAnchor(options) {
 // and its connection decision on the chain identity. The anchor's readback takes
 // its expected chain identity from them (see createDemosSr2Adapter).
 // options.runCreate: createSellerCreatePass's runCreate. Every wallet CREATE and the
-// one resend of a retained CREATE run inside it; a TypeError without it. A read that
+// resends of a retained CREATE run inside it; a TypeError without it. A read that
 // could resend and sees a stop, or the guard switched off, calls its
 // recordStoppedBeforePass for the recovery id; a runCreate without it makes that read reject.
 // options.stopped: the host's synchronous stop check (shutdown or KILL). While it
@@ -286,7 +285,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
 
   // refused: the CREATE was refused by the node, so an absent readback (not only a
-  // pending one) leaves its original bytes eligible for the one resend.
+  // pending one) leaves its original bytes eligible for a resend.
   // A resend is off unless asked for, and then only after authorizeResend (the
   // caller's own check, asked under the recovery lock right before the resend is
   // recorded) answers exactly true. Anything else sends nothing and records nothing;
@@ -300,30 +299,30 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(!await recovery.resendIfEligible(hash,projection,observed,{resend,refused,authorizeResend,currentAuthorization})) return observed;
     return sourceCapability.binding({phase:'readback',address:owner,hash});
   }
-  // The one place a retained accepted CREATE is sent again: its exact stored bytes, at most once, only from an active read.
-  const recovery=createRetainedCreateRecovery({journal,sourceCapability,runCreate,stopped,qualify,signRpc,claim,keyFor,lane:SELLER_WALLET_LANE,
+  // The one place a retained CREATE is sent again: its exact stored bytes, only from an active read, when the transport says it is due.
+  const recovery=createRetainedCreateRecovery({journal,sourceCapability,runCreate,stopped,qualify,signRpc,claim,keyFor,lane:SELLER_WALLET_LANE,now,
     projectionAuthentic:(projection,receipt)=>projectionAuthentic(projection,receipt)});
 
-  // The lane reconcilers' own resend of another job's accepted-but-missing write
-  // (named exception closed-access-19-resend, below): no caller check applies.
+  // The lane reconcilers' own resend of another job's lost write (named
+  // exception closed-access-resend, below): no caller check applies.
   const laneResend={resend:true,authorizeResend:()=>true};
   async function reconcilePriorSourceLane() {
     const pending=(await liveSourceRows()).map(([,value])=>value).filter((value)=>value?.signedTransaction?.content?.from===owner&&value.stage!=='observed');
     const hashes=new Set(pending.map((value)=>value.hash).filter((value)=>typeof value==='string'&&value.length>0));
     if(hashes.size>1) fail('indeterminate','more than one retained seller source transaction requires readback');
     if(hashes.size===1){
-      // Named exception (closed-access-19-resend): #19's one unchanged resend
-      // may finish another job's accepted-but-missing write after access closed.
+      // Named exception (closed-access-resend): an unchanged resend may finish
+      // another job's lost write after access closed.
       // It adds no transaction signature, approval or nonce; refusing it would
       // fence this lane. The source reports it (operator.mjs logs it).
       const hash=[...hashes][0],observed=await observeSource(hash,await publicProjection(hash),undefined,laneResend);
-      if(observed.disposition!=='included') fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})`);
+      if(observed.disposition!=='included') fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed)}`);
     }
   }
 
   // The wallet overwrites its accepted row: keep every signed CREATE in its
   // artifact intent before another request. Only started rows need readback
-  // before releasing the lane; accepted rows are never resent here. A superseded
+  // before releasing the lane; accepted rows are never resent here, a refused one is while its nonce is free. A superseded
   // CREATE, and the dead one this publish is replacing (its artifact lock is
   // held), are skipped: their lane is already released.
   async function reconcilePriorWalletLane(deadHash) {
@@ -339,8 +338,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         if(!retained.signedTransaction) await journal.put(artifactKey,{...retained,hash:value.hash,signedTransaction:projection});
       });
       if(value.stage!=='broadcast-started') continue;
-      const observed=await observeSource(value.hash,projection,undefined,{...laneResend,resend:!state.rejected(value)});
-      if(observed.disposition!=='included'&&!(state.rejected(value)&&observed.disposition==='absent')) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})`);
+      const refused=state.rejected(value);
+      const observed=await observeSource(value.hash,projection,undefined,{...laneResend,resend:!refused||await refusedCreateMayResend(value.hash,projection)});
+      if(observed.disposition!=='included'&&!(refused&&observed.disposition==='absent')) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed)}`);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);
         if(current?.stage==='broadcast-started'&&current.hash===value.hash&&canonicalize(current.signedTransaction)===canonicalize(value.signedTransaction)) await journal.put(key,{...current,stage:'broadcast-accepted',included:observed.disposition==='included'});
@@ -365,7 +365,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const state=await snapshot();
     return !state.live([...state.sourceRows,...state.walletRows]).some(([,row])=>row?.hash!==hash && !state.rejected(row) && row?.signedTransaction?.content?.from===owner && row.signedTransaction.content.nonce>=nonce);
   }
-  // The refused bytes went out again: the one authorized resend ran or may have run (an unsent one did not).
+  // The refused bytes went out again: an authorized resend ran or may have run (an unsent one did not).
   async function refusedCreateResent(hash) {
     const recovery=await journal.get(recoveryKeyOf(hash));
     return Boolean(recovery) && recovery.stage!==UNSENT_RECOVERY_STAGE;
@@ -425,7 +425,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     let included=await observeSource(hash,projection,writeProof,{resend:resend&&(!refused||await refusedCreateMayResend(hash,projection)),refused,authorizeResend,currentAuthorization});
     if(watch) included=await watch(included,hash,projection,()=>observeSource(hash,projection,writeProof,{resend:false}));
     if(refused&&included.disposition==='absent') return refusedAbsence(hash,projection,retained);
-    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})`,noResend:true};
+    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included):''}`,noResend:true};
     const record=await reader.read(input.logicalAddress,{expectedWriter:claim,expectedArtifactKind:input.artifactKind,...(input.deliveryBinding?{expectedDeliveryBinding:input.deliveryBinding}:{}),signedProjection:projection});
     if(record.status!=='present' || canonicalize(record.artifact)!==canonicalize(input.artifact) || record.receipt.contentHash!==input.receiptContentHash) {
       if(cacheable) immutable.delete(cacheKey);
@@ -674,7 +674,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
   // options.resend (default false): a read is passive. It reads the chain back and
   // never rebroadcasts the retained CREATE or records a resend. true sends the
-  // retained CREATE's original bytes again, once, and only with
+  // retained CREATE's original bytes again when they are due, and only with
   // options.authorizeResend: the caller's own check (a function), asked right
   // before the send, that must answer exactly true. A non-boolean resend, or a
   // resend with no check, is refused before anything is read.

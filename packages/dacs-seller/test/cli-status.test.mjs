@@ -4,11 +4,12 @@
 // process, which then holds the state lock.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { once } from 'node:events';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +33,10 @@ const { MAX_RECORD_BYTES } = await import('../src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck } = await import('../src/dacs/payments-to-check.mjs');
 const { leaseFile, PROCESS_NAMESPACE } = await import('../src/dacs/process-lease.mjs');
+const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
+const { recoveryKeyOf } = await import('../src/devnet-demo/retained-create-recovery.mjs');
 const { HOLDER_LEASE_PROBE_MAX_BYTES, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
+const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 
 const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
@@ -41,7 +45,8 @@ const LOCK_FORMAT = 'dacs-seller-state-lock/v2';
 // A read that returns at most this many bytes, standing for a file system that answers short reads.
 const SHORT_READ_BYTES = 64;
 const NO_PAYMENTS = ['payments-to-check: ok', '  none'];
-const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_PAYMENTS];
+const NO_WALLET = 'wallet: closed';
+const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_PAYMENTS, NO_WALLET];
 const host = /^[A-Za-z0-9._:/-]{1,128}$/.test(hostname()) ? hostname() : JSON.stringify(hostname());
 
 const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
@@ -120,7 +125,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
 
   const running = await status(world.dataDirectory);
   assert.equal(running.status, 0, running.stderr);
-  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows, ...NO_PAYMENTS]);
+  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows, ...NO_PAYMENTS, 'wallet: free']);
   assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${child.pid} age=<n>s liveness=live`);
   assert.notEqual(child.pid, process.pid, 'the holder is the start child, not this process');
 
@@ -130,7 +135,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
   await suspend(world.dataDirectory, 'TEST-operation');
   const stopped = await status(world.dataDirectory);
   assert.equal(stopped.status, 0, stopped.stderr);
-  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows, ...NO_PAYMENTS]);
+  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows, ...NO_PAYMENTS, NO_WALLET]);
 });
 
 test('status opens every store read-only and creates no file, before init too', async (t) => {
@@ -155,7 +160,7 @@ test('status opens every store read-only and creates no file, before init too', 
   const used = await readOnlyStatus(t, parent, dataDirectory);
   assert.equal(used.run.status, 0, used.run.stderr);
   assert.deepEqual(used.run.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok',
-    `  ask ${ask.slice(0, -'.json'.length)} age=0s`, ...NO_PAYMENTS]);
+    `  ask ${ask.slice(0, -'.json'.length)} age=0s`, ...NO_PAYMENTS, NO_WALLET]);
   assert.deepEqual(used.spy.sqliteOpens(), [], 'no lock file, so no lease was probed');
 
   const unguarded = snapshotTree(parent);
@@ -186,7 +191,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
   const at = (name) => rows.lines.indexOf(`${name}: ok`);
   assert.equal(rows.lines[at('suspensions') + STATUS_ROW_LIMIT + 1], '  ... and 2 more');
   assert.equal(rows.lines[at('approvals') + STATUS_ROW_LIMIT + 1], '  ... and 3 more');
-  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2) + NO_PAYMENTS.length, 'guard, kill, lock, two full sections, each with its count, and no payment');
+  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2) + NO_PAYMENTS.length + 1, 'guard, kill, lock, two full sections, each with its count, no payment, and the wallet');
 
   const lockPath = join(dataDirectory, SELLER_STATE_LOCK_FILE);
   writeFileSync(lockPath, 'x'.repeat(REPORT_FILE_MAX_BYTES + 1));
@@ -198,7 +203,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
     mkdirSync(join(suspensionsRoot(dataDirectory), createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
   }
   const over = await status(dataDirectory);
-  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}', ...NO_PAYMENTS]);
+  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}', ...NO_PAYMENTS, NO_WALLET]);
 
   assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
   const leaseId = randomUUID(), lease = leaseFile(dataDirectory, leaseId);
@@ -357,7 +362,7 @@ test('status shows when the deployment record ends, and after it that paid order
     "  Paid orders that are not delivered yet are kept and wait for this seller's update. Install the newer release and run start again. Buyers do not pay again."]]);
 });
 
-const paymentsOf = (run) => run.lines.slice(run.lines.findIndex((line) => line.startsWith('payments-to-check: ')));
+const paymentsOf = ({ lines }) => lines.slice(lines.findIndex((line) => line.startsWith('payments-to-check: ')), lines.findIndex((line) => line.startsWith('wallet: ')));
 
 test('status lists the payments to check oldest first with their order, transfer, code and ages, and only reads them', async (t) => {
   const { parent, dataDirectory } = await seller(t);
@@ -417,6 +422,72 @@ test('status shows the payments section unreadable, with no rows, for a director
   rmSync(join(directory, name));
   writeFileSync(join(directory, 'stray'), '');
   assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: unreadable{record-invalid}']);
+});
+
+const journalChildPath = fileURLToPath(new URL('./helpers/status-wallet-journal-child.mjs', import.meta.url));
+const HELD_HASH = 'ab'.repeat(32), LANE_KEY = nativeWalletLaneKey({ network: 'TEST-network', chainIdentity: 'cd'.repeat(32) }, `0x${'1'.repeat(64)}`);
+// The wallet's lane row over one storage write of `kind`, a seller artifact unless `own` is false.
+const laneRow = (stage, { kind = 'Listing', own = true, ...changes } = {}) => [LANE_KEY, { stage, hash: HELD_HASH, nonce: 7,
+  signedTransaction: { hash: HELD_HASH, content: { nonce: 7, data: ['storageProgram', { metadata: { artifactKind: kind, ...(own ? { artifactBinding: { version: '1' } } : {}) } }] } }, ...changes }];
+
+/** A seller process that holds both wallet journals open over `rows`: `{ dataDirectory, end(signal), wallet() }`. */
+async function journalHolder(t, rows) {
+  const { dataDirectory } = await seller(t);
+  const child = spawn(process.execPath, [journalChildPath, dataDirectory, JSON.stringify({ transport: [], artifacts: [], ...rows })], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill('SIGKILL'));
+  const exited = once(child, 'exit');
+  await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('the journal child ended early'); })]);
+  // Status over the journals: its wallet line, with nothing created, changed or left open. SQLite's own index file may be touched.
+  const files = () => readdirSync(dataDirectory, { recursive: true }).sort().map((name) => (/\.sqlite(-wal)?$/.test(name) ? [name, readFileSync(join(dataDirectory, name), 'base64')] : [name]));
+  const wallet = async () => {
+    const before = files(), spy = installStatusReadSpy();
+    let run;
+    try { run = await status(dataDirectory); } finally { spy.restore(); }
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual([spy.changes, spy.opens.filter((open) => writesWith(open.flags)), spy.sqliteOpens().filter((open) => !open.readonly)], [[], [], []], 'nothing is opened to write');
+    assert.deepEqual(files(), before, 'no file is created, removed or changed');
+    const open = readdirSync('/proc/self/fd').flatMap((fd) => { try { return [readlinkSync(`/proc/self/fd/${fd}`)]; } catch { return []; } });
+    assert.deepEqual(open.filter((path) => path.startsWith(dataDirectory)), [], 'no handle stays open');
+    return run.lines.at(-1);
+  };
+  return { dataDirectory, wallet, end: (signal) => { child.kill(signal); return exited; } };
+}
+
+test('status names the write that holds the wallet and creates no file', { timeout: 120_000 }, async (t) => {
+  const now = Date.now(), tries = { count: 3, lastAt: now - 5_400_500 }, recovery = [recoveryKeyOf(HELD_HASH), { reason: 'sent_again' }];
+  const fresh = await seller(t);
+  assert.equal((await status(fresh.dataDirectory)).lines.at(-1), 'wallet: closed', 'a seller that never started');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const held = (kind, rest) => `wallet: held write=${HELD_HASH} kind=${kind} number=7 ${rest}`;
+  const states = [
+    ['free', { transport: [laneRow('observed', { storageWriteTries: tries })] }, 'wallet: free'],
+    ['no write yet', {}, 'wallet: free'],
+    ['held, tried', { transport: [laneRow('broadcast-accepted', { storageWriteTries: tries })], artifacts: [recovery] }, held('Listing', 'tries=3 last-try=5400s reason=sent_again')],
+    ['held, not tried yet', { transport: [laneRow('broadcast-answered', { storageWriteTries: { count: 0, lastAt: now } })] }, held('Listing', 'tries=0 last-try=0s reason=none')],
+    ['held, without the mark', { transport: [laneRow('broadcast-accepted')], artifacts: [recovery] }, held('Listing', 'tries=unknown last-try=unknown reason=saved_before_resend_rule')],
+    ['payment evidence', { transport: [laneRow('broadcast-accepted', { kind: 'SettlementEvidence', own: false })] }, held('SettlementEvidence', 'tries=unknown last-try=unknown reason=not_sent_again')],
+  ];
+  for (const [label, rows, line] of states) {
+    const holder = await journalHolder(t, rows);
+    assert.equal(await holder.wallet(), line, `${label}, while the seller runs`);
+    await holder.end('SIGKILL');
+    assert.equal(await holder.wallet(), line, `${label}, after the seller was killed`);
+  }
+  const heldRows = states[2][1], stopped = await journalHolder(t, heldRows);
+  await stopped.end('SIGTERM');
+  assert.equal(await stopped.wallet(), 'wallet: closed', 'after a clean stop');
+  for (const journal of SELLER_ISSUANCE_JOURNALS.slice(0, 2)) {
+    for (const suffix of ['-wal', '-shm']) {
+      const killed = await journalHolder(t, heldRows);
+      await killed.end('SIGKILL');
+      rmSync(join(killed.dataDirectory, `${journal}${suffix}`));
+      assert.equal(await killed.wallet(), 'wallet: closed', `${journal}${suffix} is missing`);
+    }
+  }
+  const damaged = await journalHolder(t, { ...heldRows, damage: LANE_KEY });
+  assert.equal(await damaged.wallet(), 'wallet: unreadable{journal-integrity}');
+  await damaged.end('SIGKILL');
+  assert.equal(await damaged.wallet(), 'wallet: unreadable{journal-integrity}');
 });
 
 test('the status spy records node:sqlite opens through ESM and require in order', async () => {

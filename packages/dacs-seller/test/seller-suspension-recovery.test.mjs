@@ -17,6 +17,7 @@ const { testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { suspensionLines } = await import('./helpers/suspension-world.mjs');
 const { signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { RETAINED_JOB, closableStopCheck, countedRunCreate, pendingCreate, recoveryHost } =await import('./helpers/retained-create-recovery.mjs');
+const { countTries } = await import('./helpers/transport-tries.mjs');
 
 const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
 const REQUEST_HASH = 'c'.repeat(64);
@@ -283,12 +284,14 @@ const badlySigned = async (transaction) => ({ ...await signSdkCreate(transaction
  * One prior-source case over `host`: an isolated anchor whose source lane holds only the anchor's own CREATE with `edit` applied
  * (signed by `sign`, kept under `rowHash` or its own hash), the ids `suspend({ hash, publicationKey })` names stopped through real
  * passes, one restart, then a publication of another job, which reconciles that lane first and resends it when it may. `stop(count)`
- * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite and `onResend` its onStorageWriteResend. `again()` publishes once more and resolves the new counts.
+ * runs as the `count`-th resend is checked, before the caller's check. `transport` replaces the source's recoverStorageWrite and `onResend` its onStorageWriteResend. `again()` publishes once more and resolves the new counts;
+ * `tries.due()` makes the next try due.
  */
 async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signSdkCreate, rowHash = null, stop = () => {}, transport = null, onResend } = {}) {
   const p = await retainedOver(t, host);
   p.w.source.settlementPublication = { railId: PAYMENT_RAIL, phaseIndex: PAYMENT_PHASE };
   if (transport !== null) p.w.source.recoverStorageWrite = transport;
+  const tries = transport === null ? p.tries : countTries(p.w.source);
   if (onResend) p.w.source.onStorageWriteResend = onResend;
   const phases = [];
   p.w.controls.qualify = async ({ phase }) => {
@@ -305,7 +308,7 @@ async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signS
   await host.restart();
   const again = async () => {
     const error = await p.w.publish(p.w.open(), OTHER_JOB).then(() => null, (refusal) => refusal);
-    return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller, again };
+    return { error, phases, hash, runCreates: p.counts.runCreates, resent: p.resends.map((sent) => sent.hash), recoveryRow: p.w.journal.rows.get(`demo/recovery/${hash}`) ?? null, claim: p.w.seller, tries, again };
   };
   return again();
 }
@@ -323,18 +326,18 @@ for (const [title, edit] of [['payment evidence', payDem], ['delivery evidence',
   });
 }
 
-for (const [when, killAt, announces, stage, sentAfter] of [
-  ['after the confirmation is authenticated', 'confirmation', true, 'unsent', 1],
-  ['after the resend is authenticated and before the transport reserves it', 'resend', true, 'unsent', 1],
-  ['after the transport reserved the resend', 'reserved', true, 'issued', 0],
-  ['after the resend is authenticated by a transport that announces no resend', 'resend', false, 'issued', 0],
+for (const [when, killAt, announces, stage] of [
+  ['after the confirmation is authenticated', 'confirmation', true, 'unsent'],
+  ['after the resend is authenticated and before the transport reserves it', 'resend', true, 'unsent'],
+  ['after the transport reserved the resend', 'reserved', true, 'issued'],
+  ['after the resend is authenticated by a transport that announces no resend', 'resend', false, 'issued'],
 ]) {
-  test(`KILL ${when} suspends nothing, leaves a paid order's recovery row ${stage}, and a later claim sends the CREATE ${sentAfter === 1 ? 'once' : 'no more'}`, async (t) => {
+  test(`KILL ${when} suspends nothing, leaves a paid order's recovery row ${stage}, and later claims send the CREATE once, when the next try is due`, async (t) => {
     const host = await recoveryHost(t), listeners = new Set(), sent = [];
     let killed = false;
     const killOnce = (at) => { if (at === killAt && !killed) { killed = true; host.createKill(); } };
-    // As the client's transport: it authenticates the confirmation and the resend, checks the stop, reserves the one resend, announces
-    // it and transmits. A refusal answers pending.
+    // As the client's transport: it counts the try, authenticates the confirmation and the resend, checks the stop, reserves the resend,
+    // announces it and transmits. A refusal answers pending.
     const transport = async ({ signedTransaction: { hash }, signRpc }) => {
       try {
         for (const step of ['confirmation', 'resend']) { await signRpc('TEST-authentication'); killOnce(step); }
@@ -351,8 +354,10 @@ for (const [when, killAt, announces, stage, sentAfter] of [
     assert.deepEqual([stopped.runCreates, stopped.recoveryRow?.stage, sent, await suspensionRows(host.directory)], [1, stage, [], []]);
     host.removeKill();
     await host.restart();
+    assert.deepEqual([(await stopped.again()).recoveryRow?.stage, sent], [stage, []], 'nothing is sent before the next try is due');
+    stopped.tries.due();
     for (let claim = 0; claim < 2; claim += 1) await stopped.again();
-    assert.deepEqual([sent, (await stopped.again()).recoveryRow?.stage, listeners.size], [sentAfter === 1 ? [stopped.hash] : [], 'issued', 0]);
+    assert.deepEqual([sent, (await stopped.again()).recoveryRow?.stage, listeners.size], [[stopped.hash], 'issued', 0]);
   });
 }
 

@@ -12,6 +12,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chainFile, commandWorld, fixtureIdentity, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { losingNode } from './helpers/lost-write-node.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
@@ -636,6 +637,39 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
   const stdout = await w.run();
   assert.equal(stdout, report((await storedStages(w))[4].logicalAddress));
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
+});
+
+test('listing publish sends a lost Listing again when it is due, with no new signature or approval', async (t) => {
+  const realNow = Date.now, MINUTE = 60_000;
+  for (const lost of ['forgotten', 'refused']) {
+    let offset = 0;
+    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t), control = losingNode(w, { next: lost });
+    // The node lists no program for a write it does not have.
+    const losing = w.node.reply;
+    w.node.reply = (row) => (w.node.applied.size === 0 && row.body?.params?.[0]?.message === 'searchStoragePrograms' ? jsonResponse(ok([])) : losing(row));
+    assert.ok((await runCommand(w)).error !== null, `${lost}: the lost CREATE is not reported published`);
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, lost);
+    const [first] = structuredClone(w.node.broadcasts), asked = w.asked.length, sentBy = Date.now();
+    offset = 9 * MINUTE;
+    const early = await runCommand(w);
+    assert.equal(early.error?.code, 'listing_publication_unresolved', lost);
+    const messages = [];
+    for (let error = early.error; error instanceof Error; error = error.cause) messages.push(error.message);
+    const due = messages.map((message) => /its same bytes may be sent again after (\S+Z)/.exec(message)).find((match) => match !== null);
+    assert.ok(due !== undefined, `${lost}: the refusal says when the bytes may go out again: ${messages.join(' | ')}`);
+    const wait = Date.parse(due[1]) - sentBy;
+    assert.ok(wait > 9 * MINUTE && wait <= 10 * MINUTE, `${lost}: ten minutes after the first send`);
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, `${lost}: nothing is signed or sent before that`);
+    offset = 10 * MINUTE;
+    control.next = 'lands';
+    const landed = await runCommand(w);
+    assert.equal(landed.error, null, lost);
+    assert.equal(landed.stdout, report((await storedStages(w))[4].logicalAddress), lost);
+    assert.deepEqual(w.node.broadcasts, [first, first], `${lost}: the same signed CREATE`);
+    assert.deepEqual(effectsOf(w), { ...ONE_OF_EACH, confirms: 2, broadcasts: 2 }, `${lost}: no new signature`);
+    assert.equal(w.asked.length, asked, `${lost}: no new approval`);
+    clock.mock.restore();
+  }
 });
 
 test('a stop while the final stop check is pending, and a stop after it answered, before the confirmation of the CREATE and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so the rerun after a stopped confirmation refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {

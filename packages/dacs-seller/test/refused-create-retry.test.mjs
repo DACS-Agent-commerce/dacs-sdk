@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 // A resend is on only where the caller passes the check in.
@@ -23,7 +24,9 @@ async function refusedWorld(outcomes,{resendLands=false,now}={}){
  const w=await anchorFixture({signRpc:async()=> 'TEST rpc authentication',now}),resends=[],signed=[],included=new Set();
  w.source.observeBinding=async()=>{};
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'absent'});
- w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));if(resendLands)included.add(signedTransaction.hash);};
+ // A resend that lands uses its account number.
+ w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));if(resendLands){included.add(signedTransaction.hash);w.controls.nonce=signedTransaction.content.nonce;}};
+ const tries=countTries(w.source);
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
   return {status:'present',artifact:row.input.artifact,receipt:{contentHash:row.input.receiptContentHash,transactionRef:{value:'a'.repeat(64)}},demosEvidence:{}};
@@ -45,7 +48,7 @@ async function refusedWorld(outcomes,{resendLands=false,now}={}){
   return {success:true,data:{hash}};
  };
  const artifactRow=job=>[...w.journal.rows.values()].find(row=>row.input?.artifact.jobId===job);
- return {...w,resends,signed,included,artifactRow,input:job=>artifactRow(job).input};
+ return {...w,resends,tries,signed,included,artifactRow,input:job=>artifactRow(job).input};
 }
 const requestedNonces=(w)=>w.captured.map(request=>request.transaction.content.nonce);
 
@@ -58,7 +61,7 @@ for(const [method,call] of Object.entries(METHODS))test(`${method} sends a refus
  assert.equal((await call(w.open(),input)).status,'present');
  assert.equal(w.resends.length,1);assert.equal(w.captured.length,1);
 });
-for(const [method,call] of Object.entries(METHODS))test(`${method} resends a refused CREATE only once when the resend does not land`,async()=>{
+for(const [method,call] of Object.entries(METHODS))test(`${method} resends a refused CREATE that does not land once per try the transport calls due`,async()=>{
  const w=await refusedWorld(['refused']);
  await w.publish(w.open(),JOBS[0]);
  const [original]=w.signed,input=w.input(JOBS[0]);
@@ -67,6 +70,9 @@ for(const [method,call] of Object.entries(METHODS))test(`${method} resends a ref
   assert.equal(result.status,'rejected');assert.match(result.reason,/broadcast_rejected/);
  }
  assert.deepEqual(w.resends,[original]);assert.equal(w.captured.length,1);
+ w.tries.due();
+ for(let i=0;i<2;i++)assert.equal((await call(w.open(),input)).status,'rejected');
+ assert.deepEqual(w.resends,[original,original]);assert.equal(w.captured.length,1);
  assert.equal((await w.artifactRow(JOBS[0])).stage,'rejected');
 });
 for(const method of ['read','readRetained'])test(`a passive ${method} never resends a refused CREATE`,async()=>{
@@ -75,11 +81,12 @@ for(const method of ['read','readRetained'])test(`a passive ${method} never rese
  for(let i=0;i<2;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),{resend:false})).status,'rejected');
  assert.equal(w.resends.length,0);
 });
-test('publishing another artifact never resends a refused CREATE',async()=>{
- const w=await refusedWorld(['refused','ambiguous'],{resendLands:true});
+test('publishing another artifact first sends a refused CREATE whose readback is pending again, unchanged, while its nonce is free',async()=>{
+ const w=await refusedWorld(['refused','accepted'],{resendLands:true});
+ w.source.binding=async({hash})=>({disposition:w.included.has(hash)?'included':'pending'});
  await w.publish(w.open(),JOBS[0]);
- await w.publish(w.open(),JOBS[1]);
- assert.equal(w.resends.length,0);assert.deepEqual(requestedNonces(w),[1,1]);
+ assert.equal((await w.publish(w.open(),JOBS[1])).status,'present');
+ assert.deepEqual(w.resends,[w.signed[0]]);assert.deepEqual(requestedNonces(w),[1,2]);assert.equal(w.signed.length,2);
 });
 test('a refused CREATE is not resent while another signed CREATE holds its nonce',async()=>{
  const w=await refusedWorld(['refused','ambiguous'],{resendLands:true});
@@ -239,7 +246,7 @@ test('publish on an accepted CREATE that is not yet readable never sends it agai
  assert.equal(w.resends.length,0);
 });
 
-// A resend slot is used only by bytes that were sent.
+// Only a try that may have sent the bytes is counted; the next one then waits until the transport calls it due.
 const slotWorld=async(answers)=>{
  const w=await refusedWorld(['refused']);
  w.source.recoverStorageWrite=async({signedTransaction})=>{
@@ -247,19 +254,23 @@ const slotWorld=async(answers)=>{
   if(answer.lands)w.included.add(signedTransaction.hash);
   return answer.report;
  };
+ const tries=countTries(w.source);
  await w.publish(w.open(),JOBS[0]);
- return w;
+ return {...w,tries};
 };
-for(const method of ['read','readRetained'])test(`${method}: a refused CREATE whose resend was reported unsent keeps its one resend`,async()=>{
+for(const method of ['read','readRetained'])test(`${method}: a refused CREATE whose resend was reported unsent is sent at the next read`,async()=>{
  const w=await slotWorld([{report:{disposition:'pending',resent:false}},{lands:true}]);
  assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'rejected');
  assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'present');
  assert.equal(w.resends.length,2);
 });
-for(const method of ['read','readRetained'])test(`${method}: a refused CREATE whose resend was sent uses its one resend`,async()=>{
+for(const method of ['read','readRetained'])test(`${method}: a refused CREATE whose resend was sent is sent again only once the next try is due`,async()=>{
  const w=await slotWorld([{report:{disposition:'pending',resent:true}},{lands:true}]);
  for(let i=0;i<3;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'rejected');
  assert.equal(w.resends.length,1);
+ w.tries.due();
+ assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'present');
+ assert.deepEqual(w.resends,[w.signed[0],w.signed[0]]);
 });
 test('a resend whose outcome is not reported counts as sent',async()=>{
  const w=await slotWorld([{report:undefined},{lands:true}]);
@@ -269,6 +280,7 @@ test('a resend whose outcome is not reported counts as sent',async()=>{
 test('a resend that throws counts as sent',async()=>{
  const w=await slotWorld([{report:undefined},{lands:true}]);
  w.source.recoverStorageWrite=async()=>{w.resends.push('thrown');throw new Error('TEST transport died');};
+ countTries(w.source);
  await assert.rejects(w.open().readRetained(w.input(JOBS[0]),allowResend()),/transport died/);
  await w.open().readRetained(w.input(JOBS[0]),allowResend());
  assert.equal(w.resends.length,1);
