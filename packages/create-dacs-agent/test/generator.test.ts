@@ -137,8 +137,8 @@ describe("create-dacs-agent", () => {
     ]);
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.1",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs": "0.1.0-alpha.2",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.2",
     });
     const generatedSources = await Promise.all(
       (await filesBelow(target)).map((file) => readFile(join(target, file), "utf8")),
@@ -289,8 +289,8 @@ describe("create-dacs-agent", () => {
     }
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.1",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs": "0.1.0-alpha.2",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.2",
       "@kynesyslabs/demosdk": demosdkPeer,
       "@x402/core": "2.15.0",
       "@x402/evm": "2.15.0",
@@ -299,7 +299,7 @@ describe("create-dacs-agent", () => {
       "viem": "2.55.19",
     });
     expect(packageSource.dacs).toEqual({
-      generatorVersion: "0.1.0-alpha.1",
+      generatorVersion: "0.1.0-alpha.2",
       releaseMetadataVersion: 1,
       standardRevision: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
       configSchemaVersion: 1,
@@ -529,8 +529,8 @@ describe("create-dacs-agent", () => {
     expect(result).toMatchObject({ rails: "pay-dem", installed: false });
     const packageSource = JSON.parse(await readFile(join(target, "package.json"), "utf8"));
     expect(packageSource.dependencies).toEqual({
-      "@kynesyslabs/dacs": "0.1.0-alpha.1",
-      "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
+      "@kynesyslabs/dacs": "0.1.0-alpha.2",
+      "@kynesyslabs/dacs-node": "0.1.0-alpha.2",
       "@kynesyslabs/demosdk": demosdkPeer,
       "better-sqlite3": "12.6.2",
     });

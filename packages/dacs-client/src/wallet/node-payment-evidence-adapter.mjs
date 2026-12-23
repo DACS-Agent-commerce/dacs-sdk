@@ -173,8 +173,9 @@ function planCreate(request, { signer, nonce, timestamp, referenceBlock, postFor
  * reservation is kept (see above). Given `{approval}`, a hold from `approveAhead`, it asks the ledger nothing and also rejects
  * `approval_required` (a hold not this adapter's or no longer current, or a changed reservation or authorization).
  * `approveAhead(input, {signal})` runs outside every effect pass and resolves `{answer}`, the bytes already stored for this input,
- * or `{approval}`, a hold whose `release()` never rejects: `{released: true}`, or `{released: false}` with the cause kept by
- * `recordCause`. Before it reserves and again before it asks it rejects `locked`, `profile_not_admitted`, `approval_required`
+ * or `{approval}`, a hold whose `release()` never rejects: `{released: true}` when an unused hold is retired, `{released: false}`
+ * with the cause kept by `recordCause` when retiring it fails, or `{released: false}` with no recorded cause if the hold was
+ * already taken. Before it reserves and again before it asks it rejects `locked`, `profile_not_admitted`, `approval_required`
  * (the ledger has no `revocationGeneration()`) and the stop codes of `stopped`, the composition's stop check, which it must
  * answer synchronously; then it rejects as `signCreate` does for the same steps. Every member's `signal` is optional.
  * `broadcast({signedTransaction, txHash}, {signal})` must also run in an effect pass. It resolves `{status: 'accepted', txHash}`

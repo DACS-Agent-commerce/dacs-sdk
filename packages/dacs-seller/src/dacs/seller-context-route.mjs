@@ -20,11 +20,11 @@ import { resumeContext } from './seller-context-recovery.mjs';
 import { createPlannedAgreementReader } from './seller-planned-agreement.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired } from './explicit-resume.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextChallengeScope, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
+import { GENERATED_AT_SKEW_MS } from './seller-proposal-time.mjs';
 
 // The deadline of each buyer-access and known-job callback (DC18).
 const POLICY_READ_TIMEOUT_MS = 10_000;
 // The seller's clock window for the buyer's generatedAt (seller-agent.mjs).
-const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
 
 // The challenge scope is the context scope without the bundle hash, which only the presentation carries.
 const CHALLENGE_SCOPE_KEYS = SELLER_CONTEXT_SCOPE_KEYS.filter((key) => key !== 'buyerBundleHash');

@@ -86,9 +86,10 @@ payment settles with the node record's figure, and the `message` of the
 `rail.settle` result names both figures. Above the maximum the payment is not
 settled: `rail.settle` returns a not-ok result whose `message` names the
 executed, maximum and confirmed figures. The intent stays held and nothing is
-sent again; every later call for that key reports the same. The bridge's result
-carries no message. After a restart the bridge applies the same rule with the
-journalled maximum, and above it throws an error that names the figures.
+sent again; while it is held, a later call for that key throws the settlement
+store's held-intent error. The bridge's result carries no message. After a
+restart the bridge applies the same rule with the journalled maximum, and above
+it throws an error that names the figures.
 
 After a restart, a recorded outcome is not trusted on its own. When the
 settlement store returns an outcome that this bridge has not itself produced or
@@ -332,8 +333,9 @@ the buyer never signs again. Once the signed deadline has passed, an order
 can end unpaid only if the wallet confirms that sending never began, also
 when the signed hash was saved. Once sending began the hold stays. See [The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
 
-When a check still cannot confirm the saved transfer after the signed
-deadline, the buyer track stays `indeterminate`. Its reason is
+When sending began, or the wallet cannot confirm that it never began, and a
+check still cannot confirm the saved transfer after the signed deadline, the
+buyer track stays `indeterminate`. Its reason is
 `pay-dem-unconfirmed-after-deadline`. The service shows the saved hash,
 and the buyer can check the same transfer again. An executed transfer
 can settle on a later check. No second signature or broadcast is needed.
