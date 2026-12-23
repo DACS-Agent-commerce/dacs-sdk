@@ -15,19 +15,16 @@ const { newOrdersUntilOption } = await import('../src/dacs/host-start-options.mj
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { lastNewOrderAt } = await import('../src/devnet-demo/deployment-qualification.mjs');
-const { proposalTimeProblem } = await import('../src/dacs/seller-proposal-time.mjs');
 const { fetchAsHost } = await import('./helpers/listener-host.mjs');
 
 const HOUR_MS = 3_600_000, RECORD_MS = 30 * 24 * HOUR_MS, MARGIN_MS = 26 * HOUR_MS, CLOCK_AHEAD_MS = 600_000;
 const [A, B, C] = [1, 2, 3].map(resumeJob);
 const evidenceAt = (observedAt) => async () => shippedBuildEvidence({ endpoint: ENDPOINT, observedAt });
 
-test('the last time for a new order leaves its deadline and 26 hours before the record ends, also for a buyer whose clock is ahead, and no time when none fits', async () => {
+test('the last time for a new order leaves its deadline and 26 hours before the record ends, and no time when none fits', async () => {
   const last = (deadlineSecAfterCommit, readDeploymentEvidence = evidenceAt(T0)) => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit });
-  const at = await last(3600), latest = at + CLOCK_AHEAD_MS;
-  assert.deepEqual([latest, latest + 1].map((generatedAt) => proposalTimeProblem({ generatedAt, observedAt: at }) === null), [true, false], 'the latest order time the seller accepts');
-  assert.equal(latest + HOUR_MS + MARGIN_MS, T0 + RECORD_MS);
-  assert.equal(await last(7 * 24 * 3600), T0 + RECORD_MS - MARGIN_MS - CLOCK_AHEAD_MS - 7 * 24 * HOUR_MS, 'a longer deadline ends it earlier');
+  assert.equal(await last(3600), T0 + RECORD_MS - MARGIN_MS - HOUR_MS);
+  assert.equal(await last(7 * 24 * 3600), T0 + RECORD_MS - MARGIN_MS - 7 * 24 * HOUR_MS, 'a longer deadline ends it earlier');
   assert.equal(await last(Number.MAX_SAFE_INTEGER), 0, 'no order fits');
   await assert.rejects(last(3600, async () => ({ ...shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 }), observedAt: 'TEST-no-time' })),
     { code: 'deployment_unqualified', details: 'node_build_unverified' });
@@ -51,6 +48,13 @@ test('past the last time a new order is refused before anything is signed or sto
   assert.deepEqual([await ready(), await discoveryReady()], [[true, []], true], 'the last time itself still takes an order');
   const early = await http.challenge(B);
   assert.equal(early.status, 200);
+  // A buyer whose clock is ahead: the order's deadline counts from the order's own time, which may not be past the last one.
+  const kept = done();
+  for (const ahead of [1, CLOCK_AHEAD_MS]) {
+    const { status, body } = await http.send(PATHS.contextChallenge, C, { scope: { ...http.scopeFor(C), generatedAt: r.clock.now() + ahead } });
+    assert.deepEqual([status, body.error], [409, 'context_generated_at'], `${ahead} ms ahead`);
+  }
+  assert.deepEqual(done(), kept, 'nothing was signed, approved, sent or stored for it');
 
   r.clock.advance(1);
   assert.deepEqual([await ready(), await discoveryReady()], [[false, ['deployment_record_ending']], false]);
