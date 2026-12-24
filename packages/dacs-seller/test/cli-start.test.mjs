@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
@@ -612,6 +613,12 @@ const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch
 // The commitment CREATEs the node took for `jobId`.
 const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
 
+// The state of `jobId`'s context admission row, read through a separate read-only handle.
+const admissionState = (world, jobId) => {
+  const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return db.prepare('SELECT state FROM kit_context_admissions WHERE jobId = ?').get(jobId)?.state ?? null; } finally { db.close(); }
+};
+
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
 async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [] }) {
   const world = await startChildWorld(t);
@@ -633,8 +640,8 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostRe
 
   const sentBefore = world.https.requests.length, next = runStartChild(world);
   const readiness = await routeAnswer(await next.host({ ready: false }), '/ready');
-  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 503, ready: false, causes: ['kit_admission_cleanup_pending'] },
-    `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.equal(admissionState(world, CHILD_JOBS[0]), 'compensating', `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 200, ready: true, causes: [] }, `${haltAt}: which holds back only its own order`);
   assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
   assert.equal(world.node.broadcasts.length, broadcasts);
   const ledgerAfterStart = ledgerSteps(world);

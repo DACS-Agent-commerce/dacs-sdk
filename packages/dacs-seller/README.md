@@ -863,10 +863,12 @@ these causes holds:
 - `draining`: `drain()` or `close()` has begun.
 - `kill_present`: `<dataDirectory>/KILL` exists, or the host cannot inspect it.
 - `journal_unavailable`: the wire journal's directory is gone, replaced or unreadable.
-- `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a compensation, a hold release or policy call
-  still pending, or a cause a sweep recorded. A step that is still running under its job lease does not count. This
+- `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a hold release or policy call still pending, or
+  a cause a sweep recorded. A step that is still running under its job lease does not count. This
   holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
-  release of its hold.
+  release of its hold. A compensating row does not count unless its policy call is pending: it holds back only its own
+  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order.
+  `doctor` reports such a row under this name.
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
   records of one more order. `doctor` shows which journal is short.
@@ -2223,10 +2225,20 @@ proof is complete the approval stays open:
   number stays used, and it still counts towards the limits.
 
 While such an approval holds the number, a new purchase is refused at its first request with
-`503 operation_uncertain`: nothing is signed for it, and it gets no Agreement and no payment request. Its
-admission must then be cleaned up, and until that has ended the host takes no new purchase, also when the
-number is free again (`kit_admission_cleanup_pending`, see [Readiness](#readiness)). An order whose commitment is already on the chain can still be paid. Its payment is answered `held`, and it
-is recorded and delivered from the same transfer when the buyer asks again after the number is free.
+`503 operation_uncertain`: no chain write is signed for it, and it gets no Agreement and no payment request. The
+host then closes that order: its cleanup reads the seller's own journals and `seller-approvals.jsonl`, and ends once
+they show that nothing was signed or saved for it. A row whose journals or approval file cannot be read, that has such
+a record, or for which the file names an approval, stays and keeps its units and its slot, but holds back no other
+order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
+any write: keep the file with the rest of the data directory. A row an earlier run left is read the same way at the
+next start. The buyer who asks for the closed order again gets a signed, final `409` (`context_job_closed`, or
+`context_admission_closed` for the same presentation) and starts a new order; the closed one never starts again. In a
+host with delegated sessions, a new session request for the closed order gets the same `409 context_job_closed`
+without a signature. An order whose commitment is already on the chain can still be paid. Its payment is answered
+`held`, and it is recorded and delivered from the same transfer when the buyer asks again after the number is free.
+
+In manual approval mode only a signed write that is saved holds the wallet's number: your yes alone does not, so after
+a stop between the two another order can be approved and signed at the same number, and the chain runs at most one.
 
 ### A write the node lost
 

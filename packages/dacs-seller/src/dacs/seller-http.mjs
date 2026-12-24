@@ -498,7 +498,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     const finishWith = (outcome) => conclude(outcome, (text) => auth.store.finish(reservation, outcome.status, text, endOptions(outcome, text)), () => auth.store.assertPending(reservation));
     try {
       // Before the wire opens the request: the buyer's own signature (refused here before any authority read), then a scope for this request only.
-      if (accepted === null) bootstrapScope = wire.bootstrap?.enter(header);
+      if (accepted === null) bootstrapScope = wire.bootstrap?.enter(header, path);
       // The context step answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
       if (contextStep) {
         const answer = await context.handleContext({ rawBody, header, method, path, resumeHeader });

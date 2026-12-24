@@ -83,7 +83,7 @@ export const WEIGHTS = {
     "artifact-publication.test.mjs": 0.8,
     "artifact-sdk-admission.test.mjs": 1.7,
     "asked-line-proof.test.mjs": 0.7,
-    "asked-line-purchase.test.mjs": 16.4,
+    "asked-line-purchase.test.mjs": 33.3,
     "asked-line-restart.test.mjs": 2.9,
     "bilateral-vet.test.mjs": 2.5,
     "bin-exit.test.mjs": 1,

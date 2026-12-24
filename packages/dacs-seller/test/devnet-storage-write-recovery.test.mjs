@@ -1,10 +1,16 @@
 // Rehosted native recovery assertions; no portal/browser or live wallet needed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {access,appendFile,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import * as core from '@kynesyslabs/dacs';
+import {nativeWalletLaneKey} from '@kynesyslabs/dacs-client/wallet/effect-history';
+import {requestFor,sourceBinding,transportBinding} from './helpers/d5-policy-fixtures.mjs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
+import {composeSellerApproval,createExactOperatorApproval} from '../src/devnet-demo/operator-approval.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {classifyStorageWriteSubmission,storageWriteAbsent,storageWriteConfirmationMatches,storageWriteAccountNonce,rpcEnvelope} from '../src/devnet-demo/storage-write-recovery.mjs';
@@ -375,6 +381,152 @@ test('only a row that carries no hash or signed transaction can be an unsigned p
   await w.journal.put(key,changed);
   assert.notEqual(isProvenUnsignedAbsence(await w.open().read(input)),true,JSON.stringify(Object.keys(changed))+changed.stage);
  }
+});
+
+// unsignedProof is the seller's own reading of its journals, for ending an order whose
+// admission names no buyer. It answers the proven absence or null, and nothing else.
+const ownProof=async(w,{logicalAddress,artifactKind})=>{
+ const kept=JSON.stringify([[...w.journal.rows],[...w.sourceJournal.rows]]),asked=w.captured.length,read=w.source.readRpc;
+ w.source.readRpc=()=>assert.fail('the seller\'s own proof reads no node');
+ try{return await w.open().unsignedProof({logicalAddress,artifactKind});}
+ finally{w.source.readRpc=read;assert.equal(JSON.stringify([[...w.journal.rows],[...w.sourceJournal.rows]]),kept,'nothing is written');assert.equal(w.captured.length,asked,'the wallet is not asked');}
+};
+// The approval ledger that proof reads: a real file, written by the real manual approver and read by the approval the host composes.
+// `answer(request, yes)` records the operator's answer to the write `write(changes)` makes, of `unsignedFixture`'s address by default.
+const approvalLedger=async(t,w)=>{
+ const directory=await mkdtemp(join(tmpdir(),'TEST-approval-ledger-')),path=join(directory,'seller-approvals.jsonl');
+ t.after(()=>rm(directory,{recursive:true,force:true}));
+ let yes=true;
+ const policy={address:w.owner,seller:w.seller,sourceBinding,listingPin:()=>null,resolvePurchase:async()=>null};
+ const approver=mode=>createExactOperatorApproval({maxTotalOs:'50000000000',evidencePath:path,sellerApproval:{mode},policy,authorize:async()=>yes,now:()=>1800000000000});
+ const manual=approver('manual'),composed=composeSellerApproval({mode:'policy',policy:approver('policy'),manual});
+ const write=changes=>requestFor({artifactKind:'FinalityCommitmentRecord',job:JOBS[0],walletAddress:w.owner,writer:w.seller,...changes});
+ const answer=async(request,approved=true)=>{yes=approved;assert.equal(await manual(request),approved);};
+ w.controls.approvedCreateRequests=asked=>composed.approvedCreateRequests({seller:w.seller,address:w.owner,sourceBinding,...asked});
+ return {path,write,answer,forget:()=>rm(path,{force:true}),append:line=>appendFile(path,line),usable:()=>w.controls.approvedCreateRequests()};
+};
+const OTHER_ORDER={job:JOBS[1]};
+test('with the buyer access closed the seller\'s own journals prove an address that was never asked for and one whose intent ended unsigned; every read for the buyer still refuses buyer_access_closed',async t=>{
+ const {w,input,rows}=await unsignedFixture(),ledger=await approvalLedger(t,w);await ledger.answer(ledger.write(OTHER_ORDER));
+ const refusedToBuyers=async()=>{for(const read of [()=>w.open().read(input),()=>w.open().readRetained(input),()=>w.open().readRetained({...input,fresh:true,proofOfNoIntent:true})])await assert.rejects(read(),{code:'buyer_access_closed'});};
+ w.controls.accessClosed=true;
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'no intent and no signed CREATE');
+ await refusedToBuyers();
+ w.controls.accessClosed=false;w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ assert.equal((await w.open().publish(input)).status,'indeterminate');
+ assert.equal(rows()[0].stage,'unsigned');
+ w.controls.accessClosed=true;
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'the only record is an intent that ended unsigned');
+ await refusedToBuyers();
+});
+test('the seller\'s own proof takes an intent that has not ended only when the approval ledger names no approval of its address',async()=>{
+ const {w,input,rows}=await unsignedFixture();
+ w.controls.request=async()=>{throw new Error('killed');};
+ await assert.rejects(w.open().publish(input),/killed/);
+ assert.equal(rows()[0].stage,'intent');
+ const approved=logicalAddress=>async()=>[{request:{content:{logicalAddress}}}];
+ for(const [label,ledger,proven] of [['no ledger to ask',null,false],['an approval of this address',approved(input.logicalAddress),false],['an approval of another address',approved(core.finalityCommitmentAddress(JOBS[1])),true],['no approval',async()=>[],true]]){
+  w.controls.approvedCreateRequests=ledger;
+  assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),proven,label);
+ }
+ w.controls.approvedCreateRequests=async()=>{throw new Error('TEST unreadable ledger');};
+ await assert.rejects(ownProof(w,input),/TEST unreadable ledger/);
+});
+test('the seller\'s own proof answers null for an address with any other record, and rejects when a journal cannot be read',async t=>{
+ const {w,input}=await unsignedFixture(),ledger=await approvalLedger(t,w);await ledger.answer(ledger.write(OTHER_ORDER));
+ const signedFor={stage:'signed',hash:'a'.repeat(64),signedTransaction:{content:{from:w.owner,nonce:1,data:['storageProgram',{metadata:{logicalAddress:input.logicalAddress}}]}}};
+ const heldBySigned=async label=>{for(const [journal,key] of [[w.journal,'demo/wallet/signed'],[w.sourceJournal,'source/signed']]){
+  await journal.put(key,signedFor);assert.equal(await ownProof(w,input),null,`${label}: ${key}`);journal.rows.delete(key);}};
+ await heldBySigned('no intent');
+ w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ await w.open().publish(input);
+ await heldBySigned('an unsigned intent');
+ const [key,row]=[...w.journal.rows].find(([k])=>k.startsWith('demo/artifact/'));
+ for(const changed of [{...row,hash:'b'.repeat(64)},{...row,signedTransaction:row.transaction},{...row,supersedes:'c'.repeat(64)},...['issued','denied','rejected','verified'].map(stage=>({...row,stage})),
+  ...[{artifactKind:'CompositeVerificationRecord'},{writer:'did:demos:agent:'+'d'.repeat(64)},{logicalAddress:core.finalityCommitmentAddress(JOBS[1])}].map(other=>({...row,input:{...row.input,...other}}))]){
+  await w.journal.put(key,changed);
+  assert.equal(await ownProof(w,input),null,JSON.stringify([changed.stage,Object.keys(changed),changed.input.artifactKind,changed.input.writer]));
+ }
+ await w.journal.put(key,row);
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true);
+ for(const [journal,member] of [[w.journal,'get'],[w.journal,'entries'],[w.sourceJournal,'entries']]){
+  const readable=journal[member];journal[member]=async()=>{throw new Error('TEST unreadable journal');};
+  await assert.rejects(ownProof(w,input),/TEST unreadable journal/);journal[member]=readable;
+ }
+});
+
+// The seller's journals as the proof can find them for the address of `input`: `keep(state)` puts its one row at that state, or removes it.
+const ROW_STATES=['intent','unsigned','no row'];
+const provenIn=async(w,input)=>{
+ w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ await w.open().publish(input);
+ const [key,row]=[...w.journal.rows].find(([k])=>k.startsWith('demo/artifact/'));
+ return {key,keep:state=>state==='no row'?w.journal.rows.delete(key):w.journal.put(key,{...row,stage:state}),
+  // Whether the address is proven at each row state.
+  async states(){const found={};for(const state of ROW_STATES){await this.keep(state);const proof=await ownProof(w,input);assert.ok(proof===null||isProvenUnsignedAbsence(proof));found[state]=proof!==null;}return found;}};
+};
+test('an approval of a write to the address keeps it unproven whatever node, network, wallet or shape its ledger line has, with an open intent, an unsigned one or no row; the list of usable approvals names only this seller\'s own',async t=>{
+ const {w,input}=await unsignedFixture(),ledger=await approvalLedger(t,w),proof=await provenIn(w,input);
+ const {network,chainIdentity,endpoint,pinVersion,transportAuthority}=sourceBinding,own=ledger.write();
+ const lines={'the same node':own,'another node address':ledger.write({sourceBinding:transportBinding({network,chainIdentity,endpoint:'https://node9.test.invalid/',pinVersion,transportAuthority})}),
+  'another network':ledger.write({sourceBinding:transportBinding({network:'demos-testnet',chainIdentity:'c'.repeat(64),endpoint,pinVersion,transportAuthority})}),
+  'another wallet':ledger.write({walletAddress:'0x'+'b'.repeat(64),writer:'did:demos:agent:'+'b'.repeat(64)}),
+  'another shape':{...own,content:{...own.content,testMember:true}},'no address in its request':{...own,content:{...own.content,logicalAddress:undefined}}};
+ for(const [label,request] of Object.entries(lines)){
+  await ledger.forget();await ledger.answer(ledger.write(OTHER_ORDER),false);await ledger.answer(request);
+  assert.deepEqual(await proof.states(),{intent:false,unsigned:false,'no row':false},label);
+  assert.equal(new Set((await ledger.usable()).map(line=>line.approvalHash)).size,label==='the same node'?1:0,`${label}: usable approvals`);
+ }
+ // The same approvals of another order's write say nothing about this address.
+ await ledger.forget();await ledger.answer(own,false);await ledger.answer(ledger.write(OTHER_ORDER));
+ await proof.keep('intent');assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'the operator declined the write of an open intent');
+ await proof.keep('unsigned');assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'and of an unsigned one');
+});
+test('a ledger that is missing or begun again beside a journal row, an unreadable line and an approval that keeps no request prove nothing',async t=>{
+ const {w,input}=await unsignedFixture(),ledger=await approvalLedger(t,w),proof=await provenIn(w,input);
+ const otherRow=['demo/artifact/TEST-other-order',{stage:'unsigned'}];
+ await ledger.answer(ledger.write());await ledger.forget();
+ for(const [label,text] of [['the file is missing',null],['the file is empty','']]){
+  if(text!==null)await ledger.append(text);
+  for(const state of ['intent','unsigned']){await proof.keep(state);assert.equal(await ownProof(w,input),null,`${label}: ${state}`);}
+  await proof.keep('no row');
+  for(const journal of [w.journal,w.sourceJournal]){await journal.put(...otherRow);assert.equal(await ownProof(w,input),null,`${label}: another row is kept`);journal.rows.delete(otherRow[0]);}
+ }
+ // The next order's answer begins the file again: it names nothing of the write an open intent was kept for.
+ await ledger.answer(ledger.write(OTHER_ORDER));
+ assert.deepEqual(await proof.states(),{intent:false,unsigned:true,'no row':true});
+ // An answer of the earlier format keeps no request: an approval may be of any address, a refusal is of none.
+ const bare=decision=>`${JSON.stringify({format:'dacs-node2-operator-approval-evidence/v1',approvalHash:'f'.repeat(64),decision,recordedAt:1})}\n`;
+ await ledger.append(bare('rejected'));
+ assert.deepEqual(await proof.states(),{intent:false,unsigned:true,'no row':true});
+ await ledger.append(bare('approved'));
+ assert.deepEqual(await proof.states(),{intent:false,unsigned:false,'no row':false});
+ await ledger.append('{"format":"dacs-node2-operator-approval-ev');
+ for(const state of ROW_STATES){await proof.keep(state);await assert.rejects(ownProof(w,input),SyntaxError,state);}
+});
+test('a journal row that is gone while the ledger or the dispatch history still names the address proves nothing',async t=>{
+ const {w,input}=await unsignedFixture(),ledger=await approvalLedger(t,w),proof=await provenIn(w,input);
+ for(const approved of [true,false]){
+  await ledger.forget();await ledger.answer(ledger.write(OTHER_ORDER));await ledger.answer(ledger.write(),approved);await proof.keep('no row');
+  assert.equal(await ownProof(w,input),null,approved?'an approval':'a refusal');
+ }
+ await ledger.forget();await ledger.answer(ledger.write(OTHER_ORDER));
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'nothing names it');
+ const lane=nativeWalletLaneKey(w.source.pins,w.owner),bytes=Buffer.from('{"hash":"TEST"}');
+ for(const state of ['signed','dispatch-started']){
+  const record={operationId:proof.key,lane,artifactHash:core.sha256Hex(bytes),bytes:bytes.toString('base64'),passId:'TEST-pass',state},key=`eb/${encodeURIComponent(lane)}/${record.artifactHash}/TEST-pass/${state}`;
+  await w.sourceJournal.put(key,record);assert.equal(await ownProof(w,input),null,`a ${state} record of its operation`);w.sourceJournal.rows.delete(key);
+ }
+});
+test('a seller that never asked for an approval proves every address with no ledger file, and an address nobody names is proven beside other orders\' rows and approvals',async t=>{
+ const {w,input}=await unsignedFixture(),ledger=await approvalLedger(t,w);
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'no file and no row');
+ await assert.rejects(access(ledger.path),{code:'ENOENT'},'the proof writes no ledger');
+ await ledger.append('');
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'an empty file and no row');
+ w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ await w.publish(w.open(),JOBS[1]);await ledger.answer(ledger.write(OTHER_ORDER));
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'another order\'s row and approval');
 });
 
 // A Listing the operator refused is asked again only on the same proof as any

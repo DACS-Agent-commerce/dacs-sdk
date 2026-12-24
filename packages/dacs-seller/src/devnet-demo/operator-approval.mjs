@@ -124,13 +124,15 @@ export const decidedFromJournals=(row)=>row.policy&&row.decision==='approved'&&r
 // limits. Lines written before request bytes
 // were retained (older manual approvals) carry no requestBytes: they cannot be
 // attributed to a job and were never policy decisions, so they count towards
-// neither limit. Any other malformed line fails closed.
+// neither limit. Any other malformed line fails closed. `written` keeps every
+// line that decided a write, those included with a null request.
 // Exported read-only for the operator health report, which must count the
 // same ledger as admission.
 export function parsePolicyLedger(text){
   const malformed=()=>{throw new Error('seller approval evidence is malformed');};
   // waivers: each waivable refusal line by its waiverId, and whether the manual line that names it has been read.
-  const rows=[],byReservationId=new Map(),attempts=new Map(),waivers=new Map();
+  const rows=[],byReservationId=new Map(),attempts=new Map(),waivers=new Map(),written=[];
+  const wrote=(row,request)=>written.push({request,approvalHash:row.approvalHash,approved:row.format===SIGN_FORMAT||row.decision==='approved'});
   let header=null,lineNumber=0,seenEntry=false;
   // A line that fails keeps its error; ledgerLine (1-based) names that line.
   try{for(const line of text.split('\n')){
@@ -154,7 +156,7 @@ export function parsePolicyLedger(text){
       if(attempt===undefined||(attempt&&(attempt.outcome!==null||attempt.reservation||attempt.approvalHash!==row.approvalHash)))malformed();
       const entry={decision:'approved',policy:true,held:Boolean(attempt),signAuthorized:true,retained:row.retained===true,confirmed:null,jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs:row.totalOs,recordedAt:row.recordedAt,
         reservationId:row.reservationId,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,operationId:row.operationId??null,walletAsked:false,request,originLine:attempt?attempt.originLine:lineNumber};
-      rows.push(entry);byReservationId.set(row.reservationId,entry);
+      rows.push(entry);byReservationId.set(row.reservationId,entry);wrote(row,request);
       if(attempt)attempt.reservation=entry;
       continue;
     }
@@ -191,7 +193,7 @@ export function parsePolicyLedger(text){
       continue;
     }
     if(!row||typeof row!=='object'||Array.isArray(row)||row.format!==EVIDENCE_FORMAT||!['approved','rejected'].includes(row.decision)||!HASH.test(row.approvalHash??''))malformed();
-    if(!Object.hasOwn(row,'requestBytes')){if(Object.hasOwn(row,'approvalMode')||Object.hasOwn(row,'attemptId')||Object.hasOwn(row,'waiverId'))malformed();continue;}
+    if(!Object.hasOwn(row,'requestBytes')){if(Object.hasOwn(row,'approvalMode')||Object.hasOwn(row,'attemptId')||Object.hasOwn(row,'waiverId'))malformed();wrote(row,null);continue;}
     if(typeof row.requestBytes!=='string'||sha(row.requestBytes)!==row.approvalHash)malformed();
     const policyRow=Object.hasOwn(row,'approvalMode');
     if(policyRow&&(row.approvalMode!=='policy'||(row.decision==='approved'&&(!Number.isSafeInteger(row.recordedAt)||(typeof row.totalOs!=='string'||!OS.test(row.totalOs))))))malformed();
@@ -213,6 +215,7 @@ export function parsePolicyLedger(text){
       }else if(!attempt||attempt.outcome!==null||attempt.approvalHash!==row.approvalHash||(attempt.reservation&&!(linked&&attempt.reservation===authorized))||(!policyRow&&attempt.answered))malformed();
     }
     const request=JSON.parse(row.requestBytes),declared=request?.content?.debit?.totalOs;
+    wrote(row,request);
     // A refusal line with a waiverId records a waivable refusal of a payment-evidence write. The operator's answer to it is
     // the one manual line that names that waiverId, which is no write of its own; any other manual line is a write.
     let answer=false;
@@ -258,7 +261,7 @@ export function parsePolicyLedger(text){
   // attempt keeps its opening line; any other row has its own.
   for(const[attemptId,attempt]of attempts)if(attempt.outcome===null&&!attempt.reservation)
     rows.push({decision:'approved',policy:true,held:true,openAttempt:true,jobId:attempt.jobId,artifactKind:attempt.request?.content?.artifactKind??null,totalOs:attempt.totalOs,recordedAt:attempt.recordedAt,reservationId:null,approvalHash:attempt.approvalHash,outcome:null,attemptId,request:attempt.request,originLine:attempt.originLine});
-  return{rows,attempts,waivers,header};
+  return{rows,attempts,waivers,header,written};
 }
 
 // Context route reservations (createSellerContextAdmission) in the ledger: a
@@ -469,7 +472,7 @@ export function composeSellerApproval({mode,policy,manual}){
   // A Listing is always the manual approval's, so in policy mode its recorded request is in the manual approval's ledger.
   const deciders=[...new Set(mode==='policy'?[policy,manual]:[manual])];
   const reading=deciders.filter(decider=>typeof decider?.approvedCreateRequests==='function');
-  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>(await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)))).flat();
+  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>{const lists=await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)));return lists.includes(null)?null:lists.flat();};
   const signing=mode==='policy'?policy:manual;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
@@ -606,6 +609,8 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
  * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included.
+ * With {writesTo, asked} it reads what may have been decided for that address: `{request, approvalHash, approved}` of every decision line, of any
+ * wallet, binding or shape (request null when the line keeps no bytes), or null when the ledger holds no decision, or names no such address although the write was asked for.
  * Retained payment-evidence authorizations (composeSellerApproval's approve.retained) are sign lines marked
  * retained:true, held by ledger id until settleById: authorizeRetained(request) resolves {ledgerId, requestText} (the
  * open one for exactly these bytes, else a new marked sign line), or {waiver} for a refusal manual approval may waive,
@@ -1136,9 +1141,14 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     }));
   };
   // A refusal, a waiver answer and an open attempt are no approval; the parser has checked each line's hash.
-  const approvedCreateRequests=async({seller,address,sourceBinding})=>(await readPolicyLedger(evidencePath)).rows
-    .filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
-    .map(row=>({request:row.request,approvalHash:row.approvalHash}));
+  // With writesTo it lists every decision line instead, whatever wallet, binding or shape it has, or answers null when the ledger cannot
+  // say what was decided for that address: it holds no decision, or none of its lines names the address of a write that was `asked` for.
+  const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
+    const{rows,written}=await readPolicyLedger(evidencePath);
+    if(writesTo!==undefined)return written.length===0||(asked&&!written.some(line=>line.request?.content?.logicalAddress===writesTo))?null:written;
+    return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
+      .map(row=>({request:row.request,approvalHash:row.approvalHash}));
+  };
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
   // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends. It releases
