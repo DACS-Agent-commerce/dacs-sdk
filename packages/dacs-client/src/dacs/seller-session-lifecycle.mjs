@@ -1,6 +1,7 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
-import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
+import { addressForClaim } from '../signatures.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
 const object=(value)=>value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -65,7 +66,9 @@ function agreementProblem(operation){
 // payment evidence and payment receipt are the purchase's own verified
 // records, so they are checked with or without an answer; the answer's
 // delivery and payment-evidence address are checked whenever there is one.
-export function retainedAnswerProblem(operation,{projection=true}={}){
+export function retainedAnswerProblem(operation,options={}){
+  assertNoCallerSignatureDomain(options);
+  const {projection=true,domain=BARE_HASH_DOMAIN}=options;
   const p=operation.state.protocol,d=p.delivery,answer=p.sellerAnswer,evidence=p.paymentEvidence,seller=operation.terms.seller?.claim;
   if(answer!==undefined){
     if(!sameStatus(answer.delivery?.status,d.status))return`its delivery status differs from the verified ${d.status}`;
@@ -91,7 +94,7 @@ export function retainedAnswerProblem(operation,{projection=true}={}){
   if(projected!==proof.signedTransactionHash)return'its signed projection is not the one the payment-evidence receipt authenticated';
   let owner;
   try{owner=addressForClaim(seller);}catch{owner=null;}
-  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyDemosSignature({address:owner,message:signed.hash,signature:signed.signature.data}))return'its signed projection lacks the seller\'s authorization';
+  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyTransactionSignature({address:owner,hash:signed.hash,signature:signed.signature.data,domain}))return'its signed projection lacks the seller\'s authorization';
   return null;
 }
 // Fresh payment readback authenticates the original CREATE only with its
@@ -153,11 +156,11 @@ export function chainPointerAskDue(protocol,time){
 // sellerAnswer. It must bind to that readback's verified payment receipt and
 // delivery exactly as retirement requires, so a retirement-safe answer is
 // never replaced by one that cannot authenticate the purchase.
-export function replacementAnswerProblem(operation,protocol){
+export function replacementAnswerProblem(operation,protocol,options={}){
   const candidate={...operation,state:{...operation.state,protocol}};
   if(!object(protocol.delivery))return'no verified delivery is recorded';
   if(!retainsPaymentProjection(candidate))return'it carries no signed payment projection';
-  return retainedAnswerProblem(candidate);
+  return retainedAnswerProblem(candidate,options);
 }
 
 const ENDED=new Set(['expired','terms_changed','superseded','agreement_rejected','payment_failed','payment_mismatch']);

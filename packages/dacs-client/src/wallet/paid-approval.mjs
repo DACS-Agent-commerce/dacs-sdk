@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
+import { OS_DENOMINATION_REQUIRED, assertCanonicalOsSignedContent, requireOsDenominationActive } from '../dacs/os-denomination.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -144,7 +145,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const binding = await transport.observeBinding();
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
-    const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
+    await requireOsDenominationActive(async () => {
+      const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+      if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
+      return answer.response;
+    }, { errorFactory: (message, cause) => new OperationError(OS_DENOMINATION_REQUIRED, message, undefined, cause === undefined ? undefined : { cause }) });
+    const postFork = true;
     // The SDK reads the head again at signing. A changed height invalidates this exact approval.
     const referenceBlock = await readHead(transport);
     const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
@@ -213,6 +219,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       return true;
     },
     signedContentCheck(content, debit) {
+      assertCanonicalOsSignedContent(content, { errorFactory: (message, cause) => new EmbeddedWalletError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? {} : { cause }) });
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
       if (calls.closed.has(content.to)) throw refusePaid('paid_approval_used');

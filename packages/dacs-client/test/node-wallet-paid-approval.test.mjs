@@ -112,12 +112,21 @@ const isDeeplyFrozen = value => value === null || typeof value !== 'object' || (
 test('native and CREATE previews freeze every finalized Demos signed-content field from independent reference vectors', async t => {
   for (const postFork of [true, false]) {
     const w = await previewWorld(t), parity = [];
-    if (postFork) {
-      const nativeRequest = w.request(), native = await w.session.preparePaidWrite(nativeRequest, FEE);
-      assert.deepEqual(native.signedContent, nativeVector(), 'native, post-fork true');
-      assert.ok(isDeeplyFrozen(native.signedContent));
-      parity.push([() => nativeRequest, native]);
-    } else preFork(w.node);
+    if (!postFork) {
+      preFork(w.node);
+      const createRequest = await agreementRequest(w);
+      await assert.rejects(w.session.preparePaidWrite(createRequest, FEE), hasCode('os_denomination_required'));
+      const other = await finalizedWorld(t, { node: preFork(scriptedNode()) });
+      await other.build();
+      const refused = await other.session.wallet.request(await agreementRequest(other));
+      assert.deepEqual([refused.success, refused.error.code], [false, 'os_denomination_required']);
+      assert.equal(other.node.broadcasts.length, 0);
+      continue;
+    }
+    const nativeRequest = w.request(), native = await w.session.preparePaidWrite(nativeRequest, FEE);
+    assert.deepEqual(native.signedContent, nativeVector(), 'native, post-fork true');
+    assert.ok(isDeeplyFrozen(native.signedContent));
+    parity.push([() => nativeRequest, native]);
     const createRequest = await agreementRequest(w);
     const create = await w.session.preparePaidWrite(createRequest, FEE);
     assert.deepEqual(create.signedContent, createVector(createRequest, postFork), `CREATE, post-fork ${postFork}`);
@@ -125,7 +134,7 @@ test('native and CREATE previews freeze every finalized Demos signed-content fie
     parity.push([world => agreementRequest(world), create]);
     // An additional parity check: the content Demos signed for the same requests in a non-keystore composition.
     for (const [request, preview] of parity) {
-      const other = await finalizedWorld(t, { node: postFork ? scriptedNode() : preFork(scriptedNode()) });
+      const other = await finalizedWorld(t, { node: scriptedNode() });
       await other.build();
       assert.equal((await other.session.wallet.request(await request(other))).success, true);
       assert.equal(canonicalize(other.node.broadcasts[0].content), canonicalize(preview.signedContent), `Demos parity, post-fork ${postFork}`);

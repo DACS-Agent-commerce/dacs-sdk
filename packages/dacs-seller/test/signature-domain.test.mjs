@@ -9,8 +9,8 @@ const answer = (signatureDomain, chainId) => ({ forks: { osDenomination: preFork
 const active = { activated: true, activationHeight: 0 };
 const messageFor = (info, blockNumber) => transactionSignatureMessage(signatureDomainFromNetworkInfo(info), HASH, blockNumber);
 
-test('a node answer without the signature-domain fork reads as the bare hash', () => {
-  assert.equal(messageFor(answer(undefined)), HASH);
+test('a node answer without the signature-domain fork is refused', () => {
+  assert.throws(() => signatureDomainFromNetworkInfo(answer(undefined)), { code: 'signature_domain_unreadable' });
 });
 
 test('a node answer whose signature-domain fork is inactive reads as the bare hash, whatever chain id it carries', () => {

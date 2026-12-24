@@ -178,3 +178,19 @@ test('readNodeInfo admits only getNetworkInfo and getNetworkParameters, bounded 
   const reason = new Error('TEST-node-info-cancelled');
   await assert.rejects(w.observer.readNodeInfo('getNetworkInfo', { signal: AbortSignal.abort(reason) }), error => error === reason);
 });
+
+test('createNodeObserver observe and readNodeInfo keep working when getChainIdentity answers 404', async () => {
+  const w = observerWorld({ reviewedNodeReplies: true });
+  const prev = w.node.intercept;
+  w.node.intercept = (row) => {
+    const msg = row.body?.params?.[0]?.message;
+    if (msg === 'getChainIdentity') return new Response(JSON.stringify({ result: 404, response: 'Not Found', require_reply: false, extra: null }), { status: 404, headers: { 'content-type': 'application/json' } });
+    if (msg === 'getBlockByNumber') return heightOf(row) === '0' ? recordedGenesis() : recordedAnswers[heightOf(row)]?.(row);
+    return prev?.(row);
+  };
+  const observed = await w.observer.observe({});
+  assert.equal(observed.chainIdentity, CHAIN);
+  assert.deepEqual(await w.observer.readNodeInfo('getNetworkInfo', {}), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
+  assert.deepEqual(await w.observer.readNodeInfo('getNetworkParameters', {}), { networkFee: 1, rpcFee: 0, additionalFee: 0 });
+  assert.equal(w.node.calls.some(row => row.body?.params?.[0]?.message === 'getChainIdentity'), false, 'observe and readNodeInfo do not depend on getChainIdentity');
+});

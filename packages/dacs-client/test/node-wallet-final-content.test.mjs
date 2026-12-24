@@ -32,11 +32,11 @@ for (const send of [nativeSend, anchorSend]) for (const changed of [{ networkFee
 });
 
 test("a fork-status read failing during signing changes the serialized denomination: refused before the inner signature, with inner signatures 0", async t => {
-for (const [send, approvedForkReads] of [[nativeSend, 1], [anchorSend, 2]]) {
+for (const [send, approvedForkReads] of [[nativeSend, 2], [anchorSend, 2]]) {
   const w = await spiedWorld(t); forkReadFailsAfter(w, approvedForkReads);
   const request = send === anchorSend ? await agreementRequest(w) : w.request;
   const result = await w.session.wallet.request(request);
-  assert.equal(result.success, false, JSON.stringify(result)); assert.equal(result.error.code, 'payload_mismatch', JSON.stringify(result));
+  assert.equal(result.success, false, JSON.stringify(result)); assert.equal(result.error.code, 'os_denomination_required', JSON.stringify(result));
   assert.equal(w.signsInsideSign, 0, 'no inner signature'); assert.equal(w.node.confirms.length, 0);
 }
 });
@@ -130,13 +130,13 @@ test("a whole-DEM native send is refused before the inner signature when the den
 for (const [name, change] of [['fails', forkReadFailsAfter], ['flips to pre-fork', forkReadFlipsAfter]]) {
   const w = await spiedWorld(t); change(w, 1);
   const result = await wholeDemSend(w);
-  assert.equal(result.error?.code, 'payload_mismatch', name + JSON.stringify(result)); assert.equal(w.signsInsideSign, 0, name + ': no inner signature'); assert.equal(w.node.confirms.length, 0);
+  assert.equal(result.error?.code, 'os_denomination_required', name + JSON.stringify(result)); assert.equal(w.signsInsideSign, 0, name + ': no inner signature'); assert.equal(w.node.confirms.length, 0);
 }
 });
 
 test("a native signature made without the pre-signature check, as the browser SDK does, is refused after signing when its denomination is not the approved one", async t => {
-const Demos = await loadDemos(), w = await spiedWorld(t); forkReadFailsAfter(w, 1);
+const Demos = await loadDemos(), w = await spiedWorld(t); forkReadFailsAfter(w, 2);
 t.mock.method(w.nodeDemosPrototype, 'sign', function unguardedSign(rawTx, options) { return Reflect.apply(Demos.prototype.sign, this, [rawTx, { nonce: options.nonce }]); });
 const result = await wholeDemSend(w);
-assert.equal(result.error?.code, 'payload_mismatch', JSON.stringify(result)); assert.equal(w.node.confirms.length, 0, 'nothing is confirmed or broadcast');
+assert.equal(result.error?.code, 'os_denomination_required', JSON.stringify(result)); assert.equal(w.node.confirms.length, 0, 'nothing is confirmed or broadcast');
 });

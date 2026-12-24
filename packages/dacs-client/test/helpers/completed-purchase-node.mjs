@@ -91,7 +91,7 @@ export function scriptedNode() {
       else {
         node.receive(JSON.stringify(tx));
         if (node.mode === 'drop') throw new Error('TEST-acknowledgement-lost');
-        answer = ok({ message: 'TEST-accepted' });
+        answer = { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } };
       }
     }
     return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
