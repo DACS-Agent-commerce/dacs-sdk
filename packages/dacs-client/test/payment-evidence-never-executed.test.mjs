@@ -672,6 +672,48 @@ test('a reservation ends on an unused number only with a closing block that ends
   assert.equal((await reservations.retireNeverExecuted(closed, proof)).active, null);
 });
 
+/** Puts `change` of the wallet's saved reservation record into the journal, as a row an earlier version wrote. */
+async function rewriteReservation({ journal, reservation }, change) {
+  const stored = structuredClone(await reservation()), [key] = [...journal.rows].find(([, row]) => row.signer === stored.signer && row.revision === stored.revision);
+  change(stored);
+  await journal.put(key, stored);
+}
+
+test('a saved closing block below the last block that can execute the bytes counts as not saved: a new one is read, also after a restart, and the proof counts from it', async () => {
+  const journal = memoryJournal(), r = await signedOnce({ before: dropped, journal }), early = { number: CLOSE_AT - 1, hash: r.chain.blockHash(CLOSE_AT - 1) };
+  await r.wallet.reservations.closeSigned(await r.wallet.reservation());
+  await rewriteReservation(r.wallet, row => { row.active.signed.closed = { block: early }; });
+  const restarted = evidenceAdapter({ chain: r.chain, journal, approval: r.wallet.approval }), state = () => restarted.adapter.readTransactionState(r.kept);
+  r.chain.head = CLOSE_AT - 1;
+  assert.deepEqual([await state(), await closedMark(restarted)], [PENDING, { block: early }], 'a new block below the last one replaces nothing');
+  r.chain.head = early.number + 16;
+  const renewed = { number: r.chain.head, hash: r.chain.blockHash(r.chain.head) };
+  assert.deepEqual([await state(), await closedMark(restarted)], [PENDING, { block: renewed }], 'nothing is proven from the earlier block');
+  r.chain.head = renewed.number + 15;
+  assert.deepEqual([await state(), await closedMark(restarted)], [PENDING, { block: renewed }], 'the new block stays');
+  await assert.rejects(async () => restarted.reservations.recordClosingBlock(await restarted.reservation(), { number: r.chain.head, hash: r.chain.blockHash(r.chain.head) }), { code: 'signer_reservation_invalid' });
+  r.chain.head = renewed.number + 16;
+  assert.deepEqual([await state(), restarted.signatures, r.chain.broadcasts.length], [NEVER, 0, 1]);
+});
+
+test('the closing block kept for ended bytes is used only when it ends their execution window: else a new one is saved once no other write holds the wallet', async () => {
+  const r = await signedOnce({ before: dropped }), keptBlock = async () => (await r.wallet.reservation()).closedBlocks?.[r.kept.txHash]?.number;
+  for (const head of [CLOSE_AT, OVER]) { r.chain.head = head; await r.state(); }
+  assert.deepEqual([await r.state(), await keptBlock()], [NEVER, CLOSE_AT]);
+  const makeEarly = () => rewriteReservation(r.wallet, row => { row.closedBlocks[r.kept.txHash].number = CLOSE_AT - 1; row.closedBlocks[r.kept.txHash].hash = r.chain.blockHash(CLOSE_AT - 1); });
+  await makeEarly();
+  assert.deepEqual([await r.state(), await keptBlock()], [PENDING, OVER]);
+  r.chain.head = OVER + 16;
+  assert.deepEqual([await r.state(), await keptBlock()], [NEVER, OVER]);
+  // Another signed write holds the wallet: its record stays as it is, and the ended bytes are undecided until that write ends.
+  await makeEarly();
+  const next = await r.sign('a'), holding = await r.wallet.reservation();
+  assert.deepEqual([await r.state(), await r.wallet.reservation()], [PENDING, holding]);
+  assert.equal(await outcome(r.wallet.adapter.broadcast(next)), 'accepted');
+  r.chain.land(next.txHash);
+  assert.deepEqual(await r.state(), { state: 'never-executed', numberUsedBy: next.txHash, sameLogicalAddress: true });
+});
+
 test('an expired write listed as failed after the proof within 5x room is never read as success, frees nothing twice, and leaves the replacement untouched', async () => {
   const r = await signedOnce({ before: dropped });
   r.chain.head = CLOSE_AT;

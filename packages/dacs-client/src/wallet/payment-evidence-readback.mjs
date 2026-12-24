@@ -182,28 +182,42 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     signal.throwIfAborted();
     return confirmedBlock(answer, blockNumber);
   }
-  // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
-  // `headBefore` is the head this call read before the mark. Its block is read first, so that a lower head is refused in later calls too.
-  async function withClosingBlock(marked, signal, headBefore) {
+  // The last confirmed block. `headBefore` is the head this call read before the closing mark. Its block is read first, so that a lower
+  // head is refused in later calls too.
+  async function readClosingBlock(signal, headBefore) {
     const before = headBefore === undefined ? null : await readBlock(headBefore, signal);
     const head = await readHead(signal, headBefore), block = before?.number === head ? before : await readBlock(head, signal);
     if (block === null) throw refuse(FATE_UNPROVEN, new Error(`the closing block ${head} cannot be read as confirmed`));
-    const recorded = await reservations.recordClosingBlock(marked, block);
+    return block;
+  }
+  // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
+  async function withClosingBlock(marked, signal, headBefore) {
+    const recorded = await reservations.recordClosingBlock(marked, await readClosingBlock(signal, headBefore));
     return { held: recorded, closingBlock: recorded.active.signed.closed.block };
   }
+  // The closing block kept for the ended `tx`, or null without one. A kept block below `closableAt` is not used: a new one is saved in its
+  // place once no other write holds the signer.
+  async function retiredClosingBlock(tx, closableAt, signal) {
+    const record = await reservations.current(signer), kept = record?.closedBlocks?.[tx.hash];
+    if (kept === undefined || (kept.number < closableAt && record.active !== null)) return null;
+    if (kept.number >= closableAt) return { number: kept.number, hash: kept.hash };
+    const block = await readClosingBlock(signal);
+    await reservations.recordRetiredClosingBlock(record, { txHash: tx.hash, first: closableAt }, block);
+    return block;
+  }
   async function closingStateFor(held, tx, readbackCode, signal) {
-    if (held === null) {
-      const saved = (await reservations.current(signer))?.closedBlocks?.[tx.hash];
-      return { held: null, closingBlock: saved ? { number: saved.number, hash: saved.hash } : null };
-    }
-    const { closed, referenceBlock = 0 } = held.active.signed;
-    if (closed !== undefined) return closed.block === null ? withClosingBlock(held, signal) : { held, closingBlock: closed.block };
+    // The last block that can execute the bytes, counted from the latest reference block they were signed or sent under. A saved closing
+    // block below it counts as not saved.
+    const { closed, referenceBlock = 0 } = held?.active.signed ?? {}, { reference_block: signedUnder = 0 } = tx.content;
+    const closableAt = Math.max(signedUnder, referenceBlock) + EXECUTION_WINDOW_BLOCKS;
+    if (held === null) return { held, closingBlock: await retiredClosingBlock(tx, closableAt, signal) };
+    if (closed !== undefined) return closed.block?.number >= closableAt ? { held, closingBlock: closed.block } : withClosingBlock(held, signal);
     const accountNonce = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
     if (accountNonce === null) throw refuse(FATE_UNPROVEN, new Error('the account number cannot be read'));
     if (accountNonce >= tx.content.nonce) return { held, closingBlock: null };
     const notExecuted = readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
     if (held.active.operation === 'native' || !notExecuted || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
-    const closableAt = Math.max(tx.content.reference_block, referenceBlock) + EXECUTION_WINDOW_BLOCKS, head = await readHead(signal);
+    const head = await readHead(signal);
     if (head < closableAt) throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${closableAt} is confirmed; the chain is at ${head}`));
     return withClosingBlock(await reservations.closeSigned(held), signal, head);
   }
