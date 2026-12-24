@@ -10,6 +10,43 @@ const PENDING = 'agreement_pending', effects = ({ questions, requests, broadcast
 const last = (w, id) => w.row(id).state.protocol.attempts.at(-1);
 const [, sentAndLost] = LEFT_BEHIND.find(([name]) => name === 'sent and not found');
 
+// The two ways a claimed CREATE is saved as read back on an open purchase. Only a withdrawn or closed purchase saves the receipt alone,
+// and the client never takes a withdrawal back: the test clears it in the store, so that the seller is asked again.
+const READ_BACK = [
+  ['its Agreement', async (w) => {
+    const id = w.purchase();
+    await w.submit(id);
+    assert.deepEqual([w.row(id).status, w.row(id).state.protocol.stage, w.row(id).state.protocol.walletAnchorReceipt], [PENDING, 'agreement-anchored', undefined]);
+    return id;
+  }],
+  ['only its receipt', async (w) => {
+    const id = await w.leaveBehind(sentAndLost);
+    w.withdraw(id);
+    w.node.hidden = false;
+    await w.recheck(id);
+    w.db.prepare('UPDATE operations SET withdrawn_at = NULL WHERE id = ?').run(id);
+    const { status, state: { protocol } } = w.row(id);
+    assert.deepEqual([status, protocol.stage, protocol.agreement, typeof protocol.walletAnchorReceipt], [PENDING, 'agreement-signing', undefined, 'object']);
+    return id;
+  }],
+];
+// The wallet is free: its next purchase plans, signs and sends its own CREATE.
+async function nextPurchaseAnchors(w) {
+  const { questions, requests, broadcasts } = w.spent(), next = w.purchase();
+  await w.submit(next);
+  assert.equal(w.row(next).state.protocol.stage, 'agreement-anchored', JSON.stringify(w.row(next).state.protocol.attempts));
+  assert.deepEqual(effects(w.spent()), { questions: questions + 1, requests: requests + 1, broadcasts: broadcasts + 1 });
+}
+
+for (const [name, readBack] of READ_BACK) {
+  test(`with its claimed CREATE read back and ${name} saved, an open purchase leaves the wallet free`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await readBack(w);
+    assert.equal((await w.planOf(id)).stage, 'verified');
+    await nextPurchaseAnchors(w);
+    assert.equal(w.row(id).status, PENDING);
+  });
+}
+
 for (const [name, stop, later] of LEFT_BEHIND) {
   test(`with its CREATE ${name}, a purchase stays open and its wallet held after each answer of the seller`, async (t) => {
     const w = scriptedSellerWorld(t), id = await w.leaveBehind(stop, later), before = effects(w.spent());
@@ -110,6 +147,17 @@ for (const says of CONTRADICTIONS) {
     await w.submit(next);
     assert.deepEqual([w.row(next).state.protocol.stage, w.row(id).status], ['agreement-anchored', PENDING]);
   });
+
+  for (const [name, readBack] of READ_BACK) {
+    test(`with its claimed CREATE read back and ${name} saved, ${says} ends the purchase as refused`, async (t) => {
+      const w = scriptedSellerWorld(t), id = await readBack(w), before = effects(w.spent());
+      w.seller.says = says;
+      await w.recheck(id);
+      assert.deepEqual([w.row(id).status, last(w, id).outcome, w.row(id).state.protocol.stage, effects(w.spent())], ['agreement_rejected', 'rejected', 'agreement-rejected', before]);
+      w.seller.says = 'the proposal';
+      await nextPurchaseAnchors(w);
+    });
+  }
 
   test(`with its CREATE on the chain and ${says}, a cancelled purchase reads it back and frees the wallet`, async (t) => {
     const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost);

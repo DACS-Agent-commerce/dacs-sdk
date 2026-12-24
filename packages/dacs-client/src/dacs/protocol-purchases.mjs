@@ -2561,10 +2561,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
-    // A claimed CREATE may be signed or sent. Whoever refuses then, the seller, the wallet or a readback, it is read back once more: found
-    // on the chain it frees the wallet, and a failed read changes nothing. The outcome stays unknown and the purchase open; only the
-    // proof that the CREATE was never signed makes it a refusal.
-    const claimedRefusal = progress.disposition === 'rejected' && createClaim.claimOf(current) !== null;
+    // A claimed CREATE may be signed or sent until it is saved as read back, as the Agreement or its receipt. Whoever refuses then, the
+    // seller, the wallet or a readback, it is read back once more: found on the chain it frees the wallet, and a failed read changes
+    // nothing. The outcome stays unknown and the purchase open; only the proof that the CREATE was never signed makes it a refusal.
+    const { agreement: savedAgreement, walletAnchorReceipt } = current.state.protocol;
+    const claimedRefusal = progress.disposition === 'rejected' && !savedAgreement && !walletAnchorReceipt && createClaim.claimOf(current) !== null;
     if (claimedRefusal && !provenUnsigned) try { withProof(await createClaim.observe(createPath, current)); } catch { /* stays unknown */ }
     const mayBeOut = claimedRefusal && !provenUnsigned;
     if (progress.disposition === 'rejected' && !mayBeOut) return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
