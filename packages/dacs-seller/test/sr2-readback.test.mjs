@@ -110,7 +110,7 @@ test('readback of a transaction included before the fork activated still accepts
   assert.equal((await read(lateBound)).status, 'present', 'block 1, fork active from block 1');
 });
 // The activation window runs from the activation height A to A+50, both included.
-for (const [name, block, bareVerdict] of [['the block before A', 99, 'present'], ['A', 100, undecidedInWindow], ['A+50', 150, undecidedInWindow], ['A+51', 151, refusedAuthorization]]) {
+for (const [name, block, bareVerdict] of [['the block before A', 99, 'present'], ['A', 100, undecidedInWindow], ['A+49', 149, undecidedInWindow], ['A+50', 150, undecidedInWindow], ['A+51', 151, refusedAuthorization]]) {
   test(`readback of a transaction included at ${name} ${bareVerdict === 'present' ? 'accepts' : bareVerdict === undecidedInWindow ? 'leaves undecided' : 'refuses'} a signature over the bare hash`, async () => {
     const included = message => {
       const f = readbackFixture({ networkInfo: activeFork(7, 100) });
