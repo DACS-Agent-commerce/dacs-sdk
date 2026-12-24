@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { createNodeTransportOwner, createQualificationObserverSource, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
+import { createQualificationObserverSource, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { fakeHttpsRigNode, fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
 import { postDirectoryHint } from '../src/cli/directory-hint.mjs';
 import { readPackagedListingEvidence, sellerNodeConnection, sellerPublicationAuthority } from '../src/cli/seller-composition.mjs';

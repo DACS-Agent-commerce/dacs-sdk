@@ -16,9 +16,7 @@ import {
 } from '@kynesyslabs/dacs';
 import { agreementInput, contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
 import { anchorWriteMessage } from '../src/dacs/fixture-anchors.mjs';
-import { createDevnetDemoArtifactAnchor } from '../src/devnet-demo/artifact-anchor.mjs';
-import { DEVNET_DEMO_ARTIFACT_POLICY } from '../src/dacs/devnet-source.mjs';
-import { activeRig, withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
+import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
 import { fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
 import * as sigDomain from '../src/dacs/signature-domain.mjs';
 import { createAgentEffectSigner } from '../src/dacs/agent-effect-signer.mjs';
@@ -33,10 +31,9 @@ import { MONOTONIC_CLOCK } from './helpers/agent-signing.mjs';
 import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
 import { observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
 import { localAnchor } from './helpers/local-anchor-fixture.mjs';
-import { protocolFixture, seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
+import { seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
 import { buildListingDraft, buildUnsignedIdentityBundle, attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../src/dacs/listing.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { addressForClaim } from '../src/dacs/demos-claims.mjs';
 import { createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 import { appendApprovalLedgerLine } from '../src/devnet-demo/approval-ledger-append.mjs';
 

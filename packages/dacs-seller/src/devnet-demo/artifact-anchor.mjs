@@ -29,17 +29,8 @@ import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
-import {
-  ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity,
-  contentHash,
-  isCompositeVerificationRecord,
-  isFinalityCommitmentRecord,
-  isCanonicalJobId,
-  logicalToStorageProgramName,
-  sha256Hex,
-  sellerFulfilmentVetModeOf,
-  SELLER_FULFILMENT_VET_MODES,
-} from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
+  isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
@@ -51,13 +42,7 @@ import { selectedTransactionMessage } from '../dacs/signature-domain.mjs';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { UNSENT_RECOVERY_STAGE, createRetainedCreateRecovery, recoveryKeyOf } from './retained-create-recovery.mjs';
-import {
-  DEVNET_AGREEMENT_PROFILE,
-  DEVNET_DEMO_ARTIFACT_KIND,
-  DEVNET_DEMO_ARTIFACT_POLICY,
-  DEVNET_DEMO_ARTIFACT_TYPES,
-  isDevnetDemoTransport,
-} from '../dacs/devnet-source.mjs';
+import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
@@ -282,14 +267,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
-  // Rig nodes bind reference_block inside signed content; freeze the observed head before approval.
   async function createReferenceBlock() {
-    const body={method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]};
     let answer;
-    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',body,limits),NONCE_READ_LIMITS); }
+    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]},limits),NONCE_READ_LIMITS); }
     catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
-    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0)
-      fail('indeterminate','seller CREATE reference block is unavailable');
+    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0) fail('indeterminate','seller CREATE reference block is unavailable');
     return answer.response;
   }
   async function liveSourceRows() {
