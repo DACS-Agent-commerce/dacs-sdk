@@ -294,3 +294,28 @@ test('sdk-provider storage anchor CREATE keeps broadcast-started in journal on a
   assert.equal(second.error.code, 'outcome_unknown');
   assert.equal(w.broadcasts.length, 1, 'lane remains held without any second broadcast');
 });
+
+for (const [label, send, rowKey] of [
+  ['a payment', (w) => w.sendNative(), (w) => `devnet/native-wallet/${w.laneKey}`],
+  ['a storage CREATE', (w) => w.sendCreate(), (w) => w.laneKey],
+]) {
+  test(`sdk-provider holds the wallet lane after a result-200 broadcast reply with response.hash only, and sends nothing again: ${label}`, async (t) => {
+    const w = await broadcastWorld(t, (hash) => ok({ hash }));
+    const first = await send(w);
+    assert.equal(first.success, false, JSON.stringify(first));
+    assert.equal(first.error.code, 'outcome_unknown');
+    assert.deepEqual(first.data, { hash: w.broadcasts[0], nonce: 1 });
+
+    const kept = await w.journal.get(rowKey(w));
+    assert.equal(['observed', 'failed'].includes(kept.stage), false, 'the write is not finished');
+    assert.equal(kept.hash, w.broadcasts[0]);
+
+    for (const again of [w.sendNative, w.sendCreate]) {
+      const second = await again();
+      assert.equal(second.success, false, JSON.stringify(second));
+      assert.equal(second.error.code, 'outcome_unknown');
+    }
+    assert.deepEqual(w.broadcasts, [kept.hash], 'one broadcast');
+    assert.deepEqual(await w.journal.get(rowKey(w)), kept, 'the kept row is unchanged');
+  });
+}
