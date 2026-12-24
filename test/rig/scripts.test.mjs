@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, link, mkdir, readFile, stat, symlink } from 'node:fs/promises';
+import { chmod, link, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -73,6 +73,21 @@ test('make-profile creates 0700 keys dir, 0600 files, reuses valid keys, and ref
   const linkDir = join(dir, 'symlink-keys');
   await symlink(freshKeys, linkDir);
   await assert.rejects(makeProfile({ ...options, keys: linkDir, out: join(dir, 'symlink-dir.json') }), /rig_input_invalid/);
+
+  // Refuses real 0700 key directory reached through a symlinked parent (realpath check)
+  const realParent = join(dir, 'real-parent');
+  const nestedKeys = join(realParent, 'keys');
+  await mkdir(nestedKeys, { recursive: true, mode: 0o700 });
+  await chmod(nestedKeys, 0o700);
+  const linkParent = join(dir, 'link-parent');
+  await symlink(realParent, linkParent);
+  await assert.rejects(makeProfile({ ...options, keys: join(linkParent, 'keys'), out: join(dir, 'symlink-parent.json') }), /rig_input_invalid/);
+
+  // Refuses tampered operator.pub content
+  const wrongPubKeys = join(dir, 'wrong-pub-keys');
+  await makeProfile({ ...options, keys: wrongPubKeys, out: join(dir, 'good-pub.json') });
+  await writeFile(join(wrongPubKeys, 'operator.pub'), 'A'.repeat(43), { mode: 0o600 });
+  await assert.rejects(makeProfile({ ...options, keys: wrongPubKeys, out: join(dir, 'bad-pub.json') }), /rig_input_invalid/);
 });
 
 test('make-profile CLI accepts repeated role flags, refuses invalid inputs, and leaks no private keys', async t => {
@@ -156,6 +171,51 @@ test('make-profile enforces active signature domain fork, chain rules, and bound
   chain.genesisHash = tp1.chainIdentity;
   await assert.rejects(makeProfile({ ...options, out: join(dir, 'tp1.json') }), /rig_chain_refused/);
   chain.genesisHash = origGenesis;
+
+  // Artifact hash mismatch reported by node is refused
+  info.nodeVersion.artifactSha256 = '0'.repeat(64);
+  await assert.rejects(makeProfile({ ...options, out: join(dir, 'bad-artifact.json') }), /rig_input_invalid/);
+  delete info.nodeVersion.artifactSha256;
+
+  // Broken block 1 and block 2 previousHash links are refused
+  for (const brokenBlock of [1, 2]) {
+    setHandler((message, data, res) => {
+      if (message !== 'getBlockByNumber' || data?.blockNumber !== brokenBlock) return false;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        result: 200, require_reply: false, extra: '',
+        response: { number: brokenBlock, status: 'confirmed', hash: sha256Hex('block ' + brokenBlock), content: { previousHash: '0'.repeat(64) } },
+      }));
+      return true;
+    });
+    await assert.rejects(makeProfile({ ...options, out: join(dir, `bad-block-${brokenBlock}.json`) }), /rig_input_invalid/);
+  }
+
+  // HTTP redirects are refused (redirect: 'error')
+  let redirected = false;
+  setHandler((message, _data, res) => {
+    if (message !== 'getChainIdentity' || redirected) return false;
+    redirected = true;
+    res.writeHead(307, { location: '/' }).end();
+    return true;
+  });
+  await assert.rejects(makeProfile({ ...options, out: join(dir, 'redirect.json') }));
+
+  // Stalled node responses time out via AbortSignal.timeout
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeoutMock = t.mock.method(AbortSignal, 'timeout', () => realTimeout(50));
+  const openRes = [];
+  setHandler((message, _data, res) => {
+    if (message !== 'getChainIdentity') return false;
+    openRes.push(res);
+    return true;
+  });
+  try {
+    await assert.rejects(makeProfile({ ...options, out: join(dir, 'timeout.json') }), error => error.name === 'TimeoutError');
+  } finally {
+    timeoutMock.mock.restore();
+    for (const res of openRes) res.destroy();
+  }
 
   // Oversized node response (> 4 MiB) is refused
   setHandler((message, _data, res) => {

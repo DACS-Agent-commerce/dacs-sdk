@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import * as wire from '@kynesyslabs/dacs/wire';
@@ -602,6 +604,29 @@ test('changed bytes, noncanonical JSON, BOM, and file-size/file-change faults ar
   assert.throws(() => loadRigProfile(bigFile), refusal('file_size_invalid'));
   assert.throws(() => loadRigProfile(dir), refusal('file_unreadable'));
   assert.throws(() => loadRigProfile(linkFile), refusal('file_unreadable'));
+
+  // File whose size changes between fstatSync and readSync is refused with file_changed
+  const execFileAsync = promisify(execFile);
+  const rigUrl = new URL('../../dist/wire/rig.js', import.meta.url).href;
+  const probe = `
+    import { register } from 'node:module';
+    const hook = \`export async function load(url, context, nextLoad) {
+      if (url === 'node:fs') return { format: 'module', shortCircuit: true, source: \\\`
+        import { createRequire } from 'node:module';
+        const real = createRequire(process.cwd() + '/package.json')('node:fs');
+        export const { constants, closeSync, fstatSync, openSync } = real;
+        export function readSync(fd, buf, ...rest) { const n = real.readSync(fd, buf, ...rest); return n > 0 ? n - 1 : n; }
+      \\\` };
+      return nextLoad(url, context);
+    }\`;
+    register('data:text/javascript,' + encodeURIComponent(hook));
+    const { loadRigProfile, RigProfileError } = await import(${JSON.stringify(rigUrl)});
+    try { loadRigProfile(${JSON.stringify(realFile)}); process.exit(2); }
+    catch (e) { if (!(e instanceof RigProfileError) || e.reason !== 'file_changed') process.exit(3); }
+  `;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', probe], {
+    env: { ...process.env, DACS_RIG_OPERATOR_PUBLIC_KEY: sample.operator.b64 },
+  });
 });
 
 test('every RigProfileFailure reason is exercised without leaking paths, keys, or parser details', async t => {
@@ -632,6 +657,7 @@ test('every RigProfileFailure reason is exercised without leaking paths, keys, o
     ['digest_invalid', () => loadRigProfile(filePath, { hash: marker, networkInfo: sample.networkInfo })],
     ['digest_mismatch', () => loadRigProfile(filePath, { hash: '0'.repeat(64), networkInfo: sample.networkInfo })],
     ['chain_invalid', () => parse({ ...file, chain: { ...file.chain, genesisHash: tp1.chainIdentity } })],
+    ['chain_invalid', () => parse({ ...file, chain: { ...file.chain, genesisDataHash: 'not-a-hash' } })],
     ['signature_chain_invalid', () => parse({ ...file, signatureChainId: -1 })],
     ['signature_chain_mismatch', () => parse({ ...file, signatureChainId: file.signatureChainId + 1 })],
     ['block_two_hash_invalid', () => parse({ ...file, blockTwoHash: marker })],
@@ -650,6 +676,7 @@ test('every RigProfileFailure reason is exercised without leaking paths, keys, o
     ['enrollment_key_invalid', () => parse({ ...file, enrollmentAttestationKey: marker })],
     ['deployer_key_invalid', () => parse({ ...file, deployerPublicKey: marker })],
     ['deployment_invalid', () => parse({ ...file, deployment: null })],
+    ['deployment_invalid', () => parse({ ...file, deployment: { ...file.deployment, schema: 'other/v1' } })],
     ['deployment_chain_mismatch', () => parse({ ...file, deployment: { ...file.deployment, payload: { ...file.deployment.payload, chainIdentity: '1'.repeat(64) } } })],
     ['deployment_build_invalid', () => parse({ ...file, deployment: { ...file.deployment, payload: { ...file.deployment.payload, commit: 'short' } } })],
     ['deployment_operations_invalid', () => parse({ ...file, deployment: { ...file.deployment, payload: { ...file.deployment.payload, qualifiedOperations: ['fee'] } } })],
@@ -661,6 +688,8 @@ test('every RigProfileFailure reason is exercised without leaking paths, keys, o
     ['deployment_stale', () => parseRigProfile(sample.bytes, observed + 30 * DAY_MS + 1, sample.operator.b64)],
     ['key_reuse', () => parse({ ...file, enrollmentAttestationKey: sample.operator.b64 })],
     ['rail_record_invalid', () => parse({ ...file, railRecord: null })],
+    ['rail_record_invalid', () => parse({ ...file, railRecord: { ...file.railRecord, railRegistryVersion: 2 } })],
+    ['rail_record_invalid', () => parse({ ...file, railRecord: { ...file.railRecord, production: true } })],
     ['steward_key_invalid', () => parse({ ...file, railRecord: { ...file.railRecord, stewardPublicKey: marker } })],
     ['steward_claim_mismatch', () => parse({ ...file, railRecord: { ...file.railRecord, stewardClaim: 'did:demos:agent:' + '0'.repeat(64) } })],
     ['rail_invalid', () => parse({ ...file, railRecord: { ...file.railRecord, rail: { ...file.railRecord.rail, railVersion: 2 } } })],
