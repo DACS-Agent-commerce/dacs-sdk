@@ -136,9 +136,7 @@ function refusal(reason) {
   };
 }
 
-// Recorded at tag start-1 (commit 25beea6c5) from the unmodified build of
-// @kynesyslabs/dacs/wire and @kynesyslabs/dacs/wire/node-endpoint.
-test('public TP-1 entry points match recorded start-1 outputs byte for byte when no profile is selected', async () => {
+test('TP-1 constants, vectors, endpoints, and signing refusals hold when no rig profile is selected', async () => {
   assert.equal(activeRig(), undefined);
   assert.equal(wire.selectedRig(), undefined);
   assert.equal(networkIdentityRecord(), tp1);
@@ -158,6 +156,9 @@ test('public TP-1 entry points match recorded start-1 outputs byte for byte when
 
   assert.equal(canonicalNodeEndpoint('https://node2.demos.sh/'), 'https://node2.demos.sh/');
   assert.equal(canonicalNodeEndpoint('http://127.0.0.1:53550/'), null);
+  assert.equal(canonicalNodeEndpoint('http://10.0.0.1/'), null);
+  assert.equal(canonicalNodeEndpoint('http://10.0.0.1/', { chainIdentity: '1'.repeat(64) }), null);
+  assert.equal(canonicalNodeEndpoint('http://10.0.0.1/', { chainIdentity: TP1_APPROVED_CHAIN_IDENTITY }), 'http://10.0.0.1/');
   assert.equal(canonicalNodeEndpoint('http://127.0.0.1:53550/', { chainIdentity: TP1_APPROVED_CHAIN_IDENTITY }), 'http://127.0.0.1:53550/');
   assert.equal(canonicalNodeEndpoint('http://127.0.0.1:53550/', { chainIdentity: '1'.repeat(64) }), null);
 
@@ -165,15 +166,155 @@ test('public TP-1 entry points match recorded start-1 outputs byte for byte when
   const vec = Object.fromEntries(vecFile.vectors.map(v => [v.id, v.input]));
   const reqPayload = JSON.parse(Buffer.from(vec['request/valid-direct'].header, 'base64url').toString('utf8')).payload;
   const discDoc = JSON.parse(Buffer.from(vec['discovery/valid'].document, 'base64url').toString('utf8'));
+  const delPayload = vec['delegation/valid'].delegation.payload;
   assert.equal(sha256Hex(wire.wireEnvelopeSigningBytes(reqPayload)), 'b955bdd1d1ed909d876e2e97e2365f81aa661ed25f5961b911c7582d2687b288');
   assert.equal(wire.wireRequestHash(reqPayload), 'd1091332e385efdfba2d1a8ef0f8b8f4072e879ca0b4f6e35c431973dd50f82b');
   assert.equal(sha256Hex(wire.discoverySigningBytes(discDoc.payload)), 'ce3345c84733dd052a4d957cbf8ad597fd1f9cc4d30d3eebb91c1d3157d940d4');
 
+  const local = { endpoint: 'https://node2.demos.sh/', transportAuthority: 'tls', connectionId: 'c1' };
+  const readAuthority = scope => ({
+    local: scope.local, chainIdentity: tp1.chainIdentity, provenance: 'baseline-auth', sessionId: scope.sessionId,
+    participants: scope.participants.map(claim => ({
+      claim,
+      profile: { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: tp1.chainIdentity, pinVersion: tp1.pinVersion },
+      modules: wire.TESTNET_PROFILE_TP1.tuple,
+    })),
+  });
   await assert.rejects(wire.bindTp1Profile({
     record: { ...tp1, chainIdentity: '0'.repeat(64) },
     local: { endpoint: 'https://node2.demos.sh/', connectionId: 'c1', observedChainIdentity: '0'.repeat(64) },
     readAuthority: () => { throw new Error('should not call'); },
   }), { code: 'tp1_identity_unapproved' });
+  await assert.rejects(wire.bindTp1Profile({
+    record: { ...tp1, chainIdentity: fixtureChains[0] },
+    local,
+    readAuthority: () => { throw new Error('should not call'); },
+  }), { code: 'tp1_identity_fixture' });
+
+  const binding = await wire.bindTp1Profile({ record: tp1, local, readAuthority });
+  const makeWireSigner = () => {
+    const kp = keyPair();
+    return { claim: 'did:demos:agent:' + kp.hex, sign: bytes => new Uint8Array(sign(null, Buffer.from(bytes), kp.privateKey)) };
+  };
+  const buyerSigner = makeWireSigner();
+  const sellerSigner = makeWireSigner();
+
+  // signWireResponse signs a valid response and refuses maxLifetimeMs
+  const tp1Req = { ...reqPayload, buyer: buyerSigner.claim, seller: sellerSigner.claim, profile: binding.profile };
+  const signedResp = await wire.signWireResponse(tp1Req, 200, '{"ok":true}', {
+    signer: sellerSigner, binding, local, purchaseProfile: binding.profile, now: vecFile.now,
+  });
+  await wire.verifyWireResponse(tp1Req, {
+    header: signedResp, status: 200, body: Buffer.from('{"ok":true}'), now: vecFile.now, binding, local,
+  });
+  await assert.rejects(wire.signWireResponse(tp1Req, 200, '{"ok":true}', {
+    signer: sellerSigner, binding, local, purchaseProfile: binding.profile, now: vecFile.now, maxLifetimeMs: 1000,
+  }), { code: 'seller_configuration_invalid' });
+
+  // signSellerSessionDelegation signs for the named buyer and refuses a mismatched signer
+  const tp1Del = { ...delPayload, buyer: buyerSigner.claim, seller: sellerSigner.claim, profile: binding.profile };
+  const signedDel = await wire.signSellerSessionDelegation(tp1Del, buyerSigner, binding, local);
+  await wire.verifySellerSessionDelegation(Buffer.from(JSON.stringify(signedDel)), {
+    binding, local, buyer: buyerSigner.claim, seller: sellerSigner.claim,
+    listingPin: tp1Del.listingPin, jobId: tp1Del.jobId, time: vecFile.now,
+  });
+  await assert.rejects(wire.signSellerSessionDelegation(tp1Del, sellerSigner, binding, local), { code: 'peer_delegation_invalid' });
+
+  // Replay every vector in vectors/dacs-seller-http-v1.json against the unmocked TP-1 wire surface
+  const capture = async fn => {
+    try { return { ok: true, value: await fn() }; }
+    catch (error) { return { ok: false, code: error instanceof wire.WireError ? error.code : error.message }; }
+  };
+  const vectorOutcomes = [];
+  for (const v of vecFile.vectors) {
+    const { kind, input } = v;
+    let outcome;
+    if (kind === 'request') {
+      let payload = null;
+      try { payload = JSON.parse(Buffer.from(input.header, 'base64url').toString('utf8'))?.payload; } catch {}
+      const signBytes = payload ? await capture(() => sha256Hex(wire.wireEnvelopeSigningBytes(payload))) : null;
+      const reqHash = payload?.kind === 'request' ? await capture(() => wire.wireRequestHash(payload)) : null;
+      const opened = await capture(async () => {
+        await wire.openWireEnvelope(input.header, 'request', { binding, local, purchaseProfile: binding.profile, requireDelegation: input.requireDelegation });
+        return 'opened';
+      });
+      outcome = { signBytes, reqHash, opened };
+    } else if (kind === 'response') {
+      let payload = null;
+      try { payload = JSON.parse(Buffer.from(input.header, 'base64url').toString('utf8'))?.payload; } catch {}
+      const signBytes = payload ? await capture(() => sha256Hex(wire.wireEnvelopeSigningBytes(payload))) : null;
+      const reqHash = input.request ? await capture(() => wire.wireRequestHash(input.request)) : null;
+      const opened = await capture(async () => {
+        await wire.openWireEnvelope(input.header, 'response', {
+          binding, local, purchaseProfile: binding.profile, principal: vecFile.parties.seller, requireDelegation: Boolean(input.requireDelegation),
+        });
+        return 'opened';
+      });
+      outcome = { signBytes, reqHash, opened };
+    } else if (kind === 'discovery') {
+      let payload = null;
+      try { payload = JSON.parse(Buffer.from(input.document, 'base64url').toString('utf8'))?.payload; } catch {}
+      const signBytes = payload ? await capture(() => sha256Hex(wire.discoverySigningBytes(payload))) : null;
+      const proof = await capture(async () => {
+        await wire.verifyEndpointProof(Buffer.from(input.document, 'base64url'), {
+          listing: input.listing, binding, local, now: vecFile.now, readListingEligibility: () => ({ eligible: true }),
+        });
+        return 'verified';
+      });
+      outcome = { signBytes, proof };
+    } else if (kind === 'delegation') {
+      const verify = await capture(async () => {
+        await wire.verifySellerSessionDelegation(Buffer.from(JSON.stringify(input.delegation)), {
+          binding, local, buyer: vecFile.parties.buyer, seller: vecFile.parties.seller,
+          listingPin: vecFile.job.listingPin, jobId: vecFile.job.jobId, time: vecFile.now, ...input.scope,
+        });
+        return 'verified';
+      });
+      outcome = { hash: sha256Hex(canonicalize(input.delegation.payload)), verify };
+    } else if (kind === 'binding') {
+      const { approvedRecordDigests, local: vLocal = vecFile.localBindings.buyer, ...opts } = input;
+      delete opts.gate;
+      delete opts.view;
+      outcome = await capture(async () => {
+        await wire.bindTp1Profile({ ...opts, ...(approvedRecordDigests ? { approvedRecordDigests } : {}), local: vLocal, readAuthority });
+        return 'bound';
+      });
+    } else if (kind === 'signing') {
+      if (input.producer === 'discovery') {
+        outcome = await capture(() => sha256Hex(wire.discoverySigningBytes(input.payload)));
+      } else if (input.producer === 'envelope') {
+        outcome = await capture(() => sha256Hex(wire.wireEnvelopeSigningBytes(input.payload)));
+      } else if (input.producer === 'response') {
+        const body = input.body === undefined ? '' : Buffer.from(input.body, 'base64url').toString('utf8');
+        const pp = Object.hasOwn(input, 'purchaseProfile')
+          ? (input.purchaseProfile === 'omitted' ? {} : { purchaseProfile: input.purchaseProfile })
+          : { purchaseProfile: binding.profile };
+        outcome = await capture(async () => {
+          await wire.signWireResponse({ ...input.request, seller: sellerSigner.claim }, 200, body, {
+            signer: sellerSigner, binding, local, now: vecFile.now, ...pp,
+          });
+          return 'signed';
+        });
+      } else if (input.producer === 'delegation') {
+        outcome = await capture(async () => {
+          await wire.signSellerSessionDelegation({ ...input.payload, buyer: buyerSigner.claim }, buyerSigner, binding, local);
+          return 'signed';
+        });
+      } else {
+        const body = input.body === undefined ? '' : Buffer.from(input.body, 'base64url').toString('utf8');
+        outcome = await capture(async () => {
+          await wire.signWireResponse({ ...tp1Req, path: input.path, bodyHash: sha256Hex(body) }, 200, body, {
+            signer: sellerSigner, binding, local, now: vecFile.now, purchaseProfile: binding.profile,
+          });
+          return 'signed';
+        });
+      }
+    }
+    vectorOutcomes.push([v.id, outcome]);
+  }
+  assert.equal(vectorOutcomes.length, vecFile.vectors.length);
+  assert.equal(vectorOutcomes.length, 206);
+  assert.equal(sha256Hex(canonicalize(vectorOutcomes)), '51cbc1584b7a3da4502382cce617dd9618189a7e8f3c850444455401030f5065');
 });
 
 test('ordinary wire entry exposes only read-only selectedRig and cannot select a profile', () => {
