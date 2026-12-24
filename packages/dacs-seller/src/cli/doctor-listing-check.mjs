@@ -1,13 +1,14 @@
 // `doctor`'s Listing check: the Listing seller.json names, as its stored stage 5 holds it, counts only once it is read back
 // fresh from the chain through the passive Listing reader and its terms match seller.json. Stage 5 is only the expected bytes.
 // The check builds no wallet, signer, anchor, journal or recovery capability and writes nothing.
-import { canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { assertNodeRpcEndpoint } from '@kynesyslabs/dacs-client/rpc-endpoint';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
-import { listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
+import { differingListingTerms, listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
 import { checkResult, failedCheck } from './doctor-result.mjs';
 import { readListingPublication } from './listing-publication-record.mjs';
+import { resolveServiceReportSize } from './service-producer.mjs';
 
 const LISTING = 'listing';
 const PUBLISHED_STAGE = 5;
@@ -44,11 +45,25 @@ function passiveReader(config, fetchImpl) {
   return createPassiveListingReader({ endpoint, fetchImpl });
 }
 
-// The seller.json members whose terms differ from the Listing's, sorted; throws listing_terms_unrecognized for a Listing the kit
-// does not build.
-function differingTerms(config, sellerClaim, listing) {
-  const fromListing = listingTermsFromListing(listing), fromConfig = listingTermsFromConfig(config, sellerClaim);
-  return Object.keys(fromListing).filter((term) => canonicalize(fromListing[term]) !== canonicalize(fromConfig[term])).sort();
+// Compares the published Listing against seller.json, checking operator terms first and then the resolved report size.
+async function listingTermsFailure(config, sellerClaim, listing) {
+  let fromListing;
+  try { fromListing = listingTermsFromListing(listing); } catch { return failedCheck(LISTING, 'listing_terms_differ', 'listing_terms_unrecognized'); }
+  let nonSizeFromConfig;
+  try { nonSizeFromConfig = listingTermsFromConfig(config, sellerClaim, listing.listingVersion); } catch {
+    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+  }
+  const differing = differingListingTerms(fromListing, nonSizeFromConfig).sort();
+  if (differing.length > 0 && differing[0] !== 'expectedSizeBytes') return failedCheck(LISTING, 'listing_terms_differ', differing.join(','));
+  if (fromListing.expectedSizeBytes === undefined) return failedCheck(LISTING, 'listing_expected_size_mismatch', 'missing-size', { hint: 'publish-new-version' });
+  let expectedSizeBytes;
+  try { expectedSizeBytes = await resolveServiceReportSize(config, sellerClaim, listing.listingVersion, { allowUnloadedFallback: true }); } catch (error) {
+    if (error?.code === 'service_report_size_required') return failedCheck(LISTING, 'service_report_size_required', 'service.expectedSizeBytes');
+    if (error?.code === 'service_report_size_mismatch') return failedCheck(LISTING, 'service_report_size_mismatch', 'service.expectedSizeBytes', error.details);
+    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+  }
+  if (fromListing.expectedSizeBytes !== expectedSizeBytes) return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+  return null;
 }
 
 /**
@@ -78,9 +93,8 @@ export async function checkPublishedListing({ dataDirectory, config, sellerClaim
   } finally {
     await reader.close();
   }
-  let differing;
-  try { differing = differingTerms(config, sellerClaim, published.listing); } catch { return withoutListing(failedCheck(LISTING, 'listing_terms_differ', 'listing_terms_unrecognized')); }
-  if (differing.length > 0) return withoutListing(failedCheck(LISTING, 'listing_terms_differ', differing.join(',')));
+  const termsFailure = await listingTermsFailure(config, sellerClaim, published.listing);
+  if (termsFailure !== null) return withoutListing(termsFailure);
   const evidence = { version: published.listingVersion, address: published.logicalAddress, origin: published.origin };
   return { result: checkResult(LISTING, 'PASS', undefined, undefined, evidence), authenticatedListing: published.listing };
 }

@@ -29,10 +29,10 @@ import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteRpcSigner } from '../devn
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
-import { SellerConfigError, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { capabilityUnavailable, createSellerApprovers } from './seller-approvers.mjs';
-import { loadServiceProducer } from './service-producer.mjs';
+import { loadServiceProducer, resolveProducerReportSize } from './service-producer.mjs';
 import { buildSessionCapabilities } from './testnet-capabilities.mjs';
 
 // The client composition's and the artifact anchor's journals, which a port opens; the third is never opened by one.
@@ -412,16 +412,32 @@ export async function capabilityStep(name, build) {
 // The seller.json field a Listing term comes from.
 const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listing.${term}`);
 
+function sizeMismatchError(listing) {
+  const missing = listing.offering.deliverable.expectedSizeBytes === undefined;
+  const error = new OperationError('listing_expected_size_mismatch', missing
+    ? 'the published Listing declares no expectedSizeBytes; publish a new Listing version with the current report size'
+    : 'the published Listing expectedSizeBytes differs from the configured service report size; publish a new Listing version');
+  if (missing) error.detail = 'missing-size';
+  return error;
+}
+
 /**
- * Checks that seller.json describes `listing`: its `publicOrigin` and every `listing` term must equal the Listing's own.
- * Throws SellerConfigError `seller_config_listing_mismatch` whose `field` lists each differing field, comma-separated, or `$`
- * (with the cause) for a Listing the kit does not build. Reads nothing else.
+ * Checks that seller.json describes `listing`: its `publicOrigin`, every `listing` term and the report size must equal the
+ * Listing's own. Throws SellerConfigError `seller_config_listing_mismatch` whose `field` lists each differing field,
+ * comma-separated, or `$` (with the cause) for a Listing the kit does not build, and OperationError
+ * `listing_expected_size_mismatch` when only `expectedSizeBytes` is missing or differs. Reads nothing else.
  */
-export function assertConfigMatchesListing(config, listing) {
+export function assertConfigMatchesListing(config, listing, resolvedSize, { deferModuleSize = false } = {}) {
   let fromListing;
   try { fromListing = listingTermsFromListing(listing); } catch (cause) { throw new SellerConfigError('seller_config_listing_mismatch', '$', cause); }
-  const fromConfig = listingTermsFromConfig(config, fromListing.seller);
-  const differing = Object.keys(fromListing).filter((term) => canonicalize(fromListing[term]) !== canonicalize(fromConfig[term]));
+  const fromConfig = listingTermsFromConfig(config, fromListing.seller, listing.listingVersion, resolvedSize);
+  const differing = differingListingTerms(fromListing, fromConfig);
+  if (differing[0] === 'expectedSizeBytes') {
+    if (fromListing.expectedSizeBytes === undefined) throw sizeMismatchError(listing);
+    if (deferModuleSize && config.service.kind === 'text-module' && resolvedSize === undefined) return;
+    if (fromConfig.expectedSizeBytes !== undefined) throw sizeMismatchError(listing);
+    return;
+  }
   if (differing.length > 0) throw new SellerConfigError('seller_config_listing_mismatch', differing.map(termField).join(','));
 }
 
@@ -448,7 +464,7 @@ async function confirmPublishedStage(dataDirectory, config, connection) {
   if (published === undefined) throw listingRefusal('seller_listing_unpublished');
   const { listing } = published;
   if (!signedListingValid(listing, listing.seller?.identity?.presentedBy)) throw listingRefusal('seller_listing_signature_invalid');
-  assertConfigMatchesListing(config, listing);
+  assertConfigMatchesListing(config, listing, undefined, { deferModuleSize: true });
   const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
   try {
     await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing, expectedReference: published.reference,
@@ -521,6 +537,10 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     const buyerAccess = await capabilityStep('buyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: lease.admissionBuyerForJob,
       buyerLookupReady: lease.admissionBuyerLookupReady }));
     const deliverableProducer = await capabilityStep('deliverableProducer', () => loadServiceProducer(config.service, key.claim));
+    if (config.service.kind === 'text-module') {
+      const expectedSizeBytes = resolveProducerReportSize(config, key.claim, listing.listingVersion, deliverableProducer);
+      assertConfigMatchesListing(config, listing, expectedSizeBytes);
+    }
     // The policy observes payments through the port built below; it decides nothing before the binding, after finalize.
     let port = null;
     // Not a capabilityStep: a channel whose pending asks are over the read bound refuses the start under its own code.

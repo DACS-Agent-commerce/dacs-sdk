@@ -740,7 +740,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   // The externally held Listing, signed by the seller-user child with the installed key, held by the node as applied, and funding.
   const now = Date.now();
   const signed = await child('signHeldListing', { dataDirectory: DATA_DIRECTORY, presentedAt: now, sessionNonce: randomBytes(32).toString('hex'), listingVersion: 1,
-    notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, expectedSizeBytes: 1024, createNonce: 1, timestamp: now });
+    notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, createNonce: 1, timestamp: now });
   assert.deepEqual([Object.keys(signed).sort(), signed.claim, signed.listing.seller.identity.presentedBy], [['claim', 'listing', 'signedTransaction'], staged.claim, staged.claim]);
   node.holdListing({ listing: signed.listing, signedTransaction: signed.signedTransaction });
   node.credit(staged.address, FUNDING_DEM);

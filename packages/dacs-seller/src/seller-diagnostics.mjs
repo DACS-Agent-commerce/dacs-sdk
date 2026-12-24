@@ -34,6 +34,7 @@ const DIAGNOSTIC_CODES = new Set([
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  'listing_expected_size_mismatch', 'service_report_size_required', 'service_report_size_mismatch',
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
@@ -63,8 +64,8 @@ const CONTEXT_VALUES = Object.freeze({
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
-    // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
-    'retained-signature'],
+    // A Listing rerun held before any send because the kit kept a signature back that it may not reuse, and report size diagnostics.
+    'retained-signature', 'missing-size', 'size-varies', 'sample-refused'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
@@ -83,8 +84,8 @@ const CONTEXT_VALUES = Object.freeze({
   reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent',
     'address-in-use', 'not-permitted', 'address-not-available', 'other'],
 });
-// Context reported as a positive integer: a ledger line, and the sizes a Listing refused listing_too_large has and may have.
-const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes'];
+// Context reported as a positive integer: a ledger line, and sizes reported on listing_too_large and service_report_size_mismatch.
+const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes', 'declaredBytes', 'measuredBytes'];
 
 /**
  * Returns a bounded public diagnostic: an allowlisted code and validated

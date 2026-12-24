@@ -10,8 +10,7 @@
 // - the Listing-revocation answer: the port's own check answers `unavailable` for every Listing, because the scripted node
 //   cannot prove the revocation marker absent; the stand-in reads that one answer as an active Listing
 //   (cli-start-factory-stand-ins.mjs, the same reading as seller-session-host-world.mjs);
-// - a Listing signed with its deliverable size at the scripted node's clock and adopted as stage 5: `listing publish` signs no
-//   expectedSizeBytes, which the seller agent requires before it answers a proposal, and signs at the wall clock;
+// - a Listing signed at the scripted node's clock and adopted as stage 5;
 // - the buyer's Agreement CREATE, signed by the test buyer and served by the fixture node, which holds no buyer writes;
 // - the buyer's transfer, answered by the purchase world's node reads, which the scripted node does not hold.
 // The approvers' purchase resolver and the session builder are the real ones, recorded through the same test-only redirect.
@@ -405,6 +404,139 @@ test('start refuses a relative or missing text module, or one whose export is no
   const text = await loadServiceProducer({ kind: 'text-module', modulePath: modulePath('text.mjs') }, seller);
   assert.equal(text(purchase).content.text, `TEST report for ${JOBS[0]}`);
   assert.equal((await loadServiceProducer(config.service, seller))(purchase).content.text, config.service.text, 'the fixed text');
+});
+
+test('start refuses a Listing missing or differing in expectedSizeBytes and checks text-module sizes before opening journals', async (t) => {
+  const missingWorld = await startWorld(t, { listing(listing) {
+    delete listing.offering.deliverable.expectedSizeBytes;
+    const { signature, ...draft } = listing;
+    signature.value = fixtureSeller.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url');
+  } });
+  assert.equal(signedListingValid(missingWorld.listing, fixtureSeller.claim), true);
+  const missingRefusal = await refusalOf(startHost(missingWorld));
+  assert.equal(missingRefusal.code, 'listing_expected_size_mismatch');
+  assert.equal(missingRefusal.detail, 'missing-size');
+  assert.match(missingRefusal.message, /publish a new/i);
+  assert.deepEqual(sellerDiagnostic(missingRefusal.code, missingRefusal), { code: 'listing_expected_size_mismatch', detail: 'missing-size' });
+  assert.deepEqual(journalsIn(missingWorld.dataDirectory), []);
+
+  const wrongWorld = await startWorld(t, { listing(listing) {
+    listing.offering.deliverable.expectedSizeBytes = 1024;
+    const { signature, ...draft } = listing;
+    signature.value = fixtureSeller.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url');
+  } });
+  const wrongRefusal = await refusalOf(startHost(wrongWorld));
+  assert.equal(wrongRefusal.code, 'listing_expected_size_mismatch');
+  assert.deepEqual(journalsIn(wrongWorld.dataDirectory), []);
+
+  // Text module checks in start: varying module without service.expectedSizeBytes is refused naming it; mismatched member names both numbers.
+  const modWorld = await startWorld(t);
+  const modConfig = parsed(modWorld.config);
+  const varyingMod = join(modWorld.parent, 'start-varying.mjs');
+  writeFileSync(varyingMod, `let n = 0; export default () => 's'.repeat(++n * 5);\n`);
+  const missingMember = await refusalOf(startHost(modWorld, {}, { ...modConfig, service: { kind: 'text-module', modulePath: varyingMod } }));
+  assert.equal(missingMember.code, 'service_report_size_required');
+  assert.match(missingMember.message, /service\.expectedSizeBytes/);
+  assert.deepEqual(journalsIn(modWorld.dataDirectory), []);
+
+  const equalMod = join(modWorld.parent, 'start-equal.mjs');
+  writeFileSync(equalMod, `export default () => ${JSON.stringify(modConfig.service.text)};\n`);
+  const measured = modWorld.listing.offering.deliverable.expectedSizeBytes;
+  const declared = measured + 9;
+  const mismatchMember = await refusalOf(startHost(modWorld, {}, { ...modConfig, service: { kind: 'text-module', modulePath: equalMod, expectedSizeBytes: declared } }));
+  assert.equal(mismatchMember.code, 'service_report_size_mismatch');
+  assert.match(mismatchMember.message, new RegExp(String(declared)));
+  assert.match(mismatchMember.message, new RegExp(String(measured)));
+  assert.deepEqual(journalsIn(modWorld.dataDirectory), []);
+});
+
+test('a Listing published through listing publish from seller.json signs a purchase proposal with no hand-set size', async (t) => {
+  const { ed25519Sign, privateKeyFromSeed } = await import('@kynesyslabs/dacs');
+  const { commandWorld } = await import('./helpers/listing-publish-command-world.mjs');
+  const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
+  const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');
+  const { agreementInput } = await import('../src/dacs/purchase-protocol.mjs');
+  const { SELLER_REQUIREMENT } = await import('../src/devnet-demo/agreement-context.mjs');
+  const { createDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+  const { createNativePaymentEvidenceConsumer } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { deriveWalletIdentity } = await import('../src/cli/node-identity.mjs');
+  const { FIXTURE_MNEMONIC } = await import('./helpers/seller-node-wallet-world.mjs');
+  const { buyer, RECEIPT_FEE_CEILINGS } = await import('./helpers/protocol-fixture.mjs');
+  const { railSteward } = await import('./helpers/rail-authority-fixture.mjs');
+  const { agentSigning } = await import('./helpers/agent-signing.mjs');
+  const { createSessionAdmissionFixture } = await import('./helpers/session-admission-fixture.mjs');
+  const { createSellerTransportStore } = await import('./helpers/bound-transport-store.mjs');
+  const { HOST_CONTEXT_CALLBACKS, presentContextAnswer } = await import('./helpers/host-context-callbacks.mjs');
+  const { proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
+
+  const w = await commandWorld(t);
+  await w.run();
+  const stages = await readListingPublication(w.dataDirectory, w.config.listing.listingId);
+  const published = stages[4].listing;
+  const producer = await loadServiceProducer(w.config.service, w.claim);
+  const derived = await deriveWalletIdentity(FIXTURE_MNEMONIC);
+  const privateKey = privateKeyFromSeed(Uint8Array.from(derived.privateKey.subarray(0, 32)));
+  derived.privateKey.fill(0);
+  const signBytes = (bytes) => Buffer.from(ed25519Sign(bytes, privateKey));
+  const signer = { claim: w.claim, sign: signBytes };
+  const nowMs = published.validity.notBefore + 60_000;
+  const store = createSellerTransportStore({ path: join(w.parent, 'proposal-transport.sqlite'), now: () => nowMs, generation: 'TEST-publish-proposal' });
+  t.after(() => store.close());
+  const durableDir = join(w.parent, 'agent-durable');
+  mkdirSync(durableDir, { mode: 0o700 });
+  const admission = createSessionAdmissionFixture({ seller: { claim: w.claim, sign: signBytes }, buyer: { claim: buyer.claim, sign: buyer.signBytes }, now: () => nowMs });
+  const contexts = new Map();
+  const demDeliveryContext = createDemDeliveryContext({
+    authority: 'TEST-publish-proposal',
+    resolveBuyer: async (scope) => presentContextAnswer(scope),
+    resolveSeller: async ({ jobId }) => (contexts.has(jobId) ? { disposition: 'present', value: structuredClone(contexts.get(jobId)) } : { disposition: 'indeterminate', reason: 'missing' }),
+    ...HOST_CONTEXT_CALLBACKS,
+  });
+  const agent = await createSellerAgent({
+    ...agentSigning(signer),
+    listing: published,
+    durableDirectory: durableDir,
+    observeDemosTransfer: async () => ({ status: 'absent' }),
+    now: () => nowMs,
+    agreementAnchor: { source: 'TEST-publish-proposal/agreement', readAgreement: async () => ({ disposition: 'absent' }) },
+    nativeArtifactAnchor: { writer: w.claim, publish: async () => { throw new Error('unexpected'); }, readRetained: async () => ({ status: 'absent' }), verifyReceipt: async () => 'valid' },
+    nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:1', anchorEvidence: async () => { throw new Error('unexpected'); }, fetchImpl: async () => { throw new Error('unexpected'); } }),
+    demDeliveryContext,
+    deliverableProducer: producer,
+    deliverySchemaVerifier: { schemaUrl: published.offering.deliverable.schemaUrl, verify: () => ({ disposition: 'valid' }) },
+    railAuthority: railSteward().railAuthority(),
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS,
+    closedBootstrapGate: () => null,
+    contextRequest: () => true,
+    sessionAdmission: admission.sessionAdmission,
+    challengeLedger: store.challenges,
+  });
+  t.after(() => agent.close());
+  const scopeHash = sha256Hex(`TEST-scope:${JOB}`);
+  const { sessionNonce } = store.challenges.issue({ jobId: JOB, buyer: buyer.claim }, scopeHash);
+  const buyerBundleBase = { bundleVersion: '1', presentedBy: buyer.claim, presentedAt: nowMs - 1000, sessionNonce, claims: [{ ref: buyer.claim }] };
+  const buyerBundleHash = identityBundleHash(buyerBundleBase);
+  const buyerBundle = { ...buyerBundleBase, presentation: { kind: 'per-claim', signatures: [{ ref: buyer.claim, signature: buyer.signBytes(Buffer.from(`dacs-bundle-presentation:v1:${buyerBundleHash}`)).toString('base64url') }] } };
+  const attempt = store.challenges.attempt({ path: 'context', nonce: sessionNonce, jobId: JOB, buyer: buyer.claim, challengeScopeHash: scopeHash, presentationHash: sha256Hex(canonicalize(buyerBundle)) });
+  const admitted = await agent.admitSessionPresentation({ jobId: JOB, bundle: buyerBundle, nonce: sessionNonce });
+  assert.equal(store.challenges.accept(attempt.owner, sessionNonce, {
+    buyerBundleText: canonicalize(buyerBundle), buyerBundleHash, admission: structuredClone(admitted), admittedAt: nowMs,
+    firstAdmission: { challengeExpiresAt: store.challenges.retained(sessionNonce).expiresAt, generatedAt: nowMs, checkedAt: nowMs },
+  }), true);
+  const base = agreementInput({ jobId: JOB, listing: published, buyerBundle, generatedAt: nowMs });
+  const buyerRef = await admission.vetRecord(JOB, buyer.claim, buyerBundle, { requirement: published.buyerRequirement });
+  const sellerRef = await admission.vetRecord(JOB, w.claim, published.seller.identity, { requirement: SELLER_REQUIREMENT });
+  const actual = { ...base, buyer: { ...base.buyer, vetRecordRef: buyerRef }, seller: { ...base.seller, vetRecordRef: sellerRef } };
+  contexts.set(JOB, { input: structuredClone(actual), vetRequirements: [
+    { vetRecordRef: buyerRef, evaluatedParty: buyer.claim, verifier: w.claim, requirement: published.buyerRequirement, freshness: [], dealSpecific: [] },
+    { vetRecordRef: sellerRef, evaluatedParty: w.claim, verifier: buyer.claim, requirement: SELLER_REQUIREMENT, freshness: [], dealSpecific: [] },
+  ] });
+  const request = await proposalForInput(actual, w.claim);
+  const answer = await agent.receiveProposal(request);
+  assert.equal(answer.disposition, 'complete', JSON.stringify(answer));
+  assert.ok(typeof answer.sellerContribution?.signature?.value === 'string');
+  const delivered = producer({ agreement: answer.agreement, listing: published, settlementId: `demos:${'11'.repeat(32)}` });
+  assert.equal(published.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(delivered), 'utf8'));
 });
 
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing is refused before serving', async (t) => {

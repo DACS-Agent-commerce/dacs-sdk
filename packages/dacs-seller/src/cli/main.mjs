@@ -182,7 +182,7 @@ function refusalReport(error) {
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
-  if (error.code === 'listing_too_large') return sellerDiagnostic(error.code, error.details); // Its details are the sizes.
+  if (error.code === 'listing_too_large' || error.code === 'service_report_size_mismatch') return sellerDiagnostic(error.code, error.details); // Its details are the sizes.
   const forwarded = Object.fromEntries(FORWARDED_FIELDS.map((name) => [name, ownString(error, name)]));
   return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
 }

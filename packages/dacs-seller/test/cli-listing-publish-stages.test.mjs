@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -914,4 +914,154 @@ test('a repeat after success confirms through the production passive reader alon
   assert.deepEqual(journals(recovered).map(([name]) => name), before.map(([name]) => name));
   assert.deepEqual(approvalLines(recovered), ledger, 'the recovery adds no approval record');
   assert.deepEqual(effectsOf(recovered), { presentation: 0, listing: 0, creates: 0, ...chainSends(recovered) });
+});
+
+test('a complete seller.json published through listing publish carries its exact usable report size with no hand-set size', async (t) => {
+  const { contentHash } = await import('@kynesyslabs/dacs');
+  const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+  const { inlineDeliverySizeProblem } = await import('../src/dacs/inline-delivery.mjs');
+  const { JOB } = await import('./helpers/protocol-fixture.mjs');
+
+  const w = await commandWorld(t);
+  await w.run();
+  const stages = await storedStages(w);
+  const published = stages[4].listing;
+  assert.equal(inlineDeliverySizeProblem(published), null, 'published Listing passes inline size admission');
+  const producer = await loadServiceProducer(w.config.service, w.claim);
+  const delivered = producer({
+    agreement: { jobId: JOB, listingRef: { listingId: published.listingId, version: published.listingVersion, contentHash: contentHash(published) } },
+    listing: published,
+    settlementId: `demos:${'11'.repeat(32)}`,
+  });
+  assert.equal(published.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(delivered), 'utf8'));
+});
+
+test('an unfinished pre-size publication attempt is kept and refused listing_terms_differ_from_attempt without signing or sending', async (t) => {
+  const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+  const { buildUnsignedIdentityBundle } = await import('../src/dacs/listing.mjs');
+  const w = await commandWorld(t);
+  const presentedAt = Date.now(), notBefore = presentedAt - 60_000;
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+  const preSizeTerms = {
+    seller: w.claim, ...w.config.listing, publicEndpoint: w.config.publicOrigin, priceDem: '1',
+  };
+  await publishListingStage(w.dataDirectory, LISTING_ID, 1, {
+    listingVersion: 1, terms: preSizeTerms, presentedAt, notBefore, notAfter: notBefore + 30 * 24 * 3600_000,
+    unsignedIdentityBundle: bundle, bundleHash, message,
+  });
+  const before = directorySnapshot(w.dataDirectory);
+  const refused = await runCommand(w);
+  assert.equal(refused.error?.code, 'listing_terms_differ_from_attempt');
+  assert.deepEqual(effectsOf(w), NOTHING, 'nothing signed or sent');
+  assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the unfinished attempt is kept unchanged');
+  const reread = await storedStages(w);
+  assert.equal(reread.length, 1);
+  assert.equal(Object.hasOwn(reread[0].terms, 'expectedSizeBytes'), false);
+});
+
+test('text-module publish works out equal sample sizes without service.expectedSizeBytes, refuses varying or failing samples before signing, accepts explicit service.expectedSizeBytes when varying, and refuses a mismatch naming both numbers', async (t) => {
+  const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+  const { contentHash } = await import('@kynesyslabs/dacs');
+
+  // 1. Equal-size text module: works out exact size without service.expectedSizeBytes, sampling two distinct purchases.
+  const equalWorld = await commandWorld(t);
+  const equalLog = join(equalWorld.parent, 'equal-calls.json');
+  const equalModule = join(equalWorld.parent, 'equal-service.mjs');
+  writeFileSync(equalModule, `import { appendFileSync } from 'node:fs';
+export default function produce({ agreement, listing, settlementId }) {
+  appendFileSync(${JSON.stringify(equalLog)}, JSON.stringify({
+    jobId: agreement.jobId,
+    buyer: agreement.parties?.find((p) => p.role === 'buyer')?.primaryClaim ?? null,
+    generatedAt: agreement.generatedAt,
+    deadline: agreement.terms?.deadline ?? null,
+    listingHash: agreement.listingRef?.contentHash ?? null,
+    settlementId,
+    listingId: listing.listingId,
+    title: listing.offering?.title ?? null,
+    version: listing.listingVersion,
+    price: listing.pricing?.price?.amount ?? null,
+  }) + '\\n');
+  return 'job=' + agreement.jobId + ';title=' + listing.offering.title;
+}
+`);
+  writeConfig(equalWorld.dataDirectory, { ...equalWorld.config, service: { kind: 'text-module', modulePath: equalModule } });
+  await equalWorld.run();
+  const equalStages = await storedStages(equalWorld);
+  const equalPublished = equalStages[4].listing;
+  const calls = readFileSync(equalLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.length >= 2, 'at least two sample purchases were called');
+  const [first, second] = calls;
+  assert.notEqual(first.jobId, second.jobId, 'sample jobIds differ');
+  assert.notEqual(first.buyer, second.buyer, 'sample buyers differ');
+  assert.notEqual(first.generatedAt, second.generatedAt, 'sample generatedAt times differ');
+  assert.notEqual(first.deadline, second.deadline, 'sample deadlines differ');
+  assert.notEqual(first.listingHash, second.listingHash, 'sample listing hashes differ');
+  assert.notEqual(first.settlementId, second.settlementId, 'sample settlementIds differ');
+  for (const sample of [first, second]) {
+    assert.equal(sample.listingId, equalWorld.config.listing.listingId);
+    assert.equal(sample.title, equalWorld.config.listing.title);
+    assert.equal(sample.version, 1);
+    assert.equal(sample.price, '1');
+  }
+  const realProducer = await loadServiceProducer({ kind: 'text-module', modulePath: equalModule }, equalWorld.claim);
+  const realReport = realProducer({
+    agreement: { jobId: '01J8N4YV7YVYQ4DB7M8T123456', listingRef: { listingId: equalPublished.listingId, version: equalPublished.listingVersion, contentHash: contentHash(equalPublished) } },
+    listing: equalPublished,
+    settlementId: `demos:${'ef'.repeat(32)}`,
+  });
+  assert.equal(equalPublished.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(realReport), 'utf8'));
+
+  // 2. Varying-size module without service.expectedSizeBytes: stops before any store write, network send, or signature.
+  const varyingWorld = await commandWorld(t);
+  const varyingLog = join(varyingWorld.parent, 'varying-calls.txt');
+  const varyingModule = join(varyingWorld.parent, 'varying-service.mjs');
+  writeFileSync(varyingModule, `import { appendFileSync } from 'node:fs';
+let count = 0;
+export default function produce({ agreement }) {
+  count += 1;
+  appendFileSync(${JSON.stringify(varyingLog)}, agreement.jobId + '\\n');
+  return 'x'.repeat(count * 10);
+}
+`);
+  writeConfig(varyingWorld.dataDirectory, { ...varyingWorld.config, service: { kind: 'text-module', modulePath: varyingModule } });
+  const beforeVarying = directorySnapshot(varyingWorld.dataDirectory);
+  const varyingRefusal = await runCommand(varyingWorld);
+  assert.equal(varyingRefusal.error?.code, 'service_report_size_required');
+  assert.match(varyingRefusal.error?.message, /service\.expectedSizeBytes/);
+  assert.match(varyingRefusal.error?.message, /changes from purchase to purchase/i);
+  assert.deepEqual(effectsOf(varyingWorld), NOTHING, 'zero signatures or sends when sample sizes vary');
+  assert.deepEqual(directorySnapshot(varyingWorld.dataDirectory), beforeVarying, 'no stage or store file written during sampling');
+  assert.equal(readFileSync(varyingLog, 'utf8').trim().split('\n').length, 2, 'module was called twice for the two samples');
+
+  // 3. With service.expectedSizeBytes set on the varying module: publish succeeds with that exact size.
+  const explicitSize = 600;
+  writeConfig(varyingWorld.dataDirectory, { ...varyingWorld.config, service: { kind: 'text-module', modulePath: varyingModule, expectedSizeBytes: explicitSize } });
+  await varyingWorld.run();
+  assert.equal((await storedStages(varyingWorld))[4].listing.offering.deliverable.expectedSizeBytes, explicitSize);
+
+  // 4. Module that refuses a sample: stops before signing and names service.expectedSizeBytes.
+  const refusingWorld = await commandWorld(t);
+  const refusingModule = join(refusingWorld.parent, 'refusing-service.mjs');
+  writeFileSync(refusingModule, `export default function produce() { throw new Error('TEST refuses sample'); }\n`);
+  writeConfig(refusingWorld.dataDirectory, { ...refusingWorld.config, service: { kind: 'text-module', modulePath: refusingModule } });
+  const beforeRefusing = directorySnapshot(refusingWorld.dataDirectory);
+  const refusingError = await runCommand(refusingWorld);
+  assert.equal(refusingError.error?.code, 'service_report_size_required');
+  assert.match(refusingError.error?.message, /service\.expectedSizeBytes/);
+  assert.deepEqual(effectsOf(refusingWorld), NOTHING);
+  assert.deepEqual(directorySnapshot(refusingWorld.dataDirectory), beforeRefusing);
+
+  // 5. Declared service.expectedSizeBytes differing from worked-out equal size: refuses and names both numbers.
+  const mismatchWorld = await commandWorld(t);
+  const measured = equalPublished.offering.deliverable.expectedSizeBytes;
+  const declared = measured + 7;
+  writeConfig(mismatchWorld.dataDirectory, { ...mismatchWorld.config, service: { kind: 'text-module', modulePath: equalModule, expectedSizeBytes: declared } });
+  const beforeMismatch = directorySnapshot(mismatchWorld.dataDirectory);
+  const mismatchRefusal = await runCommand(mismatchWorld);
+  assert.equal(mismatchRefusal.error?.code, 'service_report_size_mismatch');
+  assert.match(mismatchRefusal.error?.message, new RegExp(String(declared)));
+  assert.match(mismatchRefusal.error?.message, new RegExp(String(measured)));
+  assert.deepEqual(mismatchRefusal.error?.details, { declaredBytes: declared, measuredBytes: measured });
+  assert.deepEqual(effectsOf(mismatchWorld), NOTHING);
+  assert.deepEqual(directorySnapshot(mismatchWorld.dataDirectory), beforeMismatch);
 });

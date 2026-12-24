@@ -4,6 +4,8 @@ import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
 import { canonicalNodeEndpoint, isPublicEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
+import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
+import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
@@ -20,7 +22,6 @@ export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
 const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 // The fields whose null is a real choice: no Directory hint, and the seller policy default for approval.
 const NULL_IS_A_CHOICE_FIELDS = new Set(['directoryOrigin', 'sellerApproval']);
-const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
@@ -140,9 +141,14 @@ function listenerConfig(value) {
 }
 function serviceConfig(value) {
   requireValue(value !== null && typeof value === 'object' && ['fixed-text', 'text-module'].includes(value.kind), 'service.kind');
-  closed(value, value.kind === 'fixed-text' ? ['kind', 'text'] : ['kind', 'modulePath'], 'service');
-  if (value.kind === 'text-module') { if (value.modulePath !== null) absolutePath(value.modulePath, 'service.modulePath'); return; }
-  if (value.text !== null) requireValue(typeof value.text === 'string' && value.text.length > 0 && Buffer.byteLength(value.text, 'utf8') <= SERVICE_TEXT_MAX_BYTES
+  if (value.kind === 'text-module') {
+    closed(value, ['kind', 'modulePath', 'expectedSizeBytes'], 'service', ['kind', 'modulePath']);
+    if (value.modulePath !== null) absolutePath(value.modulePath, 'service.modulePath');
+    if (Object.hasOwn(value, 'expectedSizeBytes')) positiveInteger(value.expectedSizeBytes, 'service.expectedSizeBytes', MAX_STORAGE_ARTIFACT_BYTES);
+    return;
+  }
+  closed(value, ['kind', 'text'], 'service');
+  if (value.text !== null) requireValue(typeof value.text === 'string' && value.text.length > 0 && Buffer.byteLength(value.text, 'utf8') <= MAX_STORAGE_ARTIFACT_BYTES
     && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ud800-\udfff]/u.test(value.text), 'service.text');
 }
 function approvalConfig(value) {
@@ -198,6 +204,11 @@ export function parseSellerConfig(bytes) {
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
   if (config.service !== null) serviceConfig(config.service);
+  const { listing, service } = config;
+  if (listing?.listingId != null && listing.title !== null && service !== null) {
+    if (service.kind === 'fixed-text' && service.text !== null) expectedReportSize(config, 1);
+    else if (service.kind === 'text-module' && Object.hasOwn(service, 'expectedSizeBytes')) expectedReportSize(config, 1);
+  }
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
   if (Object.hasOwn(config, 'enrollmentAttestationKey')) attestationKey(config.enrollmentAttestationKey);
   if (Object.hasOwn(config, 'receiptFeeCeilings')) receiptFeeCeilings(config.receiptFeeCeilings);
@@ -293,24 +304,54 @@ export function sellerApprovalFromConfig(config) {
   return config.sellerApproval === null ? sellerApprovalSettings(undefined) : config.sellerApproval;
 }
 
-/** Returns canonical-comparable Listing terms from a complete config and seller claim; throws on an invalid price. */
-export function listingTermsFromConfig(config, seller) {
-  return { seller, ...config.listing, publicEndpoint: config.publicOrigin, priceDem: price(config.listing.priceDem) };
+// Validates and returns the expected report size for `version`: exact canonical size for fixed-text, or the validated
+// resolved or declared size for text-module (undefined when neither is available synchronously).
+function expectedReportSize({ listing, service }, version, resolvedSize) {
+  if (resolvedSize !== undefined) {
+    positiveInteger(resolvedSize, 'service.expectedSizeBytes', MAX_STORAGE_ARTIFACT_BYTES);
+    requireValue(resolvedSize >= purchasedReportSize(listing, version, 'x'), 'service.expectedSizeBytes');
+    return resolvedSize;
+  }
+  if (service.kind === 'text-module') {
+    if (!Object.hasOwn(service, 'expectedSizeBytes')) return undefined;
+    positiveInteger(service.expectedSizeBytes, 'service.expectedSizeBytes', MAX_STORAGE_ARTIFACT_BYTES);
+    requireValue(service.expectedSizeBytes >= purchasedReportSize(listing, version, 'x'), 'service.expectedSizeBytes');
+    return service.expectedSizeBytes;
+  }
+  const size = purchasedReportSize(listing, version, service.text);
+  requireValue(size <= MAX_STORAGE_ARTIFACT_BYTES, 'service.text');
+  return size;
+}
+
+/** Returns canonical-comparable Listing terms from a complete config and seller claim; throws on an invalid price or size. */
+export function listingTermsFromConfig(config, seller, version = 1, resolvedSize) {
+  const expectedSizeBytes = expectedReportSize(config, version, resolvedSize);
+  return { seller, ...config.listing, publicEndpoint: config.publicOrigin, priceDem: price(config.listing.priceDem),
+    ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }) };
 }
 
 /** Returns represented terms, ignoring version/times/signatures; throws listing_terms_unrecognized for non-produced Listing bytes. */
 export function listingTermsFromListing(listing) {
   let terms, matchesRebuiltDraft;
   try {
+    const { expectedSizeBytes } = listing.offering.deliverable;
     terms = { seller: listing.seller.identity.presentedBy, listingId: listing.listingId, publicEndpoint: listing.seller.publicEndpoint,
       displayName: listing.seller.displayName, title: listing.offering.title, description: listing.offering.description,
       category: listing.offering.category, tags: listing.offering.tags, priceDem: price(listing.pricing.price.amount),
-      deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit };
+      deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit,
+      ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }) };
     const rebuilt = buildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
-      notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter, expectedSizeBytes: listing.offering.deliverable.expectedSizeBytes });
+      notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter });
     const unsigned = { ...listing }; delete unsigned.signature;
     matchesRebuiltDraft = canonicalize(rebuilt) === canonicalize(unsigned);
   } catch (cause) { fail('$', cause, 'listing_terms_unrecognized'); }
   if (!matchesRebuiltDraft) fail('$', undefined, 'listing_terms_unrecognized');
   return terms;
+}
+
+/** Compares operator terms first, so a changed title is reported at its source even if it changes the report size. */
+export function differingListingTerms(fromListing, fromConfig) {
+  const differing = Object.keys(fromListing).filter((term) => term !== 'expectedSizeBytes' && canonicalize(fromListing[term]) !== canonicalize(fromConfig[term]));
+  if (differing.length === 0 && fromListing.expectedSizeBytes !== fromConfig.expectedSizeBytes) return ['expectedSizeBytes'];
+  return differing;
 }

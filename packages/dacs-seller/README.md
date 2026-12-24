@@ -159,6 +159,23 @@ the price for the payment receipt and for the anchor receipt. There is no defaul
 `start` refuses a missing one (`seller_config_incomplete`) before it takes the data
 directory's lock, opens the key or listens.
 
+For `fixed-text`, `listing publish` computes `offering.deliverable.expectedSizeBytes`
+from the complete canonical UTF-8 report, including JSON escaping, the Listing ID,
+version, title and fixed-width purchase identifiers. The entire report must fit in
+16384 bytes. Keep `seller.json` as shown above.
+For `text-module`, `listing publish` loads the module and builds the full report for
+sample purchases using the Listing's terms; when all sample sizes match, that size is
+used automatically. The module must return a report of the same size for every
+purchase. When sample sizes differ or the module refuses a sample, `listing publish`
+stops before signing and asks for the optional `service.expectedSizeBytes` member in
+`seller.json`. If `service.expectedSizeBytes` is set and the worked-out size differs,
+`listing publish` refuses and names both numbers (`service_report_size_mismatch`).
+
+A published Listing with a missing or mismatched size fails `doctor` and `start` with
+`listing_expected_size_mismatch` and is never changed or republished automatically.
+Publish a new Listing version with the current report size, check it with `doctor`,
+and use its pin for purchases.
+
 8. Publish the Listing. For the key of step 5, `listing publish` finds its
 Listing on testnet, checks that its terms are those of `seller.json`, reads it
 back authenticated and records it as adopted, with the signed CREATE that proved
@@ -672,7 +689,7 @@ An `indeterminate` verdict retains its reason and holds preparation for retry,
 including after restart, without consuming the delivery permit. An `invalid`
 verdict remains a preparation failure. This kit prepares inline public storage
 payloads only. The native host requires an explicit `expectedSizeBytes` in the
-signed Listing before any Agreement is signed. Pass it to `buildListingDraft`;
+signed Listing before either party Vet is written. Pass it to `buildListingDraft`;
 it is the exact UTF-8 byte length of the canonical JSON payload, not an estimate
 or an upper bound. It must fit the report's job/Agreement/settlement bindings
 and must not exceed 16384 bytes (`MAX_STORAGE_ARTIFACT_BYTES`, the capacity of
@@ -2084,7 +2101,11 @@ signature held back right after it was made is reused, with no new signature,
 only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
-during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
+during an unfinished attempt), `service_report_size_required` (a `text-module`
+service whose report size could not be worked out from samples needs
+`service.expectedSizeBytes` in `seller.json`), `service_report_size_mismatch`
+(declared `service.expectedSizeBytes` differs from the worked-out report size,
+naming both `declaredBytes` and `measuredBytes`), `listing_pin_capacity` (32 published Listings),
 `listing_too_large{unsignedBytes, signedBytes, limitBytes}` (the signed Listing
 would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
 the Listing's text in seller.json and run the command again),
