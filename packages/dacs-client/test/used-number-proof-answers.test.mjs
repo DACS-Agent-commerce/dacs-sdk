@@ -84,6 +84,6 @@ test('a recorded signature proves only its own transaction, and a kept row only 
     'a row without a binding': { ...kept, networkBinding: undefined },
     'a row with other bytes': { ...kept, signedTransaction: signedOf(CREATE, OWN_PINS) },
     'a row without bytes': { ...kept, signedTransaction: undefined },
-  })) assert.deepEqual(await prove(unsigned, OWN_PINS, rows(row)), { content: null, reads: 0 }, name);
+  })) for (const answer of [unsigned, PAYMENT]) assert.deepEqual(await prove(answer, OWN_PINS, rows(row)), { content: null, reads: 0 }, name);
   assert.equal((await prove({ ...PAYMENT, content: null }, OWN_PINS, rows(kept))).content, null, 'a kept row does not replace the answer');
 });

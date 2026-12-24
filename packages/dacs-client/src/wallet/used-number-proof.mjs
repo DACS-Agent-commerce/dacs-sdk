@@ -33,7 +33,8 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * - the wallet's journal keeps it: `rows` are the rows the journal has for `hash` (absent ones are left out), each under the
  *   network and chain identity of `pins`, which are the held write's; or
  * - the wallet signed it in the form of the held write's own signature: over the hash alone, or with the same chain id.
- * A kept row whose bytes do not have the hash proves nothing and refuses the answer. A transaction whose `from` is another
+ * A kept row whose bytes do not have the hash, or that names another network or chain identity or none, proves nothing and
+ * refuses the answer, however the transaction is signed. A transaction whose `from` is another
  * signing key always needs the wallet's signature. `held` is the signed held write, `{ hash, signature }`. `readNetworkInfo`
  * reads the node's `getNetworkInfo`; it is called at most once, only for a held write not signed over the hash alone, and its
  * errors propagate. Whether the transaction used an account number is for the caller to read from the content.
@@ -43,7 +44,8 @@ export async function provenUsedNumberContent({ transaction, hash, held, address
   const kept = rows.filter(Boolean);
   if (content === undefined || kept.some((row) => sha256Hex(JSON.stringify(row.signedTransaction?.content ?? null)) !== hash)) return null;
   const sameBinding = ({ networkBinding }) => networkBinding?.network === network && networkBinding.chainIdentity === chainIdentity;
-  if (content.from === address && kept.length > 0 && kept.every(sameBinding)) return content;
+  if (!kept.every(sameBinding)) return null;
+  if (content.from === address && kept.length > 0) return content;
   const signature = walletSignature(transaction, content, address);
   if (signature === undefined) return null;
   const prefix = await heldPrefix(held, address, readNetworkInfo);

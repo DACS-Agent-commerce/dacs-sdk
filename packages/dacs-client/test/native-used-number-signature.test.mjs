@@ -37,6 +37,12 @@ async function retained(t, write, { held = BARE, other = held } = {}) {
   const c = await boundedCreateWorld(t), tx = await WRITES[write](c, held), node = usedNumber(c);
   return { c, tx, node: Object.assign(node, { prefix: other }), signHex: c.world.wallet.signHex };
 }
+// `row` as a wallet keeps it that names no binding.
+function withoutBinding(row) {
+  const unbound = { ...row };
+  delete unbound.networkBinding;
+  return unbound;
+}
 // The wallet's own row of `signed`. `change` gets the row that names the retained write's binding.
 async function keepOwn({ c, tx }, signed, change = (row) => row) {
   const [{ networkBinding }] = await rowsOf(c, tx);
@@ -116,20 +122,29 @@ for (const write of Object.keys(WRITES)) {
   test(`${write} stays held when the other transaction is signed in the other form and the wallet does not keep it under the same binding`, async (t) => {
     const otherNetwork = (row) => ({ ...row, networkBinding: { ...row.networkBinding, network: 'TEST-other-network' } });
     const otherChain = (row) => ({ ...row, networkBinding: { ...row.networkBinding, chainIdentity: 'f'.repeat(64) } });
-    const noBinding = ({ networkBinding, ...row }) => row;
     for (const [held, other] of [[BARE, PREFIXED], [PREFIXED, BARE]]) {
       const world = await retained(t, write, { held, other }), { c, tx, node } = world, name = `held '${held}', other '${other}'`;
       await assertHeld(world, node.hash, name);
-      for (const change of [otherNetwork, otherChain, noBinding]) {
+      for (const change of [otherNetwork, otherChain, withoutBinding]) {
         await keepOwn(world, node.signed(), change);
         await assertHeld(world, node.hash, `${name}, a row of another binding`);
       }
       await keepOwn(world, node.signed());
       await assertReleased(c, tx, node.hash, `${name}, a row of the same binding`);
     }
-    const signed = await retained(t, write);
-    await keepOwn(signed, signed.node.signed(), otherChain);
-    await assertReleased(signed.c, signed.tx, signed.node.hash, 'a row of another binding takes nothing from a signature in the same form');
+  });
+
+  test(`${write} stays held while the wallet keeps the other transaction under another binding, also when both are signed in the same form`, async (t) => {
+    const bindings = { 'another network': { network: 'TEST-other-network' }, 'another chain': { chainIdentity: 'f'.repeat(64) }, 'no binding': null };
+    for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held }), { c, tx, node } = world;
+      for (const [name, change] of Object.entries(bindings)) {
+        await keepOwn(world, node.signed(), (row) => (change ? { ...row, networkBinding: { ...row.networkBinding, ...change } } : withoutBinding(row)));
+        await assertHeld(world, node.hash, `both over '${held}', a row of ${name}`);
+      }
+      await keepOwn(world, node.signed());
+      await assertReleased(c, tx, node.hash, `both over '${held}', a row of the same binding`);
+    }
   });
 
   test(`${write} stays held while the wallet's own row of the other transaction has other bytes`, async (t) => {
@@ -188,7 +203,8 @@ for (const write of Object.keys(WRITES)) {
 
 test('a storage CREATE is finished by a later storage CREATE of the wallet as a wallet signs it', async (t) => {
   for (const addressLast of [false, true]) {
-    const { c, tx, node } = await retained(t, 'a storage CREATE', { held: PREFIXED }), { gcr_edits: edits, ...create } = structuredClone(tx.content);
+    const { c, tx, node } = await retained(t, 'a storage CREATE', { held: PREFIXED }), create = structuredClone(tx.content);
+    delete create.gcr_edits;
     const to = `stor-${'5'.repeat(40)}`;
     Object.assign(create.data[1], { programName: 'TEST-other', storageAddress: to, metadata: { logicalAddress: 'TEST-other' } });
     node.content = signedCreateContent({ ...create, to }, { referenceBlock: 5, addressLast });
