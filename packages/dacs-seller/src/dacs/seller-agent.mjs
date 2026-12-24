@@ -2347,7 +2347,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       session.stage = 'native-payment-evidence-held'; persist(session);
       return { work };
     } catch (error) {
-      if (error?.code === 'network_profile_mismatch' || error?.code === 'rig_profile_invalid') { delete session.nativeEvidenceWork; throw error; }
       if (durable.loadSession(jobId)?.nativeEvidenceWork) throw error;
       delete session.nativeEvidenceWork;
       const cause = typeof error?.code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(error.code) ? error.code : step==='evidence-signing'?'evidence-signing-failed':'unclassified';

@@ -134,7 +134,6 @@ export function createFixtureSettlement({ listing, validation, sellerBundle, cla
         if ((session.payment||work) && (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment))) error('payment_readback_required',intake.reason??'retained payment is not freshly authenticated');
         if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment))
             return ['error', 'indeterminate'].includes(intake.disposition) ? { status: intake.disposition, reason: intake.reason } : refusedPayment(intake, normalizedTx, jobId);
-        guard(jobId);
         if (!bindSettlement(intake.settlementId, jobId))
             return { status: 'indeterminate', reason: 'settlement-collision' };
         if (work && !same([work.intake.settlementId, work.intake.evidenceHash, work.intake.evidenceInput, work.intake.permitId], [intake.settlementId, intake.evidenceHash, intake.evidenceInput, intake.permitId]))

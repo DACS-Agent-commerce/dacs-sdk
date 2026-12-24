@@ -490,7 +490,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
     let invoking = false;
     const invoke = (options) => { network.assertWrite(); permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
-    const sendNow = async (extra) => { await beforeSend?.(); if (activeRig()) await readSignatureDomain(); network.assertWrite(); return withDeadline((signal) => invoke({ signal, ...extra }), broadcastTimedOut(retained.txHash)); };
+    const sendNow = async (extra) => { if (activeRig()) await readSignatureDomain(); await beforeSend?.(); network.assertWrite(); return withDeadline((signal) => invoke({ signal, ...extra }), broadcastTimedOut(retained.txHash)); };
     try {
       if (!approvesAhead) return await sendNow({});
       const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });

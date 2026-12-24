@@ -1275,8 +1275,7 @@ function hasRigReference(c){
 function requestShapeValid(request,policy,{listing=false}={}){
   const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
   const extra=[...(hasRigReference(c)?['referenceBlock']:[]),
-    ...(c?.kind===DEVNET_DEMO_ARTIFACT_KIND&&Number.isSafeInteger(c.signatureChainId)&&c.signatureChainId>=0
-      &&(!activeRig()||c.signatureChainId===activeRig().signatureChainId)?['signatureChainId']:[]),
+    ...(c?.kind===DEVNET_DEMO_ARTIFACT_KIND&&Number.isSafeInteger(c.signatureChainId)&&c.signatureChainId===activeRig()?.signatureChainId?['signatureChainId']:[]),
     ...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])];
   return exact(request,REQUEST_KEYS)&&request.method==='sendTransaction'&&request.address===policy.address&&typeof request.purpose==='string'
     &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...extra])&&c.action===CREATE_ACTION
