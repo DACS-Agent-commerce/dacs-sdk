@@ -75,6 +75,7 @@ let jobSequence = 0;
  *
  * `faults.walletSignature`, `faults.walletBroadcast` and `faults.responseSignature` each fail that many next steps
  * (the wallet faults fail before the step, so nothing is signed or sent). `hold(point)` stops the seller after that step until `release()`.
+ * The wallet journal gives a wallet call 10 seconds; `walletTimeoutMs` sets another limit, for a hold of a wallet step that lasts longer.
  *
  * What the seller really did: `counts` (evidence, wallet, broadcast and response signatures, plus `resends` of an accepted CREATE the node
  * does not show yet and the `rpcSignatures` that authenticated each resend), `evidenceCreates`, `deliverableWrites`,
@@ -314,6 +315,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   node.script.onRead = ({ message, hash }) => steps.push({ step: message, hash, locks: lockedJobs() });
   const walletDirectory = walletSession !== null ? null : directories?.wallet ?? realpathSync(mkdtempSync(join(tmpdir(), 'TEST-native-payment-wallet-')));
   const openWallet = () => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, 'wallet-journal.sqlite'),
+    ...(worldOptions.walletTimeoutMs ? { readTimeoutMs: worldOptions.walletTimeoutMs } : {}),
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
       onEvent('workSaved');
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
