@@ -9,6 +9,7 @@ import { installRetainedReadbackStandIns } from './helpers/retained-native-readb
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { readRetainedNativeLaneProof, sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
 const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
 
 const OTHER = 'a'.repeat(64);
@@ -363,4 +364,64 @@ test('the public service rejects each invalid retained predicate before a contro
   const gets = w.counters.journalGets, buyerAccess = w.counters.buyerAccess;
   await assert.rejects(serviceRecord(w, p, w.serviceWith(null, { withStop: false }))(), code('dacs_protocol_unavailable'));
   assert.deepEqual([w.counters.journalGets, w.counters.buyerAccess], [gets, buyerAccess], 'no retained read without a protocol');
+});
+
+test('the retained native lane proof accepts numeric millisecond committedAt and refuses looser forms', async (t) => {
+  const { w, p } = await issuedWorld(t);
+  w.purchase = p;
+  const setCommittedAt = (value) => {
+    let witness;
+    const undoState = state((s) => {
+      s.protocol.commitment.committedAt = value;
+      witness = sellerCommitmentWitness(s.protocol.commitment);
+    })(w, p);
+    const undoEvent = eventData('payment_handoff', (d) => { d.sellerCommitmentWitness = witness; })(w, p);
+    return () => { undoEvent(); undoState(); };
+  };
+  for (const [label, value] of [
+    ['unix ms number', NOW - 90_000],
+    ['epoch zero', 0],
+    ['max date ms', 8_640_000_000_000_000],
+    ['iso text', iso(NOW - 90_000)],
+  ]) {
+    const undo = setCommittedAt(value);
+    try {
+      for (const [entry, read] of bothEntries(w, p)) {
+        assert.deepEqual(await read(), envelopeOf(p), `${entry}: ${label}`);
+      }
+    } finally { undo(); }
+  }
+  const refused = [
+    ['numeric text zero', '0'],
+    ['numeric text small', '123'],
+    ['numeric text ms', String(NOW - 90_000)],
+    ['numeric text negative', '-1'],
+    ['numeric text fraction', '123.5'],
+    ['fraction number', NOW - 90_000.5],
+    ['negative number', -1],
+    ['null', null],
+    ['empty string', ''],
+    ['above max date', 8_640_000_000_000_001],
+    ['max safe integer outside date range', Number.MAX_SAFE_INTEGER],
+  ];
+  for (const [label, value] of refused) {
+    const undo = setCommittedAt(value);
+    try {
+      for (const [entry, read] of bothEntries(w, p)) {
+        await assert.rejects(read(), code('native_payment_lane_unverified'), `${entry}: ${label}`);
+      }
+    } finally { undo(); }
+  }
+  // NaN cannot be stored as JSON in SQLite, so verify it directly through readRetainedNativeLaneProof.
+  const stored = w.ops.get(w.accountId, p.operationId);
+  const withNan = structuredClone(stored);
+  withNan.state.protocol.commitment.committedAt = NaN;
+  assert.throws(() => readRetainedNativeLaneProof({
+    approvalFor: (id) => w.db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(id),
+    ops: { get: () => withNan, history: (id) => w.ops.history(id) },
+    coordinates: w.coordinates,
+    assertBuyerAccess: () => {},
+    accountId: w.accountId,
+    id: p.operationId,
+  }), code('native_payment_lane_unverified'), 'NaN committedAt');
 });
