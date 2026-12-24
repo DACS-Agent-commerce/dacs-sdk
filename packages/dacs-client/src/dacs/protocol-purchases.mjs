@@ -1057,10 +1057,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
-  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID, after a refusal without a
-  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. An unanswered
-  // commitment that may have reached the seller is asked once more when its resend gets no usable answer. Once the session
-  // has ended the seller takes no new command, so an open payment is only looked up.
+  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
+  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
+  // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
+  // seller is asked once more when its resend gets no usable answer. Once the session has ended an open payment is only looked up.
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
