@@ -371,6 +371,47 @@ test('already committed job after restart with differing module size keeps byte-
   assert.deepEqual(lines.filter((line) => line.startsWith('seller-deliverable:')), []);
 });
 
+test('a paid delivery held by a module that fails or returns an unusable report tells the operator once, also after a restart, and delivers once after the correction', async (t) => {
+  const lines = captureDiagnosticLines(t);
+  const mod = createSwitchableModule(tempDir(t));
+  const service = { kind: 'text-module', modulePath: mod.modulePath };
+  const size = await resolveServiceReportSize({ ...completeConfig('/x'), service }, SELLER_CLAIM, 1);
+  const withRail = withStableRail(railSteward().railAuthority());
+  const world = await purchaseWorld(t, { keepChain: true, config: (config) => ({ ...config, service: { ...service, expectedSizeBytes: size } }) });
+  let started = await world.start(withRail);
+  const client = await createWireHttpClient(world, started);
+  const cases = [
+    ['throws', { throwSecret: 'TEST module text' }, 'producer-failed', false],
+    ['too large', { badText: 'x'.repeat(17_000) }, 'report-invalid', false],
+    ['empty', { badText: '' }, 'report-invalid', false],
+    ['throws after a restart', { throwSecret: 'TEST module text' }, 'producer-failed', true],
+  ];
+  for (const [label, state, detail, restart] of cases) {
+    const job = await started.buyer.agree(started.buyer.newJobId());
+    assert.equal((await client.postCommit(job)).body.status, 'committed', label);
+    mod.setState({ badJobs: [job.jobId], ...state });
+    if (restart) {
+      await started.close();
+      started = await world.start(withRail);
+      client.moveTo(started);
+    }
+    lines.length = 0;
+    const toOperator = () => lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${job.jobId}"`));
+    for (let claim = 0; claim < 2; claim += 1) {
+      const held = await client.postPayment(job, claim === 0 ? {} : { txHash: job.txHash });
+      assert.equal(held.body.delivery?.status, 'held', `${label}: ${JSON.stringify(held.body)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(toOperator().length, 1, `${label}: ${JSON.stringify(toOperator())}`);
+    assert.match(toOperator()[0], new RegExp(`open order deliverable check failed.*"detail":"${detail}"`), label);
+    assert.ok(!toOperator()[0].includes('TEST module text'), 'the module\'s own text is not logged');
+    mod.setState({});
+    const done = await client.postPayment(job, { txHash: job.txHash });
+    assert.equal(done.status, 200, `${label}: ${JSON.stringify(done.body)}`);
+    assert.equal(broadcastsAt(world, deliverableAddress(job.jobId)).length, 1, label);
+  }
+});
+
 test('a first commitment whose deliverable check ends after the Agreement deadline is refused and leaves no commitment work', async (t) => {
   const f = await commitmentFixture(t);
   let onVerify = () => {};
