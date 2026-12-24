@@ -112,6 +112,51 @@ test('withdrawn while the host is stopped: nothing is read, and the re-check aft
   await nextPurchaseReachesItsGuard(w);
 });
 
+for (const [name, prepare] of [
+  ['its CREATE on the chain', async (w) => { const id = await w.leaveBehind(sentAndLost); w.node.hidden = false; return id; }],
+  ['its Agreement anchored', async (w) => { const id = w.purchase(); await w.submit(id); return id; }],
+]) {
+  test(`withdrawn and suspended, ${name}: a re-check that names the suspension returns normally and leaves it in place`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await prepare(w), anchored = w.row(id).state.protocol.stage === 'agreement-anchored';
+    w.suspend(id);
+    w.withdraw(id);
+    const before = w.spent(), { sellerSuspension } = w.row(id).state.protocol;
+    for (let time = 0; time < 2; time += 1) {
+      assert.deepEqual((await w.recheck(id, { resumeSuspensionId: sellerSuspension.id })).state.protocol.sellerSuspension, sellerSuspension);
+      assert.deepEqual([w.row(id).state.protocol.sellerSuspension, w.spent()], [sellerSuspension, before]);
+    }
+    if (!anchored) await foundOnce(w, id, before);
+  });
+}
+
+for (const suspended of [false, true]) {
+  test(`a withdrawal saved as an empty string counts as one: the CREATE is only read back, ${suspended ? 'suspended' : 'not suspended'}`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost);
+    if (suspended) w.suspend(id);
+    w.withdraw(id, '');
+    w.node.hidden = false;
+    const before = w.spent();
+    await w.recheck(id);
+    await foundOnce(w, id, before);
+  });
+}
+
+for (const suspended of [false, true]) {
+  test(`withdrawn while purchases are held, ${suspended ? 'suspended' : 'not suspended'}: the re-check is refused and reads nothing, and reads the CREATE back once they are open`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost);
+    if (suspended) w.suspend(id);
+    w.withdraw(id);
+    w.node.hidden = false;
+    const before = w.spent(), reads = w.node.calls.length;
+    w.setAdmission('held');
+    await assert.rejects(w.recheck(id), { code: 'profile_not_admitted' });
+    assert.deepEqual([w.spent(), w.node.calls.length, w.events(id, READ_BACK)], [before, reads, []]);
+    w.setAdmission('testnet-tp1');
+    await w.recheck(id);
+    await foundOnce(w, id, before);
+  });
+}
+
 test('a suspended purchase that was not withdrawn still waits for its resume', async (t) => {
   const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost);
   w.suspend(id);

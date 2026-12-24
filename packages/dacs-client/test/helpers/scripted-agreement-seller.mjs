@@ -23,7 +23,7 @@ export const LEFT_BEHIND = [
 /**
  * `seller.says` is the seller's signed Agreement state: 'the proposal' (it holds the buyer's proposal and signed it) or one of
  * CONTRADICTIONS. `seller.asked` counts the requests that reach it, `seller.withheld` those the client refuses because the approval was
- * withdrawn. `withdraw(id)` saves the withdrawal as a host does, and `reopen()` restarts the world with the same seller.
+ * withdrawn. `withdraw(id)` saves the withdrawal as a host does, or with the given value, and `reopen()` restarts the world with the same seller.
  */
 export function scriptedSellerWorld(t, options) {
   const w = agreementCreateWorld(t, options), proposals = new Map(), seller = { says: 'the proposal', asked: 0, withheld: 0 };
@@ -58,8 +58,7 @@ export function scriptedSellerWorld(t, options) {
   return Object.assign(Object.create(w), {
     w, seller,
     reopen: () => { w.reopen(); install(); },
-    withdraw: (id) => {
-      const at = new Date().toISOString();
+    withdraw: (id, at = new Date().toISOString()) => {
       // The approval double (approval-reader.mjs) answers from its own table, which it creates on its first use.
       w.db.exec('CREATE TABLE IF NOT EXISTS approval_withdrawals(operation_id TEXT PRIMARY KEY REFERENCES operations(id), withdrawn_at TEXT NOT NULL)');
       w.db.prepare('UPDATE operations SET withdrawn_at = ? WHERE id = ? AND withdrawn_at IS NULL').run(at, id);
