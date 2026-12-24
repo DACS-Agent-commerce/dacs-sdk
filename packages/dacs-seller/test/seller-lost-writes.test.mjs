@@ -285,8 +285,9 @@ for (const { title, held = null, missing = null, resent = true } of LOST_PAYMENT
     const world = await paymentEvidenceHostWorld(t, { live: null }), { node } = world;
     const [job] = world.jobs, txHash = await job.pay(), address = world.evidenceAddress(job.jobId);
     const recordSends = () => node.broadcasts.filter((transaction) => addressOf(transaction) === address);
-    // The node takes the first send, names its hash and never applies it.
-    const dropped = onceAt(node, (row) => addressOf(sentTransaction(row)) === address, (row) => jsonResponse(ok({ hash: sentTransaction(row).hash })));
+    // The node takes the first send, names its hash and never applies it. Its answer: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+    const dropped = onceAt(node, (row) => addressOf(sentTransaction(row)) === address, (row) => jsonResponse({ result: 200, response: null, require_reply: false,
+      extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: sentTransaction(row).hash, disposition: 'mempool' } }));
     assert.equal((await job.claimOnWire(txHash)).body.status, 'held', 'the payment is not recorded yet');
     assert.equal(dropped(), true);
     const [lost] = structuredClone(recordSends());

@@ -998,7 +998,9 @@ test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStat
         replyFor(w, message, row => responseOf(forge(successfulConfirmation(row.body.params[0].data))));
         await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 0, `${label}: dispatches 0`);
       } else if (message === 'broadcastTx') {
-        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction; return responseOf(forge(ok({ hash }))); });
+        // The forged member is on top of the node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction;
+          return responseOf(forge({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } })); });
         await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
       } else {
         // The nonce read is not part of proving an execution, so those bytes stay unexecuted for it.
