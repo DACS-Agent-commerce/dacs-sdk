@@ -1,11 +1,16 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
 import { addressForClaim } from '../signatures.mjs';
-import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, verifyTransactionSignature } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
 const object=(value)=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const HASH=/^[0-9a-f]{64}$/;
+const DECIMAL_HEIGHT=/^(?:0|[1-9][0-9]*)$/;
+const receiptBlockHeight=(receipt)=>{
+  const value=receipt?.blockRef?.height;
+  return typeof value==='string'&&DECIMAL_HEIGHT.test(value)&&Number.isSafeInteger(Number(value))?Number(value):undefined;
+};
 // Why a final delegated purchase's record cannot give a seller-free readback,
 // or null. Retirement requires the verified delivery that the readback pointer
 // (retainedSellerAnswer in protocol-purchases.mjs) is derived from; a stage
@@ -94,7 +99,13 @@ export function retainedAnswerProblem(operation,options={}){
   if(projected!==proof.signedTransactionHash)return'its signed projection is not the one the payment-evidence receipt authenticated';
   let owner;
   try{owner=addressForClaim(seller);}catch{owner=null;}
-  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyTransactionSignature({address:owner,hash:signed.hash,signature:signed.signature.data,domain}))return'its signed projection lacks the seller\'s authorization';
+  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519')return'its signed projection lacks the seller\'s authorization';
+  const blockNumber=receiptBlockHeight(receipt);
+  if(domain?.activated&&(!hasSignatureDomainActivationHeight(domain)||blockNumber===undefined))return'its signed projection signature domain cannot be decided from here';
+  if(!verifyTransactionSignature({address:owner,hash:signed.hash,signature:signed.signature.data,domain,blockNumber})){
+    if(inSignatureDomainPoolGrace(domain,blockNumber))return'its signed projection signature cannot be decided from here (activation window)';
+    return'its signed projection lacks the seller\'s authorization';
+  }
   return null;
 }
 // Fresh payment readback authenticates the original CREATE only with its

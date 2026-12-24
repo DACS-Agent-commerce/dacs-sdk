@@ -10,6 +10,10 @@ const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const height = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const fromNetworkInfo = new WeakSet();
+const activationHeights = new WeakMap();
+
+/** Number of blocks after a nonzero activationHeight in which a pool-queued bare-hash transaction remains undecided. */
+export const SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS = 50;
 
 /** The domain that accepts only the bare transaction hash, matching an inactive signature-domain fork. */
 export const BARE_HASH_DOMAIN = Object.freeze({ activated: false, chainId: null });
@@ -44,6 +48,7 @@ export function signatureDomainFromNetworkInfo(info) {
   }
   const domain = Object.freeze({ activated: true, chainId: info.chainId });
   fromNetworkInfo.add(domain);
+  if (height(fork.activationHeight)) activationHeights.set(domain, fork.activationHeight);
   return domain;
 }
 
@@ -73,22 +78,74 @@ export function sameSignatureDomain(left, right) {
 }
 
 /**
- * Returns the exact message a transaction signature over `hash` covers under
- * `domain`, or null if `domain` was not produced from a node reply or `hash`
- * is not 64 lowercase hex digits.
+ * Serializes a verified signature domain into the plain frozen shape saved alongside signed bytes.
+ * Throws `signature_domain_malformed` when `domain` was not produced from a verified source.
  */
-export function transactionSignatureMessage(domain, hash) {
+export function savedSignatureDomain(domain) {
+  if (!fromNetworkInfo.has(domain)) throw malformed('cannot serialize an unverified signature domain');
+  return domain.activated ? Object.freeze({ activated: true, chainId: domain.chainId }) : Object.freeze({ activated: false, chainId: null });
+}
+
+/**
+ * Restores a signature domain from a saved record's field. An omitted field (`undefined`) maps to
+ * `BARE_HASH_DOMAIN`; any malformed value throws `signature_domain_malformed`.
+ */
+export function signatureDomainFromSavedRecord(saved) {
+  if (saved === undefined) return BARE_HASH_DOMAIN;
+  if (!isObject(saved) || Object.keys(saved).sort().join() !== 'activated,chainId' || typeof saved.activated !== 'boolean') {
+    throw malformed('carries a malformed saved signature domain');
+  }
+  if (!saved.activated) {
+    if (saved.chainId !== null) throw malformed('carries a chainId on an inactive saved signature domain');
+    return BARE_HASH_DOMAIN;
+  }
+  if (!height(saved.chainId)) throw malformed('carries an invalid chainId on an active saved signature domain');
+  const domain = Object.freeze({ activated: true, chainId: saved.chainId });
+  fromNetworkInfo.add(domain);
+  return domain;
+}
+
+/** True when `domain` is verified and either inactive or carries a safe nonnegative activation height. */
+export function hasSignatureDomainActivationHeight(domain) {
+  return fromNetworkInfo.has(domain) && (!domain.activated || height(activationHeights.get(domain)));
+}
+
+/**
+ * True when `domain` is an active verified domain with a positive `activationHeight` and `blockNumber`
+ * falls within `[activationHeight, activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS]`.
+ */
+export function inSignatureDomainPoolGrace(domain, blockNumber) {
+  if (!fromNetworkInfo.has(domain) || !domain.activated || !height(blockNumber)) return false;
+  const activationHeight = activationHeights.get(domain);
+  return height(activationHeight) && activationHeight > 0 && blockNumber >= activationHeight && blockNumber <= activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS;
+}
+
+/**
+ * Returns the exact message a transaction signature over `hash` covers under
+ * `domain` (and optional `blockNumber` for a block-included transaction), or
+ * null if `domain` was not produced from a node reply or saved record, `hash`
+ * is not 64 lowercase hex digits, or `blockNumber` is invalid or cannot be
+ * judged because an active domain has no `activationHeight`.
+ */
+export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!fromNetworkInfo.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
-  return domain.activated ? `${SIGNATURE_DOMAIN_TAG}:${domain.chainId}:${hash}` : hash;
+  if (blockNumber !== undefined && !height(blockNumber)) return null;
+  if (!domain.activated) return hash;
+  if (blockNumber !== undefined) {
+    const activationHeight = activationHeights.get(domain);
+    if (activationHeight === undefined) return null;
+    if (blockNumber < activationHeight) return hash;
+  }
+  return `${SIGNATURE_DOMAIN_TAG}:${domain.chainId}:${hash}`;
 }
 
 /**
  * Verifies an Ed25519 transaction signature by `address` over the one message
- * `domain` allows for `hash`. Never accepts both bare and chain-bound forms;
- * never throws.
+ * `domain` allows for `hash` (at optional `blockNumber`). Never accepts both
+ * bare and chain-bound forms; never throws.
  */
-export function verifyTransactionSignature({ address, hash, signature, domain }) {
-  const message = transactionSignatureMessage(domain, hash);
+export function verifyTransactionSignature({ address, hash, signature, domain, blockNumber }) {
+  const message = transactionSignatureMessage(domain, hash, blockNumber);
   return message !== null && verifyDemosSignature({ address, message, signature });
 }
 

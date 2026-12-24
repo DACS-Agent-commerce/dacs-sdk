@@ -22,6 +22,7 @@ import { addressForClaim } from '../signatures.mjs';
 // Evidence publication/final bundle closure stay behind an explicit later SDK
 // finaliser call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
+import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './transaction-signature-domain.mjs';
 import {
   canonicalize,
   commitFixedPriceAgreement,
@@ -129,6 +130,14 @@ export async function createSellerAgent({ signer, listing, anchors, observeDemos
     catch(error){if(error.code==='buyer_access_closed')throw new SellerAgentError(error.code,error.message,409);throw error;}
   };
   const claim = signer.claim;
+  const signatureDomainLatch = createSignatureDomainLatch();
+  const readSignatureNetworkInfo = typeof nativeArtifactAnchor?.readNetworkInfo === 'function'
+    ? () => nativeArtifactAnchor.readNetworkInfo()
+    : typeof agreementAnchor?.readNetworkInfo === 'function'
+      ? () => agreementAnchor.readNetworkInfo()
+      : typeof anchors?.readNetworkInfo === 'function'
+        ? () => anchors.readNetworkInfo()
+        : null;
   const nativeEvidence = nativePaymentEvidenceConfig(nativePaymentEvidence);
   const deliveryContext = demDeliveryContextConfig(demDeliveryContext);
   const nativeDelivery = nativeDemDeliveryConfig(nativeDemDelivery);
@@ -374,9 +383,14 @@ export async function createSellerAgent({ signer, listing, anchors, observeDemos
     const projection = signedProjection ?? session.agreementSignedProjection;
     let candidate;
     if (early) {
+      let domain = BARE_HASH_DOMAIN;
+      if (readSignatureNetworkInfo !== null) {
+        try { domain = signatureDomainLatch.observe(await readSignatureNetworkInfo()); }
+        catch (error) { throw new SellerAgentError('substrate_unavailable', 'SR-2 signature domain is unavailable', 503, { cause: error }); }
+      }
       try {
         candidate = await verifySignatureAgreement(signatureAgreement, session, contributionVerifier);
-        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy);
+        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy, { domain });
       }
       catch (error) { throw new SellerAgentError('signature_agreement_invalid', String(error.message).slice(0, 240)); }
     }

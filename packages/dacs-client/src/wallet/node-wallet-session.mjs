@@ -23,7 +23,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
-import { hasTransactionHashShape, isDacsProof, signsTransactionHash } from './node-signing-inputs.mjs';
+import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
@@ -300,8 +300,8 @@ class NodeRpcFailure extends Error {
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
 
 // Runs synchronously, so nothing can change the transaction between these checks and the inner signature. Returns the approved debit.
-function checkFinalContent({ transaction, finalContent }, message) {
-  if (typeof transaction?.hash !== 'string' || !(message instanceof Uint8Array) || !signsTransactionHash(message, transaction.hash)) throw new Error('the signed message is not the transaction hash');
+function checkFinalContent({ transaction, finalContent, signatureDomain }, message) {
+  if (typeof transaction?.hash !== 'string' || !(message instanceof Uint8Array) || !signsTransactionHash(message, transaction.hash, signatureDomain)) throw new Error('the signed message is not the transaction hash');
   if (createHash('sha256').update(JSON.stringify(transaction.content)).digest('hex') !== transaction.hash) throw new Error('the transaction hash is not the SHA-256 of its content');
   const debit = finalContent(transaction.content);
   if (!isOsAmount(debit?.totalDebitOs) || !isOsAmount(debit.feeDebitOs)) throw new Error('the finalized debit is not canonical OS amounts');
@@ -454,7 +454,7 @@ function routeCryptoThroughAccessor(demos) {
 }
 
 function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts }) {
-  const signScope = new AsyncLocalStorage(), guards = new WeakMap();
+  const signScope = new AsyncLocalStorage(), guards = new WeakMap(), domains = createObservedSignatureDomain();
   return class NodeDemos extends Demos {
     constructor() {
       super();
@@ -466,9 +466,9 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
     // A wrapper handed back (an SDK that hides the field after assigning it reads it through this getter) is unwrapped, so the gate runs once.
     set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent, keyCallStarts)); }
 
-    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content. */
-    sign(transaction, { finalContent, ...sdkOptions } = {}) {
-      return signScope.run({ transaction, finalContent }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
+    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content and the signed preimage matches the verified node signature domain. */
+    sign(transaction, { finalContent, signatureDomain, ...sdkOptions } = {}) {
+      return signScope.run({ transaction, finalContent, signatureDomain: domains.resolve(this, signatureDomain) }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
     }
 
     /**
@@ -503,7 +503,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
     // One call into the transport, never retried. An authenticated request is re-stamped from the
     // strictly increasing source and re-signed, so the SDK's wall-clock stamp never reaches the node.
     async _doPost(url, request, headers) {
-      const attempt = { dispatched: false };
+      const attempt = { dispatched: false }; domains.before(this, request);
       try {
         if (url !== rpcUrl) fail('transport_mismatch');
         const stamped = { ...headers };
@@ -516,7 +516,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
         const data = await attempts.run(attempt, () => transport.rpc(request, stamped));
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
         if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
-        return { data };
+        return (domains.after(this, request, data), { data });
       } catch (cause) {
         throw new NodeRpcFailure(cause, attempt.dispatched ? STAGE_DISPATCHED_NO_ACK : STAGE_NOT_DISPATCHED);
       }

@@ -83,7 +83,7 @@ const loadDemos = async () => (await (await import('../src/wallet/node-demos-loa
 // What demosdk 4.0.18 signs once the node's signatureDomain fork is active, made on top of the installed SDK's own finalization.
 const signingPreimage = (original, preimage) => function signUnderPreimage(rawTx, options) {
   const outer = this;
-  const preimageCrypto = new Proxy(outer.crypto, { get: (target, key) => (key === 'sign' ? (algorithm, hashBytes) => target.sign(algorithm, utf8(preimage(Buffer.from(hashBytes).toString('utf8')))) : Reflect.get(target, key)) });
+  const preimageCrypto = new Proxy(outer.crypto, { get: (target, key) => (key === 'sign' ? (algorithm, hashBytes) => target.sign(algorithm, utf8(preimage(Buffer.from(hashBytes).toString('utf8').slice(-64)))) : Reflect.get(target, key)) });
   const shadow = Object.create(outer, { crypto: { value: preimageCrypto } });
   return Reflect.apply(original, shadow, [rawTx, options]);
 };
@@ -98,6 +98,7 @@ const refused = {
 };
 for (const send of [nativeSend, anchorSend]) {
   const w = await spiedWorld(t), request = send === anchorSend ? await agreementRequest(w) : w.request;
+  sdkMessage(w, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId: 7 }));
   for (const [name, preimage] of Object.entries(refused)) {
     Demos.prototype.sign.mock.mockImplementation(signingPreimage(original, preimage));
     const result = await w.session.wallet.request(request);
