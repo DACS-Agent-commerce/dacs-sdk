@@ -1545,7 +1545,9 @@ must send the public `Host`, or it is answered 421.
   authenticated index proves non-execution through that snapshot height, the
   journal marks it superseded (and keeps it). It then answers `unsigned`, and the next anchor signs the same evidence
   anew, with a higher nonce. A read that fails, times out (`readTimeoutMs`,
-  10 s by default) or answers anything else never supersedes it. Timeouts and malformed
+  10 s by default; the production wallet session gives 45 s, because its proof
+  that a CREATE can never be executed makes about 30 node reads in one call) or
+  answers anything else never supersedes it. Timeouts and malformed
   replies stay held. A complete name/native-address miss can ask only the
   retained owning journal; the miss alone never authorizes a send.
 

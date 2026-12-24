@@ -30,6 +30,9 @@ const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
+// The time each wallet call of the payment-evidence journal has. The longest, the proof that a kept CREATE can never be executed, makes
+// about 30 node reads, 17 of them blocks: 1.5 s for each. A signature and a send then end within the 90 s a payment claim keeps for them.
+const PAYMENT_EVIDENCE_READ_TIMEOUT_MS = 30 * 1_500;
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
 // Each session finalize returned, to its wallet's one-use reopen of a withheld broadcast; never a member of the session or the port.
@@ -108,6 +111,7 @@ function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock,
     },
     approvalSignal: approvalsEnd.signal,
     now: () => clock.now(),
+    readTimeoutMs: PAYMENT_EVIDENCE_READ_TIMEOUT_MS,
   });
   try {
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: wallet.sourceCapability.pins.endpoint, sourceCapability: wallet.sourceCapability, binding, observeIdentity,
