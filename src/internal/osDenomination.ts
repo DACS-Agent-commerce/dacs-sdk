@@ -85,30 +85,6 @@ export function assertOsDenominationActive<T>(
 }
 
 /**
- * Awaits `readNetworkInfo()` and verifies `forks.osDenomination.activated === true`.
- * Any error, timeout, missing field, malformed value or `false` flag rejects with
- * `os_denomination_required`, keeping the original error as `cause`.
- */
-export async function requireOsDenominationActive<T>(
-  readNetworkInfo: () => Promise<T> | T,
-  {
-    errorFactory = defaultError,
-    stage = "before-sign",
-  }: { errorFactory?: OsDenominationErrorFactory; stage?: OsDenominationStage } = {},
-): Promise<T> {
-  let info: T;
-  try {
-    info = await readNetworkInfo();
-  } catch (cause) {
-    throw errorFactory(
-      `the node could not confirm that the OS denomination fork is active${stageSuffix(stage)}`,
-      cause,
-    );
-  }
-  return assertOsDenominationActive(info, { errorFactory, stage });
-}
-
-/**
  * Queries `nodeCall("getNetworkInfo", {})` directly on each call (bypassing any
  * SDK cache) and verifies `forks.osDenomination.activated === true`. Any error,
  * timeout, error answer, missing field, malformed value or `false` flag rejects

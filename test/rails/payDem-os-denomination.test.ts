@@ -497,7 +497,9 @@ describe("pay-dem requires active OS text denomination before signing", () => {
 
   it("matches the client os-denomination module on active, refusal and signed-content rules", async () => {
     const clientModuleUrl = new URL("../../packages/dacs-client/src/dacs/os-denomination.mjs", import.meta.url).href;
-    const clientOsDenom = await import(clientModuleUrl) as typeof coreOsDenom;
+    const clientOsDenom = await import(clientModuleUrl) as typeof coreOsDenom & {
+      requireOsDenominationActive: (readNetworkInfo: () => Promise<unknown>) => Promise<unknown>;
+    };
     expect(coreOsDenom.OS_DENOMINATION_REQUIRED).toBe(clientOsDenom.OS_DENOMINATION_REQUIRED);
     expect(coreOsDenom.OS_AMOUNT_TEXT.source).toBe(clientOsDenom.OS_AMOUNT_TEXT.source);
 
@@ -533,7 +535,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
     }
 
     const cause = new Error("node error");
-    const coreRej = await coreOsDenom.requireOsDenominationActive(async () => { throw cause; })
+    const coreRej = await coreOsDenom.readOsActiveNetworkInfo(async () => { throw cause; })
       .then(() => undefined, (e: unknown) => e) as Error & { code?: string; cause?: unknown };
     const clientRej = await clientOsDenom.requireOsDenominationActive(async () => { throw cause; })
       .then(() => undefined, (e: unknown) => e) as Error & { code?: string; cause?: unknown };

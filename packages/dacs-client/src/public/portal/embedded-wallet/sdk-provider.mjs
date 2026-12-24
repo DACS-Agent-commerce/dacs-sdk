@@ -991,9 +991,9 @@ function proofHandle(context, proofUrl) {
   return handle;
 }
 
-// `paidApprovalCheck(request)`, when given, is asked first at each write approval: true means the host approved this exact write before it was
-// entered, undefined sends the request to `approve` as usual, and a throw refuses it. With it, a native send or CREATE approval request also
-// carries its `nonceSource` and `observedNonce`, as the paid-write preview shows them.
+// `paidApprovalCheck(request, networkInfo)`, when given, is asked first at each write approval: true means the host approved this exact write
+// and its signature form before it was entered (another form refuses `paid_approval_mismatch`), undefined sends to `approve`, and a throw
+// refuses it. With it, a native send or CREATE approval request also carries its `nonceSource` and `observedNonce`, as the preview shows them.
 // `stopped()`, when given, is the host's synchronous stop check. It is read right before each confirm, before a storage CREATE's
 // `broadcast-started` marker and before each broadcast: true refuses `writes_stopped`, a throw `stop_check_failed` and any
 // non-boolean `stop_check_invalid`, so nothing more is sent. A non-function is a TypeError (`stop_seam_invalid`).
