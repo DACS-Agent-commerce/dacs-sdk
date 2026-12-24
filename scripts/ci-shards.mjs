@@ -528,6 +528,7 @@ export const WEIGHTS = {
     "test/node-wallet-authority-token.test.mjs": 1,
     "test/node-wallet-demosdk.test.mjs": 1,
     "test/node-wallet-effect-gate.test.mjs": 7,
+    "test/node-signing-inputs-signature-domain.test.mjs": 2,
     "test/node-wallet-final-content.test.mjs": 2,
     "test/node-wallet-fresh-child.test.mjs": 2,
     "test/node-wallet-lanes.test.mjs": 4,
