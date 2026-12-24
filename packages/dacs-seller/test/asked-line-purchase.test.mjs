@@ -27,6 +27,7 @@ const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wall
 const { SELLER_ANSWER_CLASS, classifySellerAnswer } = await import('../../dacs-client/src/dacs/seller-response-class.mjs');
 const { isFinalPaymentAnswer } = await import('../src/dacs/seller-agent.mjs');
 const { brief } = await import('./helpers/claim-moments.mjs');
+const { pollOnDecision, withoutDiskWaits } = await import('./helpers/without-waits.mjs');
 const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
@@ -88,7 +89,10 @@ test('while the line holds the number, an agreed order gets no commitment and an
 });
 
 test('a paid order whose Deliverable needs the number of an open asked line has its delivery answered `held` in more claims than there are attempts, uses none of them up, and is delivered once after the line has ended', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const told = toldLines(t), world = await purchaseWorld(t), chain = { head: 1 }, { node } = world, { intercept } = node, started = await world.start();
+  await withoutDiskWaits(t); // Everything here runs in this process, and nothing stops it.
+  const told = toldLines(t), world = await purchaseWorld(t);
+  pollOnDecision(t, world);
+  const chain = { head: 1 }, { node } = world, { intercept } = node, started = await world.start();
   node.intercept = async (row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : intercept(row));
   const order = await started.buyer.agree(started.buyer.newJobId()), { jobId } = order;
   assert.equal((await started.buyer.commit(jobId)).body.status, 'committed');
@@ -107,8 +111,8 @@ test('a paid order whose Deliverable needs the number of an open asked line has 
     order.txHash = job.txHash;
     return answer;
   };
-  const spent = () => inspectWireOperation(openWireRequestJournal(join(world.dataDirectory, 'wire-journal'), { leaseMs: WIRE_LEASE_LAPSE_MS - 1, clock: () => T0 + world.wall.offsetMs }),
-    { seller: world.signer.claim, jobId, path: PATHS.payments }).superseded;
+  const wireJournal = openWireRequestJournal(join(world.dataDirectory, 'wire-journal'), { leaseMs: WIRE_LEASE_LAPSE_MS - 1, clock: () => T0 + world.wall.offsetMs });
+  const spent = () => inspectWireOperation(wireJournal, { seller: world.signer.claim, jobId, path: PATHS.payments }).superseded;
   for (let claims = 1; claims <= ATTEMPT_LIMIT + 1; claims += 1) {
     const held = await claim(claims < ATTEMPT_LIMIT ? 1 : claims === ATTEMPT_LIMIT ? CLOSES_AT : OVER_AT - 1);
     assert.deepEqual([held.status, held.body.status, held.body.delivery?.status, spent()], [200, 'payment-evidenced', 'held', 0], `claim ${claims}: ${brief(held)}`);

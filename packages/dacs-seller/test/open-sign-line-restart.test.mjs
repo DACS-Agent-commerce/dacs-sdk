@@ -4,6 +4,7 @@
 // is told why, and no second signature is made on its number.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -77,14 +78,41 @@ for (const [cut, where] of [['after-key', 'after its key signed and before the s
   });
 }
 
-// Adds `record` to the wallet's history in the files a killed process left, through the client's own journal.
-async function plantRecord({ directory }, record) {
+// Runs `work` on the wallet's journal in the files a killed process left, through the client's own journal.
+async function withJournal({ directory }, work) {
   const lock = await acquireSellerStateLock(directory), journal = openDurableWalletJournal({ path: join(directory, COMPOSITION_JOURNAL), mode: 'open' });
-  try {
-    const key = `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${record.passId}/${record.state}`;
-    await journal.withOwnedOrAcquiredLane(record.lane, () => journal.appendUnderLock(record.lane, key, record));
-  } finally { journal.close(); lock.release(); }
+  try { return await work(journal); } finally { journal.close(); lock.release(); }
 }
+const plantRecord = (files, record) => withJournal(files, (journal) => {
+  const key = `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${record.passId}/${record.state}`;
+  return journal.withOwnedOrAcquiredLane(record.lane, () => journal.appendUnderLock(record.lane, key, record));
+});
+// The states the history has of the wallet's writes, each once.
+const savedStates = (files) => withJournal(files, async (journal) => [...new Set((await journal.entries()).filter(([key]) => key.startsWith('eb/')).map(([, { state }]) => state))].sort());
+
+for (const [cut, where, kind, artifactKind, received] of [
+  ['sending', 'once its send was saved as started, before the first byte', 'delivery', 'Deliverable', 0],
+  ['sent', 'right after its send', 'commitment', 'FinalityCommitmentRecord', 1],
+]) test(`a seller process killed ${where} leaves a history that shows the send, and the ${artifactKind}'s sign line and wallet-asked line stay open at every later start and at any height, with nothing signed on that number`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), told = stderrOf(t);
+  await killedSeller(t, files, cut, kind);
+  assert.equal(JSON.parse(readFileSync(files.stateFile, 'utf8')).broadcasts.length, received, 'what the node received');
+  assert.deepEqual(await savedStates(files), ['confirm-acknowledged', 'confirm-started', 'dispatch-started', 'signed']);
+  const [line] = openLines(files.directory), signatures = await spyTransactionSignatures(t.mock);
+  assert.deepEqual([line.artifactKind, line.walletAsked, line.referenceBlock], [artifactKind, true, 1]);
+  // The node shows neither the write nor a use of its number, and far more blocks than a proof reads.
+  for (const head of [12, 10_000]) {
+    const seller = await openSignLineWorld(t, files, { open: true, script: (node) => replyTo(node, 'getLastBlockNumber', () => jsonResponse(ok(head))) });
+    await assert.rejects(writeKind(seller, 'commitment', JOBS[1]), { code: 'indeterminate', message: /requires readback \(pending\)/ }, 'the send is not decided, so no other write is made');
+    await (kind === 'delivery' ? seller.pay(JOBS[0]) : seller.agree(JOBS[0]));
+    await assert.rejects(seller.world.options.approve(line.request), { code: 'approval_refused', reason: 'sign-authorization-open' });
+    assert.deepEqual([signatures.length, seller.sent().length], [0, received], 'nothing is signed or sent');
+    await seller.stop();
+  }
+  assert.deepEqual(told().map(({ reason, reservationId }) => [reason, reservationId]), [['wallet-asked', line.reservationId], ['wallet-asked', line.reservationId]]);
+  const { signed, asked, ended } = signLines(files.directory);
+  assert.deepEqual([signed.map(({ reservationId }) => reservationId), asked.map(({ reservationId }) => reservationId), ended], [[line.reservationId], [line.reservationId], []], 'both lines are as they were');
+});
 
 test('a record of the wallet\'s history that cannot be judged keeps a never-signed line open, and the operator is told that the history is the reason', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
   const files = sellerFiles(t), told = stderrOf(t);
@@ -174,6 +202,58 @@ for (const [answered, answer] of Object.entries(CONFIRMATIONS)) {
       'no later write is signed on the number, and none of them ends the line');
   });
 }
+
+test('a running seller frees the number of a write whose confirmation is lost once the chain proves that it can never run, and signs and sends the next write once', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files), chain = { head: 1 };
+  replyTo(seller.node, 'confirmTx', () => { throw new Error('TEST the answer is lost'); });
+  await writeKind(seller, 'commitment');
+  const [line] = openLines(files.directory);
+  assert.equal(line.walletAsked, true);
+  replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
+  // The transaction names block 1: its closing block is block 12, and its window is over at block 28.
+  for (chain.head of [1, 12, 27]) {
+    assert.match((await writeKind(seller, 'commitment', JOBS[1])).reason, /^sign-authorization-open/);
+    assert.deepEqual([signatures.length, seller.sent(), signLines(files.directory).ended], [1, [], []]);
+  }
+  chain.head = 28;
+  assert.equal((await writeKind(seller, 'commitment', JOBS[1])).status, 'present');
+  assert.deepEqual([signatures.length, seller.sent().length], [2, 1]);
+  assert.deepEqual(signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome), ['never-executed', 'spent']);
+  assert.deepEqual(signLines(files.directory).signed.map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce), [1, 1]);
+});
+
+for (const [answers, reply] of [
+  ['confirms the write', () => undefined],
+  ['refuses the write', ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST-answer', gas_operation: null, transaction: body.params[0].data } }))],
+]) test(`a late answer that ${answers} of a freed number changes nothing: no send, no line opened and none ended, and a retry of that write gives the node nothing`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files), chain = {}, limit = new AbortController();
+  let answerLate, answered = false;
+  const late = new Promise((resolve) => { answerLate = resolve; }), limited = t.mock.method(AbortSignal, 'timeout', () => limit.signal);
+  // The confirmation request reaches its time limit with no answer; the node answers it when the test says so.
+  replyTo(seller.node, 'confirmTx', async (row) => {
+    limit.abort(new DOMException('TEST the time limit has passed', 'TimeoutError'));
+    limited.mock.restore();
+    await late;
+    answered = true;
+    return reply(row);
+  });
+  assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([openLines(files.directory).map(({ walletAsked }) => walletAsked), answered], [[true], false], 'the line is held, and the request has ended without its answer');
+  replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
+  for (chain.head of [12, 28]) await writeKind(seller, 'commitment', JOBS[1]);
+  const seen = () => [createHash('sha256').update(ledgerText(files)).digest('hex'), signatures.length, seller.node.confirms.length, seller.sent(), signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome)], before = seen();
+  assert.deepEqual(before.slice(1), [2, 2, ['FinalityCommitmentRecord'], ['never-executed', 'spent']], 'the number is freed, and the next write used it');
+  answerLate();
+  await new Promise(setImmediate);
+  assert.equal(answered, true);
+  assert.deepEqual(seen(), before);
+  // The wallet's history holds the signature of the write, so what a retry signs at the next number is refused before the node gets it.
+  const retry = await writeKind(seller, 'commitment');
+  assert.equal(retry.status, 'indeterminate');
+  assert.match(retry.reason, /it was not broadcast$/);
+  assert.deepEqual([seller.node.confirms.length, seller.sent(), openLines(files.directory)], [...before.slice(2, 4), []]);
+  assert.deepEqual(seen()[4], [...before[4], 'wallet-released']);
+});
 
 for (const [what, options, signed] of [
   ['whose key fails', { onInnerSign: ({ inTransaction }) => { if (inTransaction) throw new Error('TEST the key failed'); } }, 0],

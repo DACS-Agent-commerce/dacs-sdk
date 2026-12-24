@@ -261,6 +261,7 @@ function answerAsks(world) {
     world.manual.asked.push(shown);
     const decision = (await world.manual.answer(shown)) === true ? 'approve' : 'decline';
     await publishFileExclusive(join(decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash: summary.approvalHash, decision, decidedAt: Date.now() })));
+    world.manual.decided?.();
   };
   const scan = () => { scanning = scanning.then(async () => { for (const name of readdirSync(pending)) await answerOne(name); }).catch(() => {}); };
   const watcher = watch(pending, scan);
@@ -277,7 +278,8 @@ function answerAsks(world) {
  * - `signatures` the nonce of each transaction a wallet built after the world signed (spyTransactionSignatures);
  * - `manual` the operator at the approval files while a started host runs: `asked` lists every pending ask shown, and
  *   `answer(shown)` (true by default; a test may replace it) gives the answer, a promise of one included, published as that
- *   ask's decision. With `manual.watch = false` before `start()`, asks are left for the test to answer;
+ *   ask's decision; `decided()`, when a test sets it, is called after each one. With `manual.watch = false` before `start()`,
+ *   asks are left for the test to answer;
  * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
  * - `onSigned(tx)` observes each signed transaction when supplied.
  * - `start({ beforeBuild, afterFactory, delegatedSessions })` starts a host over the data directory with the real factory at T0,

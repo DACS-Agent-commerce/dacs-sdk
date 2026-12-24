@@ -188,7 +188,7 @@ export function parsePolicyLedger(text){
       if(Object.hasOwn(row,'reservationId')){
         const reservation=byReservationId.get(row.reservationId);
         if(!reservation?.policy||reservation.decision!=='approved'||reservation.approvalHash!==row.approvalHash||reservation.outcome!==null||row.recordedAt<reservation.recordedAt||reservation.attemptId!==(row.attemptId??null))malformed();
-        reservation.outcome=row.outcome;reservation.completedAt=row.recordedAt;
+        reservation.outcome=row.outcome;reservation.completedAt=row.recordedAt;if(row.reason==='never-executed')reservation.neverRuns=true;
       // An attempt with no confirmed reservation can only be released.
       }else if(!attempt||attempt.reservation||row.outcome!=='released'||!Object.hasOwn(row,'reason'))malformed();
       if(attempt){attempt.outcome=row.outcome;attempt.reason=row.reason??null;}
@@ -600,7 +600,7 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * write after payment it rejects operator_closing when a yes comes after the wallet nonce was taken or a limit was reached;
  * releaseHeld ends it unanswered, also after stop(); approve(request, validity) is the confirmation gate;
  * settle(request, outcome) completes a reservation, also after stop(); reconcile(included, proof) spends unresolved ones when the
- * retained CREATE reader proves inclusion, ends an open session line that proof(line, ledgerPath) (createNeverSignedProof) shows was
+ * retained CREATE reader proves inclusion, ends an open session line that proof(line, ledgerPath, ledgerRows) (createNeverSignedProof) shows was
  * never signed or can never run, also later at the sign gate of a write on the same wallet nonce, and otherwise labels them held, with
  * openBecause saying why the proof does not hold, or that the ledger could not be written; stop() ends
  * waits, pending manual answers and purchase resolver and issuance waits, with nothing decided, and resolves once
@@ -610,7 +610,8 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * while that attempt is open and unsigned in its ledger, for the same bytes; otherwise it is false and writes
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
- * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included.
+ * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included. One that ended
+ * never-executed has `neverRuns: true` too: no signature given for that request can run, and none may be sent.
  * With {writesTo, asked} it reads what may have been decided for that address: `{request, approvalHash, approved}` of every decision line, of any
  * wallet, binding or shape (request null when the line keeps no bytes), or null when the ledger holds no decision, or names no such address although the write was asked for.
  * Retained payment-evidence authorizations (composeSellerApproval's approve.retained) are sign lines marked
@@ -792,7 +793,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // chain is proven from that saved block.
   const endNeverSigned=async(snapshot,row)=>{
     if(neverSigned===null||row.signAuthorized!==true||row.retained)return undefined;
-    const answer=clock()<row.recordedAt?'clock-before-line':await untilStopped(()=>neverSigned(row,evidencePath));
+    const answer=clock()<row.recordedAt?'clock-before-line':await untilStopped(()=>neverSigned(row,evidencePath,snapshot.rows));
     live();
     const{outcome=null,reason,says=null,until=null,closingBlock=null,numberUsed=false}=answer===null?{outcome:'released',reason:'never-signed'}:typeof answer==='string'?{reason:answer}:answer;
     const unsaved=saveProven(row,()=>{
@@ -802,6 +803,9 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(unsaved!==null)return unsaved;
     if(outcome!==null){
       if(row.attemptId)snapshot.attempts.get(row.attemptId).outcome=outcome;
+      // A line this process handed over is held by nothing of it any more.
+      open.delete(row.reservationId);
+      for(const[request,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(request);
       if(says!==null)tellLine('ended',row,reason,says);
       return null;
     }
@@ -1152,7 +1156,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     const{rows,written}=await readPolicyLedger(evidencePath);
     if(writesTo!==undefined)return written.length===0||(asked&&!written.some(line=>line.request?.content?.logicalAddress===writesTo))?null:written;
     return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
-      .map(row=>({request:row.request,approvalHash:row.approvalHash}));
+      .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   };
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
@@ -1181,7 +1185,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
         continue;
       }
       if(open.has(row.reservationId))continue;
-      const openBecause=await endNeverSigned({attempts},row);
+      const openBecause=await endNeverSigned({rows,attempts},row);
       if(openBecause===null){if(row.outcome==='released')released.push(describe(row,ids));continue;}
       let issuance='unknown';
       try{if(typeof policy.issuance==='function')issuance=await untilStopped(()=>policy.issuance(structuredClone(row.request),Object.freeze({reservationId:row.reservationId,approvalHash:row.approvalHash})));}catch{issuance='unknown';}

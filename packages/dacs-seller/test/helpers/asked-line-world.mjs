@@ -72,7 +72,8 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {
  * - `reconcile()`: the reconciliation of a start, `{ released, held }` with the reasons of the lines it kept;
  * - `ownWrite(change)`: the transaction this line's request approved, signed by its wallet, with `change(content)` applied before;
  * - `otherWrite(signer, named)`: another transfer of the wallet at the line's number, signed by `signer`, with the members `named`;
- * - `saveSigned(tx, operationId)`: puts the signed bytes of `tx` in the history, as `operationId` saved them before their confirmation.
+ * - `saveSigned(tx, operationId, states)`: puts the signed bytes of `tx` in the history, as `operationId` saved them, and the later `states`
+ *   of that transaction, by default a confirmation and a broadcast that were started.
  */
 export async function askedLineSeller(t, { named = true } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'TEST-asked-line-')));
@@ -110,13 +111,14 @@ export async function askedLineSeller(t, { named = true } = {}) {
   seller.ownWrite = (change = () => {}) => {
     const { gcr_edits, ...content } = structuredClone(confirmationFor(request).response.data.transaction.content);
     change(content);
+    const { reference_block = REFERENCE_BLOCK, ...members } = content;
     // A seller's CREATE is signed with sorted members, then its edits and its reference block.
-    return signedTransaction({ ...Object.fromEntries(Object.entries(content).sort(([left], [right]) => (left < right ? -1 : 1))), gcr_edits, reference_block: REFERENCE_BLOCK }, key.signHex);
+    return signedTransaction({ ...Object.fromEntries(Object.entries(members).sort(([left], [right]) => (left < right ? -1 : 1))), gcr_edits, reference_block }, key.signHex);
   };
   seller.otherWrite = (signer = key, named = {}) => signedTransaction({ ...nativePaymentContent({ from: key.address, to: RECEIVER, amount: '1', nonce: NONCE, timestamp: T0 }), ...named }, signer.signHex);
-  seller.saveSigned = (tx, operationId) => {
+  seller.saveSigned = (tx, operationId, states = ['confirm-started', 'dispatch-started']) => {
     const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = createHash('sha256').update(bytes).digest('hex'), lane = nativeWalletLaneKey(sourceBinding, key.address);
-    for (const state of ['signed', 'confirmTx-started']) {
+    for (const state of ['signed', ...states]) {
       history.push([`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/${state}`, { lane, artifactHash, passId: 'p1', state, operationId, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) }]);
     }
   };

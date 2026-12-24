@@ -13,7 +13,7 @@ import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireEnvelopeSigningBytes, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, answerLastBlock, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -384,6 +384,77 @@ test('in policy approval mode over a purchase whose cancellation is unknown (the
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
   assert.deepEqual(openApprovals(policyLedger(r)), [], 'no approval is left open: the old sign line was released and the new one spent');
   assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy still reads its ledger and holds nothing outstanding');
+});
+
+// The withheld CREATE names block 1: the closing block of its number is block 12, and the proof that it never ran is complete at block 28.
+const CLOSING_BLOCK = 12, PROVEN_AT = 28;
+// How the approval lines of the job's commitment ended, as the ledger file says: the reason, or the outcome when none is given.
+function endsOf(r, jobId) {
+  const ids = new Set(r.approvals().filter((line) => isCommitmentApproval(line.requestBytes, jobId)).map((line) => line.reservationId));
+  return r.approvals().filter((line) => line.outcome && ids.has(line.reservationId)).map((line) => line.reason ?? line.outcome);
+}
+const FREED = ['never-executed'];
+
+// A policy commitment that a killed process signed, gave to the node to confirm and withheld, in a host over that process's files which has
+// read the closing block of its number.
+async function leftWithheld(t, jobId) {
+  const shared = sharedFiles(t), child = await forkResumeChild(t, 'withheld-then-die', shared, { jobId });
+  assert.deepEqual([child.signal, child.report?.states], ['SIGKILL', ['signed', 'confirm-started', 'confirm-acknowledged']], child.stderr);
+  const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: child.report.kept, approval: 'policy' }), chain = { head: CLOSING_BLOCK };
+  answerLastBlock(r, chain);
+  r.clock.advance(PAST_LEASE_MS);
+  const { held } = await r.policy().reconcile();
+  assert.deepEqual([held.map((line) => [line.jobId, line.openBecause]), endsOf(r, jobId)], [[[jobId, 'wallet-asked']], []], 'the line is held at the closing block');
+  return { r, shared, chain };
+}
+
+// Every way to send the retained CREATE of a freed line: two resumes, an ordinary retry and the read of it. None sends, signs or asks anything.
+async function assertNeverSentAgain(r, jobId) {
+  const before = r.effects(), history = await r.history(jobId), approvals = r.approvals();
+  for (let ask = 0; ask < 2; ask++) {
+    r.clock.advance(PAST_LEASE_MS);
+    await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
+  }
+  r.clock.advance(PAST_LEASE_MS);
+  await assertWithheld(r, jobId, await r.commit(jobId));
+  await assert.rejects(r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' }), { code: 'not_issued' });
+  assert.deepEqual([r.effects(), r.broadcasts(jobId)], [before, []], 'nothing was confirmed or sent');
+  assert.deepEqual(await r.history(jobId), history, 'the dispatch history is as it was');
+  assert.deepEqual(r.approvals(), approvals, 'no approval was asked, given or ended');
+}
+
+test('in policy approval mode, once the chain has proved that a withheld commitment never ran and its approval line has ended, no resume, retry or read sends it: not the resume that ends the line, not a later one, none after a restart of the host and none of a second process over the same directory', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(18), { r, shared, chain } = await leftWithheld(t, jobId), before = r.effects();
+  chain.head = PROVEN_AT;
+  await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
+  assert.deepEqual(endsOf(r, jobId), FREED, 'the resume found the proof complete, ended the line and refused');
+  await assertNeverSentAgain(r, jobId);
+  await r.restart();
+  answerLastBlock(r, chain);
+  r.clock.advance(PAST_LEASE_MS);
+  await assertNeverSentAgain(r, jobId);
+  r.clock.advance(PAST_LEASE_MS);
+  const resumeElsewhere = () => forkResumeChild(t, 'policy-resume', shared, { kept: r.snapshot(), jobId, head: chain.head });
+  const beside = await resumeElsewhere();
+  assert.deepEqual([beside.code, beside.report], [0, { notOpened: 'seller_state_locked' }], beside.stderr);
+  await r.world.close();
+  const after = await resumeElsewhere();
+  assert.deepEqual([after.code, after.report?.answer, after.report?.broadcasts], [0, { status: 503, cause: 'not_resumable' }, 0], after.stderr);
+  assert.deepEqual(endsOf(r, jobId), FREED, 'the line ended once');
+});
+
+test('in policy approval mode, a resume that read the approval line as held sends nothing once another write has ended that line on the chain\'s proof, and its own new line is released', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(19), { r, chain } = await leftWithheld(t, jobId), before = r.effects(), policy = r.policy(), read = policy.approvedCreateRequests;
+  let reads = 0;
+  policy.approvedCreateRequests = async (scope) => {
+    const held = await read(scope);
+    // The resume's last read of the lines before it asks for its new decision.
+    if (++reads === 2) { chain.head = PROVEN_AT; await policy.reconcile(); }
+    return held;
+  };
+  await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'approval_request_changed', before);
+  assert.deepEqual([reads, endsOf(r, jobId), openApprovals(policyLedger(r))], [4, [...FREED, 'wallet-released'], []], 'the lines were read again after the new decision');
+  await assertNeverSentAgain(r, jobId);
 });
 
 test('in policy approval mode, the new approval of an included resume is spent, so its write stops counting against the hourly limits once the hour has passed', RESUME_TEST, async (t) => {

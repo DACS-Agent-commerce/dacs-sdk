@@ -16,7 +16,11 @@
 //   reopen answer, before the boundary could record the resume. The report says so;
 // - 'resumed-write-die': the same request, killed as the suspension store opens the file of its next record (the resume's),
 //   after the node accepted the reopen. Both exit 1 if they were never killed;
-// - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion.
+// - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion;
+// - 'withheld-then-die': the input is `{ jobId }`; in policy mode, withholds a new job's commitment, reports the world's snapshot and
+//   the commitment's saved states, and is killed;
+// - 'policy-resume': the input is `{ kept, jobId, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
+//   request with an explicit resume proof and reports the answer and the node's counts, or the code by which the directory was not opened.
 // The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
 import { runCreateHooks } from './anchor-run-create-spy.mjs';
 import { mock } from 'node:test';
@@ -27,7 +31,7 @@ import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesy
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
 const RESUME_CUTS = ['acknowledged-then-die', 'resumed-write-die'];
-if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', 'withheld-then-die', 'policy-resume', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -97,6 +101,22 @@ if (mode === 'included-before-settlement') {
   };
   await r.commit(input.jobId, { resume: true });
   process.exit(1);
+}
+
+if (mode === 'withheld-then-die') {
+  const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy' });
+  await r.commit(input.jobId, { withhold: true });
+  report({ kept: r.snapshot(), states: (await r.history(input.jobId)).map((record) => record.state) });
+  killNow();
+}
+
+if (mode === 'policy-resume') {
+  const { answerLastBlock } = await import('./seller-resume-host-world.mjs');
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, approval: 'policy' }).catch((error) => { report({ notOpened: error.code ?? error.message }); process.exit(0); });
+  answerLastBlock(r, input);
+  const answer = await r.commit(input.jobId, { resume: true });
+  report({ answer: { status: answer.status, cause: answer.body.cause }, broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
+  process.exit(0);
 }
 
 if (mode === 'claim-then-die') {
