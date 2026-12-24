@@ -1,4 +1,4 @@
-// Only the selected wallet import sees the fixture route. The installed package has no admission switch.
+// Only the wallet's and the seller factory's imports see the fixture route. The installed package has no admission switch.
 import { realpathSync, statSync } from 'node:fs';
 import { register } from 'node:module';
 import { isAbsolute, join } from 'node:path';
@@ -13,11 +13,11 @@ let engaged = false;
 let active = false;
 const failure = (code, Kind = Error, cause) => Object.assign(new Kind(code, { cause }), { code });
 
-function walletModules(kit) {
+function sellerModules(kit) {
   try {
     if (!isAbsolute(kit)) throw new TypeError('expected an absolute seller directory');
-    const directory = join(realpathSync(kit), 'src/devnet-demo');
-    return ['seller-node-wallet.mjs', 'deployment-qualification.mjs'].map(name => {
+    const directory = join(realpathSync(kit), 'src');
+    return ['devnet-demo/deployment-qualification.mjs', 'devnet-demo/seller-node-wallet.mjs', 'cli/seller-composition.mjs'].map(name => {
       const file = join(directory, name);
       if (!statSync(file).isFile()) throw new TypeError(file);
       return pathToFileURL(file).href;
@@ -27,12 +27,12 @@ function walletModules(kit) {
   }
 }
 
-/** Install the wallet hook before the first import. Throws for an invalid kit or a second registration. */
+/** Install the hook of both readers before the first import. Throws for an invalid kit or a second registration. */
 export function engageFixtureDeploymentSeam({ kit } = {}) {
-  const [from, target] = walletModules(kit);
+  const [target, ...readers] = sellerModules(kit);
   if (engaged) throw failure('fixture_seam_engaged');
   const served = target + '?fixture-deployment-seam';
-  redirectImport({ target, from, replacement: served });
+  for (const from of readers) redirectImport({ target, from, replacement: served });
   register(new URL('./fixture-deployment-seam-hook.mjs', import.meta.url), { data: { served, seamUrl: import.meta.url } });
   engaged = true;
 }
@@ -108,13 +108,25 @@ export function assertFixtureAdmissionOpen(reader, refusal) {
   if (admissions.get(reader)?.closed.aborted !== false) refuse(refusal, 'node_build_unavailable', 'fixture_admission_closed');
 }
 
-/** Return a fixture marker without build claims. Throws the kit's refusal for a closed or mismatched launch. */
-export function fixtureBuildOf(reader, evidence, binding, refusal) {
+// The launch the reader was admitted for. Refuses a closed admission and any evidence but that launch's own.
+function admittedLaunch(reader, evidence, refusal) {
   assertFixtureAdmissionOpen(reader, refusal);
   const { expected } = admissions.get(reader);
   if (!hasFixtureFields(evidence) || !FIXTURE_EVIDENCE_KEYS.every(key => evidence[key] === expected[key])) {
     refuse(refusal, 'node_build_unverified', 'fixture_evidence_mismatch');
   }
+  return expected;
+}
+
+/** Return no end for new orders, because fixture evidence names no reviewed build that ages. Refuses as fixtureBuildOf does. */
+export function fixtureOrderEnd(reader, evidence, refusal) {
+  admittedLaunch(reader, evidence, refusal);
+  return undefined;
+}
+
+/** Return a fixture marker without build claims. Throws the kit's refusal for a closed or mismatched launch. */
+export function fixtureBuildOf(reader, evidence, binding, refusal) {
+  const expected = admittedLaunch(reader, evidence, refusal);
   if (expected.endpoint !== binding.local.endpoint || expected.chainIdentity !== binding.profile.chainIdentity) {
     refuse(refusal, 'node_build_unverified', 'fixture_binding_mismatch');
   }

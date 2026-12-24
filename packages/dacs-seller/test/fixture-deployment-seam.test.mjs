@@ -135,17 +135,18 @@ test("engageFixtureDeploymentSeam refuses fixture_seam_input_invalid for a relat
   assert.throws(() => engageFixtureDeploymentSeam({ kit }), { code: 'fixture_seam_engaged' });
 });
 
-test("the seam hook serves the qualification module with exactly its three anchor lines changed, leaves every other module unchanged, and refuses fixture_seam_anchor_missing when an anchor line is absent or appears twice", async () => {
+test("the seam hook serves the qualification module with exactly its four anchor lines changed, leaves every other module unchanged, and refuses fixture_seam_anchor_missing when an anchor line is absent or appears twice", async () => {
   initialize({ served, seamUrl });
   const source = readFileSync(new URL(original), 'utf8');
   const next = { format: 'module', source };
   for (const url of [original, original + '?other', seamUrl]) assert.equal(await load(url, {}, () => next), next);
   const lines = source.split('\n');
   const [header, ...changed] = (await load(served, {}, () => next)).source.split('\n');
-  assert.equal(header, `import { fixtureRouteFor as seamRouteFor, fixtureBuildOf as seamBuildOf, assertFixtureAdmissionOpen as seamStillOpen } from '${seamUrl}';`);
-  const anchors = lines.filter(line => /const build = reviewedBuildOf|if \(version !== build.reportedVersion|const authorityClass = authorityClassOf/.test(line));
-  assert.equal(anchors.length, 3);
-  const [review, version, authority] = anchors;
+  assert.equal(header, `import { fixtureRouteFor as seamRouteFor, fixtureBuildOf as seamBuildOf, fixtureOrderEnd as seamOrderEnd, assertFixtureAdmissionOpen as seamStillOpen } from '${seamUrl}';`);
+  const anchors = lines.filter(line => /const problem = deploymentEvidenceProblem\(evidence\);|const build = reviewedBuildOf|if \(version !== build.reportedVersion|const authorityClass = authorityClassOf/.test(line));
+  assert.equal(anchors.length, 4);
+  const [orders, review, version, authority] = anchors;
+  lines.splice(lines.indexOf(orders), 0, '  if (seamRouteFor(readDeploymentEvidence)) return seamOrderEnd(readDeploymentEvidence, evidence, refusal);');
   lines[lines.indexOf(review)] = review.replace('reviewedBuildOf', 'seamRouteFor(readDeploymentEvidence) ? seamBuildOf(readDeploymentEvidence, evidence, binding, refusal) : reviewedBuildOf');
   lines[lines.indexOf(version)] = version.replace('version !==', 'build.fixture !== true && version !==');
   lines.splice(lines.indexOf(authority) + 1, 0, '      if (build.fixture === true) seamStillOpen(readDeploymentEvidence, refusal);');
@@ -167,6 +168,23 @@ test("an admitted reader whose answer changes one of the six fields, adds or dro
   for (answer of [...variations, { ...launch, extra: true }, [], await reviewed()]) {
     await refused('node_build_unverified', 'fixture_evidence_mismatch');
   }
+});
+
+test("the seller factory's last order time has no end for an admitted reader's own launch; a changed or live answer, a closed admission and a reader that was never admitted are refused", async (t) => {
+  const { lastNewOrderAt } = await import(served);
+  const last = readDeploymentEvidence => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit: 3600 });
+  const refused = (read, details, cause) => assert.rejects(last(read), error =>
+    error.code === 'deployment_unqualified' && error.details === details && (cause === undefined || error.cause.code === cause));
+  let answer = launch;
+  const admission = admit(t, launch, () => answer);
+  assert.equal(await last(admission.readDeploymentEvidence), undefined);
+  for (answer of [without('runId'), { ...launch, runId: digest('foreign').slice(0, 32) }, { ...launch, extra: true }, await reviewed()]) {
+    await refused(admission.readDeploymentEvidence, 'node_build_unverified', 'fixture_evidence_mismatch');
+  }
+  await admission.close();
+  await refused(admission.readDeploymentEvidence, 'node_build_unavailable');
+  await refused(async () => launch, 'node_build_unverified');
+  assert.equal(typeof await last(reviewed), 'number');
 });
 
 test("an admission whose expected endpoint or chain identity is not the session binding's is refused node_build_unverified with cause fixture_binding_mismatch, and nothing is signed or sent", async (t) => {
