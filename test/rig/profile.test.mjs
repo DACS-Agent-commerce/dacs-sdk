@@ -289,7 +289,7 @@ test('assertPrivateChain and profile validation refuse public, mainnet, fixture,
   for (const badGenesis of ['', 'not-hex', 'A'.repeat(64), '0'.repeat(63), '0'.repeat(65), null, 7]) {
     assert.throws(() => assertPrivateChain(badGenesis, 7), /rig_chain_refused/);
   }
-  for (const badId of ['', ' ', -1, 0.1, 2 ** 53, true, false, {}, [], 'production', 'PRODUCTION', 'main', 'main-net', 'demos-MAINNET', 'main_net', tp1.chainIdentity, 'bad space', 'a'.repeat(129)]) {
+  for (const badId of ['', ' ', -0, -1, 0.1, 2 ** 53, true, false, {}, [], 'production', 'PRODUCTION', 'main', 'main-net', 'demos-MAINNET', 'main_net', tp1.chainIdentity, 'bad space', 'a'.repeat(129)]) {
     assert.throws(() => assertPrivateChain(validGenesis, badId), /rig_chain_refused/);
   }
   for (const fixtureGenesis of fixtureChains) {
@@ -632,6 +632,8 @@ test('evidence stamping and reading keep TP-1 and distinct rig profiles strictly
     assert.throws(() => readEvidence({ ...plain, networkProfile: { kind: 'rig', hash: a.hash, extra: 1 } }), /network_profile_mismatch/);
     assert.throws(() => readEvidence({ ...plain, networkProfile: { kind: 'other', hash: a.hash } }), /network_profile_mismatch/);
     assert.throws(() => readEvidence({ ...plain, networkProfile: null }), /network_profile_mismatch/);
+    const protoForged = Object.assign(Object.create({ kind: 'rig', hash: a.hash }), { a: 1, b: 2 });
+    assert.throws(() => readEvidence({ ...plain, networkProfile: protoForged }), /network_profile_mismatch/);
   }, quiet);
 
   // Stamped rig evidence is rejected outside rig scope and inside another rig scope

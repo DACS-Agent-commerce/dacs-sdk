@@ -18,7 +18,8 @@ export function readEvidence<T>(record: T): T {
     const { networkProfile, ...body } = record as Record<string, unknown>;
     if (rig && networkProfile && typeof networkProfile === "object" && !Array.isArray(networkProfile) &&
         Object.keys(networkProfile).length === 2 &&
-        "kind" in networkProfile && networkProfile.kind === "rig" && "hash" in networkProfile && networkProfile.hash === rig.hash) {
+        Object.hasOwn(networkProfile, "kind") && (networkProfile as Record<string, unknown>).kind === "rig" &&
+        Object.hasOwn(networkProfile, "hash") && (networkProfile as Record<string, unknown>).hash === rig.hash) {
       return body as T;
     }
   } else if (!rig) return record;

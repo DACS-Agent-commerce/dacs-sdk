@@ -3,26 +3,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 /** Ed25519 signature envelope used in signed rig profiles. */
-export interface Signature {
-  algorithm: "ed25519";
-  value: string;
-}
-
+export interface Signature { algorithm: "ed25519"; value: string }
 interface Build {
-  artifactSha256: string;
-  chainIdentity: string;
-  commit: string;
-  dirty: boolean;
-  endpoint: string;
-  observedAt: number;
-  qualifiedOperations: string[];
-  reportedVersion: string;
+  artifactSha256: string; chainIdentity: string; commit: string; dirty: boolean; endpoint: string;
+  observedAt: number; qualifiedOperations: string[]; reportedVersion: string;
 }
-
 /** Canonical on-disk shape of a version 4 signed rig profile. */
 export interface RigFile {
-  kind: "rig";
-  version: 4;
+  kind: "rig"; version: 4;
   signature: Signature;
   chain: { genesisHash: string; chainId: string | number | null; genesisDataHash: string };
   blockTwoHash: string;
@@ -37,7 +25,6 @@ export interface RigFile {
   deployment: { schema: string; payload: Build; signature: Signature };
   railRecord: { stewardPublicKey: string; stewardClaim: string; rail: { signature: Signature & { signer: string } } };
 }
-
 /** Verified, deeply frozen rig profile with derived identity record and evidence stamp. */
 export interface RigProfile extends RigFile {
   readonly readOnly: boolean;
@@ -45,11 +32,7 @@ export interface RigProfile extends RigFile {
   recordDigest: string;
   stamp: { kind: "rig"; hash: string };
   record: {
-    format: string;
-    network: string;
-    recordId: string;
-    pinVersion: string;
-    chainIdentity: string;
+    format: string; network: string; recordId: string; pinVersion: string; chainIdentity: string;
     provenance: { source: string; approvedBy: string; approvedAt: string; sourceKind: string; documentation: string };
   };
 }
