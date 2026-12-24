@@ -593,20 +593,20 @@ export function storageConfirmationShapeMatches(data) {
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
 
-// Whether the node took the broadcast write `hash` into its pool: the exact answer it writes then (withDisposition in its
-// src/libs/network/endpointExecution.ts), with result 200, no response, the sent hash in `extra.hash` and `extra.disposition`
-// "mempool". Any other answer, also with result 200, leaves the outcome unknown. The wallet, the transport and the storage
-// submission share this one definition; the seller package's storage-write-recovery.mjs holds the same text.
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
+// Whether the node took the broadcast write `hash` into its pool: result 200, no failure reported on any part, the sent hash in
+// `extra.hash` with `extra.disposition` "mempool", and no other hash field naming another hash. The node adds those two members to
+// `extra` of every write it took (withDisposition in its src/libs/network/endpointExecution.ts); `response` may hold the result of the
+// transaction type's own handler. Any other answer, also with result 200, leaves the outcome unknown. The wallet, the transport and the
+// storage submission share this one definition; the seller package's storage-write-recovery.mjs holds the same text.
 function broadcastTaken(answer, hash) {
-  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
-  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
-  const { extra } = answer;
-  return answer.result === 200 && answer.response === null && answer.require_reply === false
-    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
-    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
-    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }
 
 const ANCHOR_FIELDS = ['kind', 'profile', 'network', 'owner', 'artifactKind', 'jobId', 'logicalAddress', 'contentHash', 'envelopeHash', 'transaction'];
@@ -1238,10 +1238,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     }
     const status = res && typeof res === 'object' ? res.result : null;
     const hasWriteProof = transport.devnetNative && isPlainObject(res) && res.writeProof?.disposition === 'included' && res.writeProof.receipt?.hash === hash;
-    // The native source capability adds its own `writeProof` and a CREATE's `referenceBlock` beside the members the node answered.
-    const nodeAnswer = transport.devnetNative && isPlainObject(res)
-      ? Object.fromEntries(Object.entries(res).filter(([member]) => !['writeProof', 'referenceBlock'].includes(member))) : res;
-    if (broadcastTaken(nodeAnswer, hash) || hasWriteProof) return { hash, nonce, status: 'broadcast_accepted', ...(hasWriteProof ? { writeProof: structuredClone(res.writeProof) } : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
+    if (broadcastTaken(res, hash) || hasWriteProof) return { hash, nonce, status: 'broadcast_accepted', ...(hasWriteProof ? { writeProof: structuredClone(res.writeProof) } : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
     // The node's own JSON answer with a 4xx result. The SDK reports transport
     // failures (including relay refusals) as result 500: unknown.
     if (Number.isInteger(status) && status >= 400 && status < 500) {

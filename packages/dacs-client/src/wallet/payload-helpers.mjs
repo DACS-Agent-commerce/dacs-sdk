@@ -56,14 +56,13 @@ export function storageConfirmationShapeMatches(data) {
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
 
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
 export function broadcastTaken(answer, hash) {
-  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
-  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
-  const { extra } = answer;
-  return answer.result === 200 && answer.response === null && answer.require_reply === false
-    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
-    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
-    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }

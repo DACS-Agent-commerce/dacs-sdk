@@ -38,18 +38,18 @@ export function storageWriteIdentityMatches(block) {
 
 const blockNumber=value=>Number.isSafeInteger(value) && value>=0;
 
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
 // Whether the node took the broadcast write `hash` into its pool. The client package's embedded-wallet/sdk-provider.mjs holds the
-// same text and says what it is; that package has no entry this one could import it from.
+// same text of this function and its two helpers and says what it is; that package has no entry this one could import it from.
 function broadcastTaken(answer, hash) {
-  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
-  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
-  const { extra } = answer;
-  return answer.result === 200 && answer.response === null && answer.require_reply === false
-    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
-    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
-    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }
 
 export function classifyStorageWriteSubmission(answer, hash) {
@@ -57,7 +57,8 @@ export function classifyStorageWriteSubmission(answer, hash) {
   // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
     && exactFields(answer.response,['message']) && typeof answer.response.message==='string') return 'refused-not-validator';
-  return broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
+  // Only a complete reply envelope can name a taken write here.
+  return rpcEnvelope(answer,200,()=>true) && broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
 const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)

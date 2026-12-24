@@ -43,7 +43,8 @@ export function classifyStorageWriteSubmission(answer, hash) {
   // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
     && exactFields(answer.response,['message']) && typeof answer.response.message==='string') return 'refused-not-validator';
-  return broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
+  // Only a complete reply envelope can name a taken write here.
+  return rpcEnvelope(answer,200,()=>true) && broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
 const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)
