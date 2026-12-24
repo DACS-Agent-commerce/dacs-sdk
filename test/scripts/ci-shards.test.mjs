@@ -2,11 +2,12 @@
 // split, and the per-test split of a long file.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 import {
   DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
   checkPlan, checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
@@ -257,4 +258,20 @@ test("the unit runner refuses a shard count other than the planned one before it
   assert.notEqual(child.status, 0);
   assert.match(child.stderr, new RegExp(`is not K/${SHARDS.unit} for the unit suite`));
   assert.doesNotMatch(child.stdout, /RUN|Test Files/);
+});
+
+test("this checkout: required CI runs the rig test suite on every build-test-main leg after the build", () => {
+  const ci = parse(readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8"));
+  const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+  assert.equal(pkg.scripts["rig:test"], "node --test test/rig/*.test.mjs");
+  const rigTests = readdirSync(join(repoRoot, "test/rig")).filter((name) => name.endsWith(".test.mjs"));
+  assert.ok(rigTests.length > 0, "test/rig has test files");
+  const steps = ci.jobs["build-test-main"].steps;
+  const buildIndex = steps.findIndex((step) => step.run === "npm run build");
+  const rigIndices = steps.flatMap((step, index) => (step.run === "npm run rig:test" ? [index] : []));
+  assert.equal(rigIndices.length, 1, "build-test-main runs npm run rig:test once");
+  assert.ok(buildIndex >= 0 && rigIndices[0] > buildIndex, "npm run rig:test runs after npm run build");
+  const rigStep = steps[rigIndices[0]];
+  assert.equal(rigStep.if, undefined);
+  assert.ok(!rigStep["continue-on-error"]);
 });
