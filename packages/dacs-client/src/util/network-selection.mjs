@@ -22,6 +22,12 @@ export const networkIdentityDigests = () => {
 /** Verify that a live genesis hash and chain id belong to a private chain under the active selection. */
 export const assertPrivateChain = (hash, id) => selection().assertPrivateChain(hash, id);
 
+/** Return the signing message for a transaction hash under the active rig domain, or the bare hash under TP-1. */
+export function selectedTransactionMessage(hash) {
+  const rig = activeRig();
+  return rig ? `demos-tx:v1:${rig.signatureChainId}:${hash}` : hash;
+}
+
 /** Return true when `info` matches the active rig's signature domain, or always true when unselected. */
 export function matchesRigDomain(info) {
   const selected = selection();
