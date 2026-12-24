@@ -49,8 +49,8 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   const suspended = (row) => checkRefuses(isSuspended, row);
 
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
-  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, not suspended and never claimed
-  // before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
+  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, its approval not withdrawn, not
+  // suspended and never claimed before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
   function claim(operation, { planId, nonce, nativeAddress, requestHash, feeCeilingOs, scope }) {
     return transaction(db, () => {
       const row = latest(operation), intent = row.state.protocol.walletAnchor;
@@ -58,6 +58,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
         envelopeHash: sha256Hex(canonicalize(intent.artifact)), network: pins.network, chainIdentity: pins.chainIdentity };
       const refusal = stopped() ? 'purchases are stopped'
         : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
+        : db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(row.id).withdrawn_at !== null ? 'the approval was withdrawn'
         : suspended(row) ? 'the purchase is suspended'
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
           : !saved || canonicalize(scope) !== canonicalize(saved) ? 'it differs from the saved intent' : null;
