@@ -34,6 +34,7 @@ const FileHandlePrototype = await open(new URL(import.meta.url)).then(async (han
 
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
+const ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const MANUAL = (config) => ({ ...config, sellerApproval: { mode: 'manual' } });
 // How far a test moves the host's monotonic clock to pass an ask's ten-minute deadline.
 const PAST_ASK_LIFETIME_MS = 600_001;
@@ -42,9 +43,11 @@ const POLL_SETTLE_MS = 1_100;
 // How far a test moves the host's wall clock to pass the wire journal's 300,000 ms attempt lease.
 const WIRE_LEASE_LAPSE_MS = 300_001;
 
-// What one ledger line records: a policy decision, a manual answer, a sign authorization or an attempt's outcome.
+// What one ledger line records: a policy decision, a manual answer, a sign authorization, the wallet about to be asked for the
+// signature (`asked`) or an attempt's outcome.
 function ledgerStep(line) {
   if (line.format === SIGN_FORMAT) return 'sign';
+  if (line.format === ASKED_FORMAT) return 'asked';
   if (line.format === ATTEMPT_FORMAT) return line.reason ? `${line.outcome}:${line.reason}` : line.outcome;
   if (line.approvalMode !== 'policy') return `manual:${line.decision}`;
   return line.decision === 'approved' ? 'confirmed' : `refused:${line.policyReason}`;
@@ -144,7 +147,7 @@ test('a policy-held pre-payment write is approved, and in a second run declined,
   const world = await purchaseWorld(t);
   world.manual.watch = false;
   const started = await world.start(), operator = operatorOf(world);
-  for (const [decision, steps] of [['approve', ['refused:cancellation-unknown', 'manual:approved', 'sign', 'confirmed', 'spent']],
+  for (const [decision, steps] of [['approve', ['refused:cancellation-unknown', 'manual:approved', 'sign', 'asked', 'confirmed', 'spent']],
     ['decline', ['refused:cancellation-unknown', 'manual:rejected', 'released:manual-declined']]]) {
     const { value: job } = await operator.approvingAll(started.buyer.agree(started.buyer.newJobId()));
     const signatures = world.signatures.length, observed = resolutions.length, known = operator.ids();
@@ -161,11 +164,12 @@ test('a policy-held pre-payment write is approved, and in a second run declined,
     const answer = await committing;
     const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId);
     assert.deepEqual(lines.map(ledgerStep), steps, decision);
-    assert.ok(lines.every((line) => line.attemptId === hold.attemptId), `${decision}: every line names the held attempt`);
+    assert.ok(lines.every((line) => line.format === ASKED_FORMAT || line.attemptId === hold.attemptId), `${decision}: every line but the wallet-asked one names the held attempt`);
     if (decision === 'approve') {
       assert.equal(answer.body.status, 'committed');
-      const [, , sign, confirmed, spent] = lines;
-      assert.deepEqual([confirmed.reservationId, spent.reservationId], [sign.reservationId, sign.reservationId], 'the confirmation and completion name the reservation');
+      const [, , sign, asked, confirmed, spent] = lines;
+      assert.deepEqual([asked.reservationId, confirmed.reservationId, spent.reservationId], [sign.reservationId, sign.reservationId, sign.reservationId],
+        'the wallet-asked line, the confirmation and the completion name the reservation');
     } else assert.equal(answer.status, 503, 'a declined commitment is not committed');
     assert.equal(world.signatures.length - signatures, decision === 'approve' ? 1 : 0, `${decision}: one signature or none`);
     assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, decision === 'approve' ? 1 : 0);

@@ -230,18 +230,20 @@ test('learning the exact request before the pass signs no transaction and sends 
   assert.deepEqual([(await stale.intent())?.stage, (await stale.intent())?.error], ['unsigned', 'stale_plan']);
 });
 
-test('a seller process killed after the policy approved a CREATE and before its create pass signs and sends nothing, and after a restart the policy ledger keeps that reservation held, so the next publication at the same nonce is refused with nothing signed', async (t) => {
+test('a seller process killed after the policy approved a CREATE and before its create pass signs and sends nothing, and the restart releases that reservation as never signed, so the job\'s commitment is signed and sent once at the same nonce', async (t) => {
   const directory = privateDataDirectory(t), stateFile = join(privateDataDirectory(t), 'TEST-node-state.json');
   await forkUntilKilled(t, CRASH_CHILD, [directory, stateFile, 'approved']);
   assert.equal(existsSync(stateFile), false, 'the killed process confirmed and broadcast nothing');
   const open = approvalLedgerLines(directory).filter((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
   assert.equal(open.length, 1, 'one open sign line');
   const job = await jobWorld(t, { directory, world: { node: replayNode(stateFile), options: { journalMode: 'open' } } });
-  const reconciled = await job.policy.reconcile();
-  assert.deepEqual(reconciled.released, []);
-  assert.deepEqual(reconciled.held.map(({ reservationId, approvalHash, state }) => ({ reservationId, approvalHash, state })),
-    [{ reservationId: open[0].reservationId, approvalHash: open[0].approvalHash, state: 'issuance-unknown' }], 'the restart keeps the reservation held');
+  assert.deepEqual(job.ledgerLines().filter((line) => line.outcome).map(({ reservationId, approvalHash, outcome, reason }) => ({ reservationId, approvalHash, outcome, reason })),
+    [{ reservationId: open[0].reservationId, approvalHash: open[0].approvalHash, outcome: 'released', reason: 'never-signed' }], 'the restart ended exactly that reservation');
+  assert.deepEqual(await job.policy.reconcile(), { released: [], held: [] }, 'nothing is left to reconcile');
   assert.equal((await job.intent())?.stage, 'intent', 'the stored intent is the one the killed process prepared');
-  assertRefusedUnsigned(job, await settled(job.commit()), 'sign-authorization-open', 'the next publication at the same nonce');
-  assert.deepEqual([(await job.intent())?.stage, (await job.intent())?.error], ['unsigned', 'sign-authorization-open'], 'askable, never an operator denial');
+  assert.deepEqual(job.effects(), NOTHING, 'the restart itself signed and sent nothing');
+  await settled(job.commit());
+  assert.deepEqual(job.effects(), { signatures: 1, confirmTx: 1, broadcastTx: 1 }, 'the commitment is signed, confirmed and broadcast once');
+  const nonces = job.ledgerLines().filter((line) => line.format === SIGN_FORMAT).map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce);
+  assert.deepEqual([nonces.length, new Set(nonces).size], [2, 1], 'at the number the ended line had held');
 });

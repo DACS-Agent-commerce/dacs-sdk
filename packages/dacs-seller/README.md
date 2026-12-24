@@ -2123,6 +2123,20 @@ Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a wai
 undecided, with nothing signed, and the next start asks again. A paid order's write that is not
 answered in time is also left undecided, and the buyer's next claim asks again.
 
+An approved write keeps its wallet number until the ledger shows how it ended. When the seller stops
+between an approval and the signature, the next start frees that number, as `never-signed`, once it
+has proven that nothing was signed: the ledger has no line saying the key was asked, and the wallet's
+whole history holds no signature of that operation or at that number. Otherwise the approval stays
+open, no other write uses the number, and the start prints one line to stderr,
+`seller-policy-sign-line stays open: {"reason":...}`:
+
+- `wallet-asked` or `signature-recorded`: the write may be signed. It ends once the chain shows it.
+- `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
+  data directory as it is and find out why before you start it again.
+- `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
+- `seller-lock-not-held`: the approvals are not in the data directory this seller has locked.
+- `clock-before-line`: this computer's clock shows a time before the approval. Correct the clock.
+
 ### Payments to check
 
 A buyer can report a transfer that the node shows as included without an amount this seller can
