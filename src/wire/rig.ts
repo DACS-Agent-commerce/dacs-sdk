@@ -328,7 +328,8 @@ function enter<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>,
       activeWrites.add(pending);
       const done = () => { activeWrites.delete(pending); };
       void pending.then(done, done);
-      return pending;
+      // A promise of its own: `done` handles only `pending`, so an error nobody awaits is still reported.
+      return pending.then((value) => value);
     },
     assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },
     readEvidence: <R>(record: R) => { own(); return readEvidence(record); },
