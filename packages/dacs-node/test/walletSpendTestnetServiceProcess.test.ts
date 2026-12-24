@@ -11,6 +11,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 
 import { dacsWalletSpendLineageKeyV1, dacsWalletSpendPolicyHashV1 } from "../src/walletSpendPostgres.js";
 import { createDacsRemoteWalletSpendAuthorityV2 } from "../src/walletSpendRemote.js";
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 import {
   DEMOS_NODE_URL,
   DEMOS_WALLET,
@@ -273,19 +274,17 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
     const settings = await serviceSettings({ rpcUrl: "https://base-sepolia.unused.example/" });
     cleanups.push(() => settings.remove());
     const lane = await demosLaneSettings({ root: settings.root, rpcUrl: DEMOS_NODE_URL });
-    const port = await freePort();
     const environment = {
-      ...withoutX402Lane(settings.environment), ...lane.environment, DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}`,
-      DACS_TEST_DEMOS_NODE_TARGET: node.url,
+      ...withoutX402Lane(settings.environment), ...lane.environment, DACS_TEST_DEMOS_NODE_TARGET: node.url,
     };
     const start = (changed: Record<string, string> = {}) => run({ ...environment, ...changed }, [], [
       "--import", pathToFileURL(join(PACKAGE_DIRECTORY, "test/helpers/routeDemosNodeFetch.mjs")).href,
     ]);
-    return { settings, dataDirectory: lane.dataDirectory, port, start };
+    return { settings, dataDirectory: lane.dataDirectory, start };
   }
 
   it("the bin starts a DEM lane only against the approved testnet", async () => {
-    const { settings, port, start } = await demFixture();
+    const { settings, start } = await demFixture();
     const service = start();
     const started = await service.started;
     expect(started, service.stderr()).toMatchObject({
@@ -305,11 +304,16 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
       [{ DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE: baseSepoliaPolicy }, "wallet-spend-testnet-authority-network-refused"],
       [{ DACS_TEST_DEMOS_NODE_TARGET: otherNetwork.url }, "wallet-spend-testnet-authority-demos-network-mismatch"],
       [{ DACS_TEST_DEMOS_NODE_TARGET: await closedPortUrl() }, "wallet-spend-testnet-authority-demos-node-unavailable"],
+      // The approved testnet again: only this start reaches the port, so each refusal above comes before the service listens.
+      [{}, "wallet-spend-testnet-authority-listen-failed"],
     ];
+    // No program can listen on this port: a start that got past its refusal would end with listen-failed instead.
+    const { closed: port } = await holdPorts();
     for (const [changed, reasonCode] of refusals) {
-      const refused = start(changed);
+      const refused = start({ DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}`, ...changed });
       expect(await refused.exited, `${reasonCode}: ${refused.stdout()}${refused.stderr()}`).toBe(1);
       expect(JSON.parse(refused.stderr().trim())).toMatchObject({ status: "refused", reasonCode });
+      expect(refused.stdout()).not.toContain("listening");
       expect(await portRefused(port)).toBe(true);
     }
   });
