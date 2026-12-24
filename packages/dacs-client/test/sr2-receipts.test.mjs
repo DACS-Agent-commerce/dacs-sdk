@@ -315,15 +315,18 @@ test('the public source reader enforces one MiB before decoding and a thirty sec
 
 test('the public source reader refuses unbounded pages records and artifacts', async () => {
   const readOf = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection });
+  const readWithoutKnown = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer });
   const foreignRow = index => ({ storageAddress: nativeAddress(index), programName: 'TEST-other-program' });
 
   const oversizedPage = world();
   oversizedPage.state.pages = [Array.from({ length: 51 }, (_, index) => foreignRow(index))];
-  await assert.rejects(readOf(oversizedPage), refusal('indeterminate'));
+  await assert.rejects(readWithoutKnown(oversizedPage), refusal('indeterminate'));
+  assert.equal((await readOf(oversizedPage)).status, 'present');
   const eightPages = world();
   eightPages.state.pages = Array.from({ length: 8 }, (_, page) => Array.from({ length: 50 }, (_, index) => foreignRow(page * 50 + index)));
-  await assert.rejects(readOf(eightPages), refusal('source-read-over-limit'));
+  await assert.rejects(readWithoutKnown(eightPages), refusal('source-read-over-limit'));
   assert.equal(eightPages.calls.filter(message => message === 'searchStoragePrograms').length, 8);
+  assert.equal((await readOf(eightPages)).status, 'present');
 
   for (const [label, records] of [['401 retained rows', Array.from({ length: 401 }, (_, index) => ({ planId: `TEST-${index}` }))],
     ['retained rows over one MiB', [{ planId: 'TEST-large', ...sized(1048576) }]]]) {

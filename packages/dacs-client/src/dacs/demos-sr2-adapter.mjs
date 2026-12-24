@@ -24,6 +24,7 @@ import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, readTransactionSignatu
 
 // Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { resolveOwnedStorageProgram } from '@kynesyslabs/dacs/substrate';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 
@@ -40,6 +41,7 @@ const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
+const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -241,46 +243,70 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     }
   }
 
-  async function nativeRead(address) {
+  async function rawNativeRead(address) {
     if (!NATIVE_ADDRESS.test(address)) reject('invalid', 'malformed native address');
-    const value = await call(`/storage-program/${address}`);
+    return call(`/storage-program/${address}`);
+  }
+
+  function validateOwnArtifactSize(value) {
+    if (readArtifactMaxBytes !== undefined && Buffer.byteLength(canonicalize(value.data)) > readArtifactMaxBytes) {
+      reject('source-read-over-limit', 'native readback artifact exceeds its byte limit');
+    }
+  }
+
+  async function nativeRead(address) {
+    const value = await rawNativeRead(address);
     if (!object(value) || value.success !== true || value.storageAddress !== address || !object(value.data)
-      || typeof value.owner !== 'string' || typeof value.programName !== 'string' || !object(value.metadata)) reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
-    if (readArtifactMaxBytes !== undefined && Buffer.byteLength(canonicalize(value.data)) > readArtifactMaxBytes) reject('source-read-over-limit', 'native readback artifact exceeds its byte limit');
+      || typeof value.owner !== 'string' || !EXACT_OWNER.test(value.owner) || typeof value.programName !== 'string' || !object(value.metadata)) {
+      reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
+    }
+    validateOwnArtifactSize(value);
     return value;
   }
 
-  // Do not guess a nonce-derived physical address for another writer. Search
-  // all bounded pages, then authenticate EACH native candidate and its owner.
-  async function resolve(logicalAddress, expectedWriter) {
+  // Read known addresses first, check each candidate's exact owner before its
+  // payload, then scan bounded name-index pages to detect duplicate owned programs.
+  async function resolve(logicalAddress, expectedWriter, known = []) {
     const owner = addressForClaim(expectedWriter);
     const programName = logicalToStorageProgramName(logicalAddress);
     await chainIdentity();
-    const candidates = new Map();
-    let complete = false;
-    for (let page = 0; page < 8; page += 1) {
-      const rows = await nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit: 50, offset: page * 50 } });
-      if (!Array.isArray(rows) || rows.length > 50) reject('indeterminate', 'malformed name-index page');
-      for (const row of rows) {
-        if (!object(row) || !NATIVE_ADDRESS.test(row.storageAddress) || typeof row.programName !== 'string') reject('indeterminate', 'malformed name-index candidate');
-        if (row.programName === programName) candidates.set(row.storageAddress, row);
-      }
-      if (rows.length < 50) { complete = true; break; }
-    }
-    if (!complete) reject(signal === undefined ? 'indeterminate' : 'source-read-over-limit', 'name index exceeds the bounded pagination limit');
     const saved = await retained(logicalAddress, expectedWriter);
-    if (saved) candidates.set(saved.nativeAddress, { programName });
-    const owned = [];
-    for (const [address] of candidates) {
-      const native = await nativeRead(address);
-      if (native.programName !== programName) reject('invalid', 'name index and native program name differ');
-      if (native.owner !== owner) continue;
-      if (native.metadata.logicalAddress !== logicalAddress) reject('invalid', 'native metadata names another logical address');
-      owned.push(native);
+    let outcome;
+    try {
+      outcome = await resolveOwnedStorageProgram({
+        logicalAddress,
+        programName,
+        expectedOwner: owner,
+        knownAddresses: [...known, saved?.nativeAddress],
+        cancelSignal: signal,
+        pageSize: 50,
+        maxPages: 8,
+        readListPage: (offset, limit) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } }),
+        readProgram: rawNativeRead,
+        validateOwnProgram: validateOwnArtifactSize,
+      });
+    } catch (error) {
+      if (error instanceof DemosSr2Error) throw error;
+      if (signal?.aborted) lookupFailure('source-read-timeout', 'SR-2 observation passed its deadline', error);
+      throw error;
     }
-    if (owned.length > 1) reject('indeterminate', 'multiple programs belong to this logical address and writer');
-    if (owned.length === 0 && saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
-    return owned[0] ?? null;
+    if (outcome.status === 'present') return outcome.program;
+    if (outcome.status === 'absent') {
+      if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
+      return null;
+    }
+    if (outcome.status === 'multiple-owned') reject('indeterminate', 'multiple programs belong to this logical address and writer');
+    if (outcome.status === 'invalid') {
+      if (outcome.reason === 'malformed-known-address') reject('invalid', 'malformed supplied native address');
+      if (outcome.reason === 'program-name-mismatch') reject('invalid', 'name index and native program name differ');
+      if (outcome.reason === 'logical-address-mismatch') reject('invalid', 'native metadata names another logical address');
+      reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
+    }
+    if (outcome.cause instanceof DemosSr2Error) throw outcome.cause;
+    if (outcome.reason === 'list-pagination-limit') reject(signal === undefined ? 'indeterminate' : 'source-read-over-limit', 'name index exceeds the bounded pagination limit');
+    if (outcome.reason === 'list-page-malformed') reject('indeterminate', 'malformed name-index page');
+    if (outcome.reason === 'list-row-malformed') reject('indeterminate', 'malformed name-index candidate');
+    reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
   }
 
   // pinned: the caller named txHash (a projection, a retained embedded plan, a
@@ -390,10 +416,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection } = {}) {
+  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, nativeAddress } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
-    const native = await resolve(logicalAddress, expectedWriter);
+    if (nativeAddress !== undefined && !NATIVE_ADDRESS.test(nativeAddress)) reject('invalid', 'malformed supplied native address');
+    const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
+    const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projectedTo]);
     if (!native) return { status: 'absent', evidenceMode: mode };
     const saved = await retained(logicalAddress, expectedWriter);
     // An explicit projection never falls back to mutable public provenance. A
@@ -425,7 +453,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const txHash = receipt.transactionRef.value;
     const projected = signedProjection !== undefined;
     if (proof.chainIdentity !== expectedIdentity || (projected && signedProjection?.hash !== txHash)) reject('invalid', 'receipt binds another chain or projection');
-    const native = await resolve(receipt.logicalAddress, expectedWriter);
+    const receiptAddr = typeof receipt.nativeAddress === 'string' && NATIVE_ADDRESS.test(receipt.nativeAddress) ? receipt.nativeAddress : undefined;
+    const projectedTo = typeof signedProjection?.content?.to === 'string' && NATIVE_ADDRESS.test(signedProjection.content.to) ? signedProjection.content.to : undefined;
+    const native = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
     if (!native) return { status: 'absent', evidenceMode: mode };
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
@@ -681,16 +711,6 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  // The index names no owner, so each program it lists is read. One read that fails or names no exact owner proves nothing.
-  async function ownedByOthers(rows, plan) {
-    for (const row of rows) {
-      if (!object(row) || row.storageAddress === plan.nativeAddress) return false;
-      const { owner } = await nativeRead(row.storageAddress);
-      if (!/^0x[0-9a-f]{64}$/.test(owner) || owner === plan.owner) return false;
-    }
-    return true;
-  }
-
   // Terminal retirement of one explicitly denied, never-authorized embedded
   // handoff; `refusedInCall` says that the call which issued it saw the refusal. Under the writer's lane lock it requires: the exact retained plan
   // at `handoff-issued` with no adopted authorization, the caller's proof that
@@ -709,8 +729,24 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (current.stage !== 'handoff-issued' || current.authorizationProfile !== 'embedded-storage-anchor-create' || current.authorizedTransaction) reject('authorization-required', 'only an unauthorized issued handoff can be retired');
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       await chainIdentity();
-      const rows = await nodeCall('searchStoragePrograms', { query: current.programName, options: { exactMatch: true, limit: 50, offset: 0 } });
-      if (!Array.isArray(rows) || rows.length >= 50 || !await ownedByOthers(rows, current)) reject('indeterminate', 'the name index does not prove the program absent');
+      const lookup = await resolveOwnedStorageProgram({
+        logicalAddress: current.logicalAddress,
+        programName: current.programName,
+        expectedOwner: current.owner,
+        knownAddresses: [],
+        cancelSignal: signal,
+        pageSize: 50,
+        maxPages: 1,
+        readListPage: async (offset, limit) => {
+          const rows = await nodeCall('searchStoragePrograms', { query: current.programName, options: { exactMatch: true, limit, offset } });
+          if (Array.isArray(rows) && rows.some((row) => object(row) && row.storageAddress === current.nativeAddress)) {
+            reject('indeterminate', 'the name index does not prove the program absent');
+          }
+          return rows;
+        },
+        readProgram: rawNativeRead,
+      });
+      if (lookup.status !== 'absent') reject('indeterminate', 'the name index does not prove the program absent');
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       current.stage = DENIED_UNSIGNED;
