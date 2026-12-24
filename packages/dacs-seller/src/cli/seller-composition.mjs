@@ -7,7 +7,8 @@ import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { admitRawJson, canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -87,12 +88,12 @@ export function sellerNodeConnection(config, { fetchImpl = globalThis.fetch } = 
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   let endpoint;
   try { endpoint = new URL(config.rpcUrl).href; } catch (cause) { throw Object.assign(new OperationError('transport_mismatch', 'rpcUrl is not a node URL'), { cause }); }
-  if (canonicalNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
+  if (selectedNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
   return Object.freeze({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl });
 }
 
 /** Returns the TP-1 authority label of the approved identity record, the label every binding the seller's stages make carries. */
-export const sellerPublicationAuthority = () => tp1AuthorityLabel({ recordDigest: sha256Hex(canonicalize(TP1_APPROVED_IDENTITY_RECORD)) });
+export const sellerPublicationAuthority = () => tp1AuthorityLabel({ recordDigest: sha256Hex(canonicalize(networkIdentityRecord())) });
 
 /** Returns the frozen `{ settlementPublication, deliveryPublication, demoArtifactPublication }` the seller's port declares under `authority`. */
 export function sellerPublications(authority) {
@@ -232,6 +233,14 @@ async function readEvidenceFile(name, signal) {
  * oversized file or any rail mismatch, and deployment_unqualified as verifyPackagedListingEvidence does.
  */
 export async function readPackagedListingEvidence({ signal } = {}) {
+  const rig = activeRig();
+  if (rig) {
+    const { stewardClaim, stewardPublicKey } = rig.railRecord;
+    const railBytes = Buffer.from(canonicalize(rig.railRecord)), pinnedRailSha256 = sha256Hex(railBytes);
+    return verifyPackagedListingEvidence({ railBytes, digestBytes: Buffer.from(pinnedRailSha256 + '\n'),
+      keyBytes: Buffer.from(canonicalize({ stewardClaim, stewardPublicKey })), pinnedRailSha256, pinnedStewardPublicKey: stewardPublicKey,
+      readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() }, signal });
+  }
   const railBytes = await readEvidenceFile(RAIL_RECORD_FILE, signal), digestBytes = await readEvidenceFile(RAIL_DIGEST_FILE, signal);
   const keyBytes = await readEvidenceFile(STEWARD_KEY_FILE, signal);
   return verifyPackagedListingEvidence({ railBytes, digestBytes, keyBytes, pinnedRailSha256: PINNED_RAIL_SHA256, pinnedStewardPublicKey: PINNED_STEWARD_PUBLIC_KEY,

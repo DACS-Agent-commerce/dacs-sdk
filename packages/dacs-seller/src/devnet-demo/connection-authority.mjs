@@ -1,5 +1,5 @@
 // The one read-only connection pair the wallet-session port and the doctor both build. It imports no wallet, journal or SQLite module.
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { createAuthorityReader } from '@kynesyslabs/dacs-client';
 import { createNodeAuthorityCapability } from '@kynesyslabs/dacs-client/node-wallet';
 
@@ -13,7 +13,7 @@ export const SELLER_TRANSPORT_AUTHORITY = 'dacs-seller-tp1-node';
  */
 export function createConnectionAuthorityReader({ owner, claim }) {
   const authority = createNodeAuthorityCapability({ owner, claim });
-  const connectionAuthority = createAuthorityReader({ authority, identityRecord: TP1_APPROVED_IDENTITY_RECORD, claim: authority.claim,
+  const connectionAuthority = createAuthorityReader({ authority, identityRecord: networkIdentityRecord(), claim: authority.claim,
     listings: { isRegistered: () => false }, purchases: { findByJobId: () => null }, participantImplementations: { entriesFor: () => [] } });
   return Object.freeze({ authority, connectionAuthority });
 }

@@ -4,7 +4,8 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { isDevnetDemoTransport, isQualificationObserverSource } from '../dacs/devnet-source.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
@@ -47,11 +48,13 @@ const ORDER_COMPLETION_MARGIN_MS = 26 * 60 * 60 * 1000;
 const RELEASE_OBSERVATION_MAX_AGE_MS = 10_000;
 const EVIDENCE_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 13, maxDepth: 3, maxListEntries: 4 });
 const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 256, maxDepth: 8, maxListEntries: 64 });
+// Private rig nodes can report more fork entries in getNetworkInfo alongside nodeVersion.
+const RIG_NODE_INFO_LIMITS = Object.freeze({ ...NODE_INFO_LIMITS, maxValues: 320 });
 const MAX_VERSION_LENGTH = 64;
 const BUILD_IDENTITY = Object.freeze(['chainIdentity', 'commit', 'artifactSha256', 'reportedVersion', 'dirty']);
 const PUBLICATIONS = Object.freeze(['settlementPublication', 'deliveryPublication', 'demoArtifactPublication']);
-// Every observation readQualificationObservation made and no release check has compared yet.
-const releaseObservations = new WeakSet();
+// Every observation readQualificationObservation made and no release check has compared yet, mapped to its network guard.
+const releaseObservations = new WeakMap();
 
 const refusal = (reason, message, cause) => Object.assign(new OperationError('deployment_unqualified', message, reason), cause === undefined ? {} : { cause });
 const unverified = (message, cause) => { throw refusal('node_build_unverified', message, cause); };
@@ -81,6 +84,11 @@ async function readRecordFile(name, signal) {
  * an abort (cause kept), node_build_unverified for any byte that differs from the pins.
  */
 export async function readPackagedDeploymentRecord({ signal } = {}) {
+  const rig = activeRig();
+  if (rig) {
+    signal?.throwIfAborted();
+    return Buffer.from(canonicalize(rig.deployment));
+  }
   const record = await readRecordFile('deployment-record.json', signal), digest = await readRecordFile('deployment.sha256', signal);
   const key = await readRecordFile('deployer-public-key.json', signal);
   if (digest.toString('latin1') !== PINNED_DEPLOYMENT_SHA256 || key.toString('latin1') !== JSON.stringify(PINNED_DEPLOYER_PUBLIC_KEY)) unverified('the packaged digest or key file is not the pinned one');
@@ -97,7 +105,9 @@ export function createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMa
   if (!(recordBytes instanceof Uint8Array) || typeof clock?.now !== 'function') throw new TypeError('the verified deployment reader needs recordBytes and a clock');
   return async ({ signal } = {}) => {
     signal?.throwIfAborted();
-    return verifyDeploymentRecord(recordBytes, { digest: PINNED_DEPLOYMENT_SHA256, publicKey: PINNED_DEPLOYER_PUBLIC_KEY, clock,
+    const rig = activeRig();
+    return verifyDeploymentRecord(recordBytes, { digest: rig ? sha256Hex(canonicalize(rig.deployment)) : PINNED_DEPLOYMENT_SHA256,
+      publicKey: rig?.deployerPublicKey ?? PINNED_DEPLOYER_PUBLIC_KEY, clock,
       maxAgeMs: evidenceMaxAgeMs, testnetOnly: PINNED_DEPLOYER_KEY_TESTNET_ONLY });
   };
 }
@@ -141,9 +151,11 @@ export async function lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterC
 function reviewedBuildOf(evidence, binding, clock) {
   const problem = deploymentEvidenceProblem(evidence), { endpoint, chainIdentity } = evidence ?? {};
   if (problem) unverified(problem);
-  if (canonicalNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
+  if (selectedNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
   if (chainIdentity !== binding.profile.chainIdentity) unverified('the deployment evidence is for another chain');
-  const build = QUALIFIED_NODE_BUILDS.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence[key]));
+  const rig = activeRig();
+  const builds = rig ? [{ ...rig.deployment.payload, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS }] : QUALIFIED_NODE_BUILDS;
+  const build = builds.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence[key]));
   if (!build) unverified('no reviewed node build matches the deployment evidence');
   if (!sameSet(build.qualifiedOperations, QUALIFICATION_OPERATIONS) || !sameSet(evidence.qualifiedOperations, QUALIFICATION_OPERATIONS)) unverified('the deployment evidence does not qualify exactly the native write operations');
   const age = clock.now() - evidence.observedAt;
@@ -155,9 +167,20 @@ function reviewedBuildOf(evidence, binding, clock) {
 async function readServingBuild(observer, binding, signal) {
   const observed = await boundedRead(() => observer.observe({ signal }), signal, null, 'node connection');
   if (observed?.local?.endpoint !== binding.local.endpoint || observed.chainIdentity !== binding.profile.chainIdentity) unverified('the observed connection is not the bound endpoint and chain');
-  const { nodeVersion } = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, NODE_INFO_LIMITS, 'node build') ?? {};
+  const rig = selectedRig();
+  const info = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, rig ? RIG_NODE_INFO_LIMITS : NODE_INFO_LIMITS, 'node build') ?? {};
+  if (rig) {
+    rig.assertPrivateChain(observed.chainIdentity, info.chainId);
+    rig.assertNetwork(info);
+  }
+  const { nodeVersion } = info;
   const version = nodeVersion?.version;
   if (Array.isArray(nodeVersion) || typeof version !== 'string' || version.length < 1 || version.length > MAX_VERSION_LENGTH) unverified('the node build answer has no version');
+  const pin = rig?.profile.deployment.payload;
+  if (pin && (nodeVersion.commit !== pin.commit || nodeVersion.dirty !== pin.dirty ||
+      (nodeVersion.artifactSha256 !== undefined && nodeVersion.artifactSha256 !== pin.artifactSha256))) {
+    throw refusal('node_build_drift', 'the node reports another rig build');
+  }
   return { generation: observed.local.connectionId, version };
 }
 
@@ -202,6 +225,7 @@ async function verifiedObservation({ binding, currentLocal, observer, readDeploy
  * _timeout), cause kept, its message prefixed with `phase`.
  */
 export async function assertQualifiedDeployment({ phase, ...inputs }) {
+  selectedRig()?.assertWrite();
   try { return (await verifiedObservation(inputs)).connectionGeneration; } catch (error) {
     if (error instanceof OperationError) error.message = `${phase}: ${error.message}`;
     throw error;
@@ -213,8 +237,9 @@ export async function assertQualifiedDeployment({ phase, ...inputs }) {
  * `connectionGeneration`, `evidence: {digest, observedAt, maxAgeMs}`, `authorityClass` 'live' or 'fixture', `observedAt`) for one release check.
  */
 export async function readQualificationObservation(inputs) {
+  const network = rememberNetwork();
   const observation = await verifiedObservation(inputs);
-  releaseObservations.add(observation);
+  releaseObservations.set(observation, network);
   return observation;
 }
 
@@ -225,7 +250,10 @@ export async function readQualificationObservation(inputs) {
  */
 export function assertReleaseQualification(observation, pinned, { clock } = {}) {
   if (typeof clock?.now !== 'function') throw new TypeError('assertReleaseQualification needs a clock');
-  if (!releaseObservations.delete(observation)) unverified('the release check needs a fresh observation from readQualificationObservation');
+  const network = releaseObservations.get(observation);
+  if (!network) unverified('the release check needs a fresh observation from readQualificationObservation');
+  releaseObservations.delete(observation);
+  network.assertWrite();
   if (observation.authorityClass !== 'live') throw refusal('node_build_fixture', 'a fixture observation is not release evidence');
   const now = clock.now(), age = now - observation.observedAt;
   if (!(now - observation.evidence.observedAt <= observation.evidence.maxAgeMs)) unverified('the deployment evidence is older than its bound');

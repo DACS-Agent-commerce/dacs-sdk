@@ -1,6 +1,6 @@
 // Seller-owned purchase projections. Only a trusted fresh observer can establish payment; nothing here writes or signs.
 import { contentHash } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { authorityLabelOf, DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -46,7 +46,7 @@ function agreementBinding(projection){
   const valid=BINDING_CORE_KEYS.every((key)=>Object.hasOwn(binding,key))&&publications.every((key)=>publicationValid(key,binding[key]))
     &&binding.source===DEVNET_AGREEMENT_SOURCE&&matches(IDENTIFIER,binding.bindingVersion)&&matches(NETWORK,binding.network)&&matches(HEX64,binding.chainIdentity)
     &&matches(IDENTIFIER,binding.pinVersion)&&matches(IDENTIFIER,binding.transportAuthority)&&typeof binding.endpoint==='string'
-    &&canonicalNodeEndpoint(binding.endpoint,{chainIdentity:binding.chainIdentity})===binding.endpoint&&binding.bindingId===demosNetworkBindingId(binding);
+    &&selectedNodeEndpoint(binding.endpoint,{chainIdentity:binding.chainIdentity})===binding.endpoint&&binding.bindingId===demosNetworkBindingId(binding);
   return valid?binding:null;
 }
 

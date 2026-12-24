@@ -8,7 +8,8 @@
 // already on chain it adopts it. After the report it posts the unsigned Directory hint (directory-hint.mjs) when seller.json
 // names a Directory, and reports the hint's outcome without changing the command's.
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize, isReportableTitle,
@@ -39,8 +40,8 @@ const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
-const createOperationId = (claim, logicalAddress) => `demo/artifact/${sha256Hex(canonicalize([TP1_APPROVED_IDENTITY_RECORD.network,
-  TP1_APPROVED_IDENTITY_RECORD.chainIdentity, claim, logicalAddress]))}`;
+const createOperationId = (claim, logicalAddress) => `demo/artifact/${sha256Hex(canonicalize([networkIdentityRecord().network,
+  networkIdentityRecord().chainIdentity, claim, logicalAddress]))}`;
 
 // True when the wallet CREATE lane holds a record for one of this Listing's first versions. Throws the history's own
 // refusal for a lane that cannot be read whole: that is never proof that nothing was sent.
@@ -261,7 +262,7 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
   } catch (error) {
     line = error instanceof KitOperationGuardError ? { code: error.code, entry: error.entry } : hintFailureLine(error);
   }
-  stdout.write(`${JSON.stringify(line)}\n`);
+  stdout.write(`${JSON.stringify(stampEvidence(line))}\n`);
 }
 
 /**
