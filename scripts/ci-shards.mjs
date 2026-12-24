@@ -593,6 +593,7 @@ export const WEIGHTS = {
     "test/rpc-byte-budget.test.mjs": 1,
     "test/rpc-endpoint.test.mjs": 1,
     "test/runtime-floor.test.mjs": 1,
+    "test/sdk-provider-helper-parity.test.mjs": 1,
     "test/seller-https-client.test.mjs": 4,
     "test/seller-https-connector.test.mjs": 2,
     "test/seller-public-endpoint.test.mjs": 1,
