@@ -622,6 +622,7 @@ export const WEIGHTS = {
     "test/client-seller-agent-signature-domain.test.mjs": 2,
     "test/retained-answer-signature-domain.test.mjs": 2,
     "test/signature-domain-agreement.test.mjs": 1,
+    "test/signer-reservation-signature-domain.test.mjs": 1,
     "test/signature-form.test.mjs": 22,
     "test/signatures-claim-ref.test.mjs": 1,
     "test/signing-validity-guard.test.mjs": 1,
