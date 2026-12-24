@@ -1194,9 +1194,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // added, is saved with `patch`. Nothing is sent.
   function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {} } = {}) {
     return failures.unsent(() => {
-      const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
+      const p = holder.get().state.protocol;
+      if (sessionEnded(p)) throw approvalError('session_key_expired');
+      const requestId = randomUUID(), body = delegatedCommandBody(p, requestId, route, payload, agreementHash);
       room(body);
-      const entry = { ...pendingHandoffEntry(holder.get().state.protocol, body), ...members };
+      const entry = { ...pendingHandoffEntry(p, body), ...members };
       requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
       holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
       return requestId;
