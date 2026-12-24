@@ -593,6 +593,22 @@ export function storageConfirmationShapeMatches(data) {
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
 
+// Whether the node took the broadcast write `hash` into its pool: the exact answer it writes then (withDisposition in its
+// src/libs/network/endpointExecution.ts), with result 200, no response, the sent hash in `extra.hash` and `extra.disposition`
+// "mempool". Any other answer, also with result 200, leaves the outcome unknown. The wallet, the transport and the storage
+// submission share this one definition; the seller package's storage-write-recovery.mjs holds the same text.
+function broadcastTaken(answer, hash) {
+  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
+  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
+  const { extra } = answer;
+  return answer.result === 200 && answer.response === null && answer.require_reply === false
+    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
+    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
+    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+}
+
 const ANCHOR_FIELDS = ['kind', 'profile', 'network', 'owner', 'artifactKind', 'jobId', 'logicalAddress', 'contentHash', 'envelopeHash', 'transaction'];
 const ANCHOR_CONTENT_FIELDS = ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity'];
 const boundedLabel = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && v.trim() === v && !/[\u0000-\u001f\u007f]/u.test(v);
@@ -1206,20 +1222,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     return validity;
   }
 
-const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
-
-// Whether a broadcast reply is the node's acceptance of `hash`: result 200, no
-// failure reported on any part, `extra.hash === hash` with `extra.disposition === 'mempool'`,
-// and no other hash field naming another hash.
-function broadcastTaken(answer, hash) {
-  if (!isPlainObject(answer) || answer.result !== 200) return false;
-  const { response, extra } = answer;
-  if ([answer, response, extra].some(reportsFailure)) return false;
-  if (!isPlainObject(extra) || extra.hash !== hash || extra.disposition !== 'mempool') return false;
-  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
-  return others.every((value) => value === hash);
-}
-
   // Exactly one SDK broadcast. From here on nothing is retried and a lock no
   // longer changes the answer: the request may already have reached the node.
   async function broadcastOnce(demos, validity, nonce) {
@@ -1236,7 +1238,10 @@ function broadcastTaken(answer, hash) {
     }
     const status = res && typeof res === 'object' ? res.result : null;
     const hasWriteProof = transport.devnetNative && isPlainObject(res) && res.writeProof?.disposition === 'included' && res.writeProof.receipt?.hash === hash;
-    if (broadcastTaken(res, hash) || hasWriteProof) return { hash, nonce, status: 'broadcast_accepted', ...(hasWriteProof ? { writeProof: structuredClone(res.writeProof) } : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
+    // The native source capability adds its own `writeProof` and a CREATE's `referenceBlock` beside the members the node answered.
+    const nodeAnswer = transport.devnetNative && isPlainObject(res)
+      ? Object.fromEntries(Object.entries(res).filter(([member]) => !['writeProof', 'referenceBlock'].includes(member))) : res;
+    if (broadcastTaken(nodeAnswer, hash) || hasWriteProof) return { hash, nonce, status: 'broadcast_accepted', ...(hasWriteProof ? { writeProof: structuredClone(res.writeProof) } : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
     // The node's own JSON answer with a 4xx result. The SDK reports transport
     // failures (including relay refusals) as result 500: unknown.
     if (Number.isInteger(status) && status >= 400 && status < 500) {

@@ -112,6 +112,82 @@ test('a purchase signed and paid while signatureDomain is inactive finishes with
   await assertWalletsFree(world, node, savedOperation(world, purchase.operationId));
 });
 
+/**
+ * A purchase on a node whose fork is inactive until `activate()`, at block 2. `reopen()` closes the buyer program and opens it again over
+ * the same files. `finish(world, purchase)` pays once, rechecks until the delivery and checks that each transaction was signed once, in
+ * the form of its block. With `loseFirstAnswer` the node applies the first broadcast, answers nothing and shows no transaction of its
+ * hash, `lost()`, until its inclusion is released.
+ */
+async function forkingPurchase(t, { loseFirstAnswer = false } = {}) {
+  const time = movingClock();
+  const node = sharedPurchaseNode({ clock: time.clock, signatureDomain: INACTIVE_FORK, chainId: 1337, enforceSignatureDomain: true });
+  const { fetch } = node;
+  let lost = null;
+  if (loseFirstAnswer) node.fetch = async (url, init) => {
+    const answer = await fetch(url, init), call = typeof init?.body === 'string' ? JSON.parse(init.body).params?.[0] : undefined;
+    if (lost !== null || call?.extra !== 'broadcastTx') return answer;
+    lost = call.data.response.data.transaction.hash;
+    node.holdInclusion(lost);
+    throw new TypeError('TEST the answer was lost');
+  };
+  const { fixture, paths, world } = await completedWorld(t, { clock: time.clock, node, created: captureServers(t), changes: { now: time.clock.now } });
+  const buyerAddress = world.wallet.getPublicAccount().address;
+  const buyerSends = () => node.broadcasts.filter((tx) => tx.content.from === buyerAddress).map((tx) => tx.content.type);
+  return { node, world, buyerSends, lost: () => lost,
+    activate() { node.setSignatureDomain({ activated: true, activationHeight: 2 }, 1337, { nextBlock: 2 }); time.pass(KEPT_ANSWER_MS); },
+    async reopen() {
+      await world.close();
+      const next = await openCompletedBuyerWorld({ ...paths, fixture, now: time.clock.now, node });
+      t.after(() => next.close());
+      return next;
+    },
+    async finish(current, purchase) {
+      const request = { operationId: purchase.operationId, token: purchase.token };
+      const { sent } = await payCompletedPurchase(current, purchase);
+      let { operation } = await current.service.reportWalletResult({ ...request, txHash: sent.data.hash });
+      for (let attempt = 0; attempt < 8 && operation.state.protocol.stage !== 'delivery-ready'; attempt++) ({ operation } = await current.service.protocolRecheck(request));
+      assert.deepEqual([operation.status, operation.state.protocol.stage], ['settled_verified', 'delivery-ready']);
+      assert.deepEqual(buyerSends(), ['storageProgram', 'native'], 'the buyer signed the Agreement CREATE and the payment once each');
+      assertSingleConfirmAndBroadcastPerTx(node);
+      for (const tx of node.applied.values()) {
+        assert.equal(verifiesUnder(tx, node.blockOf(tx) < 2 ? BARE_HASH_DOMAIN : ACTIVE_DOMAIN), true, `tx ${tx.hash} is signed in the form of its block`);
+      }
+      assert.equal(node.blockOf({ hash: sent.data.hash }), 2, 'the payment is signed after the fork');
+      await assertWalletsFree(current, node, savedOperation(current, purchase.operationId));
+    } };
+}
+
+test('a buyer that restarts before its payment while the fork activates signs the payment once, in the form after the fork', async (t) => {
+  const w = await forkingPurchase(t), purchase = await beginCompletedPurchase(w.world);
+  await submitCompletedAgreement(w.world, purchase);
+  assert.equal(savedOperation(w.world, purchase.operationId).status, 'awaiting_approval');
+  w.activate();
+  const current = await w.reopen();
+  assert.equal(savedOperation(current, purchase.operationId).status, 'awaiting_approval');
+  await w.finish(current, purchase);
+});
+
+for (const restarted of [false, true]) test(`a buyer whose Agreement answer was lost before the fork asks again after it without another signature${restarted ? ', also after a restart' : ''}`, async (t) => {
+  const w = await forkingPurchase(t, { loseFirstAnswer: true }), { node } = w, purchase = await beginCompletedPurchase(w.world);
+  const request = { operationId: purchase.operationId, token: purchase.token };
+  await submitCompletedAgreement(w.world, purchase);
+  assert.deepEqual(w.buyerSends(), ['storageProgram']);
+  w.activate();
+  const current = restarted ? await w.reopen() : w.world, asked = current.approver.seen.length;
+  const status = () => savedOperation(current, purchase.operationId).status;
+  const askAgain = async () => { await current.service.protocolRecheck(request); };
+  for (let again = 0; again < 2; again++) {
+    await askAgain();
+    assert.equal(status(), 'agreement_pending', 'held while the node shows no such transaction');
+    assert.deepEqual([w.buyerSends().length, node.confirms.length, current.approver.seen.length], [1, 1, asked], 'nothing is signed or sent');
+  }
+  node.releaseInclusion(w.lost());
+  for (let again = 0; again < 8 && status() === 'agreement_pending'; again++) await askAgain();
+  assert.equal(status(), 'awaiting_approval', 'the Agreement is read back in the form of its own block');
+  assert.deepEqual([w.buyerSends().length, current.approver.seen.length], [1, asked], 'the wallet was asked for nothing');
+  await w.finish(current, purchase);
+});
+
 for (const restarted of [false, true]) test(`a paid purchase whose Deliverable the seller wallet refuses to sign in the form from before the fork is delivered by a later recheck${restarted ? ' after both sides restart' : ''}`, async (t) => {
   const time = movingClock();
   const node = sharedPurchaseNode({ clock: time.clock, signatureDomain: INACTIVE_FORK, chainId: 1337, enforceSignatureDomain: true });

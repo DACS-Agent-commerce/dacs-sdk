@@ -38,29 +38,26 @@ export function storageWriteIdentityMatches(block) {
 
 const blockNumber=value=>Number.isSafeInteger(value) && value>=0;
 
+// Whether the node took the broadcast write `hash` into its pool. The client package's embedded-wallet/sdk-provider.mjs holds the
+// same text and says what it is; that package has no entry this one could import it from.
+function broadcastTaken(answer, hash) {
+  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
+  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
+  const { extra } = answer;
+  return answer.result === 200 && answer.response === null && answer.require_reply === false
+    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
+    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
+    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+}
+
 export function classifyStorageWriteSubmission(answer, hash) {
-  const response=answer?.response;
-  const hashes=['hash','txHash'].filter(key=>Object.hasOwn(response ?? {},key));
-  const hashBound=rpcEnvelope(answer,200,null) && response!==null && typeof response==='object' && !Array.isArray(response)
-    && hashes.length>0 && Object.keys(response).length===hashes.length && hashes.every(key=>response[key]===hash);
-  // An older node that relays writes echoes no storage hash. Only its positively
-  // accepted relay reply qualifies without one; direct null replies and parked relays do not.
-  const relayAccepted=response?.message==='Transaction relayed to validators'
-    && Object.keys(response).length===1 && rpcEnvelope(answer,200,extra=>
-      extra!==null && typeof extra==='object' && !Array.isArray(extra)
-      && Object.keys(extra).length===1 && Object.hasOwn(extra,'confirmationBlock')
-      && Number.isSafeInteger(extra.confirmationBlock) && extra.confirmationBlock>=0);
-  // A current node admits the write to its own mempool and names the hash it took.
-  const mempoolAccepted=response===null && rpcEnvelope(answer,200,extra=>
-    exactFields(extra,['confirmationBlock','lastBlockNumber','published','hash','disposition'])
-    && extra.disposition==='mempool' && typeof hash==='string' && extra.hash===hash
-    && blockNumber(extra.confirmationBlock) && blockNumber(extra.lastBlockNumber) && typeof extra.published==='boolean');
   // In production mode a current node that is not a staked validator refuses
   // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
-    && exactFields(response,['message']) && typeof response.message==='string') return 'refused-not-validator';
-  return response?.success!==false
-    && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
+    && exactFields(answer.response,['message']) && typeof answer.response.message==='string') return 'refused-not-validator';
+  return broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
 const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)

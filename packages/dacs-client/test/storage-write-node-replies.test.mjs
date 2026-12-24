@@ -43,14 +43,14 @@ const nonProofs = [
   ['a failed lookup', { result: 500, response: null, require_reply: false, extra: { reason: 'lookup_failed', error: 'TEST' } }],
 ];
 
-test('the mempool broadcast reply is accepted only when it names the hash that was sent, and both older replies keep their reading', () => {
+test('the mempool broadcast reply is accepted only when it names the hash that was sent, and both older replies stay unknown', () => {
   assert.equal(classifyStorageWriteSubmission(mempoolReply(HASH), HASH), 'accepted');
   assert.equal(classifyStorageWriteSubmission(mempoolReply(HASH, { published: false }), HASH), 'accepted');
   for (const [label, reply] of unboundMempoolReplies(HASH)) assert.equal(classifyStorageWriteSubmission(reply, HASH), 'unknown', label);
   for (const reply of [mempoolReply(HASH, { confirmationBlock: null }), mempoolReply(HASH, { published: 1 }), { ...mempoolReply(HASH), response: { hash: HASH } }, { ...mempoolReply(HASH), result: 400 }])
     assert.equal(classifyStorageWriteSubmission(reply, HASH), 'unknown', JSON.stringify(reply));
-  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { hash: HASH }, require_reply: false, extra: null }, HASH), 'accepted');
-  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { message: 'Transaction relayed to validators' }, require_reply: false, extra: { confirmationBlock: 1 } }, HASH), 'accepted');
+  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { hash: HASH }, require_reply: false, extra: null }, HASH), 'unknown');
+  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { message: 'Transaction relayed to validators' }, require_reply: false, extra: { confirmationBlock: 1 } }, HASH), 'unknown');
 });
 
 test('the refusal of a node that is not a staked validator is its own definite answer, never an acceptance', () => {

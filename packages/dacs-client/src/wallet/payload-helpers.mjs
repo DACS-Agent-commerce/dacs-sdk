@@ -55,3 +55,15 @@ export function storageConfirmationShapeMatches(data) {
     && (data.gas_operation == null || (hasKeys(data.gas_operation, ['fees'])
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
+
+export function broadcastTaken(answer, hash) {
+  const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+  const isBlockNumber = (value) => Number.isSafeInteger(value) && value >= 0;
+  if (!exactly(answer, ['result', 'response', 'require_reply', 'extra'])) return false;
+  const { extra } = answer;
+  return answer.result === 200 && answer.response === null && answer.require_reply === false
+    && exactly(extra, ['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'])
+    && isBlockNumber(extra.confirmationBlock) && isBlockNumber(extra.lastBlockNumber) && typeof extra.published === 'boolean'
+    && typeof hash === 'string' && extra.hash === hash && extra.disposition === 'mempool';
+}

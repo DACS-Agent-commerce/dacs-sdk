@@ -1,6 +1,7 @@
 // Rehosted native recovery assertions; no portal/browser or live wallet needed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
@@ -219,9 +220,20 @@ test('a mempool broadcast reply is accepted only when it names the hash that was
   {...reply,result:400},{...reply,require_reply:true},{...reply,response:{hash}},{...reply,response:{message:'Failed to add transaction to mempool'}},{...reply,unexpected:true}])
   assert.equal(classifyStorageWriteSubmission(answer,hash),'unknown',JSON.stringify(answer));
  assert.equal(classifyStorageWriteSubmission(reply,undefined),'unknown');
- // Both node 61b8e75 shapes keep their reading.
- assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'accepted');
- assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'accepted');
+ // Neither node 61b8e75 shape names a write in the node's pool.
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'unknown');
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'unknown');
+});
+test('both packages hold one definition of a taken write and the same storage write recovery',()=>{
+ const read=path=>readFileSync(new URL(path,import.meta.url),'utf8'),file='src/devnet-demo/storage-write-recovery.mjs';
+ const own=read(`../${file}`),client=read(`../../dacs-client/${file}`),wallet=read('../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs');
+ const definition=source=>source.match(/^function broadcastTaken\([\s\S]*?^\}$/m)?.[0];
+ assert.equal(typeof definition(own),'string');assert.equal(definition(own),definition(wallet));
+ assert.match(client,/^import \{ broadcastTaken \} from '\.\.\/wallet\/payload-helpers\.mjs';$/m);
+ // Beside that definition this copy has only the kit's check before a signature, and the import of it.
+ const kitCheck="{assertKitOperationAdmitted('storageWriteRpcSigner');return ",code=source=>source.split('\n').filter(line=>!/^(import|\/\/)/.test(line)).join('\n').replace(/\n{2,}/g,'\n');
+ assert.equal(own.split(kitCheck).length,2);
+ assert.equal(code(own.replace(definition(own),'').replace(kitCheck,'').replace(".toString('hex')}`;} : null;",".toString('hex')}` : null;")),code(client));
 });
 test('a node that is not a staked validator answers a definite refusal, never an acceptance',()=>{
  const hash='a'.repeat(64),reply=notValidatorReply();

@@ -1,6 +1,7 @@
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
 import { decodeDemosUnknownTransactionStatus } from '@kynesyslabs/dacs';
+import { broadcastTaken } from '../wallet/payload-helpers.mjs';
 
 export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
 
@@ -38,28 +39,11 @@ export function storageWriteIdentityMatches(block) {
 const blockNumber=value=>Number.isSafeInteger(value) && value>=0;
 
 export function classifyStorageWriteSubmission(answer, hash) {
-  const response=answer?.response;
-  const hashes=['hash','txHash'].filter(key=>Object.hasOwn(response ?? {},key));
-  const hashBound=rpcEnvelope(answer,200,null) && response!==null && typeof response==='object' && !Array.isArray(response)
-    && hashes.length>0 && Object.keys(response).length===hashes.length && hashes.every(key=>response[key]===hash);
-  // An older node that relays writes echoes no storage hash. Only its positively
-  // accepted relay reply qualifies without one; direct null replies and parked relays do not.
-  const relayAccepted=response?.message==='Transaction relayed to validators'
-    && Object.keys(response).length===1 && rpcEnvelope(answer,200,extra=>
-      extra!==null && typeof extra==='object' && !Array.isArray(extra)
-      && Object.keys(extra).length===1 && Object.hasOwn(extra,'confirmationBlock')
-      && Number.isSafeInteger(extra.confirmationBlock) && extra.confirmationBlock>=0);
-  // A current node admits the write to its own mempool and names the hash it took.
-  const mempoolAccepted=response===null && rpcEnvelope(answer,200,extra=>
-    exactFields(extra,['confirmationBlock','lastBlockNumber','published','hash','disposition'])
-    && extra.disposition==='mempool' && typeof hash==='string' && extra.hash===hash
-    && blockNumber(extra.confirmationBlock) && blockNumber(extra.lastBlockNumber) && typeof extra.published==='boolean');
   // In production mode a current node that is not a staked validator refuses
   // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
-    && exactFields(response,['message']) && typeof response.message==='string') return 'refused-not-validator';
-  return response?.success!==false
-    && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
+    && exactFields(answer.response,['message']) && typeof answer.response.message==='string') return 'refused-not-validator';
+  return broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
 const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)

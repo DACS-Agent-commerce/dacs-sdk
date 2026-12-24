@@ -8,7 +8,7 @@ import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
-import { assertReleased, domainPrefix, envelope, NUMBER, prove, rowsOf, STRANGER, usedNumber } from './helpers/used-number-node.mjs';
+import { assertReleased, BLOCK, domainPrefix, envelope, NUMBER, prove, rowsOf, STRANGER, usedNumber } from './helpers/used-number-node.mjs';
 
 const CHAIN_ID = 1, OTHER_CHAIN_ID = 2;
 const BARE = '', PREFIXED = domainPrefix(CHAIN_ID);
@@ -186,6 +186,24 @@ for (const write of Object.keys(WRITES)) {
     await assertHeld(world, node.hash, 'the network information cannot be read', 'upstream_unavailable');
     node.network = right;
     await assertReleased(c, tx, node.hash, 'the node names the chain id');
+  });
+
+  test(`${write} is finished only by its own signature's form, whatever form the node names now`, async (t) => {
+    const active = networkInfo(true, CHAIN_ID), { signatureDomain, ...otherForks } = active.forks;
+    const forms = {
+      'the form with a chain id since block 0': active,
+      'the form with a chain id since a block after the inclusion': { ...active, forks: { ...otherForks, signatureDomain: { ...signatureDomain, activationHeight: BLOCK + 1 } } },
+      'the form over the hash': networkInfo(false, CHAIN_ID),
+      'no form': { ...active, forks: otherForks },
+      'no forks': { chainId: CHAIN_ID },
+    };
+    for (const [name, info] of Object.entries(forms)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held, other: held === BARE ? PREFIXED : BARE }), { c, tx, node } = world, message = `held '${held}', the node names ${name}`;
+      node.network = envelope(200, info, null);
+      await assertHeld(world, node.hash, `${message}, the other in the other form`);
+      node.prefix = held;
+      await assertReleased(c, tx, node.hash, `${message}, both in one form`);
+    }
   });
 
   test(`${write} whose own signature does not verify is finished only by a transaction the wallet keeps`, async (t) => {

@@ -6,7 +6,7 @@
 import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
-import { storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
+import { broadcastTaken, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDemosNetworkBinder } from '../dacs/network-binding.mjs';
@@ -1665,7 +1665,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 throw error;
               }
               step(tx,'broadcast','complete',started);
-              const answered={ ...issued,stage:answer?.result === 200 ? 'broadcast-accepted' : 'broadcast-answered' };
+              const answered={ ...issued,stage:broadcastTaken(answer,tx.hash) ? 'broadcast-accepted' : 'broadcast-answered' };
               if(tx.content.type==='storageProgram') {
                 answered.storageWriteSubmission=classifyStorageWriteSubmission(answer,tx.hash);
                 answered.storageWriteSubmissionProfile=STORAGE_WRITE_SUBMISSION_PROFILE;
@@ -1676,8 +1676,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
             const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedDebitOs(tx.content.transaction_fee);
-            // A Listing CREATE the node accepted is followed by one more stop check, so a stop during its answer ends the run
-            // before readback; the acknowledgement stays recorded and the bytes are never sent again.
+            // A Listing CREATE the node answered with result 200 is followed by one more stop check, so a stop during its answer ends
+            // the run before readback; the acknowledgement stays recorded and the bytes are never sent again.
             const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
             const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
             return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
