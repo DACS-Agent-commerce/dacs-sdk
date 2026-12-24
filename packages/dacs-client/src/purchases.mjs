@@ -33,6 +33,7 @@
 // All approval and payment handoffs are held while the package's
 // purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
+import { OS_DENOMINATION_REQUIRED } from './dacs/os-denomination.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
@@ -759,6 +760,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const t = operation.terms;
     if (operation.status === 'payment_handoff') return readbackOnly(operation);
     if (operation.status !== 'approved') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (config.demAmountEncoding !== 'os-string') {
+      throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a payment for signing requires os-string');
+    }
     // A network fee over the host's ceiling saves, moves and offers nothing.
     // The seller receipt is checked against this same fee read below.
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
@@ -1993,6 +1997,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The release uses the payment nonce, so it replaces the payment in the total.
       // The release transfer is a paid write: over the host's ceiling cancel refuses with the purchase left as it was.
       const release = async (reason) => {
+        if (config.demAmountEncoding !== 'os-string') {
+          throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a release transfer for signing requires os-string');
+        }
         await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         return open(reason);
       };

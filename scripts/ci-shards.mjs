@@ -434,6 +434,7 @@ export const WEIGHTS = {
     "test/completion-receipt-profile.test.mjs": 1,
     "test/composed-purchase-recovery.test.mjs": 252,
     "test/composed-store-reopen.test.mjs": 1,
+    "test/config-dem-amount-encoding.test.mjs": 1,
     "test/config-nonce-slot-proof.test.mjs": 1,
     "test/create-storage-reserve.test.mjs": 31,
     "test/d11-deadline-watch.test.mjs": 1,
