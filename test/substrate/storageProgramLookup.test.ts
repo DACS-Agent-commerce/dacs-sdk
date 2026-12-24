@@ -1,0 +1,239 @@
+import { describe, expect, it } from "vitest";
+import { resolveOwnedStorageProgram } from "../../src/substrate/index.js";
+
+const LOGICAL = "dacs3:agreement:01M5YKPJG0248H248H248H248H";
+const NAME = "dacs3%3Aagreement%3A01M5YKPJG0248H248H248H248H";
+const OWNER = `0x${"ab".repeat(32)}`;
+const OTHER = `0x${"cd".repeat(32)}`;
+const addr = (n: number): string => `stor-${n.toString(16).padStart(40, "0")}`;
+const row = (storageAddress: string, programName = NAME) => ({
+  storageAddress,
+  programName,
+  encoding: "json",
+  sizeBytes: 128,
+  storageLocation: "onchain",
+  createdAt: "2026-10-27T07:22:35.373Z",
+  updatedAt: "2026-10-27T07:22:35.373Z",
+});
+const ownProgram = (storageAddress: string, overrides: Record<string, unknown> = {}) => ({
+  success: true,
+  storageAddress,
+  owner: OWNER,
+  programName: NAME,
+  data: { ok: true },
+  metadata: { logicalAddress: LOGICAL },
+  ...overrides,
+});
+
+describe("resolveOwnedStorageProgram", () => {
+  it("reads known addresses before the list and keeps a known own record across list or foreign failures", async () => {
+    const ownAddr = addr(1);
+    const foreignAddr = addr(2);
+    const order: string[] = [];
+
+    const cases = [
+      {
+        label: "list throws",
+        readListPage: async () => {
+          order.push("list");
+          throw new Error("list unavailable");
+        },
+        readProgram: async (a: string) => {
+          order.push(`program:${a}`);
+          return ownProgram(ownAddr);
+        },
+      },
+      {
+        label: "page of 51 rows",
+        readListPage: async () => Array.from({ length: 51 }, (_, i) => row(addr(i + 10))),
+        readProgram: async () => ownProgram(ownAddr),
+      },
+      {
+        label: "malformed row",
+        readListPage: async () => [{ storageAddress: "not-a-stor", programName: 7 }],
+        readProgram: async () => ownProgram(ownAddr),
+      },
+      {
+        label: "unreadable foreign program",
+        readListPage: async (offset: number) => (offset === 0 ? [row(foreignAddr), row(ownAddr)] : []),
+        readProgram: async (a: string) => {
+          if (a === ownAddr) return ownProgram(ownAddr);
+          throw new Error("500");
+        },
+      },
+      {
+        label: "400 foreign rows (8 full pages)",
+        readListPage: async (offset: number, limit: number) =>
+          Array.from({ length: limit }, (_, i) => row(addr(offset + i + 100))),
+        readProgram: async () => ownProgram(ownAddr),
+      },
+    ];
+
+    for (const c of cases) {
+      order.length = 0;
+      const result = await resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses: [ownAddr],
+        readListPage: c.readListPage,
+        readProgram: c.readProgram,
+      });
+      expect(result, c.label).toEqual({ status: "present", program: ownProgram(ownAddr), source: "known" });
+      if (c.label === "list throws") {
+        expect(order).toEqual([`program:${ownAddr}`, "list"]);
+      }
+    }
+  });
+
+  it("checks exact owner before name, data, metadata and size, skipping foreign programs and proving absence", async () => {
+    const sizeChecked: string[] = [];
+    const foreigns: Array<[string, Record<string, unknown>]> = [
+      ["missing data", { success: true, storageAddress: addr(1), owner: OTHER, programName: NAME, metadata: {} }],
+      ["missing metadata", { success: true, storageAddress: addr(2), owner: OTHER, programName: NAME, data: {} }],
+      ["wrong programName", { success: true, storageAddress: addr(3), owner: OTHER, programName: "other", data: {}, metadata: {} }],
+      ["huge data", { success: true, storageAddress: addr(4), owner: OTHER, programName: NAME, data: { big: "x".repeat(200_000) }, metadata: {} }],
+    ];
+    const map = new Map(foreigns.map(([, p]) => [p.storageAddress as string, p]));
+    const rows = [...map.keys()].map((a) => row(a));
+
+    const result = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      readListPage: async (offset) => (offset === 0 ? rows : []),
+      readProgram: async (a) => map.get(a),
+      validateOwnProgram: (p) => {
+        sizeChecked.push(p.storageAddress as string);
+      },
+    });
+    expect(result).toEqual({ status: "absent" });
+    expect(sizeChecked).toEqual([]);
+  });
+
+  it("treats non-canonical or missing owners as unreadable, never as foreign absence", async () => {
+    const badOwners: unknown[] = [
+      undefined,
+      null,
+      123,
+      `0x${"AA".repeat(32)}`,
+      "22".repeat(32),
+      `0x${OWNER.slice(2).toUpperCase()}`,
+      OWNER.slice(2),
+      `0X${OWNER.slice(2)}`,
+    ];
+    for (const badOwner of badOwners) {
+      const a = addr(9);
+      const reply: Record<string, unknown> = {
+        success: true,
+        storageAddress: a,
+        programName: NAME,
+        data: {},
+        metadata: { logicalAddress: LOGICAL },
+      };
+      if (badOwner !== undefined) reply.owner = badOwner;
+      const result = await resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        readListPage: async (offset) => (offset === 0 ? [row(a)] : []),
+        readProgram: async () => reply,
+      });
+      expect(result, String(badOwner)).toEqual({
+        status: "indeterminate",
+        reason: "program-unreadable",
+        address: a,
+      });
+    }
+  });
+
+  it("finds an own record from the list even when other indexed rows are unreadable", async () => {
+    const badAddr = addr(1);
+    const ownAddr = addr(2);
+    const result = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      readListPage: async (offset) => (offset === 0 ? [row(badAddr), row(ownAddr)] : []),
+      readProgram: async (a) => {
+        if (a === badAddr) throw new Error("over byte limit");
+        return ownProgram(ownAddr);
+      },
+    });
+    expect(result).toEqual({ status: "present", program: ownProgram(ownAddr), source: "index" });
+  });
+
+  it("refuses two owned programs with and without a known address, and never skips an invalid own program", async () => {
+    const a1 = addr(1);
+    const a2 = addr(2);
+    for (const knownAddresses of [[a1], []]) {
+      const res = await resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses,
+        readListPage: async (offset) => (offset === 0 ? [row(a2), row(a1)] : []),
+        readProgram: async (a) => ownProgram(a),
+      });
+      expect(res).toEqual({ status: "multiple-owned", addresses: knownAddresses.length ? [a1, a2] : [a2, a1] });
+    }
+
+    const wrongName = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      readListPage: async (offset) => (offset === 0 ? [row(a1)] : []),
+      readProgram: async () => ownProgram(a1, { programName: "wrong" }),
+    });
+    expect(wrongName).toEqual({ status: "invalid", reason: "program-name-mismatch", address: a1 });
+
+    const wrongLogical = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      readListPage: async (offset) => (offset === 0 ? [row(a1)] : []),
+      readProgram: async () => ownProgram(a1, { metadata: { logicalAddress: "dacs3:other" } }),
+    });
+    expect(wrongLogical).toEqual({ status: "invalid", reason: "logical-address-mismatch", address: a1 });
+
+    const brokenData = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      readListPage: async (offset) => (offset === 0 ? [row(a1)] : []),
+      readProgram: async () => ownProgram(a1, { data: "not-object" }),
+    });
+    expect(brokenData).toEqual({ status: "invalid", reason: "program-payload-malformed", address: a1 });
+  });
+
+  it("enforces maxIndexedCandidates and propagates caller cancellation even after a known own record is found", async () => {
+    const overBudget = await resolveOwnedStorageProgram({
+      logicalAddress: LOGICAL,
+      programName: NAME,
+      expectedOwner: OWNER,
+      maxIndexedCandidates: 32,
+      readListPage: async () => Array.from({ length: 33 }, (_, i) => row(addr(i + 1))),
+      readProgram: async () => {
+        throw new Error("should not read candidates past budget");
+      },
+    });
+    expect(overBudget).toEqual({ status: "indeterminate", reason: "list-candidate-limit" });
+
+    const controller = new AbortController();
+    const cancelReason = new Error("caller-cancelled");
+    await expect(
+      resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses: [addr(1)],
+        cancelSignal: controller.signal,
+        readListPage: async () => {
+          controller.abort(cancelReason);
+          throw cancelReason;
+        },
+        readProgram: async () => ownProgram(addr(1)),
+      }),
+    ).rejects.toBe(cancelReason);
+  });
+});
