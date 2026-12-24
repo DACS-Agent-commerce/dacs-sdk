@@ -23,7 +23,7 @@ const NOW = Date.UTC(2030, 0, 1), HASH = 'a'.repeat(64), IDENTITY = 'f'.repeat(6
 const PAYER = '0x' + 'b'.repeat(64), PAYEE = '0x' + 'c'.repeat(64);
 const diagnostics = ['status', 'portalOperation', 'portalEvidence', 'verifyDeal'];
 const readers = ['network', 'pinnedIdentity', 'networkIdentity', 'observePassiveTransfer'];
-const passive = ['assertBuyerAccess', 'supportsMode', 'readIssued', 'readIssuedPayment', 'observeReportedPayment', 'assertSellerReceiptReservation', 'readRetainedNativePaymentLane'];
+const passive = ['assertBuyerAccess', 'supportsMode', 'readIssued', 'readIssuedPayment', 'observeReportedPayment', 'assertSellerReceiptReservation', 'readRetainedNativePaymentLane', 'readClaimedCreate'];
 const beforeHandoff = ['agreement_pending', 'awaiting_approval', 'approved'];
 const codes = ['purchase_store_persistent_attachment', 'purchase_store_unsupported_attachment',
   'purchase_store_unsupported_journal_mode', 'purchase_store_unsupported_synchronous',

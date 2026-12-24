@@ -10,6 +10,7 @@ import { resumeRequired } from './explicit-resume.mjs';
 import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
 import { isPendingPaymentAnswer } from './seller-agent.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
+import { isPaymentInProgress } from './seller-payment-dispatch.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
 // The command answer wraps the Base answer as the canonical `{"request":<request>,"result":{"answer":<answer>}}`: 33 bytes of fixed
@@ -45,7 +46,7 @@ const runBase = ({ run }) => run();
  * The payment's `afterEffect` answers a command for the job's own retained payment claim, while `agent.paymentWithheldNeverInvoked(jobId)`
  * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
  * cause: 'explicit_resume_required' }` and the retained resume scope, when the Base answer is not final; any other Base answer,
- * including the live-attempt refusal seller_effect_pending (503), is kept as it is.
+ * including the one that the payment is still in progress, is kept as it is.
  * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
  * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
  * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
@@ -77,11 +78,12 @@ export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSi
   // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, or a 200 whose payment is not final.
   const withheldCreate = (outcome) => {
     if (outcome.status !== 200 && outcome.status !== 503) return false;
-    try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer)
+    // A payment that is still running may be between its CREATE's signature and its broadcast, which the journal reads as withheld.
+    try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer) && !isPaymentInProgress(answer)
       : answer?.error === 'operation_uncertain' || (answer?.error === 'seller_stopped' && answer?.cause === 'explicit_resume_required'); } catch { return false; }
   };
   // The job's own retained claim answers the closed seller_stopped refusal while its Deliverable CREATE is withheld and never
-  // broadcast, with the retained resume scope; any other Base answer, including seller_effect_pending and another claim's, stays as it is.
+  // broadcast, with the retained resume scope; any other Base answer, including a payment in progress and another claim's, stays as it is.
   const paymentAnswer = async (hookCtx, outcome) => {
     if (!withheldCreate(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
         || !agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload)) return pointAnswer(payments)(hookCtx, outcome);

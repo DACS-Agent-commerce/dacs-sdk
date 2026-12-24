@@ -29,6 +29,11 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   const saveStep = (row, patch, event, data) => ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch, ...nextProgress(row) } }, event, data });
   // The saved claim's data, or null when this CREATE was never claimed. The event is saved with the row's walletAnchorClaimed mark.
   const claimOf = (row) => ops.history(row.id).find((event) => event.type === CREATE_CLAIMED)?.data ?? null;
+  // The same for a passive read: only where the row carries that mark and exactly one claim is saved, else null.
+  const soleClaimOf = (row) => {
+    const claims = row.state.protocol?.walletAnchorClaimed === true ? ops.history(row.id).filter((event) => event.type === CREATE_CLAIMED) : [];
+    return claims.length === 1 ? claims[0].data : null;
+  };
 
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
   // purchase must still be able to ask: open, inside its approval window and never claimed before. A claim is never taken back:
@@ -103,5 +108,5 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
     });
   }
 
-  return { claimOf, claim, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed };
+  return { claimOf, soleClaimOf, claim, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed };
 }

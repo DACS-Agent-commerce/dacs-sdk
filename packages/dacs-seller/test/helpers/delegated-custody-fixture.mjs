@@ -123,7 +123,7 @@ const seamedHost = (sessionsUrl, commandUrl) => (source) => {
     .replace(`'${SESSIONS_MODULE}'`, `'${sessionsUrl}'`)
     .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))')
     .replace('bootstrap: stages.bootstrap, signer', 'bootstrap: testBootstrap(stages.bootstrap), signer')
-    .replace('createSellerHttpHandler(agent, {', 'testHandler(agent, {');
+    .replace('createSellerHttpHandler(agent, {', 'testHandler(effectBoundary, agent, {');
   if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, commandUrl, 'testDelegatedCommand(', 'testEndpointProof(', 'testSweepBarrier(', 'testBootstrap(', 'testHandler(']
     .every((seam) => replaced.includes(seam))) {
     throw new Error('TEST the host seams no longer match host.mjs');
@@ -134,7 +134,7 @@ const testCapabilities = (store) => globalThis[Symbol.for('TEST-host-seams')].te
 const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRoutes(createDelegatedSessionRoutes(globalThis[Symbol.for('TEST-host-seams')].testRouteOptions(options)));
 const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);
 const testBootstrap = (bootstrap) => globalThis[Symbol.for('TEST-host-seams')].testBootstrap(bootstrap);
-const testHandler = (agent, options) => createSellerHttpHandler(agent, globalThis[Symbol.for('TEST-host-seams')].testHandlerOptions(agent, options));
+const testHandler = (boundary, agent, options) => createSellerHttpHandler(agent, globalThis[Symbol.for('TEST-host-seams')].testHandlerOptions(agent, options, boundary));
 const testDelegatedCommand = (options) => globalThis[Symbol.for('TEST-host-seams')].testDelegatedCommand(createDelegatedCommand, options);
 const testEndpointProof = (options) => globalThis[Symbol.for('TEST-host-seams')].testEndpointProof(createSellerEndpointProof, options);\n${replaced}`;
 };
@@ -155,7 +155,7 @@ export async function seamedSellerHost(t, wrap = {}) {
     testVerify: (verify, ...args) => (wrap.verify === undefined ? verify(...args) : wrap.verify(verify, ...args)),
     testRoutes: (built) => { routes.push(built); return built; },
     testBootstrap: (scopes) => wrap.bootstrap?.(scopes) ?? scopes,
-    testHandlerOptions: (agent, handlerOptions) => wrap.handlerOptions?.(agent, handlerOptions) ?? handlerOptions,
+    testHandlerOptions: (agent, handlerOptions, boundary) => wrap.handlerOptions?.(agent, handlerOptions, boundary) ?? handlerOptions,
     testDelegatedCommand: (create, commandOptions) => (wrap.delegatedCommand === undefined ? create(commandOptions) : wrap.delegatedCommand(create, commandOptions)),
     testEndpointProof: (create, proofOptions) => (wrap.endpointProof === undefined ? create(proofOptions) : wrap.endpointProof(create, proofOptions)),
     testSweepBarrier: (run) => (wrap.sweep === undefined ? run() : wrap.sweep(run)) };

@@ -1045,15 +1045,61 @@ const MATRIX_KINDS = Object.freeze({
       return { answer: job.commitOnWire({ lapse: false, lifetimeMs: d + lifetimeMargin, onSigned: ({ expiresAt }) => { endsAt = expiresAt; } }), endsAt: () => endsAt };
     } };
   } },
-  deliverable: { purchases: 1, artifactKind: 'Deliverable', lapseCode: 'peer_delegation_expired', repeatAdopts: true, goesOnAfterStop: true, build: async (world) => {
+  deliverable: { purchases: 1, artifactKind: 'Deliverable', repeatAdopts: true, goesOnAfterStop: true, build: async (world) => {
     const [job] = world.jobs, txHash = await job.pay();
-    return { address: `dacs4:deliverable:${job.jobId}`, startAfter: world.evidenceAddress(job.jobId), send: () => job.claimOnWire(txHash, { lapse: false }),
+    return { txHash, address: `dacs4:deliverable:${job.jobId}`, startAfter: world.evidenceAddress(job.jobId), send: () => job.claimOnWire(txHash, { lapse: false }),
       retry: () => job.claimOnWire(txHash), lapsing: (d) => {
       const endsAt = world.clock() + d + delegationMargin;
-      return { answer: job.claimOnWire(txHash, { delegated: true, lapse: false, lifetimeMs: d + lifetimeMargin, delegationEndsAt: endsAt }), endsAt: () => endsAt };
+      return { answer: job.sign(txHash, { delegated: true, lapse: false, lifetimeMs: d + lifetimeMargin, delegationEndsAt: endsAt }).then((request) => job.post(request)), endsAt: () => endsAt };
     } };
   } },
 });
+// A payment the seller accepted outlasts its request and the delegation behind it: its Deliverable is signed and sent once. Nothing is
+// signed for the lapsed request (its `answer` came unsigned), and the buyer's next request reads the stored result.
+async function deliveredPastItsRequest(world, create, answer) {
+  assert.deepEqual([answer.status, answer.body.error, answer.header], [408, 'peer_expired', null]);
+  assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+  assert.equal((await anchorReads(world, create.address)).row.stage, 'verified');
+  const next = await create.retry();
+  assert.deepEqual([next.status, next.body.status, next.body.delivery.status], [200, 'payment-evidenced', 'delivery-ready']);
+  assert.deepEqual(effectsAt(world, create.address), [1, 1, 1], 'the next request signs and sends nothing');
+}
+// A payment the node does not show as executed is not accepted, so its order ends with its request: nothing is signed or sent for the
+// order, neither its payment evidence nor its Deliverable. Once the node shows the payment, the buyer's next request is served, once.
+const NOT_PAID = [['still pending', { state: 'pending', checkedThroughBlock: 99 }], ['not found', { state: 'not-found' }]];
+async function unpaidPastItsRequest(t, fresh) {
+  for (const [what, status] of NOT_PAID) await t.test(what, async (t) => {
+    const { world, create } = await fresh(t), addresses = [create.startAfter, create.address], reply = world.node.reply;
+    const callOf = (row) => row.body?.params?.[0], readsPayment = (row) => callOf(row)?.data?.hash === create.txHash;
+    let paid = false;
+    // The order's first CREATE lands in a block after the payment was shown, at a whole second as blocks have it.
+    const lands = (row) => {
+      if (!paid || callOf(row)?.extra !== 'broadcastTx' || world.node.blockAt !== undefined) return;
+      world.advanceHost(1000 - (world.clock() % 1000));
+      world.node.blockAt = world.clock();
+    };
+    world.node.reply = async (row) => {
+      lands(row);
+      const answer = await reply(row);
+      if (paid || !readsPayment(row)) return answer;
+      return jsonResponse({ result: 200, response: callOf(row).message === 'getTransactionStatus' ? status : null, require_reply: false, extra: null });
+    };
+    const hold = world.holdNext(readsPayment), { answer, endsAt } = create.lapsing(0);
+    await hold.reached;
+    await world.lapseAcross(hold, endsAt());
+    const result = await answer;
+    assert.deepEqual([result.status, result.body, result.header], [408, { error: 'peer_expired', message: 'peer_expired' }, null], 'the refusal names no result');
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[0, 0, 0], [0, 0, 0]], 'nothing signed or sent for an order not proven paid');
+    assert.equal((await anchorReads(world, create.address)).row, null, 'no intent for its Deliverable');
+    const unpaid = await create.retry();
+    assert.deepEqual([unpaid.status, unpaid.body.status], [200, 'indeterminate']);
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[0, 0, 0], [0, 0, 0]], 'the same for a new request while the payment is not shown');
+    paid = true;
+    const next = await create.retry();
+    assert.deepEqual([next.status, next.body.status, next.body.delivery?.status], [200, 'payment-evidenced', 'delivery-ready']);
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[1, 1, 1], [1, 1, 1]], 'one of each once the payment is shown');
+  });
+}
 
 // The anchor's row for `address`, the packaged wallet's retained signed rows for it and its resend slots, read on a second handle.
 async function anchorReads(world, address) {
@@ -1146,8 +1192,10 @@ async function createLaneMatrix(t) {
       const { world, create } = await fresh(t);
       const hold = world.holdNext(cut(create, 'signature', pairs.signature)), { answer, endsAt } = create.lapsing(reach.signature);
       await hold.reached;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
       await world.lapseAcross(hold, endsAt());
       const result = await answer;
+      if (kind.artifactKind === 'Deliverable') return deliveredPastItsRequest(world, create, result);
       assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
       assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
       unsignedRow((await anchorReads(world, create.address)).row, kind.lapseCode);
@@ -1157,13 +1205,16 @@ async function createLaneMatrix(t) {
       const { world, create } = await fresh(t);
       const hold = world.holdNext(cut(create, 'nonce')), { answer, endsAt } = create.lapsing(reach.nonce);
       await hold.reached;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
       await world.lapseAcross(hold, endsAt());
       const result = await answer;
+      if (kind.artifactKind === 'Deliverable') return deliveredPastItsRequest(world, create, result);
       assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
       assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
       assert.deepEqual(await anchorReads(world, create.address), { row: null, wallet: [], recovery: {} }, 'no intent and no wallet record');
       assert.deepEqual(world.writeApprovals(create.address), [], 'nothing was asked for the CREATE');
     });
+    if (kind.artifactKind === 'Deliverable') await t.test(`${name}: the request of an order not yet proven paid lapses while its payment is read: nothing is signed`, (t) => unpaidPastItsRequest(t, fresh));
     await t.test(`${name}: a stop before the broadcast leaves the signed CREATE retained, never sent, and sent by no later request`, (t) => stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }));
   }
 }

@@ -215,6 +215,7 @@ context requires the SDK journal before readiness.
 | Envelope header | at most 4,096 base64url characters |
 | Explicit-resume header (`x-dacs-seller-resume`) | at most 4,096 base64url characters, checked before decoding; its `expiresAt` is after the verifier's clock and at most 60 s ahead of it, and at most 30 s ahead of the signer's clock |
 | Explicit-resume scope pointer (`x-dacs-explicit-resume-scope`, command path only) | at most 4,096 base64url characters, one copy; see "Resuming a delegated payment" |
+| Lookup header (`x-dacs-replay-only`, command path only) | the value `1`, one copy; see "Looking up a delegated payment" |
 | Seller session delegation | at most 24 h (`expiresAt - notBefore`) |
 | Discovery document | at most 16 KiB, valid at most 10 minutes (new) |
 
@@ -462,12 +463,26 @@ below):
    `peer_request_replayed`. `listWireNonceKeys(journal)` lists every nonce key,
    those no attempt follows included, and refuses a corrupt or too large journal.
 
+   `resumeAcceptedRequest(journal, request, now)` lets a seller continue, with
+   nobody asking, an effect request it accepted and kept. It answers null unless
+   the latest attempt is this request's, or the seller's own for it, and has
+   ended with no outcome or run out its lease at `now`. Its `reserve()` takes the
+   next attempt under a nonce derived from the request and the attempt number, so
+   two continuations take one attempt, and returns a `recover` effect. Once half
+   of `MAX_EFFECT_ATTEMPTS` ran out their lease it answers null: the rest is kept
+   for the buyer's requests.
+
    While an attempt's lease (60 s by default) is live, another request for
    the operation is `seller_effect_pending` (503). The refused request's nonce
    key is already recorded, so sending the same signed request again while it is
    unexpired is `peer_request_replayed` (409); once it has expired it is
    `peer_expired` (408). To try again, the buyer signs a new request
-   with a new nonce. Once the
+   with a new nonce. A delegated payment command that meets the job's live
+   attempt for the same transaction and payer is answered `held` with
+   `payment_in_progress` (200) instead. A payment's expiry and its
+   delegation's end decide only whether it is reserved: the reserved
+   payment's work is stopped by its lease and ownership, never by its
+   age. Once the
    effect's own write is durable, the handler records its outcome with
    `completeWireEffect(journal, effect, { status, text })`. The outcome is
    kept once (a different one is `seller_effect_conflict`). The text must be
@@ -630,15 +645,18 @@ expiry, and the suspended command's payment body:
 - Sent before the suspension is saved, or naming another CREATE, route or
   body, or while another resume runs, it is refused `session_scope_refused`
   (403) with nothing dispatched. An unscoped payment command sent while the
-  first one still runs is refused `seller_effect_pending` (503) as any
-  request is while an earlier attempt is open; it is a plain answer, never a
+  first one still runs is answered that the payment is in progress (200,
+  `held` with `payment_in_progress`); it is a plain answer, never a
   suspension, and no later resume can name it.
 - It can be sent while the delegated capability is live (at most 10 minutes
   after bootstrap). After that the capability gate refuses it
   (`seller_session_capability_expired`) and the CREATE stays withheld.
-- A resume refused again before its broadcast (send approval, its own
-  expiry, credit or job hold) answers the same signed 503 and sends nothing.
-  A new request ID may resume again.
+- A resume refused again before its broadcast (send approval, credit or job
+  hold) answers the same signed 503 and sends nothing. A new request ID may
+  resume again.
+- A resume whose request expires after it was accepted goes on. Nothing is
+  signed for the expired request: its command is refused `peer_expired`
+  (408), unsigned.
 - A call under a stored request ID whose pointer is absent, different or
   newly added is refused `explicit_resume_mismatch` (409). The suspended
   command's own ID replays its signed 503 with or without a pointer.
@@ -651,6 +669,26 @@ expiry, and the suspended command's payment body:
   command answers the signed 503 `explicit_resume_required` again and holds
   the CREATE for a further explicit resume. Nothing is signed or sent a
   second time.
+
+### Looking up a delegated payment
+
+A payment command sent with `x-dacs-replay-only: 1` asks only for what the
+seller stored for it. It is the exact command the buyer sent during its
+session, with the same request ID and body, and it is also answered after the
+session, its capability or the buyer's delegation ended. Every other check of a
+command still applies. Its signed answer is one of:
+
+- the payment's stored result, whichever command brought it;
+- the stored refusal of this command;
+- 200 `held` with `payment_in_progress` while the payment runs.
+
+A lookup accepts no payment, signs and sends no transaction and writes nothing.
+The answer is signed again for the archived request, so the buyer can verify it
+although that request has expired. A command the seller has no record of is
+refused unsigned: 503 `operation_uncertain`, or 408 `seller_session_expired`
+after the session. A lookup on another route or beside a resume pointer is
+refused `session_scope_refused` (403), any other value of the header 400
+`bad_request`, and a repeated header 400 `duplicate_header`.
 
 ## Discovery document and endpoint proof (new)
 

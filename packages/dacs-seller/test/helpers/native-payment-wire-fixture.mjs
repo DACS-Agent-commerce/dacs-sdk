@@ -75,6 +75,7 @@ let jobSequence = 0;
  *
  * `faults.walletSignature`, `faults.walletBroadcast` and `faults.responseSignature` each fail that many next steps
  * (the wallet faults fail before the step, so nothing is signed or sent). `hold(point)` stops the seller after that step until `release()`.
+ * The wallet journal gives a wallet call 10 seconds; `walletTimeoutMs` sets another limit, for a hold of a wallet step that lasts longer.
  *
  * What the seller really did: `counts` (evidence, wallet, broadcast and response signatures, plus `resends` of an accepted CREATE the node
  * does not show yet and the `rpcSignatures` that authenticated each resend), `evidenceCreates`, `deliverableWrites`,
@@ -178,7 +179,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
-  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature` and `walletBroadcast`.
+  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature`, `walletSend`
+  // (before the node receives anything), `walletBroadcast` and `deliverableBlock`.
   const holds = new Map();
   const hold = (point) => {
     const held = {};
@@ -283,10 +285,13 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(sellerKey.address), require_reply: false, extra: null });
     anchors.source.binding = async ({ hash }) => ({ disposition: node.hasTransaction(hash) ? 'included' : 'absent' });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
+    if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
       node.apply(signed);
+      if (signed.content.data[1].metadata.artifactKind === 'Deliverable') await holdHere('deliverableBlock');
+      await node.committed(signed.hash);
       const { metadata, data } = signed.content.data[1];
       if (metadata.artifactKind === 'FinalityCommitmentRecord') {
         const included = node.inclusion(signed.hash);
@@ -311,6 +316,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   node.script.onRead = ({ message, hash }) => steps.push({ step: message, hash, locks: lockedJobs() });
   const walletDirectory = walletSession !== null ? null : directories?.wallet ?? realpathSync(mkdtempSync(join(tmpdir(), 'TEST-native-payment-wallet-')));
   const openWallet = () => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, 'wallet-journal.sqlite'),
+    ...(worldOptions.walletTimeoutMs ? { readTimeoutMs: worldOptions.walletTimeoutMs } : {}),
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
       onEvent('workSaved');
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
@@ -329,7 +335,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       onEvent('evidenceSigned');
       // A broadcast that fails before the node receives anything: the signed CREATE stays in the wallet journal.
       if (faults.walletBroadcast > 0) { faults.walletBroadcast--; throw new Error('TEST wallet broadcast failed'); }
+      await holdHere('walletSend');
       if (JSON.parse(signedTransaction).hash === txHash) node.receive(signedTransaction);
+      // While the node makes timed blocks the send returns once the CREATE is in one, so one payment run waits for its evidence.
+      await node.included(txHash);
       await holdHere('walletBroadcast');
     },
     readNetworkInfo: readInactiveForkNetworkInfo });
@@ -608,6 +617,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),
+    /** Saves the job's payment work as an earlier version did, without `field`; the host starts again after it. */
+    workWithout: (p, field) => inDurableState((state) => state.withJob(p.jobId, (session) => { delete session.nativeEvidenceWork[field]; state.saveSession(session); })),
     /** Another payment phase of the job claims the transfer's settlement too, so the job loses its settlement credit. */
     withdrawCredit: (p) => inDurableState((state) => state.withJob(p.jobId, (session) =>
       state.bindSettlement(session.nativeEvidenceWork.intake.settlementId, p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex + 1 }))),
