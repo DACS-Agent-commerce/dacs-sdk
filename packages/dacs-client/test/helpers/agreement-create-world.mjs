@@ -46,7 +46,7 @@ function signedAgreement(buyer, seller, jobId) {
 
 /**
  * Builds the world. `host.answer(request)` is the host's answer to the CREATE question: `true` gives the permit. `wallet.outcome` is
- * `'answers'` or `'lost'` (the node took the CREATE, the answer never came). `clock.skewMs` moves the service clock alone and
+ * `'answers'`, `'lost'` (the node took the CREATE, the answer never came) or `'refuses'` (over the fee limit, before it signs). `clock.skewMs` moves the service clock alone and
  * `stop.on` stops the host. `bridgeFor` replaces the packaged wallet bridge; with `serviceBridge` the service builds its own, with no host
  * callback. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
  * `at(point)` runs at each named point of a CREATE: handoff, signed, confirm-started, lane-record, broadcast (the node took it) and accepted.
@@ -83,6 +83,7 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     request: async ({ params: [approved] }) => {
       world.wallet.requests += 1;
       await world.at?.('handoff');
+      if (world.wallet.outcome === 'refuses') return { success: false, error: { code: 'write-fee-cap' } };
       const signedTransaction = signCreate(approved.transaction.content), { hash, content } = signedTransaction, bytes = Buffer.from(JSON.stringify(signedTransaction)), history = createEffectHistory({ journal: open.file });
       const pass = { operationId: `TEST-${hash}`, lane: nativeWalletLaneKey(expected, buyer.address), kind: 'create', paidWrite: true, debitOs: '0', pinVersion: expected.pinVersion, artifactHash: sha256Hex(bytes), passId: 'p1' };
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }

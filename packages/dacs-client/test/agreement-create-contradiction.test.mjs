@@ -52,6 +52,33 @@ for (const [name, step, plan, status, outcome] of [
   });
 }
 
+for (const [name, read] of [
+  ['fails', async () => { throw new Error('TEST the read fails'); }],
+  ['finds nothing', async () => ({ status: 'indeterminate', code: 'indeterminate' })],
+  ['has no answer', async () => undefined],
+]) {
+  test(`a seller refusal is followed by one read of the claimed CREATE; when that read ${name}, the purchase stays open`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost), before = effects(w.spent()), real = createPathOf(w.packagedBridge());
+    let reads = 0;
+    w.w.bridgeFor = () => registerCreatePath({}, { ...real, anchor: () => assert.fail('a claimed CREATE is never asked for again'), observe: () => { reads += 1; return read(); } });
+    w.seller.says = 'a refusal';
+    await w.recheck(id);
+    assert.deepEqual([reads, w.row(id).status, last(w, id).outcome, effects(w.spent())], [1, PENDING, 'indeterminate', before]);
+    assert.match(last(w, id).reason, /the seller refuses this Agreement/);
+    assert.notEqual((await w.planOf(id)).stage, 'verified');
+  });
+}
+
+for (const says of CONTRADICTIONS) {
+  test(`after a wallet refusal that proves the CREATE was never signed, ${says} ends the purchase as refused`, async (t) => {
+    const w = scriptedSellerWorld(t, { serviceBridge: true }), id = await w.leaveBehind(() => { w.wallet.outcome = 'refuses'; }), before = effects(w.spent());
+    assert.deepEqual([w.row(id).status, w.row(id).state.protocol.walletAnchorClaimed, (await w.planOf(id)).stage], [PENDING, true, 'denied-unsigned']);
+    w.seller.says = says;
+    await w.recheck(id);
+    assert.deepEqual([w.row(id).status, last(w, id).outcome, w.row(id).state.protocol.stage, effects(w.spent())], ['agreement_rejected', 'rejected', 'agreement-rejected', before]);
+  });
+}
+
 for (const says of CONTRADICTIONS) {
   test(`with its CREATE on the chain, ${says} keeps the outcome unknown; the Agreement is found once the seller answers with the proposal`, async (t) => {
     const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost), before = effects(w.spent());
@@ -64,6 +91,24 @@ for (const says of CONTRADICTIONS) {
     w.seller.says = 'the proposal';
     await w.recheck(id);
     assert.deepEqual([w.row(id).status, w.row(id).state.protocol.stage, (await w.planOf(id)).stage, effects(w.spent())], [PENDING, 'agreement-anchored', 'verified', before]);
+  });
+
+  test(`with its CREATE on the chain, the re-check that meets ${says} frees the wallet, and the purchase goes no further`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await w.leaveBehind(sentAndLost);
+    w.seller.says = says;
+    const asks = async () => { const { asked } = w.spent(); await w.recheck(id); return w.spent().asked - asked; };
+    const hidden = await asks(), before = w.spent();
+    w.node.hidden = false;
+    assert.equal(await asks(), hidden, 'the read adds no seller request');
+    const { status, state: { protocol } } = w.row(id);
+    assert.deepEqual([status, last(w, id).outcome, protocol.stage, protocol.agreement, protocol.commitment, (await w.planOf(id)).stage],
+      [PENDING, 'indeterminate', 'agreement-signing', undefined, undefined, 'verified']);
+    assert.match(last(w, id).reason, /^(proposal-publication|seller-contribution): /);
+    assert.deepEqual([effects(w.spent()), w.spent().commits], [effects(before), before.commits]);
+    w.seller.says = 'the proposal';
+    const next = w.purchase();
+    await w.submit(next);
+    assert.deepEqual([w.row(next).state.protocol.stage, w.row(id).status], ['agreement-anchored', PENDING]);
   });
 
   test(`with its CREATE on the chain and ${says}, a cancelled purchase reads it back and frees the wallet`, async (t) => {
