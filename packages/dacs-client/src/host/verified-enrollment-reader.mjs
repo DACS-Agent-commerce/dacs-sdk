@@ -104,7 +104,7 @@ function signedBlockOf(answer) {
  * each inside one 10 s deadline. It rejects OperationError `enrollment_invalid` (a missing participant claim, a malformed
  * answer), `enrollment_unverified`, `enrollment_timeout`, `enrollment_too_large`, `enrollment_connection_changed` (a changed
  * connection or chain, or `close()`) or `enrollment_unavailable` (a failed read or a caller abort), with the original error as
- * `cause`. The reader belongs to the network it was opened under: a call under another profile, or none, rejects
+ * `cause`. The reader belongs to the network it was opened under: a call under any other network rejects
  * `network_profile_mismatch` and sends nothing. `close()` ends the active and queued calls and closes the connection.
  * Throws OperationError `enrollment_invalid` for a malformed pin, seller claim or Listing pin and `enrollment_unverified` for a pin of another chain, before any read,
  * and the transport owner's own error for a bad endpoint or authority.

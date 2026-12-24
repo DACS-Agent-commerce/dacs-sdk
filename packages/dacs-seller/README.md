@@ -2012,7 +2012,7 @@ must send the public `Host`, or it is answered 421.
   `enrollment_unverified`, `enrollment_invalid`, `enrollment_timeout`,
   `enrollment_too_large`, `enrollment_connection_changed` (also after `close()`)
   and `enrollment_unavailable`. The reader keeps the network it was opened under:
-  a call under another network profile, or none, refuses
+  a call under any other network refuses
   `network_profile_mismatch` and sends nothing. No reviewed node build serves the node method, so
   a live read refuses `enrollment_unavailable`.
 - Each job read calls the seller reader's `readParticipantEvidence({ claim, sessionId, signal })`, which reads
