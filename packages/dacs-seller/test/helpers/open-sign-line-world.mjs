@@ -48,12 +48,12 @@ export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(di
  * `now` its clock, `reports` the text of a job's purchased report where it is not the short one,
  * `operator(request)` answers its holds (a hold fails the start's test when none is given), `decided(accepted)` runs after each
  * decision, payment evidence's included, before the wallet hears it, `gateAnswered(request)` once the sign gate has answered an operator's
- * answer, and `stopped` is the host's stop check. Resolves
+ * answer, `script(node)` runs on the scripted node before the wallet session reads it, and `stopped` is the host's stop check. Resolves
  * `{ world, session, node, policy, records(job), agree(job), pay(job), publish(record, options), payEvidence(job), sent() }`: `agree`
  * and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, and `sent()` lists
  * the artifact kind of each CREATE the node was sent.
  */
-export async function openSignLineWorld(t, files, { open = false, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, stopped } = {}) {
+export async function openSignLineWorld(t, files, { open = false, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
   const signer = await mnemonicSigner(), purchases = new Map(), state = { pin: null };
   const inputs = { address: `0x${signer.claim.slice(CLAIM_PREFIX.length)}`, seller: signer.claim, sourceBinding: { ...buyerBindingBase },
     artifactAuthority: sellerPublications().demoArtifactPublication.authority, listingPin: () => state.pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
@@ -67,6 +67,7 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, n
   const thenDecided = (work) => async (...args) => { const accepted = await work(...args); await decided?.(accepted); return accepted; };
   const approve = Object.assign(thenDecided(composed), composed, { retained: { ...composed.retained, prepare: thenDecided(composed.retained.prepare) } });
   const node = replayNode(files.stateFile);
+  script?.(node);
   const world = await roomWorld(t, { directory: files.directory, node, ...(stopped ? { stopped } : {}),
     options: { approve, approvalMode: 'policy', journalMode: open ? 'open' : 'create' } });
   const { session } = await world.finalize();
