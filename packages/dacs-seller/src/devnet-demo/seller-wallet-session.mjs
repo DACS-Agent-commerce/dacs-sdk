@@ -11,6 +11,7 @@ import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
+import { createSignatureDomainLatch } from '../dacs/signature-domain.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SellerKeyError } from '../seller-key.mjs';
@@ -24,7 +25,7 @@ import { createSellerNodeWallet } from './seller-node-wallet.mjs';
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
 const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
-const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt']);
+const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'readNetworkInfo']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
@@ -82,21 +83,32 @@ export function createNodeAuthorityReader(inputs) {
 // `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step;
 // `withheldReopen` is the wallet's reopen of a withheld CREATE, which only the anchor's explicit resume reaches. A job's explicit
 // resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding.
-function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource }) {
+function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, domainLatch }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
     ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests, reconcileApprovals: approve?.reconcile, journalRoom: session.journalRoom, passiveSource });
+    approvedCreateRequests, reconcileApprovals: approve?.reconcile, journalRoom: session.journalRoom, passiveSource,
+    readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
 }
 
 // The session's payment-evidence journal, which signs and sends only in runCreate passes and asks its approvals before them,
 // and the native payment-evidence consumer that anchors through it. `endApprovalWaits()` ends every approval the journal waits
 // for and refuses later ones and every new signature; it is idempotent and never throws.
-function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity }) {
+function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity, domainLatch }) {
   const approvalsEnd = new AbortController();
   const pass = createPaymentEvidencePass({ runCreate, adapter: wallet.paymentEvidenceAdapter });
-  const journal = createPaymentEvidenceWalletJournal({ path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL), ...pass, approvalSignal: approvalsEnd.signal, now: () => clock.now() });
+  const journal = createPaymentEvidenceWalletJournal({
+    path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL),
+    ...pass,
+    readNetworkInfo: async ({ signal }) => {
+      const info = await wallet.observer.readNodeInfo('getNetworkInfo', { signal });
+      domainLatch.observe(info);
+      return info;
+    },
+    approvalSignal: approvalsEnd.signal,
+    now: () => clock.now(),
+  });
   try {
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: wallet.sourceCapability.pins.endpoint, sourceCapability: wallet.sourceCapability, binding, observeIdentity,
       now: () => clock.now(), anchorEvidence: journal.anchorEvidence, readSignedProjection: journal.readSignedProjection });
@@ -261,10 +273,11 @@ export function createSellerWalletSession(options) {
       let evidence = null;
       try {
         const finalized = sessionOver(wallet);
+        const domainLatch = createSignatureDomainLatch();
         const { runCreate } = createSellerCreatePass({ effectBoundary, session: finalized, stopped, feeCeilingOs, clock });
-        evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity });
+        evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity, domainLatch });
         const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
-          withheldReopen: wallet.withheldReopen, approve, passiveSource });
+          withheldReopen: wallet.withheldReopen, approve, passiveSource, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;

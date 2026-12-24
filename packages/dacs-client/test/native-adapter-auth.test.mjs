@@ -9,7 +9,7 @@ import {sha256Hex} from '@kynesyslabs/dacs';
 import {createDevnetAgreementTransport} from '../src/wallet/devnet-native-transport.mjs';
 import {createDemosSr2Adapter,createInMemoryDemosSr2Journal,isDemosSr2Contradiction} from '../src/dacs/demos-sr2-adapter.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
-import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import {readTransactionSignaturePrefix} from '../src/dacs/transaction-signature-domain.mjs';
 import {deriveStorageAddress} from '../src/dacs/wallet-transactions.mjs';
 const f=JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json',import.meta.url)));
@@ -35,6 +35,7 @@ function setup({projection=clone(f.valid),owner=f.owner,networkInfo=DOMAIN_INACT
   else if(message==='getBlockByNumber')value=data.blockNumber===0?{number:0,status:'confirmed',hash:f.pins.chainIdentity,content:{}}:block;
   else if(message==='searchStoragePrograms')value=[{storageAddress:op.storageAddress,programName:op.programName}];
   else if(message==='getTxByHash')value=tx;
+  else if(message==='getTransactionStatus')value=nodeInclusionAnswer(tx);
   else if(message==='getNetworkInfo'){if(info instanceof Error)throw info;value=info;}
   else {effects++;throw Error('unexpected effect '+message);}
   return new Response(JSON.stringify(body?{result:200,response:value}:value),{headers:{'content-type':'application/json'}});

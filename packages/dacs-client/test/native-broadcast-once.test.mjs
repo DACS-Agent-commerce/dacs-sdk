@@ -53,7 +53,7 @@ function testNode() {
    else {
     node.applied.set(tx.hash,structuredClone(tx));node.nonce=tx.content.nonce;
     if(node.broadcast==='drop-after-apply')throw new TypeError('TEST connection dropped after apply');
-    answer=ok({message:'TEST accepted'});
+    answer={result:200,response:null,require_reply:false,extra:{confirmationBlock:2,lastBlockNumber:1,published:true,hash:tx.hash,disposition:'mempool'}};
    }
    answer=node.tamper.broadcast(answer,tx.hash);
   }
@@ -288,7 +288,7 @@ for(const [name,options,arrange] of [
   assert.equal(sent.success,true,JSON.stringify(sent));assert.equal(sent.data.status,'broadcast_accepted');
   assert.equal(Object.hasOwn(sent.data,'writeProof'),false,'the wallet result carries no proof');
   const answer=w.broadcastAnswer();
-  assert.equal(answer.result,200);assert.deepEqual(answer.response,{message:'TEST accepted'});
+  assert.equal(answer.result,200);assert.equal(answer.response,null);assert.equal(answer.extra.disposition,'mempool');assert.equal(answer.extra.hash,sent.data.hash);
   assert.equal(Object.hasOwn(answer,'writeProof'),false,'the transport answer carries no proof');
  });
 }

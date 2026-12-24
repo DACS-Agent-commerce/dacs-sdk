@@ -341,9 +341,10 @@ test('payDemObserver enforces rig status reply form and committed inclusion unde
     assert.equal(badEnvelope.status, 'unavailable');
     assert.equal(badEnvelope.reason, 'transaction status envelope is malformed');
 
+    // An included status has the members recorded from node build b4f11efe2: checkedThroughBlock stands beside resultCommittedInBlock.
     const badExtra = await observePayDemTransferCore(
       txHash,
-      makeClient({ result: 200, response: { state: 'included', blockNumber: 6, resultCommittedInBlock: 7 }, extra: 'unexpected', require_reply: false }),
+      makeClient({ result: 200, response: { state: 'included', blockNumber: 6, resultCommittedInBlock: 7, checkedThroughBlock: 7 }, extra: 'unexpected', require_reply: false }),
     );
     assert.equal(badExtra.status, 'unavailable');
 
@@ -358,7 +359,7 @@ test('payDemObserver enforces rig status reply form and committed inclusion unde
     // Inclusion below activation height stays pending.
     const preActivation = await observePayDemTransferCore(
       txHash,
-      makeClient({ result: 200, response: { state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, extra: null, require_reply: false }),
+      makeClient({ result: 200, response: { state: 'included', blockNumber: 4, resultCommittedInBlock: 5, checkedThroughBlock: 7 }, extra: '', require_reply: false }),
     );
     assert.equal(preActivation.status, 'pending');
 

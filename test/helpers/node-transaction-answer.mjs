@@ -21,6 +21,42 @@ export function nodeTransactionAnswer(signed, members = {}) {
     status: 'confirmed', blockNumber: 1, attrs: referenceBlock === undefined ? {} : { reference_block: referenceBlock }, ...members };
 }
 
+/** The `broadcastTx` answer for a transaction `hash` the node took: src/libs/network/endpointExecution.ts of node build b4f11efe2. */
+export function nodeBroadcastAnswer(hash) {
+  return { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, hash, disposition: 'mempool' } };
+}
+
+/**
+ * The `getTransactionStatus` answer for the `getTxByHash` answer `transaction` once the next block has recorded the result, or
+ * for a hash the node does not hold (null). `members` replaces or adds members of an inclusion.
+ */
+export function nodeInclusionAnswer(transaction, members = {}) {
+  if (!transaction) return { state: 'not-found' };
+  const { blockNumber } = transaction;
+  return { state: 'included', blockNumber, checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber + 1, ...members };
+}
+
+/** The `getTransactionStatus` answers for a transaction in block `blockNumber`, before and after the next block recorded its result, and of nodes without that field. */
+export function nodeInclusionForms(blockNumber) {
+  return {
+    pending: { state: 'included', blockNumber, checkedThroughBlock: blockNumber, resultCommittedInBlock: null },
+    committed: nodeInclusionAnswer({ blockNumber }),
+    withoutResult: [{ state: 'included', blockNumber }, { state: 'included', blockNumber, checkedThroughBlock: blockNumber }],
+  };
+}
+
+/** Status answers for a transaction in block `blockNumber` whose block numbers do not fit together, by name. */
+export function unreadableInclusions(blockNumber) {
+  const answer = (members) => nodeInclusionAnswer({ blockNumber }, members);
+  return {
+    'the result recorded in the including block itself': answer({ resultCommittedInBlock: blockNumber }),
+    'the result recorded two blocks later': answer({ resultCommittedInBlock: blockNumber + 2, checkedThroughBlock: blockNumber + 2 }),
+    'the result recorded past the last checked block': answer({ checkedThroughBlock: blockNumber }),
+    'no result although the next block is checked': answer({ resultCommittedInBlock: null }),
+    'a last checked block before the inclusion': answer({ checkedThroughBlock: blockNumber - 1 }),
+  };
+}
+
 /**
  * The content of a native payment as demosdk signs it: `amount` as text, no reference block, and one number edit for
  * `account`, the address of the ed25519 key, by default `from`.

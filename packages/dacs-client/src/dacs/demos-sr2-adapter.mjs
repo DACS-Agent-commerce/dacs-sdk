@@ -20,10 +20,10 @@ import {
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { canonicalSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { readTransactionSignaturePrefix } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, readTransactionSignaturePrefix, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 
-// Supported public core helper for signed-to-executed content comparison.
-import { demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+// Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
+import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 
@@ -304,6 +304,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
+    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
+    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -650,7 +654,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   // The caller must supply the exact signed/approved envelope retained by the
   // injected wallet journal, not an RPC body or an untrusted hash pointer.
-  async function adoptWalletAuthorization({ planId, walletRecord }) {
+  async function adoptWalletAuthorization(request) {
+    assertNoCallerSignatureDomain(request);
+    const { planId, walletRecord, domain = BARE_HASH_DOMAIN } = request ?? {};
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
@@ -664,7 +670,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || approved.contentHash !== current.hash || approved.envelopeHash !== current.envelopeHash || (current.artifactKind !== undefined && approved.artifactKind !== current.artifactKind)
         || canonicalize(approved.transaction?.content) !== canonicalize(current.payload.content)
         || signed.hash !== walletRecord.hash || !HASH.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
-        || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: signed.hash, signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
+        || signed.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address: current.owner, hash: signed.hash, signature: signed.signature.data, domain })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
       if (!signedCreateMatchesPlan(c, current)) reject('invalid', 'the signed SDK CREATE differs from its retained scope or coordinate');
       if (current.authorizedTransaction && canonicalize(current.authorizedTransaction) !== canonicalize(signed)) reject('invalid', 'retained wallet authorization cannot change');
       current.authorizedTransaction = clone(signed);

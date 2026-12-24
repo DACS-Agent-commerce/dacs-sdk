@@ -315,6 +315,7 @@ type DemosCciProvenance
 type DemosCciProviderClaim
 type DemosCciProviderClaimAuthentication
 type DemosCciResolutionAuthentication
+type DemosCommittedInclusion
 type DemosGcrDomainMetadata
 type DemosGcrDomainVerification
 type DemosGcrResolution
@@ -1560,6 +1561,7 @@ value dacs5BundleOutcomeForTerminalState
 value dacsXSeparator
 value decodeAddressSegment
 value decodeDemosAnchorReceiptProof
+value decodeDemosCommittedInclusion
 value decodeDemosUnknownTransactionStatus
 value defaultParserEngine
 value defaultParserEngineCapabilities

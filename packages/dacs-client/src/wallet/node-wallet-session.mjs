@@ -23,7 +23,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
-import { hasTransactionHashShape, isDacsProof, signsTransactionHash } from './node-signing-inputs.mjs';
+import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, namesTransactionHash, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
@@ -298,15 +298,15 @@ class NodeRpcFailure extends Error {
 }
 
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
-
-// Runs synchronously, so nothing can change the transaction between these checks and the inner signature. Returns the approved debit.
-function checkFinalContent({ transaction, finalContent }, message) {
-  if (typeof transaction?.hash !== 'string' || !(message instanceof Uint8Array) || !signsTransactionHash(message, transaction.hash)) throw new Error('the signed message is not the transaction hash');
+// Runs synchronously right before the inner signature. Returns the approved debit; a form other than `signatureDomain`'s is refused last, by `refuseForm`.
+function checkFinalContent({ transaction, finalContent, signatureDomain }, message, refuseForm) {
+  if (typeof transaction?.hash !== 'string' || !(message instanceof Uint8Array) || !namesTransactionHash(message, transaction.hash)) throw new Error('the signed message is not the transaction hash');
   if (createHash('sha256').update(JSON.stringify(transaction.content)).digest('hex') !== transaction.hash) throw new Error('the transaction hash is not the SHA-256 of its content');
   const debit = finalContent(transaction.content);
   if (!isOsAmount(debit?.totalDebitOs) || !isOsAmount(debit.feeDebitOs)) throw new Error('the finalized debit is not canonical OS amounts');
   if (BigInt(debit.feeDebitOs) > BigInt(debit.totalDebitOs)) throw new Error('the finalized fee debit exceeds the total debit');
-  return debit;
+  if (signsTransactionHash(message, transaction.hash, signatureDomain)) return debit;
+  throw refuseForm(new Error('the signed message is not the transaction hash in the signature form in force'));
 }
 
 const refuseGate = (code, message, cause) => new EmbeddedWalletError(code, message, cause === undefined ? {} : { cause });
@@ -419,11 +419,11 @@ const guardedInner = new WeakMap();
 
 // The SDK's crypto, except that a transaction signature made inside `sign` runs through the effect gate, its content check first (and the
 // keystore's approved-content check after it); outside `sign` (RPC authentication) every call passes the host's local admission only.
-function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debit) => debit, keyCallStarts = () => {}) {
+function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debit) => debit, keyCallStarts = () => {}, refuseForm = refuseContent) {
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
     if (!scope) { gate.admitLocal(); return inner.sign(algorithm, message); }
-    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message)); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
+    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message, refuseForm), { hash: scope.transaction.hash, message }); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
     return gate.pass({ phase: 'sign', checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
@@ -453,8 +453,8 @@ function routeCryptoThroughAccessor(demos) {
   assertCryptoGuarded(demos);
 }
 
-function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts }) {
-  const signScope = new AsyncLocalStorage(), guards = new WeakMap();
+function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts, refuseForm }) {
+  const signScope = new AsyncLocalStorage(), guards = new WeakMap(), domains = createObservedSignatureDomain();
   return class NodeDemos extends Demos {
     constructor() {
       super();
@@ -464,11 +464,11 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
 
     get crypto() { return guards.get(this) ?? null; }
     // A wrapper handed back (an SDK that hides the field after assigning it reads it through this getter) is unwrapped, so the gate runs once.
-    set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent, keyCallStarts)); }
+    set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent, keyCallStarts, refuseForm)); }
 
-    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content. */
-    sign(transaction, { finalContent, ...sdkOptions } = {}) {
-      return signScope.run({ transaction, finalContent }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
+    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content and the signed preimage matches the verified node signature domain. */
+    sign(transaction, { finalContent, signatureDomain, ...sdkOptions } = {}) {
+      return signScope.run({ transaction, finalContent, signatureDomain: domains.resolve(this, signatureDomain) }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
     }
 
     /**
@@ -503,7 +503,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
     // One call into the transport, never retried. An authenticated request is re-stamped from the
     // strictly increasing source and re-signed, so the SDK's wall-clock stamp never reaches the node.
     async _doPost(url, request, headers) {
-      const attempt = { dispatched: false };
+      const attempt = { dispatched: false }; domains.before(this, request);
       try {
         if (url !== rpcUrl) fail('transport_mismatch');
         const stamped = { ...headers };
@@ -516,7 +516,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
         const data = await attempts.run(attempt, () => transport.rpc(request, stamped));
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
         if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
-        return { data };
+        return (domains.after(this, request, data), { data });
       } catch (cause) {
         throw new NodeRpcFailure(cause, attempt.dispatched ? STAGE_DISPATCHED_NO_ACK : STAGE_NOT_DISPATCHED);
       }
@@ -576,7 +576,7 @@ function createBindingRelay(transport) {
  * selected caller-owned journal. `internalCauseOf` returns the error a failed request's envelope was closed over (its `cause` chain holds the original
  * failure, which the public envelope never carries), or undefined. Before the SDK's inner transaction signature the session checks that the signed message
  * is the transaction hash, that the hash is the SHA-256 of the content and that the finalized content is exactly the approved send; otherwise the request
- * fails `payload_mismatch` and nothing is signed. A general `sign` request for a transaction-hash-shaped message (bare or signatureDomain-prefixed
+ * fails `payload_mismatch` (with paid approvals, `paid_approval_mismatch` when only the signature form differs) and nothing is signed. A general `sign` request for a transaction-hash-shaped message (bare or signatureDomain-prefixed
  * SHA-256 hex) also fails `payload_mismatch`, because that signature would be a valid transaction signature. `close()` locks the wallet and closes its transport; the host closes its owner and journal.
  * Options: `{admission, owner, journal, key, approve, clock, stopped, feeCeilingOs}`; `stopped()` is the host's stop check and `feeCeilingOs` its fee ceiling
  * (a positive decimal OS amount), both required with no default; `key` is the UTF-8 mnemonic as a Uint8Array, and it and every copy of it are zero-filled
@@ -613,7 +613,7 @@ function routeConfirmedWrite(approveConfirmedWrite, ownAddress) {
 /**
  * Returns a Promise for `{wallet, walletFactory, transport, observer, paymentEvidenceAdapter, internalCauseOf, effectPass, runInEffectPass, effectBoundary, withheldReopen, close}`: the session
  * of `createNodeWalletSession` over a seller transport.
- * `transport` is the registered held facade of `createHeldTransportFacade`; `observer` is `createNodeObserver({owner, clock})` over the same owner, with no fence.
+ * `transport` is the registered held facade of `createHeldTransportFacade`; `observer` is `createNodeObserver({owner, clock, reviewedNodeReplies: true})` over the same owner, with no fence.
  * The facade has `withWalletNonceLock(scope, work)`, the wallet's native lane held around `work` (see the README's "Wallet nonce lane").
  * `paymentEvidenceAdapter` is `{approveAhead, approveSendAhead, signCreate, broadcast, readAccountNonce, readTransactionState}`: the first four are active members
  * under the hold. `approveAhead` and `approveSendAhead` run outside every effect pass and take the approval of one CREATE, or of its stored bytes' send, as a hold;
@@ -748,8 +748,8 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const requestLimit = createRequestFeeLimit({ EmbeddedWalletError });
-    const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback), keyCallStarts: content => paidApproval.keyCallStarts(content) } : { approvedContent: requestLimit.signedContentCheck };
-    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts });
+    const paidChecks = requirePass ? { approvedContent: (content, debit, signed) => paidApproval.signedContentCheck(content, debit, signed), paidApprovalCheck: (callback, networkInfo) => paidApproval.approvalCheck(callback, networkInfo), keyCallStarts: content => paidApproval.keyCallStarts(content), refuseForm: cause => paidApproval.refuseForm(cause) } : { approvedContent: requestLimit.signedContentCheck };
+    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts, refuseForm: paidChecks.refuseForm });
     session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });
     const mnemonic = decodeMnemonic(keyCopy);
@@ -771,7 +771,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const reservations = seller ? createSignerReservations({ journal, pins: expected, openApproval: requestText => paymentEvidenceApproval.open(requestText),
       settleApproval: (ledgerId, outcome, reason, requestText) => paymentEvidenceApproval.settle({ ledgerId, requestText }, outcome, reason) }) : null;
     await reservations?.recover({ stateOwnership });
-    const observer = seller ? createNodeObserver({ owner, clock }) : null;
+    const observer = seller ? createNodeObserver({ owner, clock, reviewedNodeReplies: true }) : null;
     // The adapter signs with its own Demos instance over the same phrase, and refuses once the session is locked.
     if (seller) {
       evidenceDemos = new NodeDemos();

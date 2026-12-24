@@ -31,7 +31,7 @@ function wallet(t, { file = false } = {}) {
   const reload = () => { node = walletChain({ file: chainFile }); return node; };
   const path = join(dir, 'journal.sqlite'), calls = { sign: 0, signed: [], signedContents: [], broadcast: [], reads: [], networkInfo: 0 }, faults = { sign: [], broadcast: [], nonce: [], state: [], networkInfo: [] };
   // The node's getNetworkInfo answer, which a test may change; the signature-domain fork starts inactive.
-  const network = { answer: { forks: { osDenomination: { activated: true } } } };
+  const network = { answer: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } } };
   const input = (extra = {}) => evidenceInput(node.claim, extra);
   const open = (extra = {}) => createPaymentEvidenceWalletJournal({ path, readTimeoutMs: 200,
     signCreate: async (asked) => {
@@ -344,7 +344,7 @@ test('a journal reads the node network answer for each call and keeps the cause 
   }
   assert.equal(w.calls.sign, 0, 'nothing was signed');
   assert.deepEqual(w.calls.broadcast, [], 'nothing was broadcast');
-  w.network.answer = { forks: { osDenomination: { activated: true } } };
+  w.network.answer = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } };
   assert.equal((await journal.anchorEvidence(w.input())).status, 'submitted', 'the next call reads the node again');
   assert.equal(w.calls.networkInfo, 11);
 });

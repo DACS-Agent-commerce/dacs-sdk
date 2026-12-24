@@ -11,8 +11,11 @@ import {
   type DemosWriteJournal,
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const BROADCAST = "execute:broadcastTx";
 const ACCEPTED = { completion: "accepted", timeoutMs: 1_500, pollMs: 5 } as const;
 const WRITE_ONCE = { timeoutMs: 500, pollMs: 5 } as const;
@@ -176,10 +179,12 @@ async function makeAdapter(rpc: string) {
         nonce: options?.nonce,
         data: ["storageProgram", payload],
       },
+      signature: SIGNER.signHash("tx-write-once"),
     }),
   );
   raw.nodeCall = vi.fn(async () => ({ state: "pending" }));
   raw.getTxByHash = vi.fn(async () => null);
+  fundDemosWallet(raw);
   return { adapter, puts };
 }
 

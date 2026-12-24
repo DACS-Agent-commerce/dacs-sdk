@@ -10,9 +10,12 @@ import {
   payDemSettle,
   type PayDemPreparedTransfer,
 } from "../../src/rails/payDem.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
-const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const PAYER = SIGNER.address;
 const PAYEE = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const NONCE = 7;
@@ -23,9 +26,11 @@ const BLOCK = 42;
 interface SignedTransfer {
   hash: string;
   content: Record<string, unknown>;
+  signature: { type: "ed25519"; data: string };
 }
 
 const sdk = vi.hoisted(() => ({
+  post: vi.fn(),
   transfer: vi.fn(),
   confirm: vi.fn(),
   broadcast: vi.fn(),
@@ -36,13 +41,14 @@ const sdk = vi.hoisted(() => ({
 
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class MockDemos {
-    _doPost = vi.fn();
+    _doPost = sdk.post;
     readonly tx = { confirm: sdk.confirm };
     readonly broadcast = sdk.broadcast;
     readonly connect = async () => undefined;
     readonly connectWallet = async () => undefined;
     readonly getNetworkInfo = sdk.getNetworkInfo;
-    readonly nodeCall = sdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? sdk.getNetworkInfo() : sdk.nodeCall(message, args);
     readonly transfer = sdk.transfer;
     readonly waitForNonce = async () => undefined;
 
@@ -64,6 +70,7 @@ function signedTransfer(to = PAYEE): SignedTransfer {
       data: ["native", { nativeOperation: "send", args: [to, AMOUNT_OS] }],
       gcr_edits: nativeSendEdits({ payer: PAYER, payee: to, amount: AMOUNT_OS, gas: "1000000000" }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   };
 }
 
@@ -87,7 +94,13 @@ beforeEach(() => {
     result: 200,
     response: { ...recorded(), status: "confirmed", blockNumber: BLOCK },
   })));
-  sdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: true } } });
+  sdk.getNetworkInfo.mockResolvedValue({
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
+  });
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
   sdk.transfer.mockImplementation(async () => {
     sdk.order.push("sign");
@@ -99,19 +112,21 @@ beforeEach(() => {
   });
   sdk.broadcast.mockImplementation(async () => {
     sdk.order.push("broadcast");
-    return { response: { hash: TX_HASH } };
+    return nodeBroadcastAnswer(TX_HASH);
   });
 });
 
 const rail = (
   journalPreparedTransfer?: (transfer: Readonly<PayDemPreparedTransfer>) => Promise<void>,
   rpc = "https://node.test",
+  timing: { inclusionTimeoutMs?: number; inclusionPollIntervalMs?: number } = {},
 ) =>
   createPayDemRail({
     rpc,
     secret: "test-secret",
     maxTotalDebitOs: MAX_TOTAL_DEBIT_OS,
     transactionRecordTimeoutMs: 500,
+    ...timing,
     ...(journalPreparedTransfer === undefined ? {} : { journalPreparedTransfer }),
   });
 
@@ -184,10 +199,10 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
     { fault: "a signed debit it cannot read", arrange: () => sdk.transfer.mockImplementation(async () => {
       const { gcr_edits: edits, ...content } = signedTransfer().content;
       void edits;
-      return { hash: TX_HASH, content };
+      return { hash: TX_HASH, content, signature: SIGNER.signHash(TX_HASH) };
     }), refusal: /shows no readable debit/ },
-    { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /fork state is unavailable/ },
-    { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /network read failed/ },
+    { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /OS denomination fork/ },
+    { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /OS denomination fork/ },
   ])("refuses $fault before the save and before confirm", async ({ arrange, refusal }) => {
     arrange();
     const journal = vi.fn(async () => undefined);
@@ -293,5 +308,171 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
     await expect(settle()).rejects.toThrow();
     expect(sdk.transfer).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).not.toHaveBeenCalled();
+  });
+});
+
+type Post = (url: string, request: unknown, headers: unknown) => Promise<unknown>;
+
+/** The transport error of a post: the attempts made, and the HTTP client's error of the last one. */
+function postError(code: string, { attempts = 1, redirects = 0, status }: {
+  attempts?: number; redirects?: number; status?: number;
+} = {}): Error {
+  const cause = Object.assign(new Error(status === undefined ? `connect ${code}` : `status code ${status}`), {
+    code,
+    request: status === undefined
+      ? { _redirectCount: redirects }
+      : { _redirectable: { _redirectCount: redirects } },
+    ...(status === undefined ? {} : { response: { status, headers: {} } }),
+  });
+  return Object.assign(new Error(`Demos RPC POST failed after ${attempts} attempt(s)`, { cause }), { attempts });
+}
+
+/** Posts the signed transfer over the client, as a confirmation does. */
+const postConfirmation = (signed: unknown, demos: { _doPost: Post }) =>
+  demos._doPost("https://node.test", { method: "execute", params: [{ extra: "confirmTx", data: signed }] }, {});
+
+describe("a pay-dem transfer whose confirmation does not reach the node", () => {
+  const OTHER_PAYEE = `0x${"ef".repeat(32)}`;
+  const OTHER_HASH = "34".repeat(32);
+  const NEVER_CONNECTED = ["ECONNREFUSED", "ENOTFOUND"] as const;
+  /** What the caller of `confirm` gets to see of a post that failed. */
+  const REPORTS = {
+    "the post's own error": postConfirmation,
+    "an error that names no cause": (signed: unknown, demos: { _doPost: Post }) =>
+      postConfirmation(signed, demos).catch(() => { throw new Error("the transaction is not valid"); }),
+    "an answer without a validity": (signed: unknown, demos: { _doPost: Post }) =>
+      postConfirmation(signed, demos).catch((response: unknown) => ({ result: 500, response })),
+  };
+
+  /** The node never shows the first transfer; the payer's next one goes to another payee and executes. */
+  function arrangeNextPayment(): void {
+    const next = { payer: PAYER, payee: OTHER_PAYEE, amount: AMOUNT_OS, gas: "1000000000" };
+    const signedNext = { ...signedTransfer(OTHER_PAYEE), hash: OTHER_HASH, signature: SIGNER.signHash(OTHER_HASH) };
+    const recordedNext = { ...signedNext, content: {
+      ...signedNext.content, transaction_fee: recorded().content.transaction_fee, gcr_edits: nativeSendEdits(next),
+    } };
+    sdk.transfer.mockImplementation(async (to: string) => to === OTHER_PAYEE ? signedNext : signedTransfer(to));
+    sdk.nodeCall.mockImplementation(async (_message: string, { hash }: { hash: string }) =>
+      hash === OTHER_HASH ? { state: "included", blockNumber: BLOCK } : { state: "unknown" });
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({
+      result: 200, response: { ...recordedNext, status: "confirmed", blockNumber: BLOCK },
+    })));
+    sdk.confirm.mockResolvedValue({ response: { data: { valid: true, transaction: recordedNext } } });
+  }
+
+  const quickRail = (journal: Parameters<typeof rail>[0], label: string) =>
+    rail(journal, `https://node.test/${encodeURIComponent(label)}`, { inclusionTimeoutMs: 40, inclusionPollIntervalMs: 5 });
+
+  it.each(NEVER_CONNECTED.flatMap((code) =>
+    (Object.keys(REPORTS) as (keyof typeof REPORTS)[]).map((report) => ({ code, report }))))(
+    "says that nothing was sent and lets the payer's next payment go on after $code, when confirm gives $report",
+    async ({ code, report }) => {
+      arrangeNextPayment();
+      const refused = postError(code);
+      sdk.post.mockRejectedValueOnce(refused);
+      sdk.confirm.mockImplementationOnce(REPORTS[report]);
+      const journal = vi.fn(async () => undefined);
+      const payment = await quickRail(journal, `${code} ${report}`);
+
+      const error = await payment.settle({ recipient: PAYEE, amount: AMOUNT_OS })
+        .then(() => undefined, (caught: unknown) => caught) as Error;
+      expect(error.message).toMatch(new RegExp(`${TX_HASH} \\(nonce ${NONCE}\\) was not sent`));
+      expect(sdk.post).toHaveBeenCalledTimes(1);
+      expect(journal).toHaveBeenCalledTimes(1);
+      expect(sdk.broadcast).not.toHaveBeenCalled();
+
+      await expect(payment.settle({ recipient: OTHER_PAYEE, amount: AMOUNT_OS }))
+        .resolves.toMatchObject({ ok: true, txHash: OTHER_HASH });
+      expect(sdk.transfer.mock.calls.map(([to]) => to)).toEqual([PAYEE, OTHER_PAYEE]);
+      expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each<{ fault: string; confirm: (signed: unknown, demos: { _doPost: Post }) => Promise<unknown>; posts: unknown[] }>([
+    { fault: "a reset connection", confirm: postConfirmation, posts: [postError("ECONNRESET")] },
+    { fault: "a connect timeout", confirm: postConfirmation, posts: [postError("ETIMEDOUT")] },
+    { fault: "a request timeout", confirm: postConfirmation, posts: [postError("ECONNABORTED")] },
+    { fault: "a proxy's 502 answer", confirm: postConfirmation, posts: [postError("ERR_BAD_RESPONSE", { status: 502 })] },
+    { fault: "a proxy's 521 answer", confirm: postConfirmation, posts: [postError("ERR_BAD_RESPONSE", { status: 521 })] },
+    { fault: "a refused connection after a redirect", confirm: postConfirmation, posts: [postError("ECONNREFUSED", { redirects: 1 })] },
+    { fault: "a refused connection on a second attempt", confirm: postConfirmation, posts: [postError("ECONNREFUSED", { attempts: 2 })] },
+    { fault: "an error that names a refused connection without the transport's proof", confirm: postConfirmation,
+      posts: [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })] },
+    { fault: "an error before any post", posts: [], confirm: async () => { throw new Error("connect ECONNREFUSED"); } },
+    { fault: "a lost answer and then a refused connection", posts: [postError("ECONNRESET"), postError("ECONNREFUSED")],
+      confirm: (signed, demos) => postConfirmation(signed, demos).catch(() => postConfirmation(signed, demos)) },
+    { fault: "a refused connection beside a post without a result", posts: [new Promise(() => undefined), postError("ECONNREFUSED")],
+      confirm: (signed, demos) => {
+        void postConfirmation(signed, demos);
+        return postConfirmation(signed, demos);
+      } },
+  ])("keeps the payer held after $fault", async ({ fault, confirm, posts }) => {
+    arrangeNextPayment();
+    for (const post of posts) {
+      if (post instanceof Error) sdk.post.mockRejectedValueOnce(post);
+      else sdk.post.mockReturnValueOnce(post);
+    }
+    sdk.confirm.mockImplementationOnce(confirm);
+    const payment = await quickRail(async () => undefined, fault);
+
+    await expect(payment.settle({ recipient: PAYEE, amount: AMOUNT_OS }))
+      .rejects.toThrow(new RegExp(`${TX_HASH} \\(nonce ${NONCE}\\) may have been sent`));
+    await expect(payment.settle({ recipient: OTHER_PAYEE, amount: AMOUNT_OS }))
+      .rejects.toThrow(new RegExp(`earlier transfer ${TX_HASH}.*nothing was signed or broadcast`));
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).not.toHaveBeenCalled();
+  });
+
+  it("keeps the payer held when only the broadcast's connection is refused", async () => {
+    arrangeNextPayment();
+    sdk.confirm.mockImplementationOnce(async (signed: unknown, demos: { _doPost: Post }) => {
+      await postConfirmation(signed, demos);
+      return { response: { data: { valid: true, transaction: recorded() } } };
+    });
+    sdk.post.mockResolvedValueOnce({ data: {} });
+    sdk.broadcast.mockRejectedValueOnce(postError("ECONNREFUSED"));
+    const payment = await quickRail(async () => undefined, "broadcast refused");
+
+    await expect(payment.settle({ recipient: PAYEE, amount: AMOUNT_OS })).resolves.toMatchObject({ ok: false, txHash: TX_HASH });
+    await expect(payment.settle({ recipient: OTHER_PAYEE, amount: AMOUNT_OS }))
+      .rejects.toThrow(new RegExp(`earlier transfer ${TX_HASH}.*nothing was signed or broadcast`));
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  const request = (jobId: string, payee = PAYEE) => ({
+    rail: "pay-dem", phase: "pay-dem", amount: "1", asset: "DEM",
+    payee: `did:demos:agent:${payee.slice(2)}`, expectedPayee: payee, jobId, phaseIndex: 0,
+  } as const);
+
+  it("does not sign the same payment again, also after a restart, while another payment settles", async () => {
+    arrangeNextPayment();
+    sdk.post.mockRejectedValueOnce(postError("ECONNREFUSED"));
+    sdk.confirm.mockImplementationOnce(postConfirmation);
+    const log = createInMemorySettlementLog();
+    const settle = async (settled: ReturnType<typeof request>) => payDemSettle(
+      await quickRail(async () => undefined, "same payment"), {}, { store: createIdempotencyStore(log) },
+    )(settled);
+
+    await expect(settle(request("refused"))).rejects.toThrow(/was not sent/);
+    await expect(settle(request("refused"))).rejects.toThrow();
+    await expect(settle(request("another", OTHER_PAYEE))).resolves.toMatchObject({ ok: true, txHash: OTHER_HASH });
+    await expect(settle(request("refused"))).rejects.toThrow();
+    expect(sdk.transfer.mock.calls.map(([to]) => to)).toEqual([PAYEE, OTHER_PAYEE]);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the payer held when no save shows how far the payment got", async () => {
+    arrangeNextPayment();
+    sdk.post.mockRejectedValueOnce(postError("ECONNREFUSED"));
+    sdk.confirm.mockImplementationOnce(postConfirmation);
+    const settle = payDemSettle(await quickRail(undefined, "no save"), {}, {
+      store: createIdempotencyStore(createInMemorySettlementLog()), allowUnjournaled: true,
+    });
+
+    await expect(settle(request("unsaved"))).rejects.toThrow(/may have been sent/);
+    await expect(settle(request("another", OTHER_PAYEE)))
+      .rejects.toThrow(new RegExp(`earlier transfer ${TX_HASH}`));
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
   });
 });

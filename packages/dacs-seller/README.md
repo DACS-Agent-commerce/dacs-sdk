@@ -1417,7 +1417,7 @@ must send the public `Host`, or it is answered 421.
   derive, from the writer's address (`from` and `from_ed25519_address`), with
   the writer's Ed25519 signature as `0x` and lower-case hex, over the message
   the node's `getNetworkInfo` answer selects: the bare hash while the node's
-  `signatureDomain` fork is inactive (or absent), and
+  `signatureDomain` fork is inactive, and
   `demos-tx:v1:<chainId>:<hash>` once it is active, where `chainId` is the
   answer's safe nonnegative integer `chainId`; an active fork must also carry a
   safe nonnegative integer `activationHeight`, and a transaction included in an

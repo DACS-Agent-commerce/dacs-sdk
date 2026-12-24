@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   createDemosClient,
   TransactionPostNotSentError,
+  watchTransactionPosts,
 } from "../../src/rails/demosClient.js";
 
 const BROADCAST = { method: "execute", params: [{ extra: "broadcastTx" }] };
@@ -126,5 +127,53 @@ describe("createDemosClient transaction posts that never reached the node", () =
 
     expect(error).toBe(thrown);
     expect(options).toEqual([{}]);
+  });
+});
+
+describe("watchTransactionPosts", () => {
+  const refused = () => transportError(connectionError("ECONNREFUSED"));
+  const reset = () => transportError(connectionError("ECONNRESET"));
+
+  /** A Demos client whose posts end one after the other as `ends` says: an error, an answer, or nothing yet. */
+  function clientEnding(ends: (Error | "answer" | "no result")[]) {
+    class ScriptedDemos {
+      async _doPost(...post: unknown[]): Promise<{ data: unknown }> {
+        void post;
+        const end = ends.shift();
+        if (end instanceof Error) throw end;
+        if (end === "no result") return new Promise(() => undefined);
+        return { data: {} };
+      }
+    }
+    return createDemosClient(ScriptedDemos);
+  }
+
+  const settled = () => new Promise((done) => setImmediate(done));
+
+  it.each<{ posts: string; ends: (Error | "answer" | "no result")[]; neverSent: boolean }>([
+    { posts: "no post", ends: [], neverSent: false },
+    { posts: "one refused connection", ends: [refused()], neverSent: true },
+    { posts: "two refused connections", ends: [refused(), refused()], neverSent: true },
+    { posts: "an answer", ends: ["answer"], neverSent: false },
+    { posts: "a refused connection and a reset one", ends: [refused(), reset()], neverSent: false },
+    { posts: "a refused connection and a post without a result", ends: ["no result", refused()], neverSent: false },
+  ])("answers $neverSent after $posts", async ({ ends, neverSent }) => {
+    const client = clientEnding([...ends]);
+    const watch = watchTransactionPosts(client);
+    ends.forEach(() => void client._doPost("http://node.test", BROADCAST, {}).catch(() => undefined));
+    await settled();
+
+    expect(watch()).toBe(neverSent);
+  });
+
+  it("does not count a read, nor a post begun before the watch", async () => {
+    const client = clientEnding([reset(), refused(), refused()]);
+    await client._doPost("http://node.test", BROADCAST, {}).catch(() => undefined);
+    const watch = watchTransactionPosts(client);
+    await client._doPost("http://node.test", NONCE_READ, {}).catch(() => undefined);
+    expect(watch()).toBe(false);
+
+    await client._doPost("http://node.test", BROADCAST, {}).catch(() => undefined);
+    expect(watch()).toBe(true);
   });
 });

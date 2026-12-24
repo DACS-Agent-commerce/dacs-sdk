@@ -14,7 +14,15 @@ import {
   snapshotWireJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
-import { createDemosClient } from "./demosClient.js";
+import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
+import {
+  assertDemosSignedTransactionMatchesNetwork,
+  readActiveDemosNetworkInfo,
+} from "../crypto/demosTransactionSignature.js";
+import {
+  assertPresentOsTextFields,
+} from "../internal/osDenomination.js";
+import { createDemosClient, watchTransactionPosts } from "./demosClient.js";
 import {
   confirmedEditDebitOs,
   confirmedWireAmountOs,
@@ -1176,8 +1184,11 @@ async function observeDemosTerminalByHash(
       if (status !== null && typeof status === "object" && !Array.isArray(status)) {
         const record = status as Record<string, unknown>;
         if (record.state === "included") {
-          const blockNumber = confirmedNonce(record.blockNumber);
-          if (blockNumber !== null) return { state: "included", blockNumber };
+          // Without a readable, recorded result this only waits: the next read decides.
+          const inclusion = decodeDemosCommittedInclusion(record);
+          if (inclusion?.state === "committed") {
+            return { state: "included", blockNumber: inclusion.blockNumber };
+          }
         } else if (record.state === "failed") {
           const blockNumber = record.blockNumber === undefined
             ? undefined
@@ -1810,11 +1821,6 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     "transfer",
     "pay-dem Demos.transfer",
   );
-  const getNetworkInfo = stableMethod<() => Promise<unknown>>(
-    demos,
-    "getNetworkInfo",
-    "pay-dem Demos.getNetworkInfo",
-  );
   const broadcast = stableMethod<(validity: unknown) => Promise<unknown>>(
     demos,
     "broadcast",
@@ -1953,6 +1959,23 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           );
         }
       }
+      const readActiveOsDenomination = (stage: "before-sign" | "signed-unsaved" = "before-sign") =>
+        readActiveDemosNetworkInfo(async (message, args) => {
+          const reply = await boundedPromise(
+            Promise.resolve().then(() => nodeCall(message, args)),
+            statusRequestTimeoutMs,
+          );
+          if (reply.status === "timeout") {
+            throw new Error("timed out reading getNetworkInfo");
+          }
+          if (reply.status === "rejected") throw reply.reason;
+          return reply.value;
+        }, {
+          snapshot: (value) =>
+            snapshotCanonicalJsonRead(value, "pay-dem network information"),
+          stage,
+        });
+      await readActiveOsDenomination();
       // The transaction is already signed. Demos nodes compare GCR edits via
       // order-sensitive JSON bytes, so JCS key sorting here would invalidate
       // an otherwise valid signature/confirmation payload.
@@ -1990,24 +2013,20 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         );
       }
       const signedNonce = signedNonceValue as number;
-      const networkInfo = snapshotCanonicalJsonRead(
-        await getNetworkInfo(),
-        "pay-dem network information",
-      ) as {
-        forks?: { osDenomination?: { activated?: unknown } };
-      };
-      const postFork = networkInfo?.forks?.osDenomination?.activated;
-      if (typeof postFork !== "boolean") {
-        throw new DacsError(
-          "pay-dem: denomination fork state is unavailable; refusing broadcast",
-        );
-      }
+      const afterSignNetwork = await readActiveOsDenomination("signed-unsaved");
+      assertPresentOsTextFields(signedContent);
+      assertDemosSignedTransactionMatchesNetwork(
+        afterSignNetwork,
+        `0x${normalizedDemosAccount(address)!}`,
+        signedHash,
+        (signed as Record<string, unknown>).signature,
+      );
       const transferBinding = {
         payer: address,
         payee: to,
         amountOs,
         nonce: signedNonce,
-        postFork,
+        postFork: true,
       } as const;
       if (!nativeTransferBodyMatches(signed as Record<string, unknown>, transferBinding, "signed")) {
         throw unboundTransferBodies();
@@ -2034,7 +2053,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         payer: canonicalPayer,
         payee: canonicalPayee,
         amountOs: amountOs.toString(),
-        denomination: postFork ? "os" : "dem",
+        denomination: "os",
         // The recovery context carries this payment's own label, which
         // payDemSettleCore has already bound to the call.
         network: recovery?.network ?? network ?? "demos",
@@ -2053,6 +2072,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       let validity: unknown;
       let confirmedDebitOs: ConfirmedDebit | null;
       unprovenTransfers.set(unreadNonceKey, Object.freeze({ txHash, transfer: transferBinding }));
+      const neverSent = watchTransactionPosts(demos);
       try {
         // Confirmation returns the exact validity envelope consumed by
         // broadcast. Own it without changing its byte-significant wire order.
@@ -2063,6 +2083,16 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           effectiveMaxTotalDebitOs,
         );
       } catch (error) {
+        // The save names this transfer and no broadcast has begun, so a confirmation
+        // that never connected leaves its signed bytes in this process alone.
+        if (preparedJournal && neverSent()) {
+          unprovenTransfers.delete(unreadNonceKey);
+          throw new DacsError(
+            `pay-dem: transfer ${txHash} (nonce ${signedNonce}) was not sent: the connection to the node was ` +
+              "not made. This payment stays held and is not signed again; the payer's other payments can go on",
+            { cause: error },
+          );
+        }
         throw new DacsError(
           `pay-dem: transfer ${txHash} (nonce ${signedNonce}) may have been sent, but was not broadcast: ` +
             `${error instanceof Error ? error.message : String(error)}; ` +

@@ -33,6 +33,7 @@
 // All approval and payment handoffs are held while the package's
 // purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
+import { OS_DENOMINATION_REQUIRED } from './dacs/os-denomination.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
@@ -72,8 +73,9 @@ const MAX_OBSERVATION_REASON_LENGTH = 240;
 const JOB_ID_ATTEMPTS = 3; // fresh ids tried when the unique job_id index refuses one.
 const RELEASE_AMOUNT_OS = '1000000000'; // 1 DEM: the self-transfer that takes a handed-off payment's nonce slot.
 const MAX_TRANSFER_IDENTIFIER_LENGTH = 66; // 32-byte hex, optionally prefixed with 0x.
+const MAX_CHAIN_READ_TIMEOUT_MS = 60000;
 const PASSIVE_STAGES = new Set(['anchor', 'payment']);
-const PASSIVE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'stage', 'signal']);
+const PASSIVE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'stage', 'signal', 'timeoutMs']);
 function errorText(error) {
   let text = 'chain reader failed';
   try {
@@ -278,7 +280,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const assertPurchaseOpen = () => { assertPurchaseActionsAdmitted(); hostStop.assert(); };
   const { transaction, isUniqueViolation } = purchaseStore(store);
   const PURPOSES = walletPurposes(purposes);
-  if (!Number.isSafeInteger(chainReadTimeoutMs) || chainReadTimeoutMs < 1 || chainReadTimeoutMs > 60000) {
+  if (!Number.isSafeInteger(chainReadTimeoutMs) || chainReadTimeoutMs < 1 || chainReadTimeoutMs > MAX_CHAIN_READ_TIMEOUT_MS) {
     throw new OperationError('invalid_configuration', 'chainReadTimeoutMs must be an integer from 1 to 60000');
   }
   const approvalTtlMs = PURCHASE_APPROVAL_TTL_MS;
@@ -769,6 +771,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const t = operation.terms;
     if (operation.status === 'payment_handoff') return readbackOnly(operation);
     if (operation.status !== 'approved') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (config.demAmountEncoding !== 'os-string') {
+      throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a payment for signing requires os-string');
+    }
     // A network fee over the host's ceiling saves, moves and offers nothing.
     // The seller receipt is checked against this same fee read below.
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
@@ -1314,8 +1319,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // The included transfer `hash`, read passively, when its canonical body is the wallet's confirmed transaction at `nonce`, in
   // the observed block, paying the observed payee and amount; null otherwise.
   async function passiveSlotTransfer(hash, { wallet, nonce, allowUnretained, signal }) {
+    signal.throwIfAborted();
     const seen = transferObservationRecord(await chain.observePassiveTransfer(hash, { signal, allowUnretained }), hash);
     if (seen.status !== 'included') return null;
+    signal.throwIfAborted();
     const body = await chain.getTransaction(hash, { signal });
     return slotBodyAgrees(body, seen, { hash, wallet, nonce }) && same(body.content.to, seen.payee) && slotBodyAmountAgrees(body.content, seen.amountOs) ? seen : null;
   }
@@ -1326,6 +1333,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const t = operation.terms, coords = coordinates.get(operation.id), wallet = t.buyer.wallet;
     if (!coords || !same(coords.from, wallet) || !same(coords.target, t.seller.payee) || coords.amountOs !== t.price.amountOs || coords.network !== t.network) return null;
     const { chainIdentity } = await assertBoundDomain(operation, { signal });
+    signal.throwIfAborted();
     if (typeof chain.observePassiveTransfer !== 'function') return null;
     const nonce = coords.expectedNonce, pays = (seen) => same(seen.payee, t.seller.payee) && seen.amountOs === t.price.amountOs;
     if (coords.reportedTxHash) {
@@ -1334,7 +1342,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const disposed = Object.hasOwn(seen ?? {}, 'sourceDisposition') ? seen.sourceDisposition === 'included' : !native;
       if (seen && pays(seen) && disposed) return { status: 'verified', evidence: { txHash: hash, nonce, chainIdentity } };
     }
-    if (!slotProofEnabled || !(await chain.getAddressNonce(wallet) >= nonce)) return null;
+    signal.throwIfAborted();
+    if (!slotProofEnabled || !(await chain.getAddressNonce(wallet, { signal }) >= nonce)) return null;
     signal.throwIfAborted();
     const slot = await chain.findTransferAtNonce(wallet, nonce, { signal });
     if (slot?.status !== 'found') return null;
@@ -1348,25 +1357,30 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function passiveAnchorRead(operation, { signal }) {
     const found = await protocol?.readClaimedCreate?.(operation, { signal });
     if (!found) return null;
+    signal.throwIfAborted();
     const { chainIdentity } = await assertBoundDomain(operation, { signal });
     return { status: 'verified', evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
   }
 
-  // One stage of one purchase from authenticated rows and pinned passive reads under one chainReadTimeoutMs deadline; it writes and sends
-  // nothing. A held and a passive-only service answer unavailable after authentication with no chain read; so does any read failure,
-  // deadline, abort, hold landing or retained row change during the reads.
+  // One stage of one purchase from authenticated rows and pinned passive reads under one deadline (`timeoutMs` for this call, or the
+  // service's `chainReadTimeoutMs`); it writes and sends nothing. A held and a passive-only service answer unavailable after
+  // authentication with no chain read; so does any read failure, deadline, abort, hold landing or retained row change during the reads.
   async function verifyDealPassive(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !PASSIVE_REQUEST_KEYS.has(key))) throw new TypeError('passive_request_invalid');
+    const timeoutDescriptor = Object.getOwnPropertyDescriptor(request, 'timeoutMs');
+    if (timeoutDescriptor ? (!Object.hasOwn(timeoutDescriptor, 'value') || !timeoutDescriptor.enumerable) : 'timeoutMs' in request) throw new TypeError('passive_request_invalid');
+    const timeoutMs = timeoutDescriptor?.value;
     const { accountId, operationId, stage, signal } = request;
     if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId) throw passiveNotFound();
-    if (!PASSIVE_STAGES.has(stage) || (signal !== undefined && !(signal instanceof AbortSignal))) throw new TypeError('passive_request_invalid');
+    if (!PASSIVE_STAGES.has(stage) || (signal !== undefined && !(signal instanceof AbortSignal))
+      || (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_CHAIN_READ_TIMEOUT_MS))) throw new TypeError('passive_request_invalid');
     const operation = passiveOwner(accountId, operationId);
     const unavailable = Object.freeze({ status: 'unavailable', stage, operationId });
     if (diagnostic()) return unavailable;
     const readRows = () => ({ snapshot: canonicalize({ operation: ops.get(accountId, operationId) ?? null, coords: coordinates.get(operationId) ?? null }) });
     try {
       const before = readRows();
-      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead : passivePaymentRead)(operation, options), { timeoutMs: chainReadTimeoutMs, signal });
+      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead : passivePaymentRead)(operation, options), { timeoutMs: timeoutMs ?? chainReadTimeoutMs, signal });
       if (!answer || diagnostic()) return unavailable;
       assertRetainedProofUnchanged(readRows, before);
       return Object.freeze({ status: answer.status, stage, operationId, evidence: Object.freeze(answer.evidence) });
@@ -2012,6 +2026,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The release uses the payment nonce, so it replaces the payment in the total.
       // The release transfer is a paid write: over the host's ceiling cancel refuses with the purchase left as it was.
       const release = async (reason) => {
+        if (config.demAmountEncoding !== 'os-string') {
+          throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a release transfer for signing requires os-string');
+        }
         await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         return open(reason);
       };

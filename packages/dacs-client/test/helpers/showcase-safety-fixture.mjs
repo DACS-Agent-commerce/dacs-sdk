@@ -116,7 +116,7 @@ export function fixture({path,directoryIdentity,expectedJournalId,mode='create',
       await journal.put('showcase/chain',{broadcasts:chain.broadcasts+1,transaction:copy(tx)});
       await boundary?.('broadcast',tx);
       if(faults.lost)throw new Error('TEST broadcast acknowledgement lost');
-      response={txHash:tx.hash};
+      return new Response(JSON.stringify({result:200,response:null,require_reply:false,extra:{confirmationBlock:2,lastBlockNumber:1,published:true,hash:tx.hash,disposition:'mempool'}}),{headers:{'content-type':'application/json'}});
     }else if(body.method==='nodeCall'){
       if(call.message==='getBlockByNumber')response=call.data.blockNumber===0
         ? {number:0,status:'confirmed',hash:pins.chainIdentity,content:{ordered_transactions:[]}}

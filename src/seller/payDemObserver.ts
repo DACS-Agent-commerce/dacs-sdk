@@ -1,7 +1,10 @@
 import { types as nodeTypes } from "node:util";
 
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
-import { decodeDemosUnknownTransactionStatus } from "../internal/demosTransactionStatus.js";
+import {
+  decodeDemosCommittedInclusion,
+  decodeDemosUnknownTransactionStatus,
+} from "../internal/demosTransactionStatus.js";
 import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
@@ -310,13 +313,14 @@ export async function observePayDemTransferCore(
   if (state !== INCLUDED_STATE) {
     return { status: "unavailable", reason: `unsupported transaction state ${state}` };
   }
-  const statusBlockNumber = safeUint(status.blockNumber);
-  if (statusBlockNumber === null) {
-    return {
-      status: "unavailable",
-      reason: "included transaction status has no valid block number",
-    };
+  const inclusion = decodeDemosCommittedInclusion({ ...status, state });
+  if (inclusion === null) {
+    return { status: "unavailable", reason: "included transaction status cannot be read" };
   }
+  if (inclusion.state === "pending") {
+    return { status: "pending", reason: "the result of the including block is not recorded yet" };
+  }
+  const statusBlockNumber = inclusion.blockNumber;
 
   if (rig && !rig.committedInclusion(status, statusBlockNumber)) {
     return { status: "pending", reason: "transaction execution commitment is unverified" };

@@ -46,7 +46,7 @@ const CHILD_TIMEOUT_MS = 60_000;
 const STAGE_MAX_BYTES = 131_072;
 // The reads the passive reader and the history scan make; anything else (a broadcast, a confirm, a nonce read) would be a
 // send or a write path.
-const READ_MESSAGES = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionHistory', 'getTxByHash', 'searchStoragePrograms']);
+const READ_MESSAGES = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionHistory', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms']);
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 const identity = identityDouble(world.SELLER_SEED);
 
