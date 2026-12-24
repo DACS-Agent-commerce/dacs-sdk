@@ -1,6 +1,7 @@
 import { types as nodeTypes } from "node:util";
 
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
 import { confirmedEditDebitOs } from "../rails/demosTransferDebit.js";
@@ -275,6 +276,10 @@ export async function observePayDemTransferCore(
   } catch {
     return { status: "unavailable", reason: "transaction status read failed" };
   }
+  const rig = selectedRig();
+  if (rig && isRecord(statusValue) && Object.hasOwn(statusValue, "response") && !rig.validStatusReply(statusValue)) {
+    return { status: "unavailable", reason: "transaction status envelope is malformed" };
+  }
   const statusResponse = unwrapNodeResponse(statusValue);
   if (statusResponse.status === "unavailable") {
     return { status: "unavailable", reason: "transaction status read failed" };
@@ -302,6 +307,10 @@ export async function observePayDemTransferCore(
       status: "unavailable",
       reason: "included transaction status has no valid block number",
     };
+  }
+
+  if (rig && !rig.committedInclusion(status, statusBlockNumber)) {
+    return { status: "pending", reason: "transaction execution commitment is unverified" };
   }
 
   let transactionValue: unknown;

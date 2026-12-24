@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { activeRig, selectedRig } from "../internal/rig-context.js";
+import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import {
   mkdir,
   open,
@@ -391,16 +393,21 @@ export async function createFsSellerReceiptStore(
   }
 
   async function atomicWriteState(state: FsSellerReceiptState): Promise<void> {
-    captureState(state);
-    const text = JSON.stringify(state);
-    await atomicWritePrivateFile(
-      statePath,
-      text,
-      "filesystem seller receipt store",
-    );
-    // State durability is the precondition for publishing the marker. A crash
-    // between these operations leaves a migratable pre-marker state.
-    await ensureInitializationMarker();
+    const write = async () => {
+      captureState(state);
+      const text = JSON.stringify(stampEvidence(state));
+      await atomicWritePrivateFile(
+        statePath,
+        text,
+        "filesystem seller receipt store",
+      );
+      // State durability is the precondition for publishing the marker. A crash
+      // between these operations leaves a migratable pre-marker state.
+      await ensureInitializationMarker();
+    };
+    const rig = selectedRig();
+    if (rig) return rig.trackWrite(write);
+    return write();
   }
 
   async function readState(): Promise<FsSellerReceiptState> {
@@ -435,10 +442,14 @@ export async function createFsSellerReceiptStore(
     // members or alternate whitespace did not come from its atomic writer and
     // must not be allowed to erase a retained permit after JSON.parse collapse.
     if (JSON.stringify(parsed) !== text) corruptState();
-    const state = captureState(parsed);
+    const state = captureState(readEvidence(parsed));
     // A valid pre-marker file is either a legacy store or the safe crash point
-    // after state publication. Establish the marker only after full validation.
-    if (initialization === "absent") await ensureInitializationMarker();
+    // after state publication. Establish the marker only after full validation
+    // and never inside a read-only rig recovery scope.
+    if (initialization === "absent" && !activeRig()?.readOnly) {
+      const rig = selectedRig();
+      await (rig ? rig.trackWrite(() => ensureInitializationMarker()) : ensureInitializationMarker());
+    }
     return state;
   }
 
@@ -787,6 +798,7 @@ export async function createFsSellerReceiptStore(
       }
       const candidate = cloneClaim(input);
       assertDurableJson(candidate);
+      selectedRig()?.assertWrite();
       return withLock(async () => {
         const state = await readState();
         const key = recordKey(candidate.settlementId);
@@ -931,6 +943,7 @@ export async function createFsSellerReceiptStore(
       }
       const handoff = cloneHandoff(handoffInput);
       assertDurableJson(handoff);
+      selectedRig()?.assertWrite();
       if (typeof candidatePermitId !== "string") return { status: "invalid" };
       return withLock(async () => {
         const state = await readState();

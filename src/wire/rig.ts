@@ -298,18 +298,39 @@ export function assertRigWrite(): void {
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
   check(!activeRig() || activeRig()?.hash === rig.hash, "profile_mismatch");
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
+  let closed = false;
+  const activeWrites = new Set<Promise<unknown>>();
   const own = () => check(activeRig() === rig, "profile_mismatch");
+  const assertOpenWrite = () => {
+    own();
+    check(!closed, "profile_mismatch");
+    assertRigWrite();
+  };
   const selection = Object.freeze({
     profile: rig,
     assertNetwork: (info: unknown) => { own(); assertRigNetwork(rig, info); },
     committedInclusion: (status: unknown, blockNumber: number) => { own(); return committedInclusion(rig, status, blockNumber); },
     validStatusReply: (reply: unknown) => { own(); return validStatusReply(reply); },
-    assertWrite: () => { own(); assertRigWrite(); },
+    assertWrite: assertOpenWrite,
+    trackWrite: <R>(write: () => Promise<R>): Promise<R> => {
+      assertOpenWrite();
+      const pending = Promise.resolve().then(write);
+      activeWrites.add(pending);
+      void pending.finally(() => activeWrites.delete(pending));
+      return pending;
+    },
     assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },
     readEvidence: <R>(record: R) => { own(); return readEvidence(record); },
     stampEvidence: <R extends object>(record: R) => { own(); return stampEvidence(record); },
   });
-  return Promise.resolve().then(() => rigScope.run(selection, run, rig));
+  return Promise.resolve().then(async () => {
+    try {
+      return await rigScope.run(selection, run, rig);
+    } finally {
+      closed = true;
+      while (activeWrites.size > 0) await Promise.allSettled([...activeWrites]);
+    }
+  });
 }
 
 /** Return the active rig identity record, or the approved TP-1 identity record when no rig is active. */

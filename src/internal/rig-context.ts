@@ -46,6 +46,7 @@ export interface RigSelection {
   readonly committedInclusion: (status: unknown, blockNumber: number) => boolean;
   readonly validStatusReply: (reply: unknown) => boolean;
   readonly assertWrite: () => void;
+  readonly trackWrite: <R>(write: () => Promise<R>) => Promise<R>;
   readonly assertPrivateChain: (genesisHash: string, chainId: unknown) => void;
   readonly readEvidence: <T>(record: T) => T;
   readonly stampEvidence: <T extends object>(record: T) => T;
