@@ -17,7 +17,7 @@ import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-b
 import { fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet-demo/buyer-access.mjs';
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-seller/src/dacs/commit-on-signature.mjs';
-import { signatureDomainFromNetworkInfo } from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
 import { verifyTransactionSignature } from '../../packages/dacs-seller/src/dacs/transaction-signature.mjs';
 import { createDevnetDemoDeliveryCapability } from '../../packages/dacs-seller/src/devnet-demo/native-delivery.mjs';
 import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '../../packages/dacs-seller/src/devnet-demo/deliverable.mjs';
@@ -80,7 +80,9 @@ export function agreementAnchorOver(node) {
     let domain;
     try { domain = signatureDomainFromNetworkInfo(await readNetworkInfo()); } catch { return { disposition: 'indeterminate' }; }
     const blockNumber = typeof node.blockOf === 'function' ? node.blockOf(tx) : APPLIED_BLOCK;
-    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer, { domain, blockNumber }); } catch { return rejected; }
+    // An included CREATE is judged in the one form its block asks for, as the seller's own readback judges it.
+    const form = transactionSignatureMessage(domain, tx.hash, blockNumber) === tx.hash ? BARE_HASH_DOMAIN : domain;
+    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer, { domain: form }); } catch { return rejected; }
     if (contentHash(op.data) !== agreementHash || (signedProjection != null && signedProjection.hash !== tx.hash)) return rejected;
     return { disposition: 'present', artifact: structuredClone(op.data), ref: fixtureRef(logicalAddress, contentHash(op.data)),
       native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-node-readback', nativeAddress: op.storageAddress, txRef: { kind: 'demos', txHash: tx.hash, blockNumber } } };
