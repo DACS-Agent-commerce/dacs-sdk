@@ -981,7 +981,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
         const order = holdOrder(payment, wallet, fence.effectId);
         const { reservation } = order;
-        const end = await holds?.endAtDeadline(order) ?? "not-due";
+        const end = await holds?.endAtDeadline(order, { tookHold: true }) ?? "not-due";
         if (end === "ended") {
           // This stored payment was never signed: only its first claim gets here.
           return Object.freeze({

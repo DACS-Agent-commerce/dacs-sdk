@@ -16,6 +16,7 @@ import {
   main, parseQualificationOptions, PLUGIN_LOCK_MAX_BYTES, PLUGIN_PACKAGE_MAX_BYTES, QUALIFICATION_COMMANDS,
 } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
+import { hasHooks, manifestRefusal, signedSet } from "./fixtures/observed-command.fixture.mjs";
 import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
 import { pluginFixture } from "./fixtures/plugin-trees/fixture-tree.mjs";
 import { QUALIFICATION_SUITE_MAX_BYTES } from "../../scripts/qualification-test-run.mjs";
@@ -432,14 +433,23 @@ test("a failed fsync on a graph directory or a receipt file refuses with evidenc
   }
 });
 
-test("the manifest command refuses with the producer's own code, prints no digest and writes nothing when the producer stops it", async () => {
+test("the manifest command refuses with the producer's own code, prints no digest and writes nothing when the producer stops it", async t => {
+  if (!await hasHooks(t)) return;
+  const signed = await signedSet(t);
+  await manifestRefusal(signed, "production_proof_required");
+  signed.assertReads();
+});
+
+test("the manifest command refuses a set of unsigned test runs as unobserved, prints no digest and writes nothing", async () => {
   const model = createEvidenceFsModel();
   const set = await frozenSet({ model });
   model.operations.length = 0;
   const revisions = PLUGIN_NAMES.flatMap((plugin) => ["--plugin-revision", `${plugin}=${set.pluginRevisions[plugin]}`]);
   const result = await runCommand(["produce-manifest", "--evidence", set.evidenceDirectory, "--provenance", set.provenancePath, "--receipts", set.receiptsDirectory,
     "--node-record", set.nodeRecordPath, ...revisions], { fs: model.fs });
-  assert.equal(refusalOf(result).code, "production_proof_required");
+  const { code, message } = refusalOf(result);
+  assert.equal(code, "test_run_unobserved");
+  assert.match(message, /proof-missing/);
   assert.ok(model.operations.length > 0, "the producer read the evidence");
   assert.deepEqual(writesOf(model), []);
 });
@@ -1973,7 +1983,7 @@ test("a run record publication failure leaves the install evidence and no passin
 
 const pluginModule = () => import("../../scripts/qualification-plugin.mjs");
 const pluginTreeModule = () => import("../../scripts/qualification-plugin-tree.mjs");
-const pluginArgs = options => ["plugin", ...Object.entries(options).flatMap(([key, values]) =>
+const pluginArgs = options => ["plugin", "--receipts", join(dirname(options.provenance), "receipts"), ...Object.entries(options).flatMap(([key, values]) =>
   [values].flat().flatMap(value => ["--" + key, value]))];
 const writeJson = (dir, name, value) => writeFile(join(dir, name), JSON.stringify(value));
 const writeManifest = (dir, value) => writeJson(dir, "package.json", value);
@@ -2290,7 +2300,7 @@ test("plugin wrapper runs Git with a fixed credential-free environment, a bounde
     assert.equal(options.seconds, PLUGIN_GIT_TIMEOUT_SECONDS);
     assert.equal(options.maxOutputBytes, index === 2 ? PLUGIN_PACKAGE_MAX_BYTES + 1 : PLUGIN_GIT_OUTPUT_MAX_BYTES);
     assert.deepEqual(options.env, { ...nodeEnv, NO_COLOR: "1", NODE_PATH: "", npm_config_userconfig: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" });
   });
 });
 
@@ -2448,8 +2458,10 @@ test("plugin wrapper refuses a declared build output that overlaps installed mod
 
 test("the plugin command is registered with the fixed option set and refuses an unknown option as a usage error", async t => {
   const fixture = await pluginControl(t);
-  const { pluginCommand } = await pluginModule();
-  assert.equal(QUALIFICATION_COMMANDS.plugin, pluginCommand);
+  const { pluginCommand, observedPluginCommand } = await pluginModule();
+  assert.equal(QUALIFICATION_COMMANDS.plugin, observedPluginCommand);
+  assert.equal(observedPluginCommand.usage, pluginCommand.usage + " --receipts <dir>");
+  assert.deepEqual(observedPluginCommand.options, { ...pluginCommand.options, required: [...pluginCommand.options.required, "receipts"] });
   assert.equal(pluginCommand.usage, "plugin --evidence <dir> --run-id <id> --plugin <http-mcp|stdio> --checkout <dir> --tree <dir> "
     + "--provenance <file> --node-record <file> --plugin-revision http-mcp=<sha> --plugin-revision stdio=<sha>");
   assert.deepEqual(pluginCommand.options, {
@@ -2457,7 +2469,8 @@ test("the plugin command is registered with the fixed option set and refuses an 
     optional: [], repeatable: ["plugin-revision"],
   });
   const args = pluginArgs(fixture.options);
-  for (const argv of [[...args, "--pass", "yes"], withoutOption(args, "--tree"), [...args, "--name=value"], [...args, "--tree", "duplicate"]]) {
+  for (const argv of [withoutOption(args, "--receipts"), [...args, "--receipts", "duplicate"],
+    [...args, "--pass", "yes"], withoutOption(args, "--tree"), [...args, "--name=value"], [...args, "--tree", "duplicate"]]) {
     await pluginUsage(fixture, argv);
   }
 });

@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import BetterSqlite3 from "better-sqlite3";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   createInMemoryWalletSpendStateStore,
@@ -295,6 +296,17 @@ function observeWalletEffectBegin(
       authority.reconcile(...args),
     inspect: () => authority.inspect(),
   });
+}
+
+/** Moves the clock that the database reads for its leases and retries forward until the test ends. */
+function moveDatabaseClock(byMs: number): void {
+  const prepare = BetterSqlite3.prototype.prepare;
+  const moved = vi.spyOn(BetterSqlite3.prototype, "prepare").mockImplementation(function (
+    this: BetterSqlite3.Database, sql: string,
+  ) {
+    return prepare.call(this, sql.replace("* 86400000 AS INTEGER)", `* 86400000 AS INTEGER) + ${byMs}`));
+  });
+  onTestFinished(() => { moved.mockRestore(); });
 }
 
 function payDemRuntimeConfig(directory: string) {
@@ -775,7 +787,6 @@ describe("native DEM buyer payment track", () => {
         },
         workerId: "buyer-coordinator-first",
         operations: { agreement: success, payment: paymentFor("buyer-payment-first") },
-        leaseDurationMs: 500,
       });
       await firstCoordinator.startOrder(ORDER);
       await expect(firstCoordinator.runPending({ limit: 2 })).rejects.toThrow("process stopped");
@@ -783,7 +794,7 @@ describe("native DEM buyer payment track", () => {
 
       // After a restart and once the first coordinator's lease has run out, the
       // recorded payment is replayed while the node does not answer.
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      moveDatabaseClock(60_000);
       const secondCoordinator = createFixedPricePayDemBuyerCoordinator({
         store: database.createPayDemCoordinatorStore("buyer"),
         workerId: "buyer-coordinator-second",
@@ -1613,6 +1624,7 @@ describe("native DEM buyer payment track", () => {
       reconcile: () => ({ status: "operator-action",
         reasonCode: "pay-dem-prepared-transfer-checkpoint-missing" }),
       publishNotice: vi.fn(),
+      retryDelayMs: 60_000, // the first order is not due again while the second one runs
     });
     const coordinator = createFixedPricePayDemBuyerCoordinator({
       store: database.createPayDemCoordinatorStore("buyer"),
@@ -1715,6 +1727,7 @@ describe("native DEM buyer payment track", () => {
       }),
       reconcile: () => ({ status: "indeterminate", reasonCode: "not-required" }),
       publishNotice,
+      retryDelayMs: 60_000, // the first order is not due again while the second one runs
     });
     const coordinator = createFixedPricePayDemBuyerCoordinator({
       store: database.createPayDemCoordinatorStore("buyer"),

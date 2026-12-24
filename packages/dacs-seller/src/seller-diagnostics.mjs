@@ -58,9 +58,9 @@ const DIAGNOSTIC_CODES = new Set([
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
   detail: ['owner-permissions', 'not-private', 'not-canonical',
-    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable',
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'reference-block-unproven', 'history-unavailable',
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
-    'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
+    'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'not-sent', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
@@ -147,7 +147,7 @@ export function refusalIdentity(error) {
     class: ERROR_CLASSES.has(name) ? name : null };
 }
 
-/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. */
+/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. A clock set back starts a new period. */
 export function createRefusalDiagnostics(paths, now) {
   const recent = new Map();
   return (path, status, error) => {
@@ -159,7 +159,7 @@ export function createRefusalDiagnostics(paths, now) {
     }
     const first = errors.shift() ?? { code: null, class: null };
     const key = JSON.stringify([route, first.code]), last = recent.get(key), at = now();
-    if (last && at - last.at < 10_000) { last.omitted++; return null; }
+    if (last && at >= last.at && at - last.at < 10_000) { last.omitted++; return null; }
     recent.set(key, { at, omitted: 0 });
     return { route, status, ...first, causes: errors, omitted: last?.omitted ?? 0 };
   };

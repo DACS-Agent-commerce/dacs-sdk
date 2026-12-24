@@ -4,20 +4,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { testRunCreate } from './helpers/agent-signing.mjs';
-import { lateSellerCreatePass } from '../src/devnet-demo/create-pass.mjs';
 import { commandOf } from './helpers/delegated-command-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
-import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, HELD, HOLDS, IN_PROGRESS,
+import { assertInProgress, assertReceipt, assertUnsigned, atRead, attempts, crashHere, expiryWorld, fencedWorld, HELD, HOLDS, IN_PROGRESS,
   LAST_MOMENT_MS, LOOKUP, lookUp, lookupState, ONE_OF_EACH, PAST_LEASE_MS, PAST_REQUEST_MS, PAYMENT_ANSWER_WAIT_MS, POINTS, refusalOf, SESSION_MS,
   workEnded } from './helpers/payment-expiry-world.mjs';
+import { effectBoundaryBinding } from '../src/dacs/effect-boundary.mjs';
 import { createNodeChainReaders } from '../src/devnet-demo/node-chain-readers.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.mjs';
 
 const { proposals: PROPOSALS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
+// Sends the named payment commands while the payment runs, and resolves with their pending answers once each has reached its dispatch.
+async function askWhileRunning(w, names, payload = w.body) {
+  const sent = names.map((name) => w.pay(name, payload));
+  await until('the commands reach their dispatch', () => names.every((name) => ['pending', 'completed'].includes(w.rowOf(name)?.state)));
+  await new Promise((resolve) => { setTimeout(resolve, 100); });
+  return sent;
+}
+// Stops the real time that a command's wait is measured by, until the returned function runs: only the payment's end ends the wait then.
+function stopRealTime(t) {
+  const at = performance.now(), stopped = t.mock.method(performance, 'now', () => at);
+  return () => stopped.mock.restore();
+}
+async function until(what, holds, timeoutMs = 60_000) {
+  const end = Date.now() + timeoutMs;
+  while (!holds()) {
+    if (Date.now() > end) throw new Error(`TEST timed out: ${what}`);
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  }
+}
+const isSettled = async (promise) => (await Promise.race([promise.then(() => true, () => true), new Promise((resolve) => { setTimeout(resolve, 50, false); })]));
 
 for (const [point, when] of Object.entries(POINTS)) {
   test(`a payment whose request expires ${point} finishes once and the next command gets its receipt`, async (t) => {
@@ -39,15 +59,16 @@ for (const [point, when] of Object.entries(POINTS)) {
 }
 
 test('a payment that is still running is answered in progress inside its request\'s life, and only its own claim is', HELD, async (t) => {
-  const w = await expiryWorld(t), held = w.holdSend();
+  // This hold lasts longer than the three waits of the test; the hold of a send ends by itself before the last one.
+  const w = await fencedWorld(t), { held } = w;
   const issued = w.native.clock(), sent = w.pay('first');
   await held.reached;
   w.advance(PAYMENT_ANSWER_WAIT_MS);
   const first = await sent;
   await assertInProgress(w, first, 'the first command:');
   assert.ok(w.native.clock() < first.json.request.expiresAt && first.json.request.expiresAt <= issued + PAST_REQUEST_MS, 'answered while its request is live');
-  const running = { ...ONE_OF_EACH, deliverable: 0, deliveryEvidence: 0 }, calls = w.counts.baseCalls.submitDelegatedPayment;
-  assert.deepEqual(w.effects(), running, 'the evidence is written and the delivery still to come');
+  const running = w.effects(), calls = w.counts.baseCalls.submitDelegatedPayment;
+  assert.deepEqual([running.evidence, running.deliveryEvidence], [1, 0], 'the evidence is written and the delivery not finished');
 
   // The same command again gets its stored answer, byte for byte.
   const repeated = async (when) => {
@@ -58,8 +79,14 @@ test('a payment that is still running is answered in progress inside its request
 
   // While the attempt's own request is fresh and after it expired, a second command owns none of the work.
   for (const label of ['fresh', 'expired']) {
-    if (label === 'expired') w.advance(PAST_REQUEST_MS);
-    await assertInProgress(w, await w.pay(`second-${label}`), label);
+    // The two waits before took 20 of the first request's 30 seconds.
+    if (label === 'expired') w.advance(PAST_REQUEST_MS - 2 * PAYMENT_ANSWER_WAIT_MS);
+    assert.equal(w.native.clock() > first.json.request.expiresAt, label === 'expired', `${label}: the first request's age`);
+    // It waits for the running payment, but no longer than the first command did.
+    const [second] = await askWhileRunning(w, [`second-${label}`]);
+    assert.equal(await isSettled(second), false, `${label}: the second command waits`);
+    w.advance(PAYMENT_ANSWER_WAIT_MS);
+    await assertInProgress(w, await second, label);
     for (const [what, body] of [['transaction', { ...w.body, txHash: '1'.repeat(64) }], ['payer', { ...w.body, payerPayingKey: `did:demos:agent:${'2'.repeat(64)}` }]]) {
       const other = await w.pay(`${what}-${label}`, body);
       assert.ok(other.status >= 400 && other.status < 500, `another ${what} is refused: ${other.text}`);
@@ -68,7 +95,7 @@ test('a payment that is still running is answered in progress inside its request
     assert.deepEqual([w.effects(), w.counts.baseCalls.submitDelegatedPayment, attempts(w)], [running, calls, [null]], `${label}: nothing was signed, sent or started`);
   }
   held.release();
-  await workEnded(w);
+  await workEnded(w, 45_000);
   await assertReceipt(w, await w.pay('last'));
   await repeated('after it ended');
   assert.deepEqual(w.effects(), ONE_OF_EACH);
@@ -208,9 +235,12 @@ for (const [point, hold] of Object.entries(HOLDS)) {
     w.advance(w.s.scope.expiresAt - w.native.clock() - LAST_MOMENT_MS);
     const held = hold(w), first = w.pay('first');
     await held.reached;
-    // One more command is answered in progress while the session lives; the first one never gets an answer.
+    // One more command than may wait is answered in progress at once while the session lives; the others never get an answer.
+    const waiting = await askWhileRunning(w, ['wait-1', 'wait-2', 'wait-3', 'wait-4']);
     await assertInProgress(w, await w.pay('second'));
+    for (const answer of waiting) assert.equal(await isSettled(answer), false, 'four commands wait');
     w.advance(LAST_MOMENT_MS + 1);
+    for (const answer of waiting) assertUnsigned(await answer, 408, 'peer_expired', 'a command that waited past its request');
     const running = lookupState(w);
     for (const name of ['first', 'second']) await assertInProgress(w, await lookUp(w, name), `${name}, while the payment runs:`);
     assert.deepEqual(lookupState(w), running, 'the lookups started nothing');
@@ -290,15 +320,6 @@ test('after the session ended another buyer, job, transaction or request is refu
   assert.deepEqual(lookupState(w), before, 'no lookup signed, sent, reserved or wrote anything');
 });
 
-
-// Use the host's own boundary for the fixture anchor, just as a wallet session does.
-async function fencedWorld(t, options = {}) {
-  let runCreate;
-  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); },
-    nativeOptions: { runCreate: lateSellerCreatePass(() => runCreate) }, ...options });
-  return { ...w, held: w.native.hold('deliverableBlock') };
-}
-
 test('a Deliverable waiting for a block holds the fence while payment commands get signed progress', HELD, async (t) => {
   const w = await fencedWorld(t), { held } = w;
   const sent = w.pay('first');
@@ -312,8 +333,9 @@ test('a Deliverable waiting for a block holds the fence while payment commands g
     await assertInProgress(w, first);
     assert.ok(w.native.clock() < first.json.request.expiresAt);
     const signatures = w.counts.delegatedSignatures;
-    for (let i = 0; i < 5; i++) {
-      const next = await w.pay(`again-${i}`);
+    const again = await askWhileRunning(w, Array.from({ length: 5 }, (_, i) => `again-${i}`));
+    w.advance(PAYMENT_ANSWER_WAIT_MS);
+    for (const [i, next] of (await Promise.all(again)).entries()) {
       await assertInProgress(w, next);
       assert.equal(w.rowOf(`again-${i}`).state, 'completed');
     }
@@ -381,6 +403,60 @@ for (const barrier of ['KILL', 'expired', 'credit']) {
   });
 }
 
+test('a payment command whose request expires while another job holds the fence is refused unsigned, and the next command and a lookup get the stored receipt', HELD, async (t) => {
+  let boundary, release;
+  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { boundary = effectBoundary; } }), signatures = w.counts.responseSignatures;
+  const op = { operationId: 'TEST-another-job', lane: 'job-TEST-another-job', kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null, pinVersion: effectBoundaryBinding(boundary).profile.pinVersion };
+  const released = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  // The other job takes the fence once this payment is delivered; the payment's own CREATEs need it before that.
+  const taken = new Promise((held, failed) => {
+    atRead(w, POINTS['after the delivery and before the answer'](w), () => { boundary.withFence(op, () => { held(); return released; }).catch(failed); });
+  });
+  const sent = w.pay('first');
+  await taken;
+  await workEnded(w);
+  // The payment has ended with its outcome, and its command is on its way to the fence. Only the wall clock moves: the wait for the fence has a deadline of its own.
+  await new Promise((resolve) => { setTimeout(resolve, 250); });
+  w.native.setClock(w.native.clock() + PAST_REQUEST_MS);
+  release();
+  assertUnsigned(await sent, 408, 'peer_expired');
+  assert.deepEqual([w.counts.responseSignatures - signatures, w.rowOf('first').state, attempts(w)], [0, 'pending', [{ status: 200 }]], 'nothing was signed, and the outcome is stored');
+  await assertReceipt(w, await w.pay('second'), 'the next command:');
+  await assertReceipt(w, await lookUp(w, 'first'), 'the lookup:');
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+for (const [what, purpose] of [['an early payment answer', 'payment-progress'], ['a payment refusal', 'refusal']]) {
+  test(`${what} whose request expires while the read-only role's check waits is refused unsigned, and the next command is answered`, HELD, async (t) => {
+    const check = { waits: false };
+    check.reached = new Promise((resolve) => { check.reach = resolve; });
+    check.released = new Promise((resolve) => { check.release = resolve; });
+    t.after(() => check.release());
+    const w = await expiryWorld(t, { capabilities: (built) => ({ ...built, signer: { ...built.signer, readOnlyAnswerSigner: async (scope) => {
+      const role = await built.signer.readOnlyAnswerSigner(scope);
+      return { claim: role.claim, sign: async (bytes) => { if (check.waits && scope.purpose === purpose) { check.waits = false; check.reach(); await check.released; } return role.sign(bytes); } };
+    } } }) });
+    const refused = purpose === 'refusal', body = refused ? { ...w.body, txHash: '1'.repeat(64) } : w.body;
+    if (refused) await assertReceipt(w, await w.pay('paid'));
+    const held = refused ? null : w.holdObservation(), signatures = w.counts.responseSignatures;
+    check.waits = true;
+    const sent = w.pay('first', body);
+    if (!refused) { await held.reached; w.advance(PAYMENT_ANSWER_WAIT_MS); }
+    await check.reached;
+    w.advance(PAST_REQUEST_MS);
+    check.release();
+    assertUnsigned(await sent, 408, 'peer_expired');
+    assert.deepEqual([w.counts.responseSignatures - signatures, w.rowOf('first').state], [0, 'pending']);
+    held?.release();
+    await workEnded(w, 45_000);
+    const next = await w.pay('second', body);
+    if (refused) assert.deepEqual([next.status, refusalOf(next), next.peerHeader === null], [409, 'payment_already_recorded', false]);
+    else await assertReceipt(w, next);
+    assert.deepEqual(w.effects(), ONE_OF_EACH);
+  });
+}
+
 test('a settlement credit lost between the check of an early payment answer and its signature leaves the answer unsigned', HELD, async (t) => {
   const w = await expiryWorld(t), held = w.holdObservation(), sent = w.pay('credit-lost');
   await held.reached;
@@ -396,5 +472,105 @@ test('a settlement credit lost between the check of an early payment answer and 
   }
   await workEnded(w, 45_000);
   await assertReceipt(w, await w.pay('after'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+// A payment whose first command was answered in progress and that still runs, held before its evidence or its delivery.
+async function runningWorld(t, hold = HOLDS['between the evidence and the delivery']) {
+  const w = await expiryWorld(t), held = hold(w), sent = w.pay('first');
+  await held.reached;
+  w.advance(PAYMENT_ANSWER_WAIT_MS);
+  await assertInProgress(w, await sent, 'the first command:');
+  return { w, held, calls: w.counts.baseCalls.submitDelegatedPayment };
+}
+
+test('commands that come while the payment runs get its receipt as soon as it is done, and it runs once', HELD, async (t) => {
+  const { w, held, calls } = await runningWorld(t);
+  // As many commands as may wait have waited to their limit: each has given its place back.
+  const early = await askWhileRunning(w, ['e', 'f', 'g', 'h']);
+  w.advance(PAYMENT_ANSWER_WAIT_MS);
+  for (const answer of early) await assertInProgress(w, await answer);
+  const resume = stopRealTime(t), names = ['a', 'b', 'c', 'd'], asked = await askWhileRunning(w, names);
+  for (const answer of asked) assert.equal(await isSettled(answer), false, 'no command is answered before the payment ends');
+  held.release();
+  for (const [index, answer] of (await Promise.all(asked)).entries()) {
+    await assertReceipt(w, answer);
+    assert.equal(answer.json.request.requestId, `TEST-payment-${names[index]}`, 'each command gets its own answer');
+  }
+  resume();
+  assert.deepEqual([w.effects(), attempts(w), w.counts.baseCalls.submitDelegatedPayment], [ONE_OF_EACH, [{ status: 200 }], calls], 'one attempt did all the work');
+});
+
+test('a command waits only for its own transaction and payer', HELD, async (t) => {
+  const { w, held } = await runningWorld(t);
+  for (const [refusal, claim] of Object.entries({ payment_already_recorded: { txHash: '1'.repeat(64) }, peer_payment_mismatch: { payerPayingKey: `did:demos:agent:${'2'.repeat(64)}` } })) {
+    const asked = performance.now(), answer = await w.pay(refusal, { ...w.body, ...claim });
+    assert.deepEqual([answer.status, refusalOf(answer)], [409, refusal], answer.text);
+    assert.ok(performance.now() - asked < PAYMENT_ANSWER_WAIT_MS / 2, 'answered without a wait');
+  }
+  held.release();
+  await workEnded(w);
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+test('a command that waited for a payment that then fails is answered in progress and repeats nothing', HELD, async (t) => {
+  const { w, held, calls } = await runningWorld(t, HOLDS['before the evidence is signed']);
+  const [asked] = await askWhileRunning(w, ['waited']);
+  w.unreachable(true);
+  held.release();
+  await assertInProgress(w, await asked);
+  assert.deepEqual([w.counts.baseCalls.submitDelegatedPayment, attempts(w)], [calls, [{ status: null }]], 'the waiting command started nothing');
+  assert.equal(w.effects().deliverable, 0);
+  w.unreachable(false);
+  w.advance(PAST_LEASE_MS);
+  await assertReceipt(w, await w.pay('later'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+test('a caller that disconnects while it waits changes nothing', HELD, async (t) => {
+  const { w, held, calls } = await runningWorld(t);
+  const resume = stopRealTime(t), requestId = 'TEST-payment-gone', url = new URL(DELEGATED_COMMANDS_PATH, w.native.host().url);
+  const text = canonicalize(commandOf(w.s, { requestId, route: PAYMENTS, payload: w.body, scope: { agreementHash: w.s.agreementHash } }));
+  const sent = httpRequest(url, { method: 'POST', headers: { host: new URL(w.native.listing.seller.publicEndpoint).host, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) } });
+  sent.on('error', () => {});
+  sent.end(text);
+  await until('the command reaches its dispatch', () => w.rowOf('gone')?.state === 'pending');
+  sent.destroy();
+  held.release();
+  await workEnded(w);
+  await until('the waiting command reads the receipt', () => w.rowOf('gone').state === 'completed');
+  resume();
+  await assertReceipt(w, await w.pay('next'));
+  await assertReceipt(w, await w.pay('gone'), 'the same command sent again:');
+  assert.deepEqual([w.effects(), attempts(w), w.counts.baseCalls.submitDelegatedPayment], [ONE_OF_EACH, [{ status: 200 }], calls]);
+});
+
+test('KILL ends the wait of a command, which is refused as any other under KILL', HELD, async (t) => {
+  const { w, held } = await runningWorld(t), kill = join(w.native.dataDirectory, 'KILL');
+  const [asked] = await askWhileRunning(w, ['waited']);
+  writeFileSync(kill, '');
+  const stopped = performance.now();
+  try {
+    assertUnsigned(await asked, 503, 'seller_stopped');
+    assert.ok(performance.now() - stopped < PAYMENT_ANSWER_WAIT_MS / 2, 'the stop ended the wait');
+  } finally { rmSync(kill); held.release(); }
+  await workEnded(w);
+  await assertReceipt(w, await w.pay('later'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
+test('a host that closes ends the wait of a command, finishes the payment once and answers after its restart', HELD, async (t) => {
+  const { w, held } = await runningWorld(t);
+  const [asked] = await askWhileRunning(w, ['waited']);
+  const closing = performance.now(), restarted = w.restart();
+  assertUnsigned(await asked, 503, 'seller_stopped');
+  assert.ok(performance.now() - closing < PAYMENT_ANSWER_WAIT_MS / 2, 'the close ended the wait');
+  assert.equal(await isSettled(restarted), false, 'the host waits for the running payment');
+  held.release();
+  await restarted;
+  let last = await w.pay('later');
+  // A payment the closing host could not finish keeps its attempt's lease: a paid buyer is told to ask again.
+  if (last.json.result?.answer?.reason === IN_PROGRESS.reason) { w.advance(PAST_LEASE_MS); last = await w.pay('last'); }
+  await assertReceipt(w, last);
   assert.deepEqual(w.effects(), ONE_OF_EACH);
 });

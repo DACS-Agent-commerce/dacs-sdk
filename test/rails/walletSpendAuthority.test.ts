@@ -1003,7 +1003,7 @@ describe("authenticated filesystem wallet spend store", () => {
   });
 
   /** Runs one step on the same wallet in each of these processes at the same moment. */
-  async function atOnceInProcesses(steps: readonly Readonly<Record<string, string>>[]) {
+  async function atOnceInProcesses<T = { status: string; reason?: string }>(steps: readonly Readonly<Record<string, string>>[]) {
     const dir = await fixture();
     const start = join(dir, "start");
     const key = Buffer.from(KEY).toString("hex");
@@ -1065,7 +1065,7 @@ describe("authenticated filesystem wallet spend store", () => {
             )));
       })));
       return await Promise.all(children.map(async ({ output }) =>
-        JSON.parse(await readFile(output, "utf8")) as { status: string; reason?: string }));
+        JSON.parse(await readFile(output, "utf8")) as T));
     } finally {
       for (const { child } of children) child.kill("SIGKILL");
     }
@@ -1084,6 +1084,23 @@ describe("authenticated filesystem wallet spend store", () => {
     const order = { DACS_WALLET_SPEND_RESERVATION: "one-order" };
     const outcomes = await atOnceInProcesses([order, { ...order, DACS_WALLET_SPEND_END_UNPAID: "1" }]);
     expect([["reserved", "refused"], ["released", "released"]]).toContainEqual(outcomes.map(({ status }) => status));
+  }, 90_000);
+
+  test("lets a DEM payment begin or its order end unpaid when two real processes ask at the same moment, never both", async () => {
+    const rounds = 20;
+    const sides = await atOnceInProcesses<{ outcomes: string[]; stored: string[] }>(["begin", "end"].map((side) => ({
+      DACS_WALLET_SPEND_SIDE: side, DACS_WALLET_SPEND_ROUNDS: String(rounds),
+    })));
+    const [begin, end] = sides;
+    if (begin === undefined || end === undefined) throw new Error("expected two processes");
+    expect(end.stored).toEqual(begin.stored);
+    expect(begin.outcomes).toHaveLength(rounds);
+    for (const [round, outcome] of begin.outcomes.entries()) {
+      expect([
+        ["begun", "wallet spend effect-pending ambiguity requires terminal absence proof", "effect-pending"],
+        ["wallet spend reservation cannot begin an effect", "released", "released"],
+      ]).toContainEqual([outcome, end.outcomes[round], begin.stored[round]]);
+    }
   }, 90_000);
 
   test("detects wrong keys, tampering, state deletion, and unsafe permissions", async () => {

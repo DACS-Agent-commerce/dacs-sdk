@@ -1,6 +1,7 @@
 // Paid orders whose operator does not answer in time, over the shipped host and the real approval channel. An order's first claim asks
-// nothing; each later claim asks until about 90 seconds before its attempt's lease ends and then answers `held`. That spends none of the
-// 16 attempts, no order keeps another one from its ask, and an order approved in the end is signed once and sent once.
+// nothing; each later claim asks until about 90 seconds before its attempt's lease ends. Its request has expired by then, so no answer is
+// signed for it. That spends none of the 16 attempts, no order keeps another one from its ask, and an order approved in the end is signed
+// once and sent once.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -117,7 +118,7 @@ for (const [index, [record, addressOf]] of RECORDS.entries()) {
     for (let claims = 1; claims <= ATTEMPT_LIMIT + 1; claims += 1) {
       if (claims === ATTEMPT_LIMIT / 2) await w.restart();
       const held = await w.claim(jobId);
-      assert.deepEqual([held.status, held.body.delivery?.status === 'delivered', w.asks(addressOf(jobId)).length, w.spent(jobId)], [200, false, claims, 0], `claim ${claims}: ${brief(held)}`);
+      assert.deepEqual([held.status, held.body.error, w.asks(addressOf(jobId)).length, w.spent(jobId)], [408, 'peer_expired', claims, 0], `claim ${claims}: ${brief(held)}`);
     }
     w.decide = () => 'approve';
     w.moments.assertDelivered(jobId, await w.claim(jobId));
@@ -160,7 +161,7 @@ test('an explicit resume whose ask stays unanswered more often than there are at
   w.decide = () => null;
   for (let resumes = 1; resumes <= ATTEMPT_LIMIT + 1; resumes += 1) {
     const refused = await resume();
-    assert.deepEqual([refused.status, refused.body.error, w.asks(address).length - before, r.broadcasts(jobId, address), w.spent(jobId)], [503, 'seller_stopped', resumes, [], WITHHELD], `resume ${resumes}: ${brief(refused)}`);
+    assert.deepEqual([refused.status, refused.body.error, w.asks(address).length - before, r.broadcasts(jobId, address), w.spent(jobId)], [408, 'peer_expired', resumes, [], WITHHELD], `resume ${resumes}: ${brief(refused)}`);
   }
   w.decide = () => 'approve';
   const sent = await resume();
@@ -181,7 +182,7 @@ test('an explicit resume is asked at once while another paid order\'s ask is ope
     await wait();
   };
   const held = await w.claim(other);
-  assert.deepEqual([held.status, asked], [200, 1], brief(held));
+  assert.deepEqual([held.status, held.body.error, asked], [408, 'peer_expired', 1], brief(held));
 });
 
 test('a clean close while a paid order\'s ask is open spends at most one attempt, and the first claim after the restart asks again', TEST, async (t) => {

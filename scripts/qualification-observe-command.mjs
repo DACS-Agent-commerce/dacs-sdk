@@ -4,6 +4,7 @@ import {
   createEvidencePublisher, nodeEvidenceFs, PLUGIN_NAMES, publishRunRecord, QualificationEvidenceError,
 } from "./produce-qualification-manifest.mjs";
 import { assertReviewedR1R2Suite, observeRunner } from "./qualification-observer.mjs";
+import { UNMARKED_FILES } from "./qualification-plugin.mjs";
 import { gitBlobId } from "./qualification-plugin-tree.mjs";
 import { qualificationGraphIdentities, readFrozenIdentities, recordBindings } from "./qualification-producer.mjs";
 import { assertCompleteTestRun, parseQualificationSuite } from "./qualification-test-run.mjs";
@@ -34,19 +35,20 @@ function parsePluginRevisions(values) {
   return revisions;
 }
 
-/** Returns a credential-free environment with repository selectors removed and external Git config disabled. */
+/** Returns a credential-free environment with repository selectors removed and external Git config and replacements disabled. */
 export function sourceGitEnvironment(env) {
   const child = withoutCredentials(env);
   for (const key of Object.keys(child)) if (key.startsWith("GIT_")) delete child[key];
-  return { ...child, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  return { ...child, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" };
 }
 
 async function checkedSuite(kind, commit, fs, { env, runCommand = runReleaseCommand }) {
   const cwd = realpathSync(resolve(import.meta.dirname, ".."));
-  const options = { cwd, env: sourceGitEnvironment(env), seconds: GIT_COMMAND_SECONDS, maxOutputBytes: GIT_OUTPUT_MAX_BYTES };
-  async function checkGit(args, expected) {
-    const result = await runCommand("git", args, options);
-    if (result.cause || result.timedOut || result.signal || result.exitCode !== 0 || result.stdout !== expected)
+  const options = { cwd, env: sourceGitEnvironment(env), seconds: GIT_COMMAND_SECONDS };
+  async function checkGit(args, expected, maxOutputBytes = GIT_OUTPUT_MAX_BYTES) {
+    const result = await runCommand("git", args, { ...options, maxOutputBytes });
+    if (result.cause || result.timedOut || result.signal || result.exitCode !== 0
+      || !(expected instanceof RegExp ? expected.test(result.stdout) : result.stdout === expected))
       throw result.cause ?? new Error(`Git ${args.join(" ")} did not confirm the frozen source`, { cause: result });
   }
   async function readBlob(path) {
@@ -68,6 +70,7 @@ async function checkedSuite(kind, commit, fs, { env, runCommand = runReleaseComm
   assertReviewedR1R2Suite(kind, suite);
   try {
     for (const file of [...suite.files, ...SUPPORT_FILES]) await readBlob(file);
+    await checkGit(...UNMARKED_FILES);
   } catch (cause) {
     refuse("test_run_unobserved", "suite-source", "Cannot confirm a reviewed SDK file", cause);
   }

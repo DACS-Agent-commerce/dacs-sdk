@@ -326,6 +326,7 @@ type DemosReferenceBlockInput
 type DemosSignedTransactionInput
 type DemosTransferObservation
 type DemosTransferResult
+type DemosUnknownTransactionStatus
 type DemosWriteEvidence
 type DemosWriteJournal
 type DemosWriteJournalKey
@@ -1559,6 +1560,7 @@ value dacs5BundleOutcomeForTerminalState
 value dacsXSeparator
 value decodeAddressSegment
 value decodeDemosAnchorReceiptProof
+value decodeDemosUnknownTransactionStatus
 value defaultParserEngine
 value defaultParserEngineCapabilities
 value demosAgentClaimRef

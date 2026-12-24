@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
@@ -19,7 +20,7 @@ import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs'
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
-const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH } = DACS_SELLER_HTTP_PATHS;
+const { state: STATE_PATH, proposals: PROPOSALS_PATH, payments: PAYMENTS_PATH, bundleBuyerCopy: BUYER_COPY_PATH } = DACS_SELLER_HTTP_PATHS;
 const fetch = fetchAsHost();
 const SIGNED_LIFETIME_MS = 30_000;
 const BARRIER = Symbol.for('TEST-command-barrier');
@@ -430,6 +431,17 @@ test('a command built from the largest accepted values passes both header bounds
   assert.deepEqual(db.prepare('SELECT state, requestId FROM delegated_command_requests').all(), [{ state: 'prepared', requestId: 'R'.repeat(128) }]);
   await assert.rejects(command(commandOver('R'.repeat(127), 'f'.repeat(4096))), { code: 'bad_request', status: 400 });
   assert.equal(db.prepare('SELECT count(*) AS n FROM delegated_command_requests').get().n, 1, 'the refused command wrote no row');
+});
+
+test('a payment lookup reads the stored commands only under the lease of its own host', async (t) => {
+  const w = await commandWorld(t), s = await mint(w), { options } = w.seen, { capabilities, hostLease } = options;
+  const body = commandOf(s, { route: PAYMENTS_PATH, payload: { jobId: s.jobId, txHash: 'a'.repeat(64), payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE } });
+  // The capability gate passes with the host's own lease, so only the read of the commands sees the other one.
+  const requirePaymentReadback = (input) => capabilities.requirePaymentReadback({ ...input, lease: hostLease });
+  const lookup = (lease) => createDelegatedCommand({ ...options, hostLease: lease, capabilities: { requirePaymentReadback } })
+    .command({ rawBody: Buffer.from(canonicalize(body), 'utf8'), body, replayOnly: true, explicitResumeScope: null });
+  await assert.rejects(lookup({ ...hostLease }), { code: 'seller_stopped', status: 503 });
+  await assert.rejects(lookup(hostLease), { code: 'operation_uncertain', status: 503 });
 });
 
 test('a host started with no delegated sessions beside a delegated one answers its Base routes and has no command route', async (t) => {

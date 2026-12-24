@@ -258,7 +258,8 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
  * (`{ body, read, readbackOnly(), recheck(), assertLive(), delegation }`; a read route reserves nowhere, an effect route reserves with the
  * request's tuple; `assertLive()` throws once the request or its delegation has expired), `sign` signs an answer under the tuple
  * kept for the job (`undefined` for a request that names another seller, which cannot be signed for: its refusal goes out
- * unsigned), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
+ * unsigned; for an admitted payment request that has expired when the key would sign it throws `peer_expired` 408 and signs
+ * nothing), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
  * reservation coordinator and ends each attempt through the completion port. Deferred reserve rechecks expiry; an expired recovery
  * claim grants read-only work and settles no retry or null end, except a payment's: once its request is reserved, neither the
  * request's age nor its delegation's end stops the payment's work. `readbackOnly()` reads the clock each time too. Throws a TypeError
@@ -383,16 +384,31 @@ export function wireAuthenticator(wire, agent) {
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
       return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },
+    // Opens the seller's own attempt for a request it accepted before (`resumeAcceptedRequest`'s answer) with that request's body, in the
+    // shape `open` answers. The request's age and its session decided its acceptance then and are not asked again; `reserve` goes through
+    // the same accounting as a buyer's next request.
+    reopen: ({ request, reserve }, body) => {
+      limits.set(request, { request: Infinity, delegation: Infinity });
+      admitted.set(request, { checked: { body, reserve: async () => reserve() }, retainedWork: false });
+      return { body: structuredClone(body), read: false, readbackOnly: () => false, recheck: async () => {}, delegation: null };
+    },
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });
-      // Asked again right before the progress answer is signed; a lost settlement credit throws. Only a freshly opened request has
-      // admission deadlines: a replay-only lookup signs against an archived envelope.
+      // Both are asked again right before the key signs. Only a freshly opened request has admission deadlines: a replay-only lookup
+      // signs against an archived envelope. Of a payment request that has expired, only the 408 that says so is signed.
+      const assertUnexpired = () => {
+        if (request.path === DACS_SELLER_HTTP_PATHS.payments && status !== 408 && admitted.has(request) && request.expiresAt <= wire.now()) refuse('peer_expired', 408);
+      };
+      // Whether the progress answer is still wanted; a lost settlement credit throws.
       const live = () => {
         agent.assertSettlementCredit(request.jobId);
-        return wire.stopped() === false && (!admitted.has(request) || !expired(request));
+        if (wire.stopped() !== false) return false;
+        assertUnexpired();
+        return !admitted.has(request) || !expired(request);
       };
-      return wire.answers.signAnswer({ request, status, text, live }, signWith);
+      // The read-only role refuses with what the check threw as its cause.
+      try { return await wire.answers.signAnswer({ request, status, text, live, assertUnexpired }, signWith); } catch (error) { throw error?.cause?.code === 'peer_expired' ? error.cause : error; }
     },
   });
 }

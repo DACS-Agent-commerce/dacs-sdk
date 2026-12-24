@@ -64,27 +64,30 @@ const newService = () => ({
   authenticate: (token: string) => token === TOKEN ? "buyer" : null,
   operations: createInMemoryDacsWalletSpendRemoteOperationStoreV1(),
 });
-async function clientOf(service: WalletService) {
+/** What a test changes in a client; the time limit is the client's own unless given. */
+interface ClientOptions { timeoutMs?: number }
+async function clientOf(service: WalletService, options: ClientOptions) {
   const tokenFilePath = join(await privateFolder(), "token");
   await writeFile(tokenFilePath, `${TOKEN}\n`, { mode: 0o600 });
   return {
     policy: POLICY, endpoint: "http://127.0.0.1:8080/", tokenFilePath, allowInsecureLoopback: true,
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => service(new Request(input, init))) as typeof fetch,
+    ...options,
   };
 }
 
 /** A client of a V1 service; `change` puts something between the two. */
 export async function v1Wallet(
-  change: (service: WalletService) => WalletService = (service) => service,
+  change: (service: WalletService) => WalletService = (service) => service, options: ClientOptions = {},
 ): Promise<Readonly<WalletSpendAuthorityV1>> {
   const wallet = localWallet();
   return createDacsRemoteWalletSpendAuthorityV1(await clientOf(change(
-    createDacsWalletSpendAuthorityServiceV1({ ...newService(), resolveAuthority: () => wallet }))));
+    createDacsWalletSpendAuthorityServiceV1({ ...newService(), resolveAuthority: () => wallet })), options));
 }
 
 /** A client of a V2 service over a continuity store; `change` puts something between the two. */
 export async function v2Wallet(
-  change: (service: WalletService) => WalletService = (service) => service,
+  change: (service: WalletService) => WalletService = (service) => service, options: ClientOptions = {},
 ): Promise<Readonly<WalletSpendAuthorityV1>> {
   const names = { authorityId: "buyer-wallet-authority", epoch: "epoch-1" };
   const { verificationKey, witness } = createInMemoryDacsWalletSpendContinuityWitnessV1({
@@ -96,7 +99,7 @@ export async function v2Wallet(
   const wallet = createDacsWalletSpendContinuityAuthorityV2({ policy: POLICY, store, dependencies: DEPENDENCIES });
   return createDacsRemoteWalletSpendAuthorityV2({
     ...await clientOf(change(
-      createDacsWalletSpendAuthorityServiceV2({ ...newService(), resolveAuthority: () => wallet }))),
+      createDacsWalletSpendAuthorityServiceV2({ ...newService(), resolveAuthority: () => wallet })), options),
     ...names, witnessVerificationKey: verificationKey,
   });
 }

@@ -273,7 +273,7 @@ if (readmeMode) {
   Object.assign(globalThis, {
     walletOperations, signer, listing, contextSessionState: undefined,
     agreementAnchor: doubles.agreementAnchor, publishSignedCreates: false, deliverableProducer: doubles.deliverableProducer, deliverySchemaVerifier: doubles.deliverySchemaVerifier,
-    deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined,
+    deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined, newOrdersUntil: undefined,
     paymentEvidenceReads: { rpcUrl: 'http://127.0.0.1:9/', fetchImpl: refuse('nativePaymentEvidence.fetch') },
     deliveryReads: { authority: 'TEST-installed-package', reconcile: refuse('nativeDemDelivery.reconcile'), read: refuse('nativeDemDelivery.read'), verifyReceipt: refuse('nativeDemDelivery.verifyReceipt') },
     demDeliveryContext: doubles.demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt: doubles.readCommitmentReceipt, ...doubles.receiptFeeCeilings,

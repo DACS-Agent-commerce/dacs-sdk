@@ -53,6 +53,16 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilit
 // The states of a row that holds a signed suspension, which a call under its own ID replays.
 const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
 
+/** The payment commands the store behind `handle` keeps with their signed request: `jobs()` lists their jobs, none before the first command
+ * made the table, and `ofJob(jobId)` each one's `{ wireBody, envelope }` texts, the newest first. Read only. */
+export function keptPaymentCommands({ db }) {
+  const path = DACS_SELLER_HTTP_PATHS.payments, from = 'FROM delegated_command_requests WHERE route = ? AND envelope IS NOT NULL';
+  return Object.freeze({
+    jobs: () => (hasCommands({ db }) ? db.prepare(`SELECT DISTINCT jobId ${from} ORDER BY jobId`).all(path).map(({ jobId }) => jobId) : []),
+    ofJob: (jobId) => db.prepare(`SELECT wireBody, envelope ${from} AND jobId = ? ORDER BY expiresAt DESC`).all(path, jobId),
+  });
+}
+
 const badRequest = () => refuse('bad_request', 400);
 const scopeRefused = () => refuse('session_scope_refused', 403);
 const conflict = () => refuse('seller_session_request_conflict', 409);
@@ -213,6 +223,8 @@ const pointerMismatch = () => refuse('explicit_resume_mismatch', 409);
 const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicalize(ctx.explicitResumeScope));
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
+// Whether the store has the command table, which its first command makes.
+const hasCommands = (tx) => tx.db.prepare('SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'delegated_command_requests\'').get() !== undefined;
 // Inserts `row` as prepared unless a row of its key exists: one with the same body hash and pointer is returned, one with another body
 // is a conflict and one with another pointer a mismatch. A new row with a pointer is the buyer's explicit resume: in the same
 // transaction it holds every suspended payment row of the job with that scope and the same wire body, and with none it is refused
@@ -283,8 +295,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
  *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
  *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused
- *   peer_expired (408) with nothing dispatched. No answer is signed for a payment request that has expired: a payment that outlasts
- *   its request is refused the same way, unsigned, goes on, and answers the buyer's next command.
+ *   peer_expired (408) with nothing dispatched. No answer is signed for a payment request that has expired, also when it expires while
+ *   the signature waits: the command is refused the same way, unsigned, the payment goes on, and it answers the buyer's next command.
  *   With `replayOnly` a payment command is the buyer's lookup of a payment it reported before, also after its session ended. It
  *   needs the stored command's own ID and body and passes every capability check but expiry (`requirePaymentReadback`). It resolves
  *   with the payment's stored final answer, whichever command brought it, with the row's stored refusal, or with `{ status: 'held',
@@ -344,7 +356,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx, resent = false) => {
     // No answer is signed for a payment request that has expired: a stored one is refused here before it is dispatched again, and one
-    // whose payment outlasted it after its dispatch. The payment's own attempt keeps the outcome for the buyer's next command.
+    // whose payment outlasted it after its dispatch; `signCommandAnswer` refuses the same way when it expires while the signature waits.
+    // The payment's own attempt keeps the outcome for the buyer's next command.
     const refuseExpired = () => { if (row.route === DACS_SELLER_HTTP_PATHS.payments && row.expiresAt <= now()) refuse('peer_expired', 408); };
     if (resent) refuseExpired();
     const envelope = JSON.parse(row.envelope);
@@ -430,7 +443,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // command: the capability, the wallet delegation and the scope of this job, and the exact body stored under this request ID. The
   // answer is read from what the seller stored: the payment's final outcome, whichever command brought it, after its sources read
   // back the same; else that the payment is in progress. It accepts, reserves and dispatches nothing, signs no transaction and
-  // writes no row. It resolves as `command` does, with a null `peerHeader` when the mount has to sign the answer.
+  // writes no row and no table: a store that never had a command has none stored. It resolves as `command` does, with a null
+  // `peerHeader` when the mount has to sign the answer.
   const readPayment = async ({ body: sent, wire, agent }) => {
     const { capability, requestId, bodyHash, scope, delegation, body } = sent;
     const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
@@ -439,8 +453,10 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The live session the gate has just checked.
     const session = sessions.state(gate.jobId);
     if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
-    handle.registerSchema(SCHEMA_ID, SCHEMA);
-    const row = inStore((tx) => readCommand(tx, { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId }));
+    const row = inStore((tx) => {
+      tx.assertLease(hostLease);
+      return hasCommands(tx) ? readCommand(tx, { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId }) : null;
+    });
     if (row !== null && row.bodyHash !== bodyHash) conflict();
     const nothingStored = () => (session.expiresAt <= now() ? refuse('seller_session_expired', 408) : uncertain());
     if (row === null || row.envelope === null) nothingStored();

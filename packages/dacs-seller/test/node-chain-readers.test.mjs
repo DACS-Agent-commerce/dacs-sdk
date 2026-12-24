@@ -26,6 +26,7 @@ const { markerWorld } = await import('./helpers/revocation-marker-world.mjs');
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../src/devnet-demo/operator-approval.mjs');
 const { artifactAuthority, confirmationFor, deliveredHashFor, requestFor, sourceBinding } = await import('./helpers/d5-policy-fixtures.mjs');
+const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { commitmentReceiptTime } = await import('../../../dist/wire/commitment.js');
 
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
@@ -356,6 +357,73 @@ test('a commitment this seller wrote over another connection binding is refused 
   await w.restart();
   assert.notEqual(await w.port.artifactAnchor.verifyReceipt({ logicalAddress: anchored.anchorReceipt.logicalAddress, artifact: anchored.record, artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true }), 'valid');
   assert.equal(await w.port.readCommitmentReceipt(anchored, CHAIN), 'invalid');
+});
+
+// The port's published commitment, checked without the fence by an anchor whose connection and chain the test changes. `check(request)`
+// resolves the verdict and the code or text of each error the check named as the reason it stayed open.
+async function passiveWorld(t) {
+  const w = await commitmentWorld(t), { record: artifact, anchorReceipt: receipt } = w.anchored, { logicalAddress } = receipt, artifactKind = 'FinalityCommitmentRecord';
+  const signedProjection = await w.port.artifactAnchor.retainedSignedCreate({ logicalAddress, artifactKind });
+  const { networkBinding } = signedProjection.content.data[1].metadata, { endpoint, transportAuthority, network, chainIdentity } = networkBinding;
+  const local = Object.freeze({ endpoint, transportAuthority, connectionId: 'TEST-connection' }), state = { currentLocal: () => local, chain: CHAIN };
+  const fixture = await anchorFixture({ writer: { claim: w.signer.claim, sign: w.signer.signBytes }, now: () => T0, pins: { network, chainIdentity, endpoint }, transportBinding: networkBinding,
+    passiveSource: { fetchImpl: (...args) => w.node.fetch(...args), currentLocal: () => state.currentLocal(), observeIdentity: async () => state.chain } });
+  const anchor = fixture.open();
+  const check = async (request = {}) => {
+    const reasons = [];
+    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind, receipt, signedProjection, fresh: true, passive: true, ...request }, { onIndeterminate: (error) => reasons.push(error.code ?? error.message) });
+    return [verdict, reasons];
+  };
+  // Runs `act` when the check reads the commitment's transaction, and answers the read of its block with `block` when one is given.
+  const duringRead = (act, block = null) => {
+    w.node.reply = (row) => {
+      const { message, data } = row.body?.params?.[0] ?? {};
+      if (message === 'getTxByHash') act();
+      return block !== null && message === 'getBlockByNumber' && data?.blockNumber === block.number ? jsonResponse(ok(block)) : undefined;
+    };
+  };
+  const restore = () => { w.node.reply = null; Object.assign(state, { currentLocal: () => local, chain: CHAIN }); };
+  return { w, state, local, fixture, check, duringRead, restore, receipt };
+}
+const closedConnection = () => { throw Object.assign(new Error('TEST closed'), { code: 'transport_closed' }); };
+
+test('a connection replaced or closed before or during a commitment check without the connection leaves the check open with its reason, never invalid', async (t) => {
+  const { state, local, check, duringRead, restore } = await passiveWorld(t);
+  assert.deepEqual(await check(), ['valid', []]);
+  const other = (change) => () => ({ ...local, connectionId: 'TEST-other-connection', ...change });
+  for (const [label, reason, change] of [
+    ['another authority before the read', 'connection_changed', () => { state.currentLocal = other({ transportAuthority: 'TEST-other-authority' }); }],
+    ['another endpoint before the read', 'connection_changed', () => { state.currentLocal = other({ endpoint: 'https://other.example.invalid/' }); }],
+    ['closed before the read', 'transport_closed', () => { state.currentLocal = closedConnection; }],
+    ['replaced during the read', 'connection_changed', () => duringRead(() => { state.currentLocal = other({}); })],
+    ['closed during the read', 'transport_closed', () => duringRead(() => { state.currentLocal = closedConnection; })],
+  ]) {
+    change();
+    assert.deepEqual(await check(), ['indeterminate', [reason]], label);
+    restore();
+  }
+  assert.deepEqual(await check(), ['valid', []], 'and good again');
+});
+
+test('a record the node contradicts is invalid only while the chain and the connection stay the same', async (t) => {
+  const { state, local, check, duringRead, restore, receipt } = await passiveWorld(t);
+  const otherBlock = { number: Number(receipt.blockRef.height), status: 'confirmed', hash: 'b'.repeat(64), content: { timestamp: T0 / 1000, ordered_transactions: [] }, validation_data: { TEST: 'other' } };
+  for (const [label, act, expected] of [
+    ['the same chain and connection', () => {}, ['invalid', []]],
+    ['another chain', () => { state.chain = 'b'.repeat(64); }, ['indeterminate', ['the observed chain identity is not the bound one']]],
+    ['another connection', () => { state.currentLocal = () => ({ ...local, connectionId: 'TEST-other-connection' }); }, ['indeterminate', ['connection_changed']]],
+  ]) {
+    duringRead(act, otherBlock);
+    assert.deepEqual(await check(), expected, label);
+    restore();
+  }
+});
+
+test('a commitment check without the connection whose own signed record cannot be read stays open with the reason; the one with it still throws', async (t) => {
+  const { fixture, check } = await passiveWorld(t);
+  fixture.sourceJournal.entries = async () => { throw Object.assign(new Error('TEST closed'), { code: 'journal-closed' }); };
+  assert.deepEqual(await check({ signedProjection: undefined }), ['indeterminate', ['journal-closed']]);
+  assert.equal((await refusalOf(check({ signedProjection: undefined, passive: false }))).code, 'journal-closed');
 });
 
 test('sessionAdmission has exactly the six methods, is frozen, and sessionAdmissionConfig accepts it', () => {

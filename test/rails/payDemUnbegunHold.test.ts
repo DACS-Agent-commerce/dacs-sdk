@@ -280,6 +280,66 @@ describe("a DEM order that ends unpaid without a hold", () => {
     await expect(authority.reserve(OTHER)).resolves.toEqual({ status: "denied", reason: "operator-approval-required" });
   });
 
+  describe("is the only reservation above the approval limit that a wallet takes without its approval", () => {
+    type Authority = ReturnType<ReturnType<typeof wallet>["worker"]>;
+    type World = ReturnType<typeof wallet>;
+    const APPROVED = { ...POLICY, assets: POLICY.assets.map((asset) => ({ ...asset, operatorApprovalThreshold: "50" })) };
+    const X402 = hold("first", "pay-x402");
+    const approvedHold = async (authority: Authority, reservation = HOLD) => {
+      const claim = await authority.reserve(reservation, { operatorApproval: "approval" });
+      if (claim.status !== "reserved") throw new Error(`expected a hold, got ${claim.status}`);
+      return claim.permit;
+    };
+    /** The wallet's only stored row after `prepare`, changed by `change` and read again. */
+    async function readChanged(
+      policy: WalletSpendPolicyV1, prepare: (authority: Authority, world: World) => Promise<unknown>,
+      change: (row: { approvalHash?: string }) => void,
+    ) {
+      const store = createInMemoryWalletSpendStateStore();
+      let scope = "";
+      const transact: WalletSpendStateStore["transact"] = (name, action) => { scope = name; return store.transact(name, action); };
+      const world = wallet({ transact }, policy, { verifyOperatorApproval: async () => true });
+      const authority = world.worker("worker");
+      await prepare(authority, world);
+      await expect(authority.inspect()).resolves.toMatchObject({ retainedReservations: 1 });
+      await store.transact(scope, (state) => {
+        if (state === null) throw new Error("expected a stored state");
+        const reservations = structuredClone(state.reservations);
+        for (const row of reservations) change(row as { approvalHash?: string });
+        return { state: { ...state, reservations }, value: undefined };
+      });
+      return authority.inspect();
+    }
+    const INCONSISTENT = "wallet spend reservation approval evidence is inconsistent";
+
+    test.each<{ row: string; prepare: (authority: Authority, world: World) => Promise<unknown> }>([
+      { row: "a hold", prepare: (authority) => approvedHold(authority) },
+      { row: "a begun payment", prepare: async (authority) => (await approvedHold(authority)).beginEffect() },
+      { row: "a settled payment", prepare: async (authority) => {
+        const permit = await approvedHold(authority);
+        await permit.beginEffect();
+        await permit.settle(PAID);
+      } },
+      { row: "a hold ended for another try", prepare: async (authority, world) => {
+        await approvedHold(authority);
+        world.endLease();
+        await authority.reconcile(HOLD, claimFor(HOLD, "retake"));
+      } },
+      { row: "an ended hold of another rail", prepare: async (authority, world) => {
+        await approvedHold(authority, X402);
+        world.endLease();
+        await authority.reconcile(X402, claimFor(X402, "unpaid"));
+      } },
+    ])("not $row", async ({ prepare }) => {
+      await expect(readChanged(APPROVED, prepare, (row) => { delete row.approvalHash; })).rejects.toThrow(INCONSISTENT);
+    });
+
+    test("and never with an approval it did not need", async () => {
+      await expect(readChanged(POLICY, (authority) => authority.reconcile(HOLD, UNPAID), (row) => { row.approvalHash = "c".repeat(64); }))
+        .rejects.toThrow(INCONSISTENT);
+    });
+  });
+
   test("is not ended for another try, and no other rail's order is ended", async () => {
     const authority = wallet().worker("worker");
     await expect(authority.reconcile(HOLD, claimFor(HOLD, "retake"))).rejects.toThrow("does not match a reservation");

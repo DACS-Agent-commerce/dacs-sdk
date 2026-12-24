@@ -38,7 +38,7 @@ import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { createAgreementCreateClaim, createReadbackDue } from './agreement-create-claim.mjs';
-import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -1111,15 +1111,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
-  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID, after a refusal without a
-  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. Once the session
-  // has ended the seller takes no new command, so an open payment is only looked up.
+  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
+  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
+  // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
+  // seller is asked once more when its resend gets no usable answer. Once the session has ended an open payment is only looked up.
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (selected === null || !answerOpen(p, selected)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+    if (selected === null || !answerOpen(p, selected)) {
+      if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
+        return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+      }
+      return runOrAskAgain({ requestId: selected, run: (requestId) => runCommand(pipe, requestId, timeoutMs), refusalOf: () => undefined,
+        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId),
+        admitAgain: (requestId) => admitEffect(pipe, route, payload, { members: { reaskOf: p.delegatedCommandHandoffs[requestId].reaskOf ?? requestId } }) });
+    }
     if (payments && sessionEnded(p)) return readPaymentBack(pipe, payload, timeoutMs);
     const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
     return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);
@@ -1167,7 +1175,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
   }
   // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
+  // Another ask of a commitment is admitted only while the seller still takes new commands under the session.
   function admitEffect(pipe, route, payload, options) {
+    if (options !== undefined && route !== DACS_SELLER_HTTP_PATHS.payments) pipe.failures.unsent(() => {
+      if (sessionEnded(pipe.holder.get().state.protocol)) throw approvalError('session_key_expired');
+    });
     try { return admitCommand(pipe, route, payload, options); } catch (error) {
       if (route !== DACS_SELLER_HTTP_PATHS.payments || error?.code !== 'seller_request_limit') throw error;
       throw new OperationError(error.code, paidAndOpen(error.message), undefined, { cause: error });
@@ -1206,7 +1218,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Whether the commitment or payment saved under `requestId` still waits for its final answer, so a recheck asks the seller again: one
   // refused without a result, a payment the seller did not reject whose delivery is not ready, a re-ask left unanswered, or an
   // unanswered payment that may have reached the seller. Any other saved refusal, a signed rejection, a commitment's answer and a ready
-  // delivery are final, and any other unanswered command is sent again as it is. A buyer's unanswered resume of a withheld payment is
+  // delivery are final, and any other unanswered command is first sent again as it is. A buyer's unanswered resume of a withheld payment is
   // open only once the chain showed its Deliverable: until then only another explicit act sends it.
   function answerOpen(p, requestId) {
     const entry = p.delegatedCommandHandoffs[requestId];
@@ -2252,8 +2264,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
   // `refused` is true for a handoff that the refused call itself retired: the wallet's proof stands, and no host record is read.
   function recordMissingAnchor(current, proof, requestHash, refused) {
+    assertPurchaseOpen();
     if (proof.recorded && requestHash === undefined) return;
     transaction(db, () => {
+      assertPurchaseOpen();
       const latest = ops.get(current.accountId, current.id);
       if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
       const { recorded, logicalAddress, agreementHash, writer } = unsentAnchorProof(latest);
@@ -2271,8 +2285,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // Re-read under the same lock as submission. The argument identifies the purchase but cannot prove its state.
   async function retireUnsentAgreementPlan(operation) {
-    assertPurchaseActionsAdmitted();
-    hostStop.assert();
+    assertPurchaseOpen();
     const { accountId, id } = operation ?? {};
     if (typeof accountId !== 'string' || !accountId || typeof id !== 'string' || !id) {
       throw new OperationError('not_found', 'purchase not found for this account');
@@ -2285,6 +2298,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The one release of an unsent plan, for the host's call above and for the trigger in agreement-create-claim.mjs.
   // The caller holds the purchase's Agreement lock.
   async function retireUnsentPlanOf(accountId, id) {
+    assertPurchaseOpen();
     const current = ops.get(accountId, id);
     if (current?.kind !== 'purchase' || current.accountId !== accountId || current.id !== id) {
       throw new OperationError('not_found', 'purchase not found for this account');
@@ -2346,7 +2360,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   const createClaim = createAgreementCreateClaim({ db, ops, transaction, now, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
-    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
+    isSuspended: (row) => Boolean(row?.state?.protocol?.sellerSuspension), isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
     preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
     // The running submission holds its own purchase's Agreement lock already.
     retire: ({ accountId, id }, currentId) => (id === currentId ? retireUnsentPlanOf(accountId, id) : withAgreementLock(id, () => retireUnsentPlanOf(accountId, id))) });
@@ -2420,6 +2434,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return { pending: [error?.code, error?.answerCode ?? error?.cause?.code, String(error?.message ?? error)].filter(Boolean).join(': ') };
     }
   }
+  // Whether the saved CREATE `intent` is this purchase's: its job, buyer, address, Agreement hash and terms.
+  function intentFits(operation, intent) {
+    const { jobId } = operation.terms.protocol, agreementHash = operation.state.protocol.planned?.plan.agreementHash;
+    return intent?.artifactKind === 'Agreement' && intent.jobId === jobId && intent.artifact?.jobId === jobId
+      && intent.writer === buyerClaim(operation) && intent.logicalAddress === fixedPriceAgreementLogicalAddress(jobId) && intent.receiptContentHash === agreementHash
+      && !boundTermsMismatch(operation, intent.artifact) && contentHash(intent.artifact) === agreementHash;
+  }
   async function continueWalletAgreement(operation, createFeeCeilingOs) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
@@ -2432,9 +2453,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const agreementHash = p.planned.plan.agreementHash;
     const sameInput = (input) => p.planned.anchorAddress === logicalAddress && input.logicalAddress === logicalAddress && input.agreementHash === agreementHash;
     const retainedInput = () => current.state.protocol.walletAnchor;
-    const sameRetainedScope = (retained) => retained?.artifactKind === 'Agreement' && retained.jobId === jobId && retained.artifact?.jobId === jobId
-      && retained.writer === writer && retained.logicalAddress === logicalAddress && retained.receiptContentHash === agreementHash
-      && !boundTermsMismatch(current, retained.artifact) && contentHash(retained.artifact) === agreementHash;
+    const sameRetainedScope = (retained) => intentFits(current, retained);
     // Rejected only for the adapter's authenticated contradiction or the bridge's own wallet refusals; an unmarked
     // `invalid` (bytes or a node answer that did not authenticate, or local input) proves nothing.
     const bridgeError = (error) => ({ disposition: isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
@@ -2474,7 +2493,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (!previous) {
           // Only a bridge that lets the purchase claim its CREATE under the wallet lock may be asked for one.
           if (!createPath) return { disposition: 'indeterminate', reason: 'this wallet bridge cannot claim the Agreement CREATE; nothing was sent' };
-          try { await createClaim.releaseUnusedPlans(writer, operation.id); } catch (error) { return bridgeError(error); }
+          try { await createClaim.releaseUnusedPlans(writer, operation.id); assertPurchaseOpen(); } catch (error) { return bridgeError(error); }
           current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;
@@ -3035,6 +3054,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!sourceCapability)return null;
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedArtifacts({sourceCapability,writer:buyerClaim(operation),jobId:operation.terms.protocol.jobId,unknownOnly:operation.status!=='settled_verified'});
+    },
+    // This purchase's own claimed Agreement CREATE, read back from the saved intent and claim, the wallet's records and the chain:
+    // `{ txHash, nonce }` once it is executed and included, else null. It saves, signs and sends nothing and asks no wallet or seller.
+    readClaimedCreate: async (operation, { signal } = {}) => {
+      if (!sourceCapability || !isOfflineWalletAgreement(operation)) return null;
+      if (!buyerAccess) assertBuyerAccess(operation.terms.buyer.wallet, operation);
+      const claim = createClaim.soleClaimOf(operation), { terms, state: { protocol } } = operation, { pins } = sourceCapability;
+      if (!claim || !intentFits(operation, protocol.walletAnchor) || !sourceTerms(operation) || terms.network !== pins.network
+        || terms.domain?.mode !== 'public-chain-read' || terms.domain.chainIdentity !== pins.chainIdentity) return null;
+      const { walletAnchor: intent, agreement, commitment, walletAnchorReceipt } = protocol;
+      if ((agreement && agreement.hash !== intent.receiptContentHash) || (commitment && (!agreement || commitment.signer !== terms.seller.claim))) return null;
+      const found = await readClaimedAgreementCreate(walletConfig, intent, claim, { signal, now });
+      // A receipt saved for this CREATE must name the same transaction.
+      return found && [agreement?.anchorReceipt, walletAnchorReceipt].every((receipt) => !receipt || receipt.transactionRef?.value === found.txHash) ? found : null;
     },
     assertBuyerAccess,
     supportsMode,

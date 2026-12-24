@@ -25,10 +25,11 @@ import {
 import {
   kindOfResultFile, parseResultRecord, readNoFollowEvidence, readResultRecords, resultFileName,
 } from "../../scripts/qualification-result-records.mjs";
-import { publishTestRunFile } from "../../scripts/qualification-test-run-files.mjs";
+import { publishTestRunFile, recheckTestRunRecord } from "../../scripts/qualification-test-run-files.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { main } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
+import { hasHooks, manifestRefusal, signedSet } from "./fixtures/observed-command.fixture.mjs";
 import { frozenSet, lockWith, REQUIRED_TEST_RUN_CHECK, strictProvenance, testRunReport, testRunSuite } from "./fixtures/qualification-fixtures.mjs";
 
 const run = promisify(execFile);
@@ -1067,13 +1068,63 @@ test("the test-run re-check runs after the manifest validator admits the manifes
   assert.deepEqual(writesOf(other.model), []);
 });
 
-test("the shipped producer refuses with production_proof_required even when a no-op re-check is supplied, and writes nothing", async () => {
+test("producer requires observed proof before any production association", async () => {
   const { model, set } = await modelSet();
+  await retainCompleteRuns(model, set);
   let rechecked = 0;
-  const options = { fs: model.fs, invocationId: "shipped", recheckTestRun: async () => { rechecked += 1; } };
-  await refusedWith(produceQualificationManifest(set, options), "production_proof_required");
+  const hooks = [{}, { recheckTestRun: undefined }, { recheckTestRun: async () => { rechecked += 1; } }, { recheckTestRun: recheckTestRunRecord }];
+  for (const hook of hooks) {
+    const error = await refusedWith(produceQualificationManifest(set, { fs: model.fs, invocationId: "shipped", ...hook }), "test_run_unobserved");
+    assert.equal(error.reason, "proof-missing");
+    assert.deepEqual(writesOf(model), []);
+  }
   assert.equal(rechecked, 0);
-  assert.deepEqual(writesOf(model), []);
+  assert.match(await manifestRefusal({ main, model, set }, "test_run_unobserved"), /proof-missing/);
+});
+
+test("producer refuses a bad proof signature or changed binding before any index association", async t => {
+  if (!await hasHooks(t)) return;
+  const { model, set, producer, assertReads } = await signedSet(t);
+  const record = set.records.r2;
+  const badSignature = structuredClone(record), entry = badSignature.evidence.find(({ name }) => name === "observed-run");
+  const proof = JSON.parse(model.read(join(set.evidenceDirectory, "test-runs", `${entry.sha256}.json`)));
+  const bytes = canonicalBytes({ ...proof, signature: (proof.signature.startsWith("A") ? "B" : "A") + proof.signature.slice(1) });
+  entry.sha256 = sha256(bytes);
+  set.writeFile(join(set.evidenceDirectory, "test-runs", `${entry.sha256}.json`), bytes);
+  for (const [reason, changed] of [["proof-signature", badSignature], ["proof-binding", { ...record, id: "r2:other" }]]) {
+    set.writeResult(changed);
+    model.operations.length = 0;
+    await assert.rejects(producer.produceQualificationManifest(set, { fs: model.fs }), { code: "test_run_unobserved", reason });
+    assert.deepEqual(writesOf(model), []);
+  }
+  set.writeResult(record);
+  model.operations.length = 0;
+  await assert.rejects(producer.produceQualificationManifest(set, { fs: model.fs }), { code: "production_proof_required" });
+  assertReads();
+});
+
+test("the public producer passes a signed observed production record through the proof check with its own filesystem", async t => {
+  if (!await hasHooks(t)) return;
+  const world = await signedSet(t), { model, set, producer, assertReads } = world;
+  await assert.rejects(producer.produceQualificationManifest(set, { fs: model.fs, recheckTestRun: assert.fail }), { code: "production_proof_required" });
+  assertReads();
+  await manifestRefusal(world, "production_proof_required");
+  assertReads();
+});
+
+test("the shipped producer refuses at the node record even when every test run is proven", async t => {
+  if (!await hasHooks(t)) return;
+  const world = await signedSet(t), { model, set, producer, recheckObservedTestRun, assertReads } = world;
+  await assert.rejects(producer.produceQualificationManifest(set, { fs: model.fs, recheckTestRun: passingRecheck }),
+    { code: "production_proof_required", message: /node record/ });
+  assertReads();
+  assert.match(await manifestRefusal(world, "production_proof_required"), /node record/);
+  assertReads();
+  const options = { fs: model.fs, invocationId: "signed", recheckTestRun: recheckObservedTestRun };
+  const { outcome, manifestPath } = await producer.produceQualificationManifestForTests(set, options);
+  assert.equal(outcome, "created");
+  const { results } = validateQualificationManifest(model.read(manifestPath));
+  for (const kind of TEST_RUN_KINDS) assert.deepEqual(results.find(({ record }) => record.kind === kind).record, set.records[kind]);
 });
 
 test("the test-only producer entry needs an injected file system, defaults its omitted re-check, and is not exported by the manifest command module", async () => {
@@ -1320,16 +1371,17 @@ test("the producer's default re-check reads the retained files through the file 
 });
 
 for (const [how, option] of RECHECK_OPTIONS) {
-  test(`the shipped producer still refuses a production test-run record with production_proof_required when the re-check option is ${how}`, async () => {
+  test(`the shipped producer refuses an unsigned production test-run record with test_run_unobserved when the re-check option is ${how}`, async () => {
     const { model, set } = await modelSet();
     await retainCompleteRuns(model, set);
-    await refusedWith(produceQualificationManifest(set, { fs: model.fs, ...option }), "production_proof_required");
+    const error = await refusedWith(produceQualificationManifest(set, { fs: model.fs, ...option }), "test_run_unobserved");
+    assert.equal(error.reason, "proof-missing");
     assert.deepEqual(retainedReads(model), []);
     assert.deepEqual(writesOf(model), []);
   });
 }
 
-test("the shipped manifest command still refuses a production test-run record once the default re-check is installed", async () => {
+test("the shipped manifest command refuses an unsigned production test-run record before it reads a retained file", async () => {
   const { model, set } = await modelSet();
   await retainCompleteRuns(model, set);
   const stdout = [];
@@ -1343,7 +1395,27 @@ test("the shipped manifest command still refuses a production test-run record on
   assert.match(stderr[0], /^[^\n]*\n$/);
   const refused = JSON.parse(stderr[0]);
   assert.deepEqual(Object.keys(refused), ["code", "message"]);
-  assert.equal(refused.code, "production_proof_required");
+  assert.equal(refused.code, "test_run_unobserved");
+  assert.match(refused.message, /proof-missing/);
   assert.deepEqual(retainedReads(model), []);
+  assert.deepEqual(writesOf(model), []);
+});
+
+test("a fixture result still cannot take production authority", async () => {
+  const { model, set } = await modelSet();
+  set.writeFile("/work/suite", testRunSuite("r1"));
+  set.writeFile("/work/report", testRunReport());
+  const argv = ["record-test-run", "--kind", "r1", "--run-id", "fixture", "--suite", "/work/suite",
+    "--report", "/work/report", "--exit-code", "0", "--evidence", set.evidenceDirectory,
+    "--node-record", set.nodeRecordPath, "--provenance", set.provenancePath, "--receipts", set.receiptsDirectory,
+    ...PLUGIN_NAMES.flatMap(name => ["--plugin-revision", name + "=" + set.pluginRevisions[name]])];
+  const stdout = [];
+  assert.equal(await main(argv, { fs: model.fs, env: {}, execArgv: [], stdout: { write: text => stdout.push(text) },
+    stderr: { write: assert.fail } }), 0);
+  assert.equal(stdout.length, 1);
+  const bytes = model.read(join(set.evidenceDirectory, "runs/fixture", resultFileName("r1")));
+  model.seedFile(join(set.evidenceDirectory, "results", resultFileName("r1")), bytes);
+  model.operations.length = 0;
+  await assert.rejects(produceQualificationManifest(set, { fs: model.fs }), { code: "result_authority_refused" });
   assert.deepEqual(writesOf(model), []);
 });

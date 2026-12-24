@@ -7,7 +7,7 @@
 // - `crash-1`: at the CREATE's admission authority read, after the anchor stored its intent and before the wallet is asked;
 // - `crash-2`: in the settlement of the approved transaction write, after the node applied the broadcast and before the
 //   anchor saves the CREATE as issued;
-// - `crash-3-i` and `crash-3-ii`: the CREATE is first left pending (`seedPendingCreate`), then its one resend is cut at the
+// - `crash-3-i` and `crash-3-ii`: the CREATE is first left pending (`seedPendingCreate`), then its resend is cut at the
 //   recovery's first RPC-authentication signature, or at the node's receipt of the resent broadcast, before it is applied.
 // A publish that ends without reaching its cut exits with code 3.
 import { mock } from 'node:test';
