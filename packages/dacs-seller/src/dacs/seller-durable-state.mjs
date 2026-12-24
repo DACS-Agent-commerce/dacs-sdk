@@ -112,6 +112,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   // A worker shares the process's leases but not its realm: keep seller state on the main thread.
   if (!isMainThread) fail('seller_state_main_thread_required');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const network = rememberNetwork();
   const stat = lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || realpathSync(dir) !== dir) fail('seller_state_directory_unsafe');
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
@@ -139,6 +140,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     // the path because another process may have published while we listed.
     if (readdirSync(dir).some(name => !/^seller-state-[0-9a-f-]{36}\.init(?:-journal)?$/.test(name)) && !existsSync(path)) fail('seller_state_missing_database');
     if (!existsSync(path)) {
+      network.assertWrite();
       const pending = join(dir, `seller-state-${randomUUID()}.init`);
       const fd = openSync(pending, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
       let initial;
@@ -174,7 +176,6 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   try {
     if (storedSchema() === null) fail('seller_state_corrupt');
   } catch (error) { db.close(); throw error; }
-  const network = rememberNetwork();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function transaction(fn) {
