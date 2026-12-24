@@ -48,12 +48,12 @@ function signedAgreement(buyer, seller, jobId) {
  * Builds the world. `host.answer(request)` is the host's answer to the CREATE question: `true` gives the permit. `wallet.outcome` is
  * `'answers'`, `'lost'` (the node took the CREATE, the answer never came) or `'refuses'` (over the fee limit, before it signs). `clock.skewMs` moves the service clock alone and
  * `stop.on` stops the host. `bridgeFor` replaces the packaged wallet bridge; with `serviceBridge` the service builds its own, with no host
- * callback. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
+ * callback. `readAgreementDelivery` is the host's delivery record. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
  * `at(point)` runs at each named point of a CREATE: handoff, signed, confirm-started, lane-record, broadcast (the node took it) and accepted.
  * `image()` copies both files as a process killed there leaves them, without this process's lease, and `reopen(image)` starts from that copy.
  * `purchase()` saves a new purchase whose Agreement the buyer signed; `reachGuard(id)` takes it on to its payment offer and guard.
  */
-export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
+export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDelivery } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-agreement-create-')));
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), node = scriptedNode(), artifacts = new Map(), accountId = `local:${buyer.address}`;
   let directory = join(root, 'live'), images = 0;
@@ -127,7 +127,7 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     const ops = createPurchaseOperations({ db, store, handoffSecret: 'TEST-agreement-create-secret-0000000000', handoffTtlMs: 24 * WINDOW_MS, now }), coordinates = createCoordinateStore({ db, now });
     const accounts = createLocalPurchaseAccount({ db, store, wallet: buyer.address });
     const chain = { network: NETWORK, pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n, getAddressNonce: async () => node.nonce };
-    const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, ...(serviceBridge ? { walletFactory: requestWallet } : { bridgeFor: (operation) => (world.bridgeFor ?? packagedBridge)(operation) }) };
+    const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, readAgreementDelivery, ...(serviceBridge ? { walletFactory: requestWallet } : { bridgeFor: (operation) => (world.bridgeFor ?? packagedBridge)(operation) }) };
     const payment = nativeAgreementPaymentConfig(source, { walletConfig: walletAgreement, sellerSr2Commitment: { publicProjection: true }, coordinates, fetchImpl: node.fetch, now: () => Date.now() });
     globalThis[Symbol.for('TEST-wallet-protocol-flow')] = { payment, evidence: null, exchange, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-commitment-pending' }) }, answer: async () => { world.sellerCalls += 1; throw new Error('TEST-seller-offline'); } };
     const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-agreement-create', delegatedCommandsFor: () => ({ endpoint: SELLER_ENDPOINT, approval: fixtureApproval({ db, binding: offlineBinding, approvedAt: Date.now() }) }),

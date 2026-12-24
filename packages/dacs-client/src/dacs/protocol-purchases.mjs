@@ -2247,8 +2247,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded };
   }
 
-  // Passes only when the host's record, read in this transaction, says the request of this ended purchase never left the host.
-  function assertRequestUnfetched({ accountId, id }, requestHash) {
+  // Passes only when the host's record, read in this transaction, says the request of this ended purchase never left the host, or that it
+  // was fetched and retired: never signed, with no signature possible any more. For a retired one it returns `confirmed`, whether the
+  // wallet journal and the chain agreed.
+  function assertRequestUnfetched({ accountId, id }, requestHash, confirmed) {
     let record, cause;
     try { record = readAgreementDelivery({ accountId, operationId: id }); } catch (error) { cause = error; }
     if (typeof record?.then === 'function') Promise.resolve(record).catch(() => {});
@@ -2256,17 +2258,19 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (delivery === null) return;
     const matches = hasExactly(delivery, DELIVERY_NAMES);
     if (matches && delivery.state === 'claimed') throw new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host');
-    if (!matches || delivery.state !== 'issued' || delivery.requestHash !== requestHash) {
-      throw new OperationError('agreement_delivery_unproven', 'the host\'s delivery record does not prove that this Agreement request was never fetched', undefined, { cause });
+    if (!matches || !['issued', 'retired'].includes(delivery.state) || delivery.requestHash !== requestHash) {
+      throw new OperationError('agreement_delivery_unproven', 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause });
     }
+    if (delivery.state === 'retired') return confirmed;
   }
 
   // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
   // `refused` is true for a handoff that the refused call itself retired: the wallet's proof stands, and no host record is read.
-  function recordMissingAnchor(current, proof, requestHash, refused) {
+  // Returns false, with nothing saved, for a request the host retired until `confirmed` is true.
+  function recordMissingAnchor(current, proof, requestHash, refused, confirmed = false) {
     assertPurchaseOpen();
-    if (proof.recorded && requestHash === undefined) return;
-    transaction(db, () => {
+    if (proof.recorded && requestHash === undefined) return undefined;
+    return transaction(db, () => {
       assertPurchaseOpen();
       const latest = ops.get(current.accountId, current.id);
       if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
@@ -2274,10 +2278,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (logicalAddress !== proof.logicalAddress || agreementHash !== proof.agreementHash || writer !== proof.writer) {
         throw new OperationError('agreement_anchor_unproven', 'the stored Agreement changed before retirement');
       }
-      if (requestHash !== undefined) assertRequestUnfetched(latest, requestHash);
+      const unsigned = requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed);
+      if (requestHash !== undefined && unsigned === false) return false;
       if (!recorded) save(latest, { walletAnchor: null }, {
-        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: refused ? 'handoff-never-signed' : requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
+        event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: unsigned ? 'handoff-never-signed' : requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
       });
+      return true;
     });
   }
 
@@ -2307,10 +2313,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!isOfflineWalletAgreement(current) || !current.terms.protocol.transportBinding || !sourceTerms(current)) throw unavailable();
     const proof = unsentAnchorProof(current);
     try {
-      return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, (requestHash, refused) => recordMissingAnchor(current, proof, requestHash, refused));
+      return await retireUnsentAgreementCreate({ ...walletConfig, readAgreementDelivery }, proof, (...told) => recordMissingAnchor(current, proof, ...told));
     } catch (cause) {
       if (cause instanceof DemosSr2Error && cause.code.startsWith('agreement_')) {
-        throw new OperationError(cause.code, cause.message, undefined, { cause });
+        throw new OperationError(cause.code, cause.message, undefined, { cause: cause.cause ?? cause });
       }
       throw cause;
     }
