@@ -103,7 +103,10 @@ export function claimMoments(r) {
       keep('evidenceCreate', entries, create);
       keep('evidenceSend', entries, send);
       keep('auditCommitment', entries, entries.findIndex(({ event }, at) => at > send && event === 'agent-sign'));
-      keep('deliveryEvidence', entries, entries.findIndex(({ id }) => id === evidenceSignatureId(body.delivery.evidenceHash)));
+      // The session keeps, signed, that this evidence is signed, right before the key signs it: that record belongs to the same moment.
+      const delivery = entries.findIndex(({ id }) => id === evidenceSignatureId(body.delivery.evidenceHash));
+      assert.equal(entries[delivery - 1]?.event, 'agent-sign', 'the session keeps the delivery evidence signature right before it is made');
+      keep('deliveryEvidence', entries, delivery - 1);
       await measureAnswer('answer', () => r.payment(jobId));
     },
     before(moment, act) {

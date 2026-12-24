@@ -60,7 +60,7 @@ test("a lost publish acknowledgement is reconciled by readback and not published
   const result = publish(publisherFixture({ modes: { [HOST]: "ack-lost" } }));
   assert.equal(result.status, 0, result.output);
   assert.deepEqual(result.publishedNames, FIVE);
-  assert.match(result.output, new RegExp(`@kynesyslabs/dacs-node@${PLANNED} published and verified after npm publish failed`));
+  assert.match(result.output, new RegExp(`@kynesyslabs/dacs-node@${PLANNED.replaceAll('.', '\\.')} published and verified after npm publish failed`));
 });
 
 test("a hung publish subprocess is killed at its deadline, and the run stops with publish_outcome_unknown while readback stays absent", () => {

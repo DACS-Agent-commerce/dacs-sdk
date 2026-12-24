@@ -824,6 +824,8 @@ describe("Demos write outcome from recorded testnet answers", () => {
     value: Record<string, unknown>;
     name: string;
     metadata?: Record<string, unknown>;
+    /** The node knows the write only once its account nonce was read; until then the unknown answers repeat. */
+    knownAfterNonceRead?: true;
   }) {
     const writeJournal = createInMemoryDemosWriteJournal();
     const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN, writeJournal });
@@ -835,7 +837,11 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
     let statusIndex = 0;
     let rowIndex = 0;
+    let statusReadsBeforeNonceRead: number | undefined;
     const statusCalls: unknown[] = [];
+    const known = (index: number) => options.knownAfterNonceRead
+      ? statusReadsBeforeNonceRead !== undefined
+      : index >= options.statusReads.length - 1;
 
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue(SENDER);
     vi.spyOn(
@@ -846,18 +852,23 @@ describe("Demos write outcome from recorded testnet answers", () => {
     vi.spyOn(adapter.raw, "getAddressNonce").mockResolvedValue(1);
     vi.spyOn(adapter.raw, "nodeCall").mockImplementation(async (message: unknown) => {
       if (message === "getTransactionStatus") {
-        const answer = answerAt(options.statusReads, statusIndex++);
+        const index = statusIndex++;
+        const answer = known(index)
+          ? options.statusReads.at(-1)
+          : answerAt(options.statusReads.slice(0, -1), index);
         statusCalls.push(answer);
         return answer;
       }
-      if (message === "getAddressNonce") return 1;
+      if (message === "getAddressNonce") {
+        statusReadsBeforeNonceRead ??= statusCalls.length;
+        return 1;
+      }
       if (message === "getLastBlockNumber") return options.blockNumber;
       throw new Error(`no recorded answer for nodeCall ${String(message)}`);
     });
     fundDemosWallet(adapter.raw);
     vi.spyOn(adapter.raw, "getTxByHash").mockImplementation(async () => {
-      const index = rowIndex++;
-      if (index < options.statusReads.length - 1) return null;
+      if (!known(rowIndex++)) return null;
       return {
         status: "confirmed",
         hash: options.txRef,
@@ -908,11 +919,13 @@ describe("Demos write outcome from recorded testnet answers", () => {
       sign,
       readStorage,
       statusCalls,
+      statusReadsBeforeNonceRead: () => statusReadsBeforeNonceRead,
     };
   }
 
   it.each([
     ["older envelope", { result: 200, response: { state: "unknown" }, extra: "", require_reply: false }],
+    ["current 404 envelope", currentUnknownStatus(74_919)],
     ["inner unknown status with checkedThroughBlock", unknownStatus(74_919)],
     ["inner unknown status with checkedThroughBlock 0", unknownStatus(0)],
   ])("stops an unknown journalled write on %s without freeing or resending it", async (_label, status) => {
@@ -1074,7 +1087,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     await lease.release();
   });
 
-  it("confirms anchorWriteOnce after two unknown polls with checkedThroughBlock and returns evidence", async () => {
+  it("confirms anchorWriteOnce by reading the nonce and the hash again after two unknown polls, and returns evidence", async () => {
     const txRef = "tx-write-once-unknown-checked-through";
     const name = "listing-v1";
     const value = { serviceId: "svc", version: 1 };
@@ -1087,6 +1100,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
       sign,
       readStorage,
       statusCalls,
+      statusReadsBeforeNonceRead,
     } = await scriptedStorageWrite({
       txRef,
       blockNumber: 74_920,
@@ -1098,6 +1112,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
       value,
       name,
       metadata,
+      knownAfterNonceRead: true,
     });
 
     await expect(
@@ -1123,11 +1138,15 @@ describe("Demos write outcome from recorded testnet answers", () => {
         blockTimestamp: 1_794_331_326_000,
       },
     });
+    // The write's own wait and its background wait poll side by side: each sees "unknown" once,
+    // and the second "unknown" of the write's own wait leads to the nonce read.
+    expect(statusReadsBeforeNonceRead()).toBeGreaterThanOrEqual(3);
     expect(statusCalls.slice(0, 3)).toEqual([
       unknownStatus(74_918),
       unknownStatus(74_919),
-      { state: "included", blockNumber: 74_920 },
+      unknownStatus(74_919),
     ]);
+    expect(statusCalls.at(-1)).toEqual({ state: "included", blockNumber: 74_920 });
     expect(readStorage).toHaveBeenCalledWith(address);
     expect(sign).toHaveBeenCalledTimes(1);
     expect(broadcast).toHaveBeenCalledTimes(1);

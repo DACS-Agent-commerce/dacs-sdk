@@ -214,7 +214,7 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
   w.changeNext(PATHS.payments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller is off' }), 503));
   reads.answer(deliverable, FAILS);
   await staysUnconfirmed('the seller answers 503 while the delivery cannot be read');
-  assert.match(protocolOf(x).attempts.at(-1).reason, /TEST the seller is off/);
+  assert.match(protocolOf(x).attempts.at(-1).reason, /the seller could not be asked \(paid, delivery not confirmed yet; do not pay again \(the seller answered 503 seller_eff/);
   reads.heal();
   await x.recheck();
   shows('the delivery is readable, the seller is still off', 'delivery-ready', report, 'delivery', 'verified');

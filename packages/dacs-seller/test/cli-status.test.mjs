@@ -461,3 +461,39 @@ test('the status spy excludes imports and database opens outside its window', as
   spy.restore();
   assert.deepEqual(spy.sqliteOpens(), [{ path: ':memory:', readonly: false }]);
 });
+
+test('preloading count-database-opens with --import records static node:sqlite and better-sqlite3 opens', () => {
+  const countOpensUrl = new URL('./helpers/count-database-opens.mjs', import.meta.url).href;
+  const script = `
+    import Database from 'better-sqlite3';
+    import { createRequire } from 'node:module';
+    import { DatabaseSync } from 'node:sqlite';
+    import { databaseOpens } from ${JSON.stringify(countOpensUrl)};
+    new DatabaseSync(':memory:').close();
+    new DatabaseSync(':memory:', { readOnly: true }).close();
+    const deferred = new DatabaseSync(':memory:', { open: false });
+    const beforeDeferredOpen = databaseOpens.length;
+    deferred.open();
+    deferred.close();
+    const { DatabaseSync: Required } = createRequire(import.meta.url)('node:sqlite');
+    const fromRequire = new Required(':memory:', { readOnly: true });
+    const sameConstructor = fromRequire instanceof DatabaseSync;
+    fromRequire.close();
+    new Database(':memory:').close();
+    process.stdout.write(JSON.stringify({ beforeDeferredOpen, sameConstructor, opens: databaseOpens }));
+  `;
+  const child = spawnSync(process.execPath, [`--import=${countOpensUrl}`, '--input-type=module', '-e', script],
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), {
+    beforeDeferredOpen: 2,
+    sameConstructor: true,
+    opens: [
+      { path: ':memory:', readonly: false },
+      { path: ':memory:', readonly: true },
+      { path: ':memory:', readonly: false },
+      { path: ':memory:', readonly: true },
+      { path: ':memory:', readonly: false },
+    ],
+  });
+});

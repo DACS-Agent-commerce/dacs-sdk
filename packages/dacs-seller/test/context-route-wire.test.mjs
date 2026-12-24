@@ -661,6 +661,22 @@ test('a failed start after an accepted admission ends its row, releases its hold
     await w.settleJob();
     assert.deepEqual([w.rowOf().state, w.openHolds().length, allocationState(w), w.counts.vetWrites], ['compensating', 1, 'live', 1]);
   });
+  await t.test('a second compensation for the same job releases nothing more', async (t) => {
+    const w = await contextWireWorld(t, oneSlot), request = await w.startContext();
+    w.behaviour.beforeReserve = async () => { throw new Error('TEST the reservation failed'); };
+    assert.deepEqual(summary(await w.post(request)), [503, 'operation_uncertain']);
+    await w.settleJob();
+    const hold = w.counts.holds[0].hold;
+    assert.deepEqual([w.rowOf().state, w.counts.holds.length, w.openHolds().length, allocationState(w)], ['aborted', 1, 0, 'released']);
+    assert.deepEqual(w.counts.releases, [{ jobId: WIRE_JOB, hold }]);
+    const before = { row: w.privateRow(), capacity: w.capacity.capacityReport() };
+    const sql = watchSql(t);
+    await w.admission.compensate(WIRE_JOB, 'a');
+    await w.settleJob();
+    assert.equal(sql.writes(), 0);
+    assert.deepEqual(w.counts.releases, [{ jobId: WIRE_JOB, hold }]);
+    assert.deepEqual({ row: w.privateRow(), capacity: w.capacity.capacityReport() }, before);
+  });
 });
 
 // ---- a first admission whose provider did not finish -----------------------------------------------------------------------

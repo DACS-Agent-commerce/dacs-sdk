@@ -111,6 +111,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck'] },
   // How a payment command is answered while its payment runs: it runs the Base route and the answer writer it is given.
   'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress'] },
+  // The seller's own finish of open payments: it runs the handler's payment route and the agent's recovery it is given.
+  'src/dacs/seller-open-payments.mjs': { effect: {}, pure: ['createOpenPaymentPass'] },
   // A payment's private admission only runs the work it is given, under a context the journal reads.
   'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
   // The turns of payment claims at the operator only run the work they are given.
@@ -140,7 +142,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
   'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['carryReplayOnly', 'createDelegatedCommands'] },
   // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
-  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand', 'mergedCommandRows', 'withSignedCreateTexts'] },
+  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand', 'keptPaymentCommands', 'mergedCommandRows', 'withSignedCreateTexts'] },
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
   'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
   // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
@@ -153,6 +155,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'createWireSellerContextRoute', 'scopeTermsProblem'] },
   'src/dacs/seller-durable-state.mjs': { effect: { createSellerDurableState: ['signOnce', 'anchor'] }, pure: ['SellerRecoveryError'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
+  // The seller client's error classes and cause codes only describe a failure.
+  'src/dacs/seller-client-failures.mjs': { effect: {}, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'failureCause', 'sellerFailureAttempt', 'sellerFailureCause'] },
   'src/dacs/seller-http.mjs': { effect: { createSellerHttpHandler: ['createSellerHttpHandler'], createSellerAgentClient: ['createSellerAgentClient'] }, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'createCompletedOutcomeReader', 'createOrdinaryCompletionPort', 'endWireAttempt', 'loopbackSocket', 'refusalMessage', 'sellerFailureAttempt', 'sellerFailureCause'] },
   'src/dacs/seller-obsolete-store-tables.mjs': { effect: {  }, pure: ['dropEmptyObsoleteTables'] },
   'src/dacs/seller-planned-agreement.mjs': { effect: {  }, pure: ['createPlannedAgreementReader', 'plannedStateRecords'] },
@@ -221,6 +225,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
   'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
   'src/host-startup-abort.mjs': { effect: {}, pure: ['watchStartupAbort'] },
+  // The bounded view of the operator's anchor adds a deadline to its reads and hands every other call to that anchor, which has its own guard.
+  'src/bounded-artifact-reads.mjs': { effect: {}, pure: ['boundedArtifactReads'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
@@ -314,7 +320,16 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/create-operation.mjs#currentCreateOperation': { role: [], effect: {}, pure: ['askWindowMs', 'endAsk', 'isOpen'] },
   // The hold signs and sends nothing: revision() reads it, release() and finish() settle an approval the pass did not use.
   'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['finish', 'release', 'revision'] },
+  // The handler function also carries finishAccepted, which runs the same payment route and reaches the same guards: reserveCoordinated
+  // before anything is stored, then effectBoundary. A function's own members are not listed here, so seller-open-payments.test.mjs
+  // runs it while the guard refuses.
   'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
+  // It runs the handler's own payment route over a payment the seller accepted, so it reaches what that route reaches.
+  'src/dacs/seller-open-payments.mjs#createOpenPaymentPass': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
+  // Its `anchor` is a view of the operator's own anchor, not a plain object; that anchor's guards are its own row's.
+  'src/bounded-artifact-reads.mjs#boundedArtifactReads': { role: [], effect: {}, pure: ['drain'] },
+  // The kept payment commands are only read.
+  'src/dacs/seller-delegated-command.mjs#keptPaymentCommands': { role: [], effect: {}, pure: ['jobs', 'ofJob'] },
   // It runs the handler's own payment route and answer writer, so it reaches what the handler reaches.
   'src/dacs/seller-payment-dispatch.mjs#createPaymentDispatch': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   'src/dacs/seller-http.mjs#createCompletedOutcomeReader': { role: [], effect: {}, pure: ['completedOutcomeWithoutReservation'] },
@@ -428,7 +443,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
     pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
-      'finalityCommitmentAddress', 'holdsRecordedPayment', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
+      'finalityCommitmentAddress', 'holdsRecordedPayment', 'openDeliveryProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
       'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.
       'withPaymentResume'] },
@@ -518,7 +533,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // For an effect-route success signAnswer signs in a pass of the guarded boundary; a read answer or refusal goes to the closed read-only role.
   'src/dacs/answer-signers.mjs#createAnswerSigners': { role: [], effect: { signAnswer: ['effectBoundary'] }, pure: [] },
   'src/dacs/seller-wire-requests.mjs#wireAuthenticator': { role: [], effect: { sign: ['effectBoundary'], 'store.reserve': ['reserveCoordinated'] },
-    pure: ['encode', 'open', 'store.claim', 'store.reconcile', 'store.finish', 'store.assertPending', 'store.assertSession'] },
+    pure: ['encode', 'open', 'reopen', 'store.claim', 'store.reconcile', 'store.finish', 'store.assertPending', 'store.assertSession'] },
   'src/dacs/seller-context-route.mjs#createWireSellerContextRoute': { role: [],
     effect: { handleContext: PROVIDER_CALLS, revalidateContextOutcome: ['agreementContextProvider.recoverBuyer'], readPlannedAgreement: ['agreementContextProvider.recoverBuyer'] },
     pure: ['closeAttempts'] },
@@ -554,4 +569,4 @@ export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryCon
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
   'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',
-  'sellerSessionStore', 'sellerCapabilityStore']);
+  'sellerSessionStore', 'sellerCapabilityStore', 'keptPaymentCommands', 'boundedArtifactReads']);

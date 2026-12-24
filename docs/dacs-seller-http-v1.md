@@ -463,6 +463,15 @@ below):
    `peer_request_replayed`. `listWireNonceKeys(journal)` lists every nonce key,
    those no attempt follows included, and refuses a corrupt or too large journal.
 
+   `resumeAcceptedRequest(journal, request, now)` lets a seller continue, with
+   nobody asking, an effect request it accepted and kept. It answers null unless
+   the latest attempt is this request's, or the seller's own for it, and has
+   ended with no outcome or run out its lease at `now`. Its `reserve()` takes the
+   next attempt under a nonce derived from the request and the attempt number, so
+   two continuations take one attempt, and returns a `recover` effect. Once half
+   of `MAX_EFFECT_ATTEMPTS` ran out their lease it answers null: the rest is kept
+   for the buyer's requests.
+
    While an attempt's lease (60 s by default) is live, another request for
    the operation is `seller_effect_pending` (503). The refused request's nonce
    key is already recorded, so sending the same signed request again while it is

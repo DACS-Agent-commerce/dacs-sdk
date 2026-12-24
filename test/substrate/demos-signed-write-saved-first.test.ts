@@ -79,10 +79,13 @@ function fakeNode() {
       chain.has(hash) ? { state: "included", blockNumber: BLOCK }
         : node.failed.has(hash) ? { state: "failed", blockNumber: BLOCK }
           : { state: "unknown" },
-    row: (hash: string) =>
-      chain.has(hash)
-        ? { hash, status: "confirmed", blockNumber: BLOCK, content: chain.get(hash) }
-        : null,
+    row: (hash: string) => {
+      if (chain.has(hash)) {
+        return { hash, status: "confirmed", blockNumber: BLOCK, content: chain.get(hash) };
+      }
+      const write = node.failed.has(hash) ? signed.find((entry) => entry.hash === hash) : undefined;
+      return write ? { hash, status: "failed", blockNumber: BLOCK, content: write.content } : null;
+    },
     block: (number: number) => ({
       number,
       hash: `block-${number}`,

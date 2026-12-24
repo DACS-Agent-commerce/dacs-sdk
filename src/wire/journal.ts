@@ -438,6 +438,17 @@ export function inspectWireOperation(journal: WireRequestJournal, target: Pick<E
   return deepFreeze({ state: "ended" as const, binding, attempt, requestHash, superseded: superseded + Number(end.superseded) });
 }
 
+/** The time by the journal's own clock, which decides whether a lease has run out. */
+export const journalTime = (journal: WireRequestJournal): number => now(journalStore(journal) as Store);
+
+/** How many of an operation's attempts ran out their lease, an open latest attempt counted as one of them. Read-only. */
+export function lapsedAttempts(journal: WireRequestJournal, target: Pick<EffectReservation, "seller" | "jobId" | "path">): number {
+  const store = journalStore(journal) as Store, operationId = operationOf(target), count = attemptCount(store, operationId);
+  if (count === 0) return 0;
+  const { superseded } = readAttempt(store, operationId, count - 1) as { superseded: number };
+  return superseded + Number(!exists(store, endedName(operationId, count - 1)) || readEnd(store, operationId, count - 1).superseded);
+}
+
 /** A request's nonce key as the journal recorded it with its reservation. */
 export type WireNonceRecord = Readonly<Pick<EffectReservation, "key" | "binding" | "requestHash"> & { operationId: string }>;
 

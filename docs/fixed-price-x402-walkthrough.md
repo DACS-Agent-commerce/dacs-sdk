@@ -82,9 +82,12 @@ Funding follows `docs/live-e2e.md` §2 for the faucet requests and the DEM denom
 
 ### 1. Build and generate (manual)
 
-These commands follow the flow of the packed live consumer job in CI, but generate the project with
-`--role seller --deploy local` where that job uses `--role buyer --deploy docker`. `<checkout>` is
-your checkout, `<run>` the run directory, and `<v>` the checkout's version
+These commands follow the flow of the `x402` leg of the packed live consumer job in CI, with a few
+differences. Here they run plain `npm ci` where CI passes `--no-audit`, and run `npm run build`,
+`npm run host:build` and `npm run generator:build` before packing where CI relies on each package's
+`prepack` script. They also write into a `0700` `<run>` directory outside the checkout and generate
+the project with `--role seller --deploy local` where CI uses `--role buyer --deploy docker`.
+`<checkout>` is your checkout, `<run>` the run directory, and `<v>` the checkout's version
 (`node -p 'require("./package.json").version'`).
 
 ```bash

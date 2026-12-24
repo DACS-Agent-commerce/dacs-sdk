@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { globalAgent } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
@@ -31,7 +32,7 @@ const { contextChallenge: CHALLENGE_PATH, context: CONTEXT_PATH, state: STATE_PA
 const PATHS = DELEGATED_COMMAND_ROUTES;
 const REQUEST_LIFETIME_MS = 20_000;
 const LARGEST_DOCUMENTED_DERIVED_HEADER = 5022;
-const fetch = fetchAsHost();
+const fetch = fetchAsHost(), keptFetch = fetchAsHost({ agent: globalAgent });
 const encodeJson = (value) => Buffer.from(canonicalize(value), 'utf8').toString('base64url');
 const otherPath = (path) => PATHS.find((other) => other !== path);
 
@@ -69,9 +70,9 @@ async function commandWorld(t, { slot, fill = PATHS, withoutCustody = false } = 
 }
 
 /** POSTs `text` to `path` (the command route by default); `{ status, text, json, peer, derived }`, or `{ withheld: true }` when the host closes with no answer. */
-async function post(w, body, { path = COMMANDS_PATH, text = canonicalize(body), headers = {}, signal } = {}) {
+async function post(w, body, { path = COMMANDS_PATH, text = canonicalize(body), headers = {}, signal, fetchImpl = fetch } = {}) {
   try {
-    const response = await fetch(`${w.running().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: text, signal });
+    const response = await fetchImpl(`${w.running().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: text, signal });
     const bytes = Buffer.from(await response.arrayBuffer()).toString('utf8');
     let json = null;
     try { json = JSON.parse(bytes); } catch { /* an empty or non-JSON body */ }
@@ -512,7 +513,7 @@ test('a command whose outer request names another buyer in the peer header still
 test('an ordinary host does not close the connection on a refusal sent before the body is read', async (t) => {
   const w = await commandWorld(t, { withoutCustody: true });
   for (const path of [STATE_PATH, BUYER_COPY_PATH]) {
-    const refused = await post(w, { jobId: jobOf(1) }, { path, headers: { 'x-dacs-seller-resume': '!' } });
+    const refused = await post(w, { jobId: jobOf(1) }, { path, headers: { 'x-dacs-seller-resume': '!' }, fetchImpl: keptFetch });
     assert.deepEqual([refused.status, refused.json?.error], [401, 'explicit_resume_invalid'], path);
     assert.notEqual(refused.connection, 'close', path);
   }

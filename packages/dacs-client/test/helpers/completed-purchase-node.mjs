@@ -3,15 +3,17 @@ import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
-/** Fixed millisecond clock for the ledger and its readers. */
+/** Start of the millisecond clock that the ledger and its readers share. */
 export const WORLD_TIME = 2100000000000;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
-/** One deterministic RPC ledger for both wallets. Reusing an occupied nonce throws. */
-export function scriptedNode() {
+/** One deterministic RPC ledger for both wallets. Reusing an occupied nonce throws. A block's time is the first whole second of `now`
+ * at or after its transaction arrived, so no block is older than what it holds. */
+export function scriptedNode({ now = () => WORLD_TIME } = {}) {
   const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', intercept: null };
   const nonces = new Map(), blocks = new Map(), bytes = new Map();
+  const blockTime = () => Math.ceil(now() / 1000) * 1000;
   node.chainIdentity = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
   node.accountNonce = address => nonces.get(address) ?? 0;
   node.blockHeight = () => blocks.size + 1;
@@ -27,7 +29,7 @@ export function scriptedNode() {
     assert.equal(content.nonce, node.accountNonce(writer) + 1);
     nonces.set(writer, content.nonce);
     bytes.set(hash, text);
-    blocks.set(hash, { blockNumber: node.blockHeight() + 1, includedAt: WORLD_TIME });
+    blocks.set(hash, { blockNumber: node.blockHeight() + 1, includedAt: blockTime() });
     node.applied.set(hash, tx);
   };
   node.close = () => {
@@ -37,9 +39,9 @@ export function scriptedNode() {
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
   const recordedBlock = number => {
-    const answer = recordedAnswer('getBlockByNumber');
+    const answer = recordedAnswer('getBlockByNumber'), held = [...blocks.values()].find(block => block.blockNumber === number);
     Object.assign(answer.response, { number, hash: number.toString(16).padStart(64, 'b') });
-    Object.assign(answer.response.content, { timestamp: Math.floor(WORLD_TIME / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()].filter(hash => blocks.get(hash).blockNumber === number) });
+    Object.assign(answer.response.content, { timestamp: (held?.includedAt ?? blockTime()) / 1000, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()].filter(hash => blocks.get(hash).blockNumber === number) });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {

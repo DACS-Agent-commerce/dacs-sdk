@@ -3,6 +3,9 @@
 const OS_PER_DEM = 1_000_000_000n;
 /** Gas charged by the SDK for one signed transaction in OS. */
 export const SDK_GAS_OS = OS_PER_DEM;
+const STORAGE_FEE_CHUNK_BYTES = 10_240;
+/** The storage fee of a program holding `data`, in OS: 1 DEM for each started 10,240 bytes. */
+export const storageFeeOs = (data) => BigInt(Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(data), 'utf8') / STORAGE_FEE_CHUNK_BYTES))) * OS_PER_DEM;
 /** The three signed fees also reported in a confirmation's gas operation. */
 export const FEE_MEMBERS = Object.freeze(['network_fee', 'rpc_fee', 'additional_fee']);
 

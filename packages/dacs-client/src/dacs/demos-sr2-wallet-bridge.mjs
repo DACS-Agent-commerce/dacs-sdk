@@ -16,7 +16,7 @@ import {
   paymentEvidenceAddress,
   signedBytes,
 } from '@kynesyslabs/dacs';
-import { bindRequestFeeCeiling, requestFeeCeilingOf, signedGasAndFeesOs } from '../wallet/signed-write-fees.mjs';
+import { bindRequestFeeCeiling, requestFeeCeilingOf, SDK_GAS_OS, signedFeeOs, signedGasAndFeesOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -24,7 +24,7 @@ import { createEffectHistory, nativeWalletLaneKey } from '../wallet/effect-histo
 import { closeKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
-import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
@@ -166,15 +166,65 @@ export function agreementRequestHash(createRequest) {
   }
   return sha256Hex(canonicalize(createRequest));
 }
+// That hash for the CREATE an issued Agreement `plan` was handed over with.
+const planRequestHash = (network, plan) => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
+  { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
 
 /** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan, and whether the refused call itself retired it. */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
   const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
-  const requestHash = plan => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
-    { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
   return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), hostRecord: readAgreementDelivery !== undefined,
-    recordNotIssued: (plan, refused) => recordNotIssued(plan && requestHash(plan), refused) });
+    recordNotIssued: (plan, refused) => recordNotIssued(plan && planRequestHash(network, plan), refused) });
+}
+
+// Each `signed` record of this wallet's lane that is not a transfer, from the wallet journal and then the source's own. The bytes are
+// recorded before the node sees them. An unreadable history throws.
+async function* signedCreateRecords({ journal, sourceCapability }, address) {
+  const lane = nativeWalletLaneKey(sourceCapability.pins, address);
+  for (const source of new Set([journal, sourceCapability.journal])) {
+    yield* (await createEffectHistory({ journal: source }).readLane({ lane })).filter((record) => record.state === 'signed' && record.kind !== 'native');
+  }
+}
+const signedTransactionOf = (record) => JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'));
+const namesPlan = ({ content }, plan) => content.to === plan.nativeAddress || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
+
+// Whether signed content makes exactly the edits of its plan (the storage fee, the program, gas and one nonce) and its gas and fees stay
+// within the limit it was claimed under. The wallet checks the same before it signs.
+function signedCreateChargeMatches({ gcr_edits: edits, transaction_fee: fee }, { owner: account, nativeAddress: target, payload }, feeCeilingOs) {
+  const create = payload.content.data[1], fees = signedGasAndFeesOs(fee), edit = (type, members) => ({ type, isRollback: false, txhash: '', ...members });
+  const expected = [edit('balance', { operation: 'remove', account, amount: String(storageFeeOs(create.data)) }),
+    edit('storageProgram', { target, context: { operation: 'CREATE_STORAGE_PROGRAM', sender: account, data: { variables: create, metadata: create.metadata } } }),
+    edit('balance', { operation: 'remove', account, amount: String(SDK_GAS_OS) }), edit('nonce', { operation: 'add', account, amount: 1 })];
+  return canonicalize(edits.map((item) => (item?.type === 'balance' ? { ...item, amount: signedFeeOs(item.amount) } : item))) === canonicalize(expected)
+    && typeof feeCeilingOs === 'string' && fees !== null && fees <= BigInt(feeCeilingOs);
+}
+
+/**
+ * Reads the one CREATE a purchase claimed back: from its saved `intent` and `claim`, the retained plan, the signed bytes the wallet
+ * recorded, and the chain. Returns `{ txHash, nonce }` only for that exact signed CREATE, executed and included, else null, and throws
+ * for what it cannot read. It plans, signs, sends and saves nothing.
+ */
+export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, { signal, now } = {}) {
+  const expected = snapshot(intent), { adapterJournal } = planLane({ network, journal, sourceCapability });
+  const plan = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
+  if (!plan || !['handoff-issued', 'authorization-issued', 'verified'].includes(plan.stage) || plan.nonce !== claim.nonce || plan.nativeAddress !== claim.nativeAddress
+    || planRequestHash(network, plan) !== claim.requestHash) return null;
+  // Several passes over the same bytes are one artifact. Another one for this plan, or a record that cannot be decoded, settles nothing.
+  const artifacts = new Map();
+  for await (const record of signedCreateRecords({ journal, sourceCapability }, plan.owner)) {
+    const signed = signedTransactionOf(record);
+    if (!namesPlan(signed, plan)) continue;
+    if (sha256Hex(Buffer.from(record.bytes, 'base64')) !== record.artifactHash || record.pinVersion !== sourceCapability.pins.pinVersion
+      || !signedCreateMatchesPlan(signed.content, plan) || !signedCreateChargeMatches(signed.content, plan, claim.feeCeilingOs)) return null;
+    artifacts.set(record.artifactHash, signed);
+  }
+  if (artifacts.size !== 1) return null;
+  const [signedProjection] = artifacts.values();
+  const reader = createDemosSr2Adapter({ rpcUrl, sourceCapability, signal, now,
+    journal: { ...createInMemoryDemosSr2Journal(), put: async () => { throw new Error('the claimed CREATE reader is read-only'); } } });
+  const { status, receipt } = await reader.read(plan.logicalAddress, { expectedWriter: plan.writer, expectedArtifactKind: 'Agreement', signedProjection });
+  return status === 'present' ? { txHash: receipt.transactionRef.value, nonce: plan.nonce } : null;
 }
 
 /** The Agreement plans of `writer` that are still prepared in the wallet journal. */
@@ -403,14 +453,11 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, address); } catch (error) { return observationError(error, plan); }
   }
 
-  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. The signed bytes are recorded before
-  // the node sees them, in the journal of the source that sends them. Unreadable bytes count as signed; an unreadable history throws.
+  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. Unreadable bytes count as signed; an
+  // unreadable history throws.
   async function signedInHistory(plan, address) {
-    const lane = nativeWalletLaneKey(sourceCapability.pins, address), names = ({ content }) => content.to === plan.nativeAddress
-      || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
-    for (const source of new Set([journal, sourceCapability.journal])) {
-      const signed = (await createEffectHistory({ journal: source }).readLane({ lane })).filter((record) => record.state === 'signed' && record.kind !== 'native');
-      if (signed.some((record) => { try { return names(JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'))); } catch { return true; } })) return true;
+    for await (const record of signedCreateRecords({ journal, sourceCapability }, address)) {
+      try { if (namesPlan(signedTransactionOf(record), plan)) return true; } catch { return true; }
     }
     return false;
   }
