@@ -533,7 +533,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  async function verifyExecution(tx, signal, { verifyBlockSignature = false } = {}) {
+  // The signature must have the form of the block that includes it, also while a reservation still holds the bytes.
+  async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
@@ -542,13 +543,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const status = decodeDemosCommittedInclusion(statusAnswer.response);
     if (status === null) throw refuse('readback_unverified');
     if (status.state === 'pending') throw refuse('transaction_result_pending');
-    if (verifyBlockSignature) {
-      let domain;
-      try { domain = signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)); } catch (cause) { throw refuse('readback_unverified', cause); }
-      if (!hasSignatureDomainActivationHeight(domain)) throw refuse('readback_unverified');
-      if (!verifyTransactionSignature({ address: signer, hash: tx.hash, signature: tx.signature.data, domain, blockNumber: status.blockNumber })) {
-        throw refuse(inSignatureDomainPoolGrace(domain, status.blockNumber) ? 'readback_unverified' : RETAINED_INVALID);
-      }
+    let domain;
+    try { domain = signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)); } catch (cause) { throw refuse('readback_unverified', cause); }
+    if (!hasSignatureDomainActivationHeight(domain)) throw refuse('readback_unverified');
+    if (!verifyTransactionSignature({ address: signer, hash: tx.hash, signature: tx.signature.data, domain, blockNumber: status.blockNumber })) {
+      throw refuse(inSignatureDomainPoolGrace(domain, status.blockNumber) ? 'readback_unverified' : RETAINED_INVALID);
     }
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
     if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');
@@ -579,7 +578,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const retained = await retainedFor(asked), held = await reservationHolding(retained);
     const tx = held !== null ? parseRetained(retained, reservationDomain(held)) : parseRetainedShape(retained);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
-    await verifyExecution(tx, signal, { verifyBlockSignature: held === null });
+    await verifyExecution(tx, signal);
     signal.throwIfAborted();
     if (held !== null) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
   }

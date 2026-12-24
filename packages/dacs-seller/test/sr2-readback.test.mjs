@@ -63,6 +63,7 @@ const signOver = (f, message) => {
 };
 const activeFork = (chainId, activationHeight = 0) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } }, chainId });
 const refusedAuthorization = error => error.code === 'invalid' && /exact writer authorization/.test(error.message);
+const undecidedInWindow = error => error.code === 'indeterminate' && /^a signature over the hash alone in a block of the activation window cannot be decided from here$/.test(error.message);
 const asksNetworkInfo = init => JSON.parse(init.body ?? '{}').params?.[0]?.message === 'getNetworkInfo';
 test('readback under an inactive signature-domain fork accepts the bare hash and refuses the chain-bound signature', async () => {
   const bare = readbackFixture();
@@ -91,7 +92,7 @@ test('readback follows the node answer on each read, so a fork that activates la
   const f = readbackFixture();
   assert.equal((await read(f)).status, 'present');
   f.state.networkInfo = activeFork(7, 1);
-  await assert.rejects(read(f), refusedAuthorization);
+  await assert.rejects(read(f), undecidedInWindow);
 });
 test('readback of a transaction included before the fork activated still accepts the bare hash, and one from the activation height on needs the chain-bound signature', async () => {
   // signOver puts the transaction in block 1.
@@ -103,11 +104,28 @@ test('readback of a transaction included before the fork activated still accepts
   await assert.rejects(read(earlyBound), refusedAuthorization);
   const late = readbackFixture({ networkInfo: activeFork(7, 1) });
   signOver(late, late.signed.hash);
-  await assert.rejects(read(late), refusedAuthorization);
+  await assert.rejects(read(late), undecidedInWindow);
   const lateBound = readbackFixture({ networkInfo: activeFork(7, 1) });
   signOver(lateBound, `demos-tx:v1:7:${lateBound.signed.hash}`);
   assert.equal((await read(lateBound)).status, 'present', 'block 1, fork active from block 1');
 });
+// The activation window runs from the activation height A to A+50, both included.
+for (const [name, block, bareVerdict] of [['the block before A', 99, 'present'], ['A', 100, undecidedInWindow], ['A+50', 150, undecidedInWindow], ['A+51', 151, refusedAuthorization]]) {
+  test(`readback of a transaction included at ${name} ${bareVerdict === 'present' ? 'accepts' : bareVerdict === undecidedInWindow ? 'leaves undecided' : 'refuses'} a signature over the bare hash`, async () => {
+    const included = message => {
+      const f = readbackFixture({ networkInfo: activeFork(7, 100) });
+      signOver(f, message(f.signed.hash));
+      f.tx.blockNumber = f.block.number = block;
+      return f;
+    };
+    const bare = included(hash => hash), bound = included(hash => `demos-tx:v1:7:${hash}`), other = included(hash => `demos-tx:v1:8:${hash}`);
+    if (bareVerdict === 'present') assert.equal((await read(bare)).status, 'present');
+    else await assert.rejects(read(bare), bareVerdict);
+    if (block < 100) await assert.rejects(read(bound), refusedAuthorization);
+    else assert.equal((await read(bound)).status, 'present');
+    await assert.rejects(read(other), refusedAuthorization, 'a signature over another message is refused in every block');
+  });
+}
 test('readback verifies nothing when the node network answer is malformed or has an unsafe chain id', async () => {
   for (const networkInfo of [null, {}, { forks: {} }, activeFork(null), activeFork(-1), activeFork(2 ** 53), activeFork('7'), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true } }, chainId: 7 }, activeFork(7, null), activeFork(7, -1), activeFork(7, '0'), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: 'yes' } } }]) {
     const f = readbackFixture({ networkInfo });

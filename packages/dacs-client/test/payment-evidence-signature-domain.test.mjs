@@ -118,6 +118,41 @@ test('payment-evidence adapter recognizes pre-activation bare-signed CREATE read
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', 'pre-activation block 99 still applied after reservation consumed');
 });
 
+// The activation window runs from the activation height 100 to 150, both included.
+for (const [blockNum, cause] of [[100, 'readback_unverified'], [150, 'readback_unverified'], [151, 'retained_transaction_invalid']]) {
+  test(`payment-evidence adapter keeps the reservation of a bare-signed CREATE included at block ${blockNum} of a fork active from block 100`, async (t) => {
+    let info = inactiveInfo();
+    const w = await replayWorld(t);
+    setNodeNetworkInfo(w, () => info, { blockNumber: () => blockNum });
+    const signed = await signIn(w, evidenceInput(w));
+    assert.equal((await broadcastIn(w, signed)).status, 'accepted');
+    const signs = w.innerSigns.length;
+
+    info = activeInfo(1337, 100);
+    const state = await w.adapter.readTransactionState(signed);
+    assert.equal(state.state, 'pending');
+    assert.equal(w.session.internalCauseOf(state).code, cause);
+    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash, 'the reservation still holds the signed bytes');
+    assert.equal(w.innerSigns.length, signs, 'nothing is signed again');
+    assert.equal(w.node.broadcasts.length, 1, 'nothing is sent again');
+  });
+}
+
+test('payment-evidence adapter leaves a consumed bare-signed CREATE pending when its block is in the activation window', async (t) => {
+  let info = inactiveInfo();
+  const w = await replayWorld(t);
+  setNodeNetworkInfo(w, () => info, { blockNumber: () => 120 });
+  const signed = await signIn(w, evidenceInput(w));
+  await broadcastIn(w, signed);
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.equal((await recordOf(w)).active, null);
+
+  info = activeInfo(1337, 100);
+  const state = await w.adapter.readTransactionState(signed);
+  assert.equal(state.state, 'pending');
+  assert.equal(w.session.internalCauseOf(state).code, 'readback_unverified');
+});
+
 test('payment-evidence adapter refuses before signing when getNetworkInfo fails or lacks signatureDomain, then proceeds when node recovers', async (t) => {
   let mode = 'throw';
   const w = await replayWorld(t);

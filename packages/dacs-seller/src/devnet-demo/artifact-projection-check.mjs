@@ -147,21 +147,15 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
     return verifyTransactionSignature({ address: owner, hash: projection.hash, signature: projection.signature.data, domain: effective, blockNumber });
   }
 
-  async function verifyReceiptProjection({ projection, receipt, ownProjection = null, ownRow = null }) {
+  // The own signed CREATE is judged like any other: a signature that does not verify in a block of the activation window is undecided.
+  async function verifyReceiptProjection({ projection, receipt }) {
     if (!readsNode) return projectionAuthentic(projection, receipt, { domain: BARE_HASH_DOMAIN }) ? 'valid' : 'invalid';
     let domain;
     try { domain = await readCurrentDomain(); } catch { return 'indeterminate'; }
     const blockNumber = receiptBlockNumber(receipt);
     if (domain.chainId !== null && blockNumber === undefined) return 'indeterminate';
     if (projectionAuthentic(projection, receipt, { domain, blockNumber })) return 'valid';
-    if (inSignatureDomainPoolGrace(domain, blockNumber)) {
-      if (ownProjection !== null && canonicalize(ownProjection) === canonicalize(projection)) {
-        const ownDomain = domainFromRow(ownRow, projection.hash);
-        if (ownDomain !== null && projectionAuthentic(projection, receipt, { domain: ownDomain })) return 'valid';
-      }
-      return 'indeterminate';
-    }
-    return 'invalid';
+    return inSignatureDomainPoolGrace(domain, blockNumber) ? 'indeterminate' : 'invalid';
   }
 
   return Object.freeze({

@@ -1421,9 +1421,11 @@ must send the public `Host`, or it is answered 421.
   `demos-tx:v1:<chainId>:<hash>` once it is active, where `chainId` is the
   answer's safe nonnegative integer `chainId`; an active fork must also carry a
   safe nonnegative integer `activationHeight`, and a transaction included in an
-  earlier block is still checked against the bare hash. Any other message is
-  refused, and so is a bare-hash signature for a transaction at or after an
-  active fork's `activationHeight` (a kept CREATE the node already executed is
+  earlier block is still checked against the bare hash. A bare-hash signature
+  in a block from `activationHeight` to `activationHeight` + 50 cannot be
+  decided from here: the transaction is neither accepted nor refused for good.
+  After that block a bare-hash signature is refused, and so is any other
+  message in any block (a kept CREATE the node already executed is
   not checked again against the present answer). A kept bare-hash CREATE that
   the node has not executed, absent or still pending in its queue, and which the
   node proves not executed through an active fork's `activationHeight` itself,

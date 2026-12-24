@@ -20,7 +20,7 @@ import {
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { canonicalSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, readTransactionSignaturePrefix, verifyTransactionSignature } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 
 // Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
@@ -125,6 +125,10 @@ export const verifyReceiptWithCause = async (reader, input) => (typeof reader.ve
 const contradict = (message) => { throw demosSr2Contradiction(message); };
 export const demosSr2Contradiction = (message) => Object.assign(new DemosSr2Error('invalid', message), { contradiction: true });
 export const isDemosSr2Contradiction = (error) => error instanceof DemosSr2Error && error.code === 'invalid' && error.contradiction === true;
+// The signature domain a getNetworkInfo answer names, or null when it does not say.
+function namedSignatureDomain(info) {
+  try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
+}
 
 // Offline journal only. Retaining the same journal across adapter instances,
 // or restoring its serializable snapshot, preserves issued handoffs. A real
@@ -323,12 +327,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // does not verify) establishes nothing, so it contradicts nothing either.
     // The signature covers the hash in the signature domain in force at the
     // block that included it, by the fork state this node reports, read once
-    // here; an unreadable domain verifies nothing.
+    // here; an unreadable domain verifies nothing. A signature over the hash
+    // alone in a block of the activation window cannot be decided from here.
     if (!object(signed) || !object(signed.content) || tx.hash !== txHash || !object(c) || signed.hash !== txHash
       || sha256Hex(JSON.stringify(signed.content)) !== txHash || signed.signature?.type !== 'ed25519' || !object(tx.signature) || canonicalize(tx.signature) !== canonicalize(signed.signature)) reject('invalid', 'transaction lacks the exact writer authorization');
-    const signaturePrefix = await readTransactionSignaturePrefix(nodeCall, tx.blockNumber);
-    if (signaturePrefix === null) reject('indeterminate', 'the node does not report a usable transaction signature domain');
-    if (!verifyDemosSignature({ address: owner, message: `${signaturePrefix}${txHash}`, signature: tx.signature.data })) reject('invalid', 'transaction lacks the exact writer authorization');
+    const domain = namedSignatureDomain(await nodeCall('getNetworkInfo', {})), signedMessage = transactionSignatureMessage(domain, txHash, tx.blockNumber);
+    if (signedMessage === null) reject('indeterminate', 'the node does not report a usable transaction signature domain');
+    const signedOver = (message) => verifyDemosSignature({ address: owner, message, signature: tx.signature.data });
+    if (!signedOver(signedMessage)) {
+      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && signedOver(txHash)) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
+      reject('invalid', 'transaction lacks the exact writer authorization');
+    }
     // Without a projection or retained authorization, the executed content is
     // the signed content itself; otherwise it is the node's rendering of it.
     const executedIsSigned = !embedded && !projected;
@@ -339,7 +348,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx,
       content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
-      signedMessage: () => `${signaturePrefix}${txHash}` });
+      signedMessage: () => signedMessage });
     if (comparison === null) reject('invalid', 'executed transaction names two reference blocks');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.

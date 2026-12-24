@@ -165,11 +165,12 @@ test('artifact-anchor recognizes pre-activation bare CREATE after activation, ha
   assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, artifact, published.signedProjection.hash, 99), signedProjection: published.signedProjection, fresh: true }), 'valid');
   assert.equal(ctx.walletCalls(), 1);
 
-  // Pool-grace boundaries for own bare write (blocks 100, 103): recognized via kept bare form (Rule a + Rule b).
+  // The own bare write in a block of the activation window (100 to 150) is undecided, like any other bare write there.
   for (const h of [100, 103, 150]) {
     const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, artifact, published.signedProjection.hash, h), signedProjection: published.signedProjection, fresh: true });
-    assert.equal(verdict, 'valid', `own bare write recognized at block ${h}`);
+    assert.equal(verdict, 'indeterminate', `own bare write undecided at block ${h}`);
   }
+  assert.equal(ctx.walletCalls(), 1, 'nothing is signed or sent for an undecided write');
 
   // Foreign/unkept bare projection at blocks 100, 103, 150 -> indeterminate (held, never invalid); at block 151 -> invalid.
   const otherArtifact = await ctx.f.artifact(JOB);
