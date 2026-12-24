@@ -631,7 +631,13 @@ describe.each(WRITES)("$kind record write and the wallet's balance", ({ write })
       expect(error.code).toBe("os_denomination_required");
       await expectNothingSigned(world);
 
-      world.node.funds.network = async () => ({ forks: { osDenomination: { activated: true } } });
+      world.node.funds.network = async () => ({
+        forks: {
+          osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+          signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+        },
+        chainId: 1,
+      });
       world.node.confirmAnswer = confirmed;
       await write(adapter, "record-one");
       expect(world.node.signed).toHaveLength(1);

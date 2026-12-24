@@ -5,6 +5,7 @@
  * signing path requires `forks.osDenomination.activated === true` and canonical
  * decimal OS text for amounts, fees and balance edits.
  */
+import { readActiveDemosNetworkInfo } from "../crypto/demosTransactionSignature.js";
 import { SubstrateError } from "../errors.js";
 import { isRecord } from "../internal/isRecord.js";
 import {
@@ -73,7 +74,7 @@ export async function readDemosWriteFunds(
   demos: DemosWriteFundsReader,
   data: Record<string, unknown>,
 ): Promise<{ balanceOs: bigint; costOs: bigint }> {
-  await readOsActiveNetworkInfo((message, args) => demos.nodeCall(message, args));
+  await readActiveDemosNetworkInfo((message, args) => demos.nodeCall(message, args));
   const [account, parameters] = await Promise.all([
     demos.getAddressInfo(demos.getAddress()),
     demos.nodeCall("getNetworkParameters", {}),

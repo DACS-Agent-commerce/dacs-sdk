@@ -15,9 +15,9 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
+import { readActiveDemosNetworkInfo } from "../crypto/demosTransactionSignature.js";
 import {
   assertPresentOsTextFields,
-  readOsActiveNetworkInfo,
 } from "../internal/osDenomination.js";
 import { createDemosClient, watchTransactionPosts } from "./demosClient.js";
 import {
@@ -1957,7 +1957,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         }
       }
       const readActiveOsDenomination = (stage: "before-sign" | "signed-unsaved" = "before-sign") =>
-        readOsActiveNetworkInfo(async (message, args) => {
+        readActiveDemosNetworkInfo(async (message, args) => {
           const reply = await boundedPromise(
             Promise.resolve().then(() => nodeCall(message, args)),
             statusRequestTimeoutMs,

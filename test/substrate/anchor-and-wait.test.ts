@@ -302,7 +302,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses an over-ceiling mutable anchor fee before broadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1499,7 +1503,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses an over-ceiling confirmed Storage Program fee before broadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1527,7 +1535,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses a capped Storage Program write when confirmed fees are absent", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
 
     await expect(adapter.anchorWriteOnce(
@@ -1541,7 +1553,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("broadcasts a Storage Program write at the exact confirmed fee ceiling", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1587,7 +1603,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("retains failed-attempt fees and blocks aggregate-budget overspend before rebroadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1642,7 +1662,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("enforces the retained per-write budget when the adapter ceiling is higher", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 10n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1669,7 +1693,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("uses the confirmed transaction fee only when gas-operation fees are absent", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1699,7 +1727,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("does not fall back from a malformed gas-operation fee to transaction content", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
