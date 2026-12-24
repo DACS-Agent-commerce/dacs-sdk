@@ -254,3 +254,56 @@ test('withdraw evidence authorization during nonce read and pre-broadcast microt
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(unhandled, [], 'both refusals were handled: the process survives');
 });
+
+test('seller wallet proves never-executed on recorded e6af8f4 network info only through verified deployment evidence on the same connection', async t => {
+  const { createHash } = await import('node:crypto');
+  const { shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
+  const { ENDPOINT } = await import('./helpers/seller-node-wallet-world.mjs');
+  const { recordedNetworkInfo } = await import('./helpers/recorded-testnet-node.mjs');
+  let allowEvidence = true;
+  let head = 100;
+  const blockHash = n => createHash('sha256').update(`TEST-seller-block-${n}`).digest('hex');
+  const world = await sellerWalletWorld(t, {
+    options: {
+      readDeploymentEvidence: async opts => {
+        if (!allowEvidence) throw new Error('TEST-evidence-unavailable');
+        return shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } })(opts);
+      },
+    },
+  });
+  // Intercept getNetworkInfo (recorded e6af8f4 with no referenceBlockRoom10), getLastBlockNumber, getBlockByNumber, getTxByHash, and drop broadcastTx.
+  world.node.reply = row => {
+    const call = row.body?.params?.[0];
+    if (call?.message === 'getNetworkInfo') return jsonResponse(ok(recordedNetworkInfo()));
+    if (call?.extra === 'broadcastTx') return jsonResponse(ok({ hash: call.data.response.data.transaction.hash }));
+    if (call?.message === 'getLastBlockNumber') return jsonResponse(ok(head));
+    if (call?.message === 'getBlockByNumber' && call.data?.blockNumber >= 100) {
+      return call.data.blockNumber > head ? jsonResponse(ok(null)) : jsonResponse(ok({
+        number: call.data.blockNumber, status: 'confirmed', hash: blockHash(call.data.blockNumber),
+        content: { timestamp: Math.floor(T0 / 1000) + call.data.blockNumber, previousHash: blockHash(call.data.blockNumber - 1), ordered_transactions: [] },
+      }));
+    }
+    if (call?.message === 'getTxByHash') return jsonResponse({ result: 400, response: 'error', require_reply: false, extra: null });
+    return undefined;
+  };
+  const input = evidenceInput(world);
+  const first = await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input));
+  await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(first));
+  assert.equal(world.node.broadcasts.length, 1);
+
+  // At head = 111, readback closes the bytes and keeps them held.
+  head = 111;
+  assert.deepEqual(await world.wallet.paymentEvidenceAdapter.readTransactionState(first), { state: 'pending' });
+  await assert.rejects(inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(first)), { code: 'retained_transaction_invalid' });
+
+  // At head = 127 (16 blocks past closing): without deployment evidence, stays held on e6af8f4.
+  head = 127;
+  allowEvidence = false;
+  assert.deepEqual(await world.wallet.paymentEvidenceAdapter.readTransactionState(first), { state: 'pending' });
+
+  // With verified deployment evidence for e6af8f4 on the same connection: proven never-executed and wallet frees for a replacement at the same nonce.
+  allowEvidence = true;
+  assert.deepEqual(await world.wallet.paymentEvidenceAdapter.readTransactionState(first), { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false });
+  const next = await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input));
+  assert.deepEqual([next.nonce, next.txHash !== first.txHash], [first.nonce, true]);
+});

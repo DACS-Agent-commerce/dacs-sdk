@@ -118,6 +118,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
   // The turns of payment claims at the operator only run the work they are given.
   'src/dacs/payment-ask-turns.mjs': { effect: {}, pure: ['askInTurn', 'createPaymentAskTurns', 'keptBytesAskWindow'] },
+  // The replacements of an ended evidence CREATE are journal rows, read and moved; they sign and send nothing.
+  'src/dacs/payment-evidence-replacements.mjs': { effect: {}, pure: ['createReplacements', 'neverExecutedAnswer', 'neverExecutedFate'] },
   'src/dacs/payment-evidence-pass.mjs': { effect: { createPaymentEvidencePass: ['paymentEvidence.approveAhead', 'paymentEvidence.signCreate', 'paymentEvidence.approveSendAhead', 'paymentEvidence.broadcast'] }, pure: [] },
   'src/dacs/process-lease.mjs': { effect: {  }, pure: ['ProcessLeaseError', 'leaseFile', 'leaseHolderState', 'leaseState', 'takeLease'] },
   'src/dacs/public-signed-creates.mjs': { effect: {  }, pure: ['publicSignedCreatesFor'] },
@@ -460,6 +462,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-evidence-wallet-journal.mjs#paymentEvidenceWalletJournalOf': EVIDENCE_JOURNAL,
   'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { guardedCreate: ['guardedCreate'] },
     pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
+  'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [], effect: {},
+    pure: ['bytesToReadBack', 'ended', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede'] },
   // The marker of a kept Deliverable CREATE: journal rows read and moved; nothing is signed or sent.
   'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [], effect: {},
     pure: ['keepPrepared', 'markedSend', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'sendDecision', 'withheldMarkerOf'] },

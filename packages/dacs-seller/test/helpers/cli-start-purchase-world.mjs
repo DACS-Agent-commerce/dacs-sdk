@@ -314,12 +314,15 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
   };
+  // One rail steward for every start of this world: a restarted seller still finds the rail its open orders pinned.
+  let steward = null;
   world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
+    steward ??= railSteward();
     standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
     const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
-      railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
+      railAuthority: steward.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {

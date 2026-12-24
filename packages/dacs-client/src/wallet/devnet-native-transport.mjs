@@ -19,6 +19,7 @@ import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runIn
 import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent, withheldBroadcast } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
+import { includedInBlock, usedAccountNumber, writesSameLogicalAddress } from './storage-write-fate.mjs';
 import { provenUsedNumberContent } from './used-number-proof.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
@@ -255,6 +256,8 @@ export const nativeTransferTerms = (content) => {
 // the pass's current-authorization check from the private context in `pass-context.mjs`,
 // which also names the job's operation id.
 //
+// The optional `readReservedWrite({ txHash })` option reads a stored payment-evidence CREATE back from the chain, which ends its hold of the
+// signer when the chain proves it executed or never can.
 // The optional `reopenGrants` option is `{ consume(capability) }` over the trusted composition's registry of one-use
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
@@ -386,7 +389,7 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null,
+  settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null, readReservedWrite = null,
   networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
   const relayOptions = [networkFeeCeilingOnly, noRepeatUnknownConfirm];
   if (relayOptions.some((option) => typeof option !== 'boolean') || (relayOptions.includes(true) && (!agreement || settlement))) throw new TypeError('networkFeeCeilingOnly and noRepeatUnknownConfirm are boolean options of the Agreement transport only');
@@ -636,10 +639,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   }
   // A stored evidence CREATE owns the signer's next nonce until the chain has used it: a write sent before could take it and leave that
   // CREATE unexecutable. The reserved CREATE itself is not refused. Before the broadcast this only tells the wallet early that nothing
-  // was sent; the broadcast claim runs it again under the signer's reservation lock, which decides.
-  const refuseWhileReserved = async (from, hash) => {
+  // was sent; the broadcast claim runs it again under the signer's reservation lock, which decides. Before the broadcast the stored
+  // CREATE is also read back once (`readReservedWrite`), which ends its reservation when the chain proves it can never be executed.
+  const refuseWhileReserved = async (from, hash, readBack = null) => {
     const reserved = (await journal.get(signerReservationKey(pinned, from)))?.active;
-    if (reserved && reserved.signed?.txHash !== hash && nonceFromNode(await node('getAddressNonce', { address: from })) < reserved.nonce) fail('signer_lane_busy', 'a stored payment-evidence write holds this signer; nothing was sent');
+    if (!reserved || reserved.signed?.txHash === hash || nonceFromNode(await node('getAddressNonce', { address: from })) >= reserved.nonce) return;
+    if (!readBack || !reserved.signed) fail('signer_lane_busy', 'a stored payment-evidence write holds this signer; nothing was sent');
+    await readBack({ txHash: reserved.signed.txHash });
+    await refuseWhileReserved(from, hash);
   };
   // A broadcast holds the signer's reservation lock inside the lane lock through its send, so a process killed there leaves both lock
   // rows. Readback, holding the lane, takes and releases the reservation lock once: the journal takes a row over only when its holder
@@ -1146,7 +1153,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const compared=await comparedContent(tx,comparison,expected,hash);
     return compared!==null&&demosTransactionContentMatches(expected,compared,hash);
   }
-  const includedInBlock=(block,hash,blockNumber)=>block?.number===blockNumber&&block.status==='confirmed'&&Array.isArray(block.content?.ordered_transactions)&&block.content.ordered_transactions.includes(hash);
   async function inclusionReceipt(address,hash,r,binding,status,body) {
     const tx=body === undefined ? await node('getTxByHash',{ hash }) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber });
     const create=r.signedTransaction.content.type==='storageProgram';
@@ -1190,15 +1196,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return { disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,failure,
       reason:`the node recorded storage write ${hash} as failed in block ${tx.blockNumber}${cause}; nothing was applied. It is never resent or re-made automatically.` };
   }
-  // Whether `content` steps the account number of `address` by one: exactly one nonce edit, whatever case the node prints the account in.
-  const stepsNonceOf = (content, address) => {
-    const steps=Array.isArray(content.gcr_edits) ? content.gcr_edits.filter((edit) => edit?.type==='nonce') : [];
-    return steps.length===1 && steps[0].operation==='add' && steps[0].amount===1 && steps[0].isRollback!==true && nativeAddress(steps[0].account)===nativeAddress(address);
-  };
-  // Whether the transaction `content` is a write for the logical address of the CREATE `create`, by its program address, its program
-  // name or its metadata; a storage write whose operation cannot be read counts as one.
-  const sameLogicalAddress = (content, create) => content.type==='storageProgram' && (typeof content.data?.[1]?.programName!=='string'
-    || content.to===create.storageAddress || content.data[1].programName===create.programName || content.data[1].metadata?.logicalAddress===create.metadata.logicalAddress);
   // A CREATE released because another transaction used its account number: it stays released while the node knows nothing of it or lists
   // it as failed, and an interrupted lane write is repaired. Any other answer holds. Its rows never change back.
   async function releasedStorageWrite(address,hash,r,binding,status,latest) {
@@ -1245,8 +1242,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Every check below reads the content the other transaction signed, never the node's answer.
           const c=await provenUsedNumberContent({transaction:tx,hash:consumedByHash,held:r.signedTransaction,address,pins:pinned,
             rows:[await journal.get(intent(consumedByHash)),latest?.hash===consumedByHash?latest:undefined],readNetworkInfo:()=>node('getNetworkInfo',{})});
-          if(c===null || status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
-            || (lostArtifact ? c?.from!==address || !stepsNonceOf(c,address) || sameLogicalAddress(c,r.signedTransaction.content.data[1]) : c?.type!=='native')
+          const usedByOther=!lostArtifact || (usedAccountNumber({hash:consumedByHash,status,body:{...tx,content:c},address,nonce:r.nonce,pins:pinned}) && !writesSameLogicalAddress(c,r.signedTransaction.content.data[1]));
+          if(c===null || !usedByOther || status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
+            || (!lostArtifact && c?.type!=='native')
             || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
           const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
@@ -1528,7 +1526,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // broadcast claim below still decides, under the lane lock.
           const confirmed=await identityOf(l.confirmed.content);
           if(await cancelledTransfer(address,confirmed)) await refuseCancelled(address,confirmed,'pre-broadcast');
-          await refuseWhileReserved(address,request.hash);
+          await refuseWhileReserved(address,request.hash,readReservedWrite);
           // A CREATE's chain read ran before its confirmation; nothing here reads the node for it.
           if(l.confirmed.content.type !== 'storageProgram')l.binding=await binder.beforeBroadcast(l.binding);
           if(!sameContext(await context(),l.fence.context)) fail('connection_changed','the connection changed before broadcast');

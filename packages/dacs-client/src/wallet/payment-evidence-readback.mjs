@@ -1,0 +1,147 @@
+// Reads the chain back for one signed payment-evidence CREATE of the seller: that the chain executed exactly its bytes, or that it never
+// can. Every read goes through the adapter's bounded requests to the pinned node; nothing here signs, sends or stores.
+import { canonicalize, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { OperationError } from '../client-errors.mjs';
+import { createDemosChainReader } from '../dacs/chain.mjs';
+import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
+import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
+import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
+import { rpcEnvelope, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
+import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
+import { hasKeys } from './payload-helpers.mjs';
+import { includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
+
+/** The chain answers that it has not seen the hash. */
+export const NOT_EXECUTED = 'transaction_not_executed';
+/** The chain's answer does not show the execution of exactly these bytes. */
+export const READBACK_UNVERIFIED = 'readback_unverified';
+export const SHA256_HEX = /^[0-9a-f]{64}$/;
+const MAX_BLOCK_TRANSACTIONS = 10_000;
+// How much of the account's history is searched for the transaction that used a number.
+const NUMBER_SEARCH = { limit: 20, pages: 25 };
+
+export const refuse = (code, cause) => new OperationError(code, code, undefined, cause === undefined ? undefined : { cause });
+export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+/**
+ * Creates the readback for the writes of `signer` on the chain of `pins`. `post(body, headers, signal)`, `fetchPinned(url, options,
+ * signal)` and `nodeRead(message, data, signal)` are the adapter's bounded requests, `observer` checks the chain identity and
+ * `owner` names the current connection. Returns:
+ * - `verifyExecution(tx, signal)`: resolves when the chain executed exactly the signed CREATE `tx`; rejects NOT_EXECUTED for a hash the
+ *   chain has not seen, READBACK_UNVERIFIED or another cause otherwise;
+ * - `verifyNeverExecuted(tx, closingBlock, signal)`: `proveNeverExecuted` for `tx`, counted from the saved closing block `{number, hash}`.
+ */
+export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild }) {
+  // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
+  // `ed25519_signature` and `attrs` beside the signed members; any other member refuses.
+  function recordedAs(record, tx, blockNumber, status) {
+    const { ed25519_signature: dual = null, attrs, ...reported } = isObject(record) ? record : {};
+    return hasKeys(reported, ['hash', 'content', 'signature', 'status', 'blockNumber']) && (dual === null || dual === '') && (attrs === undefined || isObject(attrs))
+      && reported.hash === tx.hash && reported.status === status && reported.blockNumber === blockNumber && sameJson(reported.signature, tx.signature)
+      && isObject(reported.content);
+  }
+  // The executed form of the original: successful, in the status's block, with the complete content. A reference block the node returns
+  // in `attrs` is compared as part of the content once the hash and the signer's signature prove it was signed.
+  async function executedMatches(executed, tx, blockNumber, signal) {
+    if (!recordedAs(executed, tx, blockNumber, 'confirmed')) return false;
+    const content = await withSignedReferenceBlock({
+      hash: tx.hash, sender: signer, signedContent: tx.content, content: comparedExecutedContent(tx.content, executed.content), transaction: executed,
+      signedMessage: async () => {
+        const prefix = await readTransactionSignaturePrefix((message, data) => nodeRead(message, data, signal), blockNumber);
+        return prefix === null ? null : `${prefix}${tx.hash}`;
+      },
+    });
+    return content !== null && demosTransactionContentMatches(tx.content, content, tx.hash);
+  }
+  // The node's record that the original failed. Its `attrs` name the reference block it judged the write by, which can be the
+  // confirmation's and not the signed one, so only a reference block in the content itself is compared.
+  function failedMatches(record, tx) {
+    return recordedAs(record, tx, record.blockNumber, 'failed')
+      && demosTransactionContentMatches(tx.content, { reference_block: tx.content.reference_block, ...comparedExecutedContent(tx.content, record.content) }, tx.hash);
+  }
+  // The node's executed copy can omit the pinned network and chain identity the signed CREATE carries. Only when it omits both, and
+  // the signed content names the pinned ones, are they taken from the signed content for the comparison, as the seller host's
+  // readback does; an executed copy that carries either member is compared as served.
+  function comparedExecutedContent(signed, executed) {
+    const signedPins = signed.network === pins.network && signed.chainIdentity === pins.chainIdentity;
+    const omitsBoth = !Object.hasOwn(executed, 'network') && !Object.hasOwn(executed, 'chainIdentity');
+    return signedPins && omitsBoth ? { ...executed, network: signed.network, chainIdentity: signed.chainIdentity } : executed;
+  }
+  // An authenticated block of this chain that lists the hash; block one's previous hash is the chain identity. Only the members that
+  // decide this are read: the block's `content` also carries the node's other members, which are accepted.
+  function blockListsHash(block, blockNumber, txHash) {
+    const { previousHash, ordered_transactions: hashes } = isObject(block?.content) ? block.content : {};
+    return (hasKeys(block, ['number', 'status', 'hash', 'content']) || storageWriteIdentityMatches(block)) && block.number === blockNumber && block.status === 'confirmed' && SHA256_HEX.test(block.hash)
+      && (blockNumber !== 1 || previousHash === pins.chainIdentity)
+      && Array.isArray(hashes) && hashes.length <= MAX_BLOCK_TRANSACTIONS && hashes.every(hash => SHA256_HEX.test(hash)) && hashes.includes(txHash);
+  }
+  // The node must serve the program this CREATE made: its address, its exact data and metadata, its program name, the signer as owner,
+  // and creation provenance that names this CREATE (both members, or neither).
+  async function verifyStorageProgram(tx, signal) {
+    const operation = tx.content.data[1];
+    if (tx.content.to !== deriveStorageAddress(signer, operation.programName, tx.content.nonce, '')) throw refuse(READBACK_UNVERIFIED);
+    const program = await fetchPinned(`${pins.endpoint.replace(/\/$/, '')}/storage-program/${tx.content.to}`, {}, signal);
+    signal.throwIfAborted();
+    const programOwner = typeof program?.owner === 'string' ? program.owner.toLowerCase() : null;
+    const matches = program?.success === true && programOwner === signer && program.storageAddress === tx.content.to && program.programName === operation.programName
+      && isObject(program.data) && canonicalize(program.data) === canonicalize(operation.data) && isObject(program.metadata) && canonicalize(program.metadata) === canonicalize(operation.metadata)
+      && creationProvenanceMatches(program, tx.hash, true);
+    if (!matches) throw refuse(READBACK_UNVERIFIED);
+  }
+  // For inclusion in block m, nodes predating result commitments return only state and blockNumber.
+  // Nodes that add only checkedThroughBlock do so for genesis or when the fork is inactive at m+1.
+  // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
+  // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
+  function requireCommittedInclusion(status) {
+    if (!isObject(status) || status.state !== 'included') throw refuse(READBACK_UNVERIFIED);
+    const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
+    if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse(READBACK_UNVERIFIED);
+    if (hasKeys(status, ['state', 'blockNumber'])) return;
+    if (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber) throw refuse(READBACK_UNVERIFIED);
+    if (hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock'])) return;
+    if (blockNumber === 0 || !hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock'])) throw refuse(READBACK_UNVERIFIED);
+    const committedIn = blockNumber + 1;
+    if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) throw refuse('transaction_result_pending');
+    if (resultCommittedInBlock !== committedIn || checkedThroughBlock < committedIn) throw refuse(READBACK_UNVERIFIED);
+  }
+  async function verifyExecution(tx, signal) {
+    await observer.observe({ signal });
+    const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
+    signal.throwIfAborted();
+    if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
+    if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
+    const status = statusAnswer.response;
+    requireCommittedInclusion(status);
+    const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
+    if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse(READBACK_UNVERIFIED);
+    if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse(READBACK_UNVERIFIED);
+    await verifyStorageProgram(tx, signal);
+  }
+  // The bounded reads of the pinned node the proof below makes.
+  const chainReader = createDemosChainReader({ rpcUrl: pins.endpoint, network: pins.network, pinnedIdentity: pins.chainIdentity, timeoutMs: AUTHORITY_READ_DEADLINE_MS,
+    fetchImpl: async (_url, { body, signal }) => Response.json(await post(JSON.parse(body), {}, signal)) });
+  const fateReads = tx => ({
+    call: (message, data, signal) => post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal),
+    connection: async () => (await owner.getContext()).connectionId,
+    transactionAt: (nonce, signal) => chainReader.findTransferAtNonce(signer, nonce, { ...NUMBER_SEARCH, signal }),
+    failedMatches: record => failedMatches(record, tx),
+    ...(typeof readQualifiedBuild === 'function' ? { qualifiedBuild: signal => readQualifiedBuild({ signal }) } : {}),
+  });
+  // Whether the node shows a confirmed-block failed record of these exact signed bytes.
+  async function isRecordedFailed(tx, signal) {
+    const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
+    const bodyAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: tx.hash } }] }, {}, signal);
+    signal.throwIfAborted();
+    const state = isObject(statusAnswer) && statusAnswer.result === 200 && isObject(statusAnswer.response) ? statusAnswer.response : null;
+    const record = isObject(bodyAnswer) && bodyAnswer.result === 200 && isObject(bodyAnswer.response) ? bodyAnswer.response : null;
+    const claimed = state !== null && record !== null && ['included', 'failed'].includes(state.state)
+      && record.hash === tx.hash && record.status === 'failed' && Number.isSafeInteger(record.blockNumber) && record.blockNumber >= 0
+      && (state.blockNumber === undefined || state.blockNumber === record.blockNumber);
+    if (!claimed || !failedMatches(record, tx)) return false;
+    return includedInBlock(await nodeRead('getBlockByNumber', { blockNumber: record.blockNumber }, signal), tx.hash, record.blockNumber);
+  }
+  const verifyNeverExecuted = (tx, closingBlock, signal) => proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, create: tx.content.data[1], closingBlock,
+    address: signer, pins, reads: fateReads(tx), signal });
+  return Object.freeze({ verifyExecution, verifyNeverExecuted, isRecordedFailed });
+}
