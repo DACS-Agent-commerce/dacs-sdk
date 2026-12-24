@@ -337,6 +337,7 @@ export const WEIGHTS = {
     "seller-session-host-ownership.test.mjs": 8.1,
     "seller-session-key-secrecy.test.mjs": 2.7,
     "seller-settlement-profile.test.mjs": 42.6,
+    "seller-state-lock.test.mjs": 1,
     "seller-state-stale-locks.test.mjs": 3.6,
     "seller-stop-resume-payments.test.mjs": 96,
     "seller-substrate-profile.test.mjs": 0.6,
