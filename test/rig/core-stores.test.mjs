@@ -97,23 +97,24 @@ async function withOperator(key, fn) {
 }
 
 function makeClaim(jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0') {
-  const txHash = 'ee'.repeat(32);
+  const txHash = 'ee'.repeat(32), settlementId = 'demos:' + txHash, phaseIndex = 1, observedAt = 5000;
+  const evidenceInput = {
+    evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success',
+    paymentTxRefs: [{ kind: 'demos', txHash, blockNumber: 1 }],
+    paymentAmount: { amount: '1', currency: 'DEM' },
+    settlementFinality: { model: 'bft-final', finalityObservedAt: observedAt },
+    observedAt,
+  };
+  const evidenceHash = contentHash(evidenceInput);
   return {
-    settlementId: 'demos:' + txHash,
-    jobId,
-    phaseIndex: 1,
-    observedAt: 5000,
-    evidenceHash: 'ff'.repeat(32),
+    settlementId, jobId, phaseIndex, observedAt, evidenceHash,
     authorization: {
-      jobId,
-      phaseIndex: 1,
-      agreementHash: 'aa'.repeat(32),
+      jobId, phaseIndex, agreementHash: 'aa'.repeat(32),
       listingRef: { listingId: 'listing-baseline', version: 1, contentHash: 'bb'.repeat(32) },
-      railId: 'demos-native:DEM',
-      railRegistryVersion: 7,
+      railId: 'demos-native:DEM', railRegistryVersion: 7,
       commitment: { ref: 'dacs3:commitment:' + jobId, contentHash: 'cc'.repeat(32), finalizedAt: 0, signer: 'did:demos:agent:' + '99'.repeat(32) },
-      settlementIdentity: { kind: 'demos', txHash, blockNumber: 1 },
-      payment: { amount: '1', currency: 'DEM', payee: '0x' + '11'.repeat(32) },
+      settlementIdentity: { kind: 'demos', txHash, blockNumber: 1, includedAt: observedAt },
+      settlementId, evidenceHash, evidenceInput, payoutBindingTier: 1,
     },
   };
 }
@@ -133,7 +134,7 @@ test('unselected journal and receipt store bytes match start-2 exact layout with
   const operationId = sha256Hex(canonicalize({ seller, jobId, path }));
   assert.equal(await readFile(join(jdir, `k-${reservation.key}`), 'utf8'), canonicalize({ key: reservation.key, operationId, binding: reservation.binding, requestHash: reservation.requestHash }));
   assert.equal(await readFile(join(jdir, `o-${operationId}-0`), 'utf8'), canonicalize({ operationId, attempt: 0, requestHash: reservation.requestHash, leaseUntil: 1_750_000_060_000, binding: reservation.binding, superseded: 0 }));
-  const storedOutcome = { status: 200, textBase64Url: Buffer.from('{"ok":true}', 'utf8').toString('base64url') };
+  const storedOutcome = { status: 200, textBytes: Buffer.from('{"ok":true}', 'utf8').toString('base64url') };
   assert.equal(await readFile(join(jdir, `o-${operationId}-0.end`), 'utf8'), canonicalize({ operationId, attempt: 0, superseded: false, outcome: storedOutcome }));
   assert.equal(await readFile(join(jdir, `o-${operationId}.done`), 'utf8'), canonicalize({ operationId, attempt: 0, outcome: storedOutcome }));
 
@@ -145,7 +146,7 @@ test('unselected journal and receipt store bytes match start-2 exact layout with
   const raw = await readFile(join(rdir, 'seller-receipts.json'), 'utf8');
   const parsed = JSON.parse(raw);
   assert.equal(Object.hasOwn(parsed, 'networkProfile'), false);
-  assert.equal(raw, JSON.stringify({ version: 1, records: parsed.records, permits: parsed.permits }));
+  assert.equal(raw, JSON.stringify({ storeVersion: 1, records: parsed.records, permits: parsed.permits }));
 });
 
 test('journal and receipt store stamp under rig, refuse mismatched networks, and forbid writes in withRigRecovery', async t => {
