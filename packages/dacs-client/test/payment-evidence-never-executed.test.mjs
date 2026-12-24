@@ -302,6 +302,41 @@ test('an answer that is not exactly the kept bytes in a block that lists them pr
   assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
 });
 
+test('without their reservation, bytes whose signature is not the wallet\'s in either form are never applied, also when the node shows exactly the same bytes', async () => {
+  const r = await signedOnce(), tx = JSON.parse(r.kept.signedTransaction);
+  assert.deepEqual([await r.state(), (await r.wallet.reservation()).active], [{ state: 'applied' }, null]);
+  const shown = await r.chain.handle({ method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: r.kept.txHash } }] });
+  // The node shows these bytes whole, the reference block in the content, so only the signature itself can tell them apart.
+  const state = (signature) => {
+    const bytes = { ...tx, signature: { type: 'ed25519', data: signature } };
+    r.chain.reply = message => (message === 'getTxByHash' ? { ...shown, response: { ...shown.response, ...bytes, attrs: {} } } : undefined);
+    return r.state({ ...r.kept, signedTransaction: JSON.stringify(bytes) });
+  };
+  assert.deepEqual(await state(tx.signature.data), { state: 'applied' });
+  for (const signature of [signText(`other ${tx.hash}`), signText(`${signatureDomainPrefix(2)}${tx.hash}`), `0x${'1'.repeat(128)}`]) {
+    assert.deepEqual([await state(signature), r.wallet.causes.at(-1).code], [PENDING, 'retained_transaction_invalid']);
+  }
+});
+
+test('a write is not closed while a send of it is running, and is closed by the next read after that send ended', async () => {
+  const chain = evidenceChain({ head: REFERENCE });
+  let confirmed, release;
+  const confirming = new Promise(resolve => { confirmed = resolve; }), released = new Promise(resolve => { release = resolve; });
+  const handle = async body => {
+    const answer = await chain.handle(body);
+    if (body.params[0].extra === 'confirmTx') { confirmed(); await released; }
+    return answer;
+  };
+  const wallet = evidenceAdapter({ chain, handle, fetchImpl: async (url, init = {}) => (init.method === 'POST' ? Response.json(await handle(JSON.parse(init.body))) : chain.fetchImpl(url, init)) });
+  const kept = await wallet.adapter.signCreate(evidenceOf('a')), sending = outcome(wallet.adapter.broadcast(kept));
+  await confirming;
+  chain.head = CLOSE_AT;
+  assert.deepEqual([await wallet.adapter.readTransactionState(kept), await closedMark(wallet)], [PENDING, undefined]);
+  release();
+  assert.equal(await sending, 'outcome_unknown', 'the send itself ran to its end: the node refused the reference block');
+  assert.deepEqual([await wallet.adapter.readTransactionState(kept), (await closedMark(wallet)).block.number], [PENDING, CLOSE_AT]);
+});
+
 /** The account number the signed transaction `hash` is proven to have used by its own content and signature, or null. */
 async function numberProvenBy({ chain, kept }, hash) {
   const read = async (message, data) => (await chain.handle({ method: 'nodeCall', params: [{ message, data }] })).response;

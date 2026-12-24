@@ -240,6 +240,50 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
+  it("keeps the write held when a block of the window is answered with another block's number", async () => {
+    const shown = (number: number) => envelope(200, { number, status: "confirmed", hash: "f0".repeat(32), content: { ordered_transactions: [] } });
+    for (const asked of [CLOSING + 1, CLOSING + 11, END]) {
+      for (const answered of [asked - 1, asked + 1]) {
+        const node = scriptedNode({
+          replies: { getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => (blockNumber === asked ? shown(answered) : undefined) },
+        });
+        await expect(
+          substrate.proveNeverExecuted({
+            hash: HASH,
+            nonce: NONCE,
+            create: CREATE,
+            closingBlock: CLOSING_BLOCK,
+            address: ADDRESS,
+            pins: PINS,
+            reads: node.reads,
+            signal: new AbortController().signal,
+          }),
+        ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN, cause: { message: `block ${asked} cannot be read` } });
+      }
+    }
+  });
+
+  it("keeps the write held when the node's build at the end is another known one than at the start", async () => {
+    for (const networkInfos of [[RECORDED_LEGACY_INFO, ROOM10_INFO], [ROOM10_INFO, RECORDED_LEGACY_INFO]]) {
+      const node = scriptedNode({
+        networkInfos,
+        qualifiedBuild: async () => ({ commit: substrate.QUALIFIED_LEGACY_ROOM1_COMMIT, connectionGeneration: "TEST-1" }),
+      });
+      await expect(
+        substrate.proveNeverExecuted({
+          hash: HASH,
+          nonce: NONCE,
+          create: CREATE,
+          closingBlock: CLOSING_BLOCK,
+          address: ADDRESS,
+          pins: PINS,
+          reads: node.reads,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN, cause: { message: "the node build changed during the proof" } });
+    }
+  });
+
   it("proves a used account number without reading getNetworkInfo or requiring a closing block", async () => {
     const node = scriptedNode({
       head: 1,

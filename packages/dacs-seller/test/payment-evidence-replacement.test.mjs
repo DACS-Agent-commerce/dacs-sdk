@@ -233,6 +233,25 @@ test('a record whose number another write for the same address used is never sig
   assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
 });
 
+test('while an ended record has no clear answer from the chain nothing is signed for its order, and one replacement is signed once it has', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  const attempt = { outcome: 'sent', answer: s.order('a').answer };
+  assert.equal((await s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt })).status, 'unsigned', 'the record is ended and none is live');
+  s.chain.reply = (message) => (message === 'getTransactionStatus' ? { result: 500, response: null, require_reply: false, extra: null } : undefined);
+  for (let request = 0; request < 2; request += 1) {
+    assert.equal(await s.ask(), 'wallet_journal_conflict');
+    assert.match(s.order('a').error.message, /no clear answer from the chain; nothing is signed again/);
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  }
+  s.chain.reply = () => undefined;
+  lands(s.chain);
+  await s.ask();
+  assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+});
+
 test('a record that failed four times stops for a person with a plain text, and a late one still finishes the order', async (t) => {
   const s = await evidenceSeller(t);
   drops(s.chain);
