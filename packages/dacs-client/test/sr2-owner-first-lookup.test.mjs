@@ -217,7 +217,7 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
   ];
 
   for (const [label, populate] of scenarios) {
-    // Own record at a known address: signedProjection.content.to, supplied nativeAddress, retained plan, receipt recheck.
+    // Own record at a known address: signedProjection.content.to (adapter and public reader), retained plan, receipt recheck.
     const wProj = createNodeWorld();
     populate(wProj);
     const rProj = await wProj.adapter({ signal: new AbortController().signal }).read(fixture.logical, {
@@ -226,13 +226,13 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
     });
     assert.equal(rProj.status, 'present', `signedProjection: ${label}`);
 
-    const wSupplied = createNodeWorld();
-    populate(wSupplied);
-    const rSupplied = await wSupplied.adapter({ signal: new AbortController().signal }).read(fixture.logical, {
+    const wPublic = createNodeWorld();
+    populate(wPublic);
+    const rPublic = await wPublic.reader().read(fixture.logical, {
       expectedWriter: WRITER,
-      nativeAddress: wSupplied.op.storageAddress,
+      signedProjection: wPublic.projection,
     });
-    assert.equal(rSupplied.status, 'present', `nativeAddress: ${label}`);
+    assert.equal(rPublic.status, 'present', `public reader: ${label}`);
 
     const wRetained = createNodeWorld();
     populate(wRetained);
@@ -396,7 +396,7 @@ test('a failed read at the known address and a failed list read each end undecid
     if (place === 'list') w.state.searchOverride = () => brokenReply(thrown);
     else w.state.programs.set(w.op.storageAddress, () => brokenReply(thrown));
     await assert.rejects(
-      w.adapter().read(fixture.logical, { expectedWriter: WRITER, ...(place === 'list' ? {} : { nativeAddress: w.op.storageAddress }) }),
+      w.adapter().read(fixture.logical, { expectedWriter: WRITER, ...(place === 'list' ? {} : { signedProjection: w.projection }) }),
       (error) => error?.code === 'indeterminate' && error.contradiction === undefined && causes(error).includes(fault),
     );
     assert.equal(w.state.calls.filter((call) => call.message === 'searchStoragePrograms').length, 1, 'one list read');

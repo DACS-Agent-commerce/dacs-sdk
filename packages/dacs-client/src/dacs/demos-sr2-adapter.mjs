@@ -429,10 +429,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, nativeAddress } = {}) {
+  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
-    if (nativeAddress !== undefined && !NATIVE_ADDRESS.test(nativeAddress)) reject('invalid', 'malformed supplied native address');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
     const authenticatedRecord = async (native) => {
       const saved = await retained(logicalAddress, expectedWriter);
@@ -456,7 +455,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
-    const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projectedTo], async (own) => {
+    const native = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
       known = authenticatedRecord(own);
       await known.catch(() => {});
     });
