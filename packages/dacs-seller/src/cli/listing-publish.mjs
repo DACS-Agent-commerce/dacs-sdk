@@ -59,7 +59,7 @@ async function sameTerms(listing, config, claim) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
-  const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion);
+  const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes });
   return canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
 }
 

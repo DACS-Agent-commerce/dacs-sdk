@@ -34,7 +34,9 @@ const DIAGNOSTIC_CODES = new Set([
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
-  'listing_expected_size_mismatch', 'service_report_size_required', 'service_report_size_mismatch',
+  'listing_expected_size_mismatch', 'service_report_size_required', 'service_report_size_mismatch', 'service_module_async',
+  // Pre-sign deliverable check refusal (dacs/seller-agent.mjs).
+  'deliverable_unavailable',
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
@@ -65,7 +67,9 @@ const CONTEXT_VALUES = Object.freeze({
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse, and report size diagnostics.
-    'retained-signature', 'missing-size', 'size-varies', 'sample-refused'],
+    'retained-signature', 'missing-size', 'size-varies', 'sample-refused',
+    // Why the pre-sign deliverable check refused a proposal (dacs/seller-agent.mjs).
+    'producer-failed', 'producer-async', 'report-invalid', 'size-mismatch', 'schema-invalid'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],

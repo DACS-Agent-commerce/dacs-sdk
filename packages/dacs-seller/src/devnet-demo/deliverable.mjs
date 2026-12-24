@@ -60,7 +60,7 @@ export function createDevnetPurchasedReportProducer({producer,produce}) {
     // Own the rejection before refusing the asynchronous result: otherwise the
     // producer's Promise would terminate the process even though the caller
     // caught this synchronous contract error.
-    if(result && typeof result.then==='function'){Promise.resolve(result).catch(()=>null);throw new TypeError('the durable seller producer must return deterministic bytes synchronously');}
+    if(result && typeof result.then==='function'){Promise.resolve(result).catch(()=>null);throw Object.assign(new TypeError('the durable seller producer must return deterministic bytes synchronously'),{code:'deliverable_producer_async'});}
     const text=typeof result==='string' ? result : result?.mediaType==='text/plain; charset=utf-8' && typeof result.text==='string' ? result.text : null;
     if(!reportTextValid(text)) throw new TypeError('the purchased report must be bounded UTF-8 text');
     const report=JSON.parse(canonicalize(purchasedReport(agreement.jobId,contentHash(agreement),{...agreement.listingRef},

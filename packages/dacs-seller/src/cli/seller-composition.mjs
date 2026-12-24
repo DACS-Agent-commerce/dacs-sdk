@@ -416,9 +416,9 @@ const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listi
 const RESTORE_SERVICE_ADVICE = 'restore the text or module this Listing was published with, so that open orders can be delivered; use a new listingId only for new sales';
 
 // The report size of the loaded `text-module`; a size refusal of a published Listing also says to restore its module.
-function publishedModuleSize(config, sellerClaim, version, produce) {
-  try { return resolveProducerReportSize(config, sellerClaim, version, produce); } catch (error) {
-    if (['service_report_size_required', 'service_report_size_mismatch'].includes(error?.code)) error.hint = 'restore-published-service';
+function publishedModuleSize(config, sellerClaim, version, produce, expectedSizeBytes) {
+  try { return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes }); } catch (error) {
+    if (['service_report_size_required', 'service_report_size_mismatch', 'service_module_async'].includes(error?.code)) error.hint = 'restore-published-service';
     throw error;
   }
 }
@@ -550,7 +550,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
       buyerLookupReady: lease.admissionBuyerLookupReady }));
     const deliverableProducer = await capabilityStep('deliverableProducer', () => loadServiceProducer(config.service, key.claim));
     if (config.service.kind === 'text-module') {
-      const expectedSizeBytes = publishedModuleSize(config, key.claim, listing.listingVersion, deliverableProducer);
+      const expectedSizeBytes = publishedModuleSize(config, key.claim, listing.listingVersion, deliverableProducer, listing.offering.deliverable.expectedSizeBytes);
       assertConfigMatchesListing(config, listing, expectedSizeBytes);
     }
     // The policy observes payments through the port built below; it decides nothing before the binding, after finalize.
