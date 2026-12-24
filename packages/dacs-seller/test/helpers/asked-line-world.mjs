@@ -1,0 +1,128 @@
+// Unshipped test helper: an open sign line whose key was asked and whose signature nobody saved, as a process that is gone left it,
+// over the real policy ledger and the real seller lock, and a scripted chain that answers the reads of its proof.
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { runAheadOperation } from '../../src/devnet-demo/create-operation.mjs';
+import { createNeverSignedProof } from '../../src/devnet-demo/never-signed-line.mjs';
+import { createExactOperatorApproval, parsePolicyLedger } from '../../src/devnet-demo/operator-approval.mjs';
+import { acquireSellerStateLock } from '../../src/devnet-demo/seller-state-lock.mjs';
+import { announceWalletAsk, recordWalletAsk } from '../../src/devnet-demo/wallet-asks.mjs';
+import { JOBS, PAYMENT_TX_REF, T0, artifactAuthority, buyer, confirmationFor, pin, requestFor, sourceBinding } from './d5-policy-fixtures.mjs';
+
+export const NONCE = 1, REFERENCE_BLOCK = 100;
+const inOperation = (work, operationId) => runAheadOperation({ operationId, operationClass: 'job-create', currentAuthorization: () => true }, work);
+const RECEIVER = `0x${'5'.repeat(64)}`;
+const FATE_FORKS = Object.freeze({ osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } });
+const envelope = (response) => ({ result: 200, response, require_reply: false, extra: null });
+
+/** An ed25519 key: its `address`, its seller claim and `signHex(text)`. */
+export function walletKey() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519'), hex = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+  return { address: `0x${hex}`, claim: `did:demos:agent:${hex}`, signHex: (text) => `0x${sign(null, Buffer.from(text, 'utf8'), privateKey).toString('hex')}` };
+}
+
+/**
+ * A chain at block `head` on which `address` has used the numbers up to `number`. `include(tx, block)` puts a signed transaction in a
+ * block and uses its number. `blockHash(n)` is each block's hash, `forks` what the node reports, `build` its qualified build, and
+ * `connectionId` and `identity` those of its connection. `answer(message, data, count)` may give a read's response instead (`count` is how
+ * often this message was read, from 1) or throw; `reads` lists the messages read. `reads()` for createNeverSignedProof is `source`.
+ */
+export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {}) {
+  const included = new Map(), counts = new Map();
+  const chain = { head, number, forks: { ...FATE_FORKS }, build: null, connectionId: 'TEST-connection', identity: sourceBinding.chainIdentity, reads: [], answer: () => undefined,
+    blockHash: (block) => (block === 0 ? sourceBinding.chainIdentity : block.toString(16).padStart(64, '0')),
+    include(tx, block) { included.set(tx.hash, { tx, block }); chain.number = Math.max(chain.number, tx.content.nonce); return tx.hash; } };
+  const block = (blockNumber) => (blockNumber > chain.head ? null : { number: blockNumber, status: 'confirmed', hash: chain.blockHash(blockNumber),
+    content: { ordered_transactions: [...included.values()].filter((entry) => entry.block === blockNumber).map(({ tx }) => tx.hash) } });
+  const shown = ({ tx, block: blockNumber }) => nodeTransactionAnswer(tx, { blockNumber });
+  const answers = {
+    getAddressNonce: () => chain.number,
+    getLastBlockNumber: () => chain.head,
+    getBlockByNumber: ({ blockNumber }) => block(blockNumber),
+    getNetworkInfo: () => ({ forks: chain.forks, chainId: 1 }),
+    getTransactionHistory: ({ start, limit }) => [...included.values()].sort((left, right) => right.tx.content.nonce - left.tx.content.nonce).map(shown).slice(start, start + limit),
+    getTransactionStatus: ({ hash }) => (included.has(hash) ? { state: 'included', blockNumber: included.get(hash).block } : { state: 'unknown' }),
+    getTxByHash: ({ hash }) => (included.has(hash) ? shown(included.get(hash)) : null),
+  };
+  const fetchImpl = async (_url, { body, signal }) => {
+    signal?.throwIfAborted();
+    const { message, data } = JSON.parse(body).params[0], count = (counts.get(message) ?? 0) + 1;
+    counts.set(message, count);
+    chain.reads.push(message);
+    const own = await chain.answer(message, data, count);
+    return Response.json(envelope(own === undefined ? answers[message](data) : own));
+  };
+  /** Starts the counts that `answer` is given again from 1. */
+  chain.recount = () => counts.clear();
+  chain.proof = { source: { fetchImpl, currentLocal: () => ({ connectionId: chain.connectionId }), observeIdentity: async () => chain.identity },
+    readQualifiedBuild: async () => (typeof chain.build === 'function' ? chain.build() : chain.build) };
+  return chain;
+}
+
+/**
+ * The seller of one test, whose ledger holds one open Deliverable line of a process that is gone: its key was asked for a transaction at
+ * account number NONCE that names block REFERENCE_BLOCK (`named` false: a line without the two). Resolves its `chain`, `line()`, `rows()`,
+ * `text()`, `request`, `key`, the `history` its journal returns, `stateLock` and:
+ * - `policy(limits)`: another approval over the ledger;
+ * - `approve(request, operationId)`: the policy's approval of a request whose wallet announced it, in its operation;
+ * - `reconcile()`: the reconciliation of a start, `{ released, held }` with the reasons of the lines it kept;
+ * - `ownWrite(change)`: the transaction this line's request approved, signed by its wallet, with `change(content)` applied before;
+ * - `otherWrite(signer)`: another transfer of the wallet at the line's number, signed by `signer`.
+ */
+export async function askedLineSeller(t, { named = true } = {}) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'TEST-asked-line-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'ledger'), stateLock = await acquireSellerStateLock(directory);
+  t.after(() => stateLock.release());
+  const key = walletKey(), chain = scriptedChain(), history = [];
+  const purchase = (jobId) => ({ jobId, seller: key.claim, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
+    paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
+  const requestOf = (options = {}) => requestFor({ nonce: NONCE, walletAddress: key.address, writer: key.claim, artifact: { producer: key.claim }, ...options });
+  const deliveredPayloadHash = (job) => requestOf({ job }).content.contentHash;
+  const policy = (limits = {}) => createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: path, now: () => T0, sellerApproval: { mode: 'policy', ...limits },
+    policy: { address: key.address, seller: key.claim, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: async (jobId) => purchase(jobId), paymentPhaseIndex: () => 2,
+      deliveryPhaseIndex: () => 3, deliveredPayloadHash } });
+  const text = () => readFile(path, 'utf8'), rows = async () => parsePolicyLedger(await text()).rows;
+  const approve = async (asked, operationId) => {
+    announceWalletAsk(asked);
+    if (await inOperation(() => policy().prepare(asked), operationId) !== true) throw new Error('TEST the fixture write was not approved');
+  };
+  const request = requestOf();
+  await approve(request, 'TEST-operation-delivery');
+  recordWalletAsk(request, named ? { nonce: NONCE, referenceBlock: REFERENCE_BLOCK } : {});
+  // This process's line under another reservation id is a gone process's line.
+  const [{ reservationId: own }] = (await rows()).filter((row) => row.signAuthorized), reservationId = randomUUID();
+  await writeFile(path, (await text()).replaceAll(own, reservationId));
+  const seller = { approve, chain, history, key, path, policy, request, requestOf, reservationId, rows, stateLock, text, historyError: null };
+  seller.line = async () => (await rows()).find((row) => row.reservationId === reservationId);
+  seller.prove = createNeverSignedProof({ pins: sourceBinding, address: key.address, chain: chain.proof,
+    stateLock: { path: stateLock.path, held: () => stateLock.held() && !seller.lockLost }, journal: { entries: async () => { if (seller.historyError) throw seller.historyError; return history; } } });
+  seller.reconcile = async (approval = policy()) => {
+    chain.recount();
+    const { released, held } = await approval.reconcile(null, seller.prove);
+    return { released: released.map((row) => row.reservationId), held: held.map((row) => row.openBecause) };
+  };
+  seller.ownWrite = (change = () => {}) => {
+    const { gcr_edits, ...content } = structuredClone(confirmationFor(request).response.data.transaction.content);
+    change(content);
+    // A seller's CREATE is signed with sorted members, then its edits and its reference block.
+    return signedTransaction({ ...Object.fromEntries(Object.entries(content).sort(([left], [right]) => (left < right ? -1 : 1))), gcr_edits, reference_block: REFERENCE_BLOCK }, key.signHex);
+  };
+  seller.otherWrite = (signer = key) => signedTransaction(nativePaymentContent({ from: key.address, to: RECEIVER, amount: '1', nonce: NONCE, timestamp: T0 }), signer.signHex);
+  return seller;
+}
+
+/** Collects what this process writes to stderr about sign lines while the test runs: `{ state: 'open' | 'ended', says, ...}`. */
+export function toldLines(t) {
+  const written = [], write = process.stderr.write;
+  t.mock.method(process.stderr, 'write', function capture(text, ...rest) { written.push(String(text)); return Reflect.apply(write, this, [text, ...rest]); });
+  return () => written.flatMap((text) => {
+    const [, state, says, facts] = /^seller-policy-sign-line (stays open|ended): (.*?)(\{.*\})\n$/s.exec(text) ?? [];
+    return state === undefined ? [] : [{ state: state === 'ended' ? 'ended' : 'open', says: says.trim(), ...JSON.parse(facts) }];
+  });
+}
+
+export { JOBS };

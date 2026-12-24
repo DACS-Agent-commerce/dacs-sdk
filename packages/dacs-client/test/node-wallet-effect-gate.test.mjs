@@ -88,7 +88,7 @@ test("after SDK preparation one gate pass runs optional qualify, then its fresh 
 test("a synchronous check is told the account number and the reference block of the transaction at its signature, and only the phase at each transmission", async t => {
   const w = await gateWorld(t), told = [];
   const pass = await openPass(w, { pass: { synchronousChecks: [step => { told.push(step); }] } });
-  const result = await pass.run(() => w.send());
+  const result = await pass.run(() => sendAnchor(w));
   assert.equal(result.success, true, JSON.stringify(result));
   const { nonce, reference_block: referenceBlock } = w.node.confirms[0].content;
   assert.ok(Number.isSafeInteger(nonce) && Number.isSafeInteger(referenceBlock), 'the signed content names both');
