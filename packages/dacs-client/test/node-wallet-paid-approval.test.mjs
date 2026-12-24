@@ -956,3 +956,72 @@ test('stale cached demosdk signature domain with fresh active approval refuses p
   assert.equal(w.effects().length, effectsBefore, 'second payment: 0 new execute calls');
   assert.equal(w.node.broadcasts.length, 1, 'second payment: 0 new broadcasts');
 });
+
+/**
+ * A keystore wallet that has paid once in the bare-hash form, on a node that takes the chain-bound form since: every fresh read sees the
+ * new form, and the SDK's cached answer still selects the old one. `bridge(hooks)` anchors CREATEs with approved permits; `hooks.permit`
+ * is what the host hands the bridge in place of a permit, and `hooks.refused` runs after the wallet's answer.
+ */
+async function staleFormWorld(t) {
+  const networkInfo = signatureDomain => ({ forks: { osDenomination: { activated: true }, signatureDomain }, chainId: 7 });
+  const w = await paidWorld(t);
+  readableNode(w.node, w.session.transport.pins.chainIdentity);
+  const answer = w.node.intercept;
+  let info = networkInfo({ activated: false });
+  w.node.intercept = async row => (row.body?.params?.[0]?.message === 'getNetworkInfo' ? jsonReply(ok(info)) : answer(row));
+  const payment = w.request(), { permit } = await permitFor(w.session.wallet, payment);
+  const paid = await sendInPass(w, w.session.wallet, payment, { paidApproval: permit });
+  assert.equal(paid.success, true, JSON.stringify(paid));
+  await w.session.transport.binding({ phase: 'readback', address: SENDER, hash: paid.data.hash });
+  info = networkInfo({ activated: true, activationHeight: 0 });
+  const bridge = ({ permit: handed = given => given, refused = () => {} } = {}) => {
+    const permits = new Map();
+    return createDemosSr2WalletBridge({ ...agreementConfiguration(w),
+      obtainPaidWritePermit: async (request, members) => {
+        const preview = await members.preparePaidWrite(request, FEE), given = await members.authorizePaidWrite(preview.prepared, preview.content), shown = handed(given);
+        permits.set(shown, given);
+        return shown;
+      },
+      walletFactory: options => {
+        const wallet = w.session.walletFactory(options);
+        return { ...wallet, request: async (request, { paidApproval }) => {
+          const result = await inPlainPass(w, () => wallet.request(request, { paidApproval: permits.get(paidApproval) }), FEE.feeCeilingOs);
+          await refused(w);
+          return result;
+        } };
+      } });
+  };
+  const planOf = async input => (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
+  const seen = () => ({ signed: w.counts.inSign, effects: w.effects().length, broadcasts: w.node.broadcasts.length });
+  return { w, bridge, planOf, seen, input: await agreementInput(w), nextInput: await agreementInput(w, SECOND_JOB) };
+}
+
+test('a CREATE finalized in another signature form than the approved one is refused right before the key, and the wallet is free for the next CREATE', async t => {
+  const { w, bridge, planOf, seen, input, nextInput } = await staleFormWorld(t), before = seen();
+  const refused = await bridge().anchor(input);
+  assert.deepEqual([refused.status, refused.code], ['rejected', 'paid_approval_mismatch'], JSON.stringify(refused));
+  assert.deepEqual(seen(), before, 'no signature, no execute call, no broadcast');
+  const plan = await planOf(input);
+  assert.deepEqual([plan.stage, plan.retirement], ['denied-unsigned', { reason: 'refused-before-signature', observedAccountNonce: 1 }]);
+
+  // A new session's SDK reads the form afresh.
+  const next = await w.restart();
+  const sent = await createDemosSr2WalletBridge({ ...agreementConfiguration(next), walletFactory: options => next.session.walletFactory(options) }).anchor(nextInput);
+  assert.equal(sent.status, 'native-read-visible', JSON.stringify(sent));
+  assert.deepEqual(w.node.broadcasts.slice(before.broadcasts).map(({ content }) => content.data[1].metadata.logicalAddress), [nextInput.logicalAddress], 'only the next CREATE was sent, once');
+});
+
+test('a CREATE refused for its signature form keeps the wallet held while the record of key calls is missing or the dispatch history cannot be read', async t => {
+  const rows = [
+    ['a permit that no key-call record names', { permit: () => Object.freeze({}) }],
+    ['a dispatch history that cannot be read', { refused: w => w.journal.put(`eb/${encodeURIComponent(nativeWalletLaneKey(w.session.transport.pins, SENDER))}/TEST`, {}) }],
+  ];
+  for (const [label, hooks] of rows) {
+    const { bridge, planOf, seen, input, nextInput } = await staleFormWorld(t), before = seen();
+    const refused = await bridge(hooks).anchor(input);
+    assert.deepEqual([refused.status, refused.code], ['rejected', 'paid_approval_mismatch'], `${label}: ${JSON.stringify(refused)}`);
+    assert.equal((await planOf(input)).stage, 'handoff-issued', label);
+    await assert.rejects(bridge().anchor(nextInput), { code: 'wallet-fenced' }, label);
+    assert.deepEqual(seen(), before, `${label}: no signature, no execute call, no broadcast`);
+  }
+});

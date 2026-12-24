@@ -28,6 +28,11 @@ export function hasTransactionHashShape(message) {
   return TRANSACTION_HASH_SHAPE.test(Buffer.from(message).toString('latin1'));
 }
 
+// Whether `message` is exactly `hash` as a transaction signature's input, bare or after a signatureDomain prefix, whichever of them the node takes.
+export function namesTransactionHash(message, hash) {
+  return hasTransactionHashShape(message) && Buffer.from(message).toString('latin1').slice(-hash.length) === hash;
+}
+
 // The DACS proofs this wallet can sign byte for byte inside its effect boundary.
 export function isDacsProof(message) {
   return typeof message === 'string' && (/^dacs-(?:bundle-presentation|agreement|payee-bound-agreement|listing|evidence|verifyresult|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)

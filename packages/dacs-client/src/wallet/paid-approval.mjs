@@ -263,6 +263,8 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
+    // The refusal of a transaction whose content is unchanged and whose signature form is not the one in force.
+    refuseForm: cause => refusePaid('paid_approval_mismatch', cause),
     keyCallStarts(content) { calls.called.add(content.to); },
   });
 }
