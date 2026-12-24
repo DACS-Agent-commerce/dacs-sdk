@@ -93,7 +93,7 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
     const endpointProof = await current(call);
     // The host's authority reader answers the job's buyer only inside a bootstrap scope: the buyer's own signed delegation opens
     // one for this signature alone, as it does for the dispatch.
-    const scope = wire.bootstrap?.enter(Buffer.from(canonicalize({ delegation }), 'utf8').toString('base64url'));
+    const scope = wire.bootstrap?.enter(Buffer.from(canonicalize({ delegation }), 'utf8').toString('base64url'), request.path);
     try {
       // The handle signs the request's own signing bytes, so it is called only for the bytes the wire checked; the wire then
       // verifies the signature over those bytes.

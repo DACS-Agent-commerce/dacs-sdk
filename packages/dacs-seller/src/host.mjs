@@ -155,11 +155,14 @@ const NO_HOLD_POLICY = Object.freeze({ reserve: async () => null, release: async
 // How often a running host re-runs the admission sweep over unfinished context rows.
 const SWEEP_INTERVAL_MS = 60000;
 
-// Compensation's evidence for the two Vet sink addresses of a context row, from the anchor's own fresh, passive readback: its proof that no
+// Compensation's evidence for the two Vet sink addresses of a context row. The seller's own journals are asked first (`unsignedProof`, when the
+// anchor has it): their proof that nothing was signed or saved for the address needs no buyer access, as a compensating row names no buyer. Without
+// that proof the anchor's own fresh, passive readback answers, and the kit's anchor makes it only for a job that names its buyer: its proof that no
 // CREATE intent was kept, its proof that the node refused the CREATE and it can no longer be included, or a present Vet whose receipt for
 // this address is finalized and verifies. Any other answer proves nothing, so the row keeps its hold and its slot.
 const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.buyer, row.vetAddresses.seller].map(async (address) => {
   const artifactKind = 'CompositeVerificationRecord';
+  if (isProvenUnsignedAbsence(await anchor.unsignedProof?.({ logicalAddress: address, artifactKind }))) return { address, kind: 'proven-unsigned' };
   const read = await anchor.readRetained({ logicalAddress: address, artifactKind, fresh: true, proofOfNoIntent: true }, PASSIVE_RETAINED_READ);
   if (isProvenUnsignedAbsence(read)) return { address, kind: 'proven-unsigned' };
   if (isDeadRefusedCreate(read)) return { address, kind: 'retired' };

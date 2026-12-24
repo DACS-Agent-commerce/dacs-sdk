@@ -2083,7 +2083,7 @@ test('failed and settled starts release both slots before a third start after re
   assert.equal(w.internals.admissionCounts().contextRecords, 1);
 });
 
-test('the readiness cleanup read leaves out a running step under its held job lease and keeps every other unfinished cleanup', async t => {
+test('the readiness cleanup read leaves out a running step under its held job lease and a compensating row without a pending policy call, and keeps every other unfinished cleanup', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = world(t), p = w.prepare(); await running(w, p);
   const lease = await w.admission.jobEffectMutex(p.input.jobId).acquire();
@@ -2096,9 +2096,12 @@ test('the readiness cleanup read leaves out a running step under its held job le
 
   const c = world(t), q = c.prepare(); await c.admission.begin(q.input); c.compensating(q.input.jobId);
   const held = await c.admission.jobEffectMutex(q.input.jobId).acquire();
-  assert.equal(c.admission.readinessCleanupPending(), true, 'a compensating row holds readiness, its lease held or not');
+  assert.equal(c.admission.readinessCleanupPending(), false, 'a compensating row does not hold readiness, its lease held or not');
   held.release();
-  assert.equal(c.admission.readinessCleanupPending(), true);
+  assert.equal(c.admission.readinessCleanupPending(), false);
+  assert.equal(c.admission.cleanupPending(), true, 'the base read still counts it');
+  c.db.prepare(`UPDATE kit_context_admissions SET record = json_set(record, '$.cleanup.holdCall', 'pending') WHERE jobId = ?`).run(q.input.jobId);
+  assert.equal(c.admission.readinessCleanupPending(), true, 'a compensating row whose policy call is pending holds readiness');
 
   const r = world(t), s = r.prepare(); await r.admission.begin(s.input); r.control.unavailable = new Error('TEST policy ledger unavailable');
   await r.admission.compensate(s.input.jobId, 'd');

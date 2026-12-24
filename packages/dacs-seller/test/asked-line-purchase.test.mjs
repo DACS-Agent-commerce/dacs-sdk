@@ -7,14 +7,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
 import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported.
 installFactoryStandIns();
 
 const { buyerDriver, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
-const { jsonResponse, ok, runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
+const { ARTIFACT_JOURNAL, T0, jsonResponse, ok, runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
 const { toldLines } = await import('./helpers/asked-line-world.mjs');
+const { hostBuyer } = await import('./helpers/host-context-client.mjs');
+const { fetchAsHost } = await import('./helpers/listener-host.mjs');
+const { buyer: buyerKey } = await import('./helpers/protocol-fixture.mjs');
+const { canonicalize, compositeVerificationAddress, sha256Hex } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { SELLER_ANSWER_CLASS, classifySellerAnswer } = await import('../../dacs-client/src/dacs/seller-response-class.mjs');
+const { isFinalPaymentAnswer } = await import('../src/dacs/seller-agent.mjs');
 
 const CHILD = new URL('./helpers/asked-line-host-child.mjs', import.meta.url);
 const HOST_TEST_TIMEOUT_MS = 300_000;
@@ -93,4 +102,101 @@ test('a new purchase that needs the number the line holds is refused at its firs
   const asked = world.ledger().lines.flatMap(({ requestBytes, decision, policyReason }) => { const { jobId: order, artifactKind } = requestBytes ? JSON.parse(requestBytes).content : {}; return order === jobId ? [[artifactKind, decision, policyReason]] : []; });
   assert.deepEqual(asked, [['CompositeVerificationRecord', 'rejected', 'sign-authorization-open']], 'the one write it needed first was refused for the number');
   await started.close();
+});
+
+// The state of `jobId`'s context admission row, read through a separate read-only handle.
+const admissionState = (world, jobId) => {
+  const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return db.prepare('SELECT state FROM kit_context_admissions WHERE jobId = ?').get(jobId)?.state ?? null; } finally { db.close(); }
+};
+const readyOf = async (world, { host }) => {
+  const answer = await fetchAsHost({ authority: new URL(world.listing.seller.publicEndpoint).host })(`${host.url}/ready`);
+  return [answer.status, JSON.parse(await answer.text()).causes];
+};
+const clientOf = (world, { host }) => hostBuyer(host, world.listing, { buyer: buyerKey, seller: world.signer, clock: () => T0 + world.wall.offsetMs });
+// A new purchase refused for the held number: its job and the challenge its presentation answered.
+async function refusedPurchase(world, started, jobId) {
+  const client = await clientOf(world, started);
+  const issued = await client.challenge(jobId), answer = await client.context(jobId, issued.body.sessionNonce);
+  assert.deepEqual([answer.status, answer.signed, answer.body.error], [503, true, 'operation_uncertain'], answer.text);
+  return { jobId, nonce: issued.body.sessionNonce };
+}
+// The refused order asked again: a new challenge and the same presentation each get one signed refusal, which the buyer's client takes as
+// the end of that order and the start of a new one.
+async function assertClosedForItsBuyer(world, started, { jobId, nonce }) {
+  const client = await clientOf(world, started);
+  for (const [path, answer, code] of [[PATHS.contextChallenge, await client.challenge(jobId), 'context_job_closed'], [PATHS.context, await client.context(jobId, nonce), 'context_admission_closed']]) {
+    assert.deepEqual([answer.status, answer.signed, answer.body.error], [409, true, code], answer.text);
+    await client.verify(answer);
+    const context = { path, dispatched: true, continuation: false, newPurchase: true };
+    assert.equal(classifySellerAnswer({ status: answer.status, signed: true, body: answer.body }, context).answerClass, SELLER_ANSWER_CLASS.FAILED_BOOTSTRAP);
+  }
+}
+// A new purchase through to its delivery: the seller's writes for it, in order, with one payment and one settlement evidence.
+async function deliveredPurchase(world, driver, jobId) {
+  const before = world.node.broadcasts.length, sent = () => world.node.broadcasts.slice(before).filter((tx) => kindOf(tx) !== undefined).map(kindOf);
+  await driver.agree(jobId);
+  const committed = await driver.commit(jobId);
+  assert.equal(committed.body.status, 'committed', JSON.stringify(committed));
+  const paid = await driver.pay(jobId);
+  assert.equal(paid.body.status, 'payment-evidenced', JSON.stringify(paid));
+  assert.equal(isFinalPaymentAnswer(paid.body), true, `the order is delivered: ${JSON.stringify(paid.body)}`);
+  assert.deepEqual(sent(), ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord', 'SettlementEvidence', 'Deliverable']);
+}
+
+test('a purchase refused while the line holds the number is closed at once and holds back no other order: once the number is free the next purchase is delivered with one payment, and the refused order gets a signed, final refusal', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
+  const { world, chain, started, buyer: driver, newJobId, sent, line } = await restartedHost(t), refused = await refusedPurchase(world, started, newJobId());
+  assert.equal(admissionState(world, refused.jobId), 'aborted', 'its own journals prove that nothing was signed or saved for it');
+  assert.deepEqual(await readyOf(world, started), [200, []]);
+  await assertClosedForItsBuyer(world, started, refused);
+  const record = { logicalAddress: compositeVerificationAddress(refused.jobId, buyerKey.claim), artifactKind: 'CompositeVerificationRecord' };
+  await assert.rejects(started.walletSession.artifactAnchor.readRetained(record), { code: 'buyer_access_closed' }, 'a read of its records for a buyer is refused');
+  chain.head = CLOSES_AT;
+  const second = await refusedPurchase(world, started, newJobId());
+  assert.deepEqual([admissionState(world, second.jobId), await readyOf(world, started)], ['aborted', [200, []]], 'the next one asked too early is refused for the number again, not for the first');
+  assert.deepEqual([line().outcome, world.signatures.length, sent()], [null, 0, []], 'the line still holds the number, and nothing was signed or sent');
+  chain.head = OVER_AT;
+  await deliveredPurchase(world, driver, newJobId());
+  assert.equal(line().outcome, 'released');
+  await assertClosedForItsBuyer(world, started, refused);
+  await started.close();
+});
+
+test('after a restart that follows the refusal, the refused order stays closed and the next purchase is delivered with one payment', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
+  const { world, chain, orders, started, newJobId } = await restartedHost(t), refused = await refusedPurchase(world, started, newJobId());
+  await started.close();
+  chain.head = CLOSES_AT;
+  const again = await world.start(), driver = again.buyer;
+  assert.deepEqual([admissionState(world, refused.jobId), await readyOf(world, again)], ['aborted', [200, []]]);
+  chain.head = OVER_AT;
+  await assertClosedForItsBuyer(world, again, refused);
+  for (let made = 0; made < Object.keys(orders).length + 1; made++) driver.newJobId();
+  await deliveredPurchase(world, driver, driver.newJobId());
+  await again.close();
+});
+
+test('a refused order whose own record cannot be read keeps its row and holds back no other order, and the next start closes that row by the same proof', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
+  const { world, chain, started, buyer: driver, newJobId, sent } = await restartedHost(t), jobId = newJobId();
+  // Another holder of the lock on the order's buyer Vet record: the host cannot read that one record.
+  const { network, chainIdentity } = started.binding, held = openDurableWalletJournal({ path: join(world.dataDirectory, ARTIFACT_JOURNAL), mode: 'open' });
+  t.after(() => held.close());
+  const key = `demo/artifact/${sha256Hex(canonicalize([network, chainIdentity, world.signer.claim, compositeVerificationAddress(jobId, buyerKey.claim)]))}`;
+  let release;
+  const locked = new Promise((resolve) => { release = resolve; }), holding = held.withWalletLock(key, () => locked);
+  const refused = await refusedPurchase(world, started, jobId);
+  assert.deepEqual([admissionState(world, jobId), await readyOf(world, started)], ['compensating', [200, []]], 'its row stays, and holds back only its own order');
+  await assertClosedForItsBuyer(world, started, refused);
+  chain.head = CLOSES_AT;
+  const second = await refusedPurchase(world, started, newJobId());
+  assert.deepEqual([admissionState(world, second.jobId), sent()], ['aborted', []], 'another refused order, whose records are read, is closed beside it');
+  chain.head = OVER_AT;
+  await deliveredPurchase(world, driver, newJobId());
+  assert.equal(admissionState(world, jobId), 'compensating', 'no other order and no freed number ends it');
+  await started.close();
+  release();
+  await holding;
+  const again = await world.start();
+  assert.deepEqual([admissionState(world, jobId), await readyOf(world, again)], ['aborted', [200, []]], 'the next start reads the record and ends the row');
+  await assertClosedForItsBuyer(world, again, refused);
+  await again.close();
 });

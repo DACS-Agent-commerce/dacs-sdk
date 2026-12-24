@@ -172,18 +172,16 @@ test('approvals abort <jobId> makes the host compensate that admission through t
   const world = await startChildWorld(t), { child, buyer, context } = await heldContext(world);
   await requested(world.dataDirectory, UNKNOWN_JOB);
   await requested(world.dataDirectory, HELD_JOB);
-  // Every later pass delivers a kept request again, so the held job's records grow while the host runs.
-  const held = { event: 'operatorAbort', jobId: HELD_JOB, code: 'compensating' };
-  assert.deepEqual(await child.recorded('operatorAbort', 3), held, 'a later pass delivered the kept request again');
-  const [first, ...later] = child.recordsOf('operatorAbort');
-  assert.deepEqual([first, ...later], [{ event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' }, ...later.map(() => held)],
+  // The held write was never approved, so the job's own records prove that nothing was signed and its row ends with the abort.
+  const held = { event: 'operatorAbort', jobId: HELD_JOB, code: 'aborted' };
+  assert.deepEqual(await child.recorded('operatorAbort', 2), held, 'the admission is ended');
+  assert.deepEqual(child.recordsOf('operatorAbort'), [{ event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' }, held],
     'the running host delivered both through its entry');
   assert.notEqual((await context).status, 200, 'the waiting context request is refused');
   const challenge = await buyer.challenge(HELD_JOB);
   const continuation = challenge.status === 200 ? (await buyer.context(HELD_JOB, challenge.body.sessionNonce)).status : challenge.status;
   assert.notEqual(continuation, 200, 'the compensated job serves no challenge or continuation');
-  await eventually(() => !existsSync(abortFile(world.dataDirectory, `${UNKNOWN_JOB}.json`)), 'the final request removed');
-  assert.ok(existsSync(abortFile(world.dataDirectory, `${HELD_JOB}.json`)), 'a compensating request is kept until its row is final');
+  for (const jobId of [UNKNOWN_JOB, HELD_JOB]) await eventually(() => !existsSync(abortFile(world.dataDirectory, `${jobId}.json`)), `the final request for ${jobId} removed`);
   assert.deepEqual(signingRequests(world), [], 'nothing is signed or sent');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
@@ -243,15 +241,15 @@ test('with no host running approve and decline refuse approval_host_not_running 
   const restarted = runStartChild(world), racing = await restarted.buyer({ ready: false });
   assert.notEqual((await racing.context(HELD_JOB, issued.body.sessionNonce)).status, 200, 'the continuation is refused');
   const firstPass = restarted.records().filter(({ event }) => event === 'operatorAbort' || event === 'abortsInitial').slice(0, 3);
-  // The fixture node proves neither Vet write absent, so the compensated row stays compensating, fenced, with its request kept.
+  // No journal of the seller names either Vet write, so the compensated row ends in that pass and its request is final.
   assert.deepEqual(firstPass.map(({ event, jobId, code }) => [event, jobId ?? null, code]),
-    [['operatorAbort', UNKNOWN_JOB, 'unknown_job'], ['operatorAbort', HELD_JOB, 'compensating'], ['abortsInitial', null, null]], 'the pass before listen delivered both');
-  assert.deepEqual(readdirSync(approvalPaths(dataDirectory).aborts), [`${HELD_JOB}.json`], 'the final request was removed and the compensating one kept');
+    [['operatorAbort', UNKNOWN_JOB, 'unknown_job'], ['operatorAbort', HELD_JOB, 'aborted'], ['abortsInitial', null, null]], 'the pass before listen delivered both');
+  assert.deepEqual(readdirSync(approvalPaths(dataDirectory).aborts), [], 'both final requests were removed');
   assert.deepEqual(signingRequests(world), [], 'no write proceeds');
   restarted.signal('SIGTERM');
   assert.deepEqual(await restarted.exited, { code: 0, signal: null });
   const row = admissionRow(dataDirectory, HELD_JOB);
-  assert.deepEqual([row.state, row.compensation?.cause?.code], ['compensating', 'context_operator_abort'], 'fenced by the operator abort, not as a failed start');
+  assert.deepEqual([row.state, row.compensation?.cause?.code], ['aborted', 'context_operator_abort'], 'ended by the operator abort, not as a failed start');
 });
 
 test('approvals abort after init and before the first start creates the private approvals and aborts directories and publishes the request; the first start delivers it before it listens and removes the file', { timeout: CHILD_TIMEOUT_MS }, async (t) => {

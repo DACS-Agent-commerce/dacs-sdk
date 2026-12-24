@@ -185,13 +185,13 @@ async function recoveryAnswers(t) {
   assert.deepEqual([first.status, first.body.disposition], [200, 'present'], JSON.stringify(first.body));
   assert.deepEqual(fresh.ledgerFiles(), [], 'the header was not verified or used');
 
-  // Without the Vet members the failed start ends its admission, as it did before: a later request finds no admitted purchase.
+  // Without the Vet members the failed start ends its admission: a later request gets the signed refusal of a closed admission.
   const plain = await resumeHostWorld(t), plainJob = resumeJob(227), plainAddress = vetAddress(plain, plainJob, VETS[0]);
   const failed = await plain.firstContext(plainJob, { withhold: plainAddress });
   assert.notEqual(failed.answer.body.cause, 'explicit_resume_required', `no withheld answer without the members: ${JSON.stringify(failed.answer.body)}`);
   plain.clock.advance(PAST_LEASE_MS);
   const closed = await plain.send(PATHS.context, plainJob, failed.body);
-  assert.deepEqual([closed.status, closed.body.error], [500, 'tp1_participant_profile_mismatch'], `the compensated admission kept no purchase profile: ${JSON.stringify(closed.body)}`);
+  assert.deepEqual([closed.status, closed.body.error], [409, 'context_admission_closed'], `the compensated admission is closed: ${JSON.stringify(closed.body)}`);
   assert.deepEqual(plain.broadcasts(plainJob, plainAddress), [], 'nothing was broadcast');
 }
 
@@ -275,13 +275,13 @@ async function endedAdmissions(t) {
   await running.restart();
   observed.push({ case: 'running sweep', ...await closedResume(running, runningJob, runningVet.body, runningVet.address) });
   assert.equal(timer.fired(), 1);
-  // The sweep compensated each admission, so the recovery finds no admitted purchase profile: the host's answer to an ended context
-  // admission, before any proof is read: a 500 tp1_participant_profile_mismatch, not a 409 context_admission_closed.
-  const closed = { answer: [500, 'tp1_participant_profile_mismatch'], proofUsed: false, broadcasts: 0 };
+  // The sweep compensated each admission, so the recovery gets the host's answer to an ended context admission, before any proof is
+  // read: a 409 context_admission_closed.
+  const closed = { answer: [409, 'context_admission_closed'], proofUsed: false, broadcasts: 0 };
   assert.deepEqual(observed, ['operator stop', 'startup sweep', 'running sweep'].map((name) => ({ case: name, ...closed })));
 }
 
-test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 500 tp1_participant_profile_mismatch after restart with the proof unconsumed; a capability without the Vet members compensates the failed start; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
+test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 409 context_admission_closed after restart with the proof unconsumed; a capability without the Vet members compensates the failed start; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
   await recoveryAnswers(t);
   await endedAdmissions(t);
 });

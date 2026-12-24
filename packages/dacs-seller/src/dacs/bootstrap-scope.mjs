@@ -2,12 +2,16 @@
 // request only. It grants no admission, nonce, hold or effect authority, and writes nothing.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, WireError, admitWireJson, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, WireError, admitWireJson, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 // A job whose retained context admission row is in one of these states opens no new scope; a request already in flight keeps its own.
 const REVOKED_STATES = Object.freeze(['compensating', 'aborted']);
+// Except on these routes, for the buyer the row itself was made for: they answer a closed job only with a signed final refusal
+// (`context_job_closed`, `context_admission_closed`), which tells that buyer to start a new order.
+const CLOSED_JOB_ROUTES = Object.freeze([PATHS.contextChallenge, PATHS.context]);
+const refusesScope = (row, buyer, path) => REVOKED_STATES.includes(row?.state) && !(CLOSED_JOB_ROUTES.includes(path) && row.buyer === buyer);
 // What a request that registered no scope ends.
 const NO_SCOPE = Object.freeze({ end() {} });
 
@@ -60,10 +64,11 @@ function signedScope(envelope) {
 }
 
 /**
- * Returns `{enter(header), current(jobId)}`: the bootstrap scopes of one seller and Listing, at most `maxConcurrent` live.
- * `enter(header)`, called once per request before any wire call, reads the envelope header within the wire's limit and
- * verifies the buyer's signature (the buyer wallet's on a delegation, else the buyer's on the request). When the signed payload
- * names this seller and Listing and the job's row (`retainedJob(jobId)`) is not `compensating` or `aborted`, it registers
+ * Returns `{enter(header, path), current(jobId)}`: the bootstrap scopes of one seller and Listing, at most `maxConcurrent` live.
+ * `enter(header, path)`, called once per request before any wire call, reads the envelope header within the wire's limit and
+ * verifies the buyer's signature (the buyer wallet's on a delegation, else the buyer's on the request). `path` is the route the caller
+ * runs. When the signed payload names this seller and Listing and the job's row (`retainedJob(jobId)`) is not `compensating` or
+ * `aborted`, or is and `path` is a context route and the payload's buyer the row's own, it registers
  * `{jobId, buyer, seller, listingPin}` for the calling request and returns a handle whose `end()` ends it. Anything else registers
  * nothing, and the wire refuses the request with its own code. Throws WireError `peer_delegation_signature_invalid` or
  * `peer_signature_invalid` (401) when the signature does not verify. `current(jobId)` returns the calling request's live scope
@@ -77,11 +82,11 @@ export function createBootstrapScopes({ sellerClaim, listingPin, retainedJob, ma
   const requests = new AsyncLocalStorage();
   const live = new Set();
   return Object.freeze({
-    enter(header) {
+    enter(header, path) {
       const envelope = readEnvelope(header);
       const signed = envelope === null ? null : signedScope(envelope);
       if (signed === null || signed.seller !== sellerClaim || canonicalize(signed.listingPin ?? null) !== pinText || live.size >= maxConcurrent
-        || REVOKED_STATES.includes(retainedJob(signed.jobId)?.state)) return NO_SCOPE;
+        || refusesScope(retainedJob(signed.jobId), signed.buyer, path)) return NO_SCOPE;
       const handle = Object.freeze({ scope: Object.freeze({ jobId: signed.jobId, buyer: signed.buyer, seller: signed.seller, listingPin }), end: () => { live.delete(handle); } });
       live.add(handle);
       requests.enterWith(handle);

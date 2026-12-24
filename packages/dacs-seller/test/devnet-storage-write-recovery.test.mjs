@@ -377,6 +377,63 @@ test('only a row that carries no hash or signed transaction can be an unsigned p
  }
 });
 
+// unsignedProof is the seller's own reading of its journals, for ending an order whose
+// admission names no buyer. It answers the proven absence or null, and nothing else.
+const ownProof=async(w,{logicalAddress,artifactKind})=>{
+ const kept=JSON.stringify([[...w.journal.rows],[...w.sourceJournal.rows]]),asked=w.captured.length,read=w.source.readRpc;
+ w.source.readRpc=()=>assert.fail('the seller\'s own proof reads no node');
+ try{return await w.open().unsignedProof({logicalAddress,artifactKind});}
+ finally{w.source.readRpc=read;assert.equal(JSON.stringify([[...w.journal.rows],[...w.sourceJournal.rows]]),kept,'nothing is written');assert.equal(w.captured.length,asked,'the wallet is not asked');}
+};
+test('with the buyer access closed the seller\'s own journals prove an address that was never asked for and one whose intent ended unsigned; every read for the buyer still refuses buyer_access_closed',async()=>{
+ const {w,input,rows}=await unsignedFixture();
+ const refusedToBuyers=async()=>{for(const read of [()=>w.open().read(input),()=>w.open().readRetained(input),()=>w.open().readRetained({...input,fresh:true,proofOfNoIntent:true})])await assert.rejects(read(),{code:'buyer_access_closed'});};
+ w.controls.accessClosed=true;
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'no intent and no signed CREATE');
+ await refusedToBuyers();
+ w.controls.accessClosed=false;w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ assert.equal((await w.open().publish(input)).status,'indeterminate');
+ assert.equal(rows()[0].stage,'unsigned');
+ w.controls.accessClosed=true;
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true,'the only record is an intent that ended unsigned');
+ await refusedToBuyers();
+});
+test('the seller\'s own proof takes an intent that has not ended only when the approval ledger names no approval of its address',async()=>{
+ const {w,input,rows}=await unsignedFixture();
+ w.controls.request=async()=>{throw new Error('killed');};
+ await assert.rejects(w.open().publish(input),/killed/);
+ assert.equal(rows()[0].stage,'intent');
+ const approved=logicalAddress=>async()=>[{request:{content:{logicalAddress}}}];
+ for(const [label,ledger,proven] of [['no ledger to ask',null,false],['an approval of this address',approved(input.logicalAddress),false],['an approval of another address',approved(core.finalityCommitmentAddress(JOBS[1])),true],['no approval',async()=>[],true]]){
+  w.controls.approvedCreateRequests=ledger;
+  assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),proven,label);
+ }
+ w.controls.approvedCreateRequests=async()=>{throw new Error('TEST unreadable ledger');};
+ await assert.rejects(ownProof(w,input),/TEST unreadable ledger/);
+});
+test('the seller\'s own proof answers null for an address with any other record, and rejects when a journal cannot be read',async()=>{
+ const {w,input}=await unsignedFixture();
+ const signedFor={stage:'signed',hash:'a'.repeat(64),signedTransaction:{content:{from:w.owner,nonce:1,data:['storageProgram',{metadata:{logicalAddress:input.logicalAddress}}]}}};
+ const heldBySigned=async label=>{for(const [journal,key] of [[w.journal,'demo/wallet/signed'],[w.sourceJournal,'source/signed']]){
+  await journal.put(key,signedFor);assert.equal(await ownProof(w,input),null,`${label}: ${key}`);journal.rows.delete(key);}};
+ await heldBySigned('no intent');
+ w.controls.request=async()=>({success:false,error:{code:'internal_error'}});
+ await w.open().publish(input);
+ await heldBySigned('an unsigned intent');
+ const [key,row]=[...w.journal.rows].find(([k])=>k.startsWith('demo/artifact/'));
+ for(const changed of [{...row,hash:'b'.repeat(64)},{...row,signedTransaction:row.transaction},{...row,supersedes:'c'.repeat(64)},...['issued','denied','rejected','verified'].map(stage=>({...row,stage})),
+  ...[{artifactKind:'CompositeVerificationRecord'},{writer:'did:demos:agent:'+'d'.repeat(64)},{logicalAddress:core.finalityCommitmentAddress(JOBS[1])}].map(other=>({...row,input:{...row.input,...other}}))]){
+  await w.journal.put(key,changed);
+  assert.equal(await ownProof(w,input),null,JSON.stringify([changed.stage,Object.keys(changed),changed.input.artifactKind,changed.input.writer]));
+ }
+ await w.journal.put(key,row);
+ assert.equal(isProvenUnsignedAbsence(await ownProof(w,input)),true);
+ for(const [journal,member] of [[w.journal,'get'],[w.journal,'entries'],[w.sourceJournal,'entries']]){
+  const readable=journal[member];journal[member]=async()=>{throw new Error('TEST unreadable journal');};
+  await assert.rejects(ownProof(w,input),/TEST unreadable journal/);journal[member]=readable;
+ }
+});
+
 // A Listing the operator refused is asked again only on the same proof as any
 // unsigned intent: no signed CREATE for its address retained in either journal.
 const deniedListing=async()=>{

@@ -343,7 +343,7 @@ test('the effects directory and its parent are synced before finalization; a fai
   await host.close();
 });
 
-test("from empty job and admission stores, with the buyer enrolled in the kit composition and the seller enrolled in the buyer's, the production reader admits discovery, the first challenge and the context request; a second job and a restart work; a compensating or aborted context admission row, work after its request's bootstrap scope ended, and a correctly signed request that only declares the TP-1 tuple refuse tp1_participant_profile_mismatch with zero seller signatures; a host composed without participantImplementations throws TypeError; the host's delegation bytes equal the wire's pinned delegation vector; with the stop flag set the discovery scope still answers", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+test("from empty job and admission stores, with the buyer enrolled in the kit composition and the seller enrolled in the buyer's, the production reader admits discovery, the first challenge and the context request; a second job and a restart work; a compensating or aborted context admission row answers its own buyer's new challenge with the signed 409 context_job_closed; such a row for another enrolled buyer or on another route, work after its request's bootstrap scope ended, and a correctly signed request that only declares the TP-1 tuple refuse tp1_participant_profile_mismatch with zero seller signatures; a host composed without participantImplementations throws TypeError; the host's delegation bytes equal the wire's pinned delegation vector; with the stop flag set the discovery scope still answers", { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const failing = job(100);
   const capability = contextCapability({ resolveBuyer: async (input, options) => {
     if (input.scope.jobId === failing) { options.writable(); throw new Error('TEST the Vet readback failed'); }
@@ -371,9 +371,19 @@ test("from empty job and admission stores, with the buyer enrolled in the kit co
   const failed = await b.requestContext(failing);
   assert.deepEqual([failed.status, failed.body.error, failed.signed], [503, 'operation_uncertain', true], failed.text);
   assert.equal(admissionState(w.f.dataDirectory, failing), 'compensating');
-  assert.deepEqual(withoutAuthority(await w.refusedWith(() => b.challenge(failing))), refusal(500, MISMATCH), 'a compensating row');
+  // The closed job's answers: one signed refusal for its own buyer's challenge, none for another buyer or on another route.
+  const stranger = testWallet(46);
+  w.kitEnrollment.entries.set(stranger.claim, [enrolled(stranger.claim)]);
+  const closedAnswers = async (own, label) => {
+    assert.deepEqual(withoutAuthority(await w.refusedWith(() => own.challenge(failing))), { status: 409, error: 'context_job_closed', signed: true, signs: 1 }, `${label}: its own buyer`);
+    assert.deepEqual(withoutAuthority(await w.refusedWith(() => own.send(DACS_SELLER_HTTP_PATHS.state, failing, { scope: own.scopeFor(failing) }))), refusal(500, MISMATCH), `${label}: another route`);
+    const other = await w.buyerFor(host, stranger);
+    other.purchase(failing);
+    assert.deepEqual(withoutAuthority(await w.refusedWith(() => other.challenge(failing))), refusal(500, MISMATCH), `${label}: another buyer`);
+  };
+  await closedAnswers(b, 'a compensating row');
 
-  // A restart whose anchor proves no CREATE was kept: the startup sweep ends the compensating row, and the job stays refused.
+  // A restart whose anchor proves no CREATE was kept: the startup sweep ends the compensating row, and the job stays closed.
   await host.close();
   // A start without the enrollment source is refused once it holds the lock, which it releases.
   await assert.rejects(w.start({ participantImplementations: undefined }), { name: 'TypeError', message: 'the seller host requires participantImplementations' });
@@ -385,7 +395,7 @@ test("from empty job and admission stores, with the buyer enrolled in the kit co
   assert.equal(admissionState(w.f.dataDirectory, failing), 'aborted');
   const after = await w.buyerFor(host);
   after.purchase(failing);
-  assert.deepEqual(withoutAuthority(await w.refusedWith(() => after.challenge(failing))), refusal(500, MISMATCH), 'an aborted row');
+  await closedAnswers(after, 'an aborted row');
   const third = job(104);
   after.purchase(third);
   await after.admit(third);

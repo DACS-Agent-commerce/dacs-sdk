@@ -24,7 +24,7 @@ const { evidenceInput, sellerWalletWorld, spyTransactionSignatures } = await imp
 const { createPaymentEvidencePass } = await import('../src/dacs/payment-evidence-pass.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
 const { abortPath, abortServer, channelWorld, privateDirectory, requestAbort, until, watched } = await import('./helpers/approval-channel-world.mjs');
-const { runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { approveAsk, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { contextWireWorld, deferred, JOB } = await import('./helpers/context-wire-world.mjs');
 const { createOperatorAbort } = await import('../src/dacs/operator-abort.mjs');
 const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
@@ -414,7 +414,7 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
 
 // The policy's hold of a seller Vet record asked before the seller holds an Agreement, and how its attempt ended.
 const VET_HOLD = 'refused:seller-record-missing';
-const COMPENSATING = Object.freeze({ code: 'compensating' });
+const ABORTED = Object.freeze({ code: 'aborted' });
 
 // A started policy host whose first job's pre-payment Vet write is asked of the operator. Resolves `{ world, started, operator,
 // jobId, ask, admitted }`: `admitted` resolves null, or the error refusing the job's admission.
@@ -433,12 +433,12 @@ async function refusedUnsigned({ world, admitted, jobId }, label) {
 
 test('the operator abort of a job whose pre-payment Vet write is asked compensates its admission on the live host: the ask ends undecided, its pending file is removed, a later decision grants nothing and nothing is signed', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
-  assert.deepEqual(await started.abortJob(jobId), COMPENSATING, 'the admission is fenced at once and compensation keeps it until a proof');
+  assert.deepEqual(await started.abortJob(jobId), ABORTED, 'the admission is fenced at once and ends on the proof that nothing was signed for it');
   await operator.gone(ask.approvalId);
   await operator.answer(ask);
   await refusedUnsigned(asked, 'after the abort');
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:manual-undecided'], 'the late decision recorded no answer');
-  assert.deepEqual(await started.abortJob(jobId), COMPENSATING, 'a repeated abort answers the same');
+  assert.deepEqual(await started.abortJob(jobId), ABORTED, 'a repeated abort answers the same');
 });
 
 test('on the live host, the operator abort of a job after the host read the decision of its pre-payment Vet ask and before the synchronous acceptance closes the ask undecided, removes its pending file and signs nothing', async (t) => {
@@ -447,7 +447,7 @@ test('on the live host, the operator abort of a job after the host read the deci
   onceRead(t, ask.approvalId, () => { aborted = started.abortJob(jobId); });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort between the read and the acceptance');
-  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(await aborted, ABORTED);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:manual-undecided'], 'the read decision was never accepted');
   assert.deepEqual(operator.ids(), [], 'the pending file is removed');
 });
@@ -459,7 +459,7 @@ test('on the live host, the operator abort of a job after the channel accepted t
   onceLedgerAppend(t, 0, () => { aborted = started.abortJob(jobId); });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort after the acceptance');
-  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(await aborted, ABORTED);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
     'the pass refused the compensated write before it signed, and released the attempt');
 });
@@ -473,7 +473,7 @@ test('on the live host, the operator abort of a job after its sign authorization
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort just before the last check');
   assert.notEqual(aborted, null, 'the abort was requested at the sign authorization');
-  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(await aborted, ABORTED);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
     'the pass refused the compensated write at its last check, before it signed, and released the attempt');
 });
@@ -485,7 +485,7 @@ test('on the live host, the operator abort of a job during the pause after a fai
   onceLedgerAppend(t, 1, () => { aborted = started.abortJob(jobId); }, { fail: true });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort during the pause');
-  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(await aborted, ABORTED);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'released:sign-authorization-failed'], 'the retry asked nothing and held nothing');
   assert.deepEqual(operator.ids(), [], 'no pending file');
 });
@@ -501,12 +501,14 @@ const signingRequests = (world) => world.https.requests.filter(({ message }) => 
 
 test('an abort request is delivered again in the awaited pre-listen pass after a restart and a raced continuation writes nothing; a compensating result keeps its file while the job stays fenced; a call that throws refuses startup as operator_abort_pending and keeps the file', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
   // A host dies once its abort pass delivered the first request and before it removed that file. The other request names a job
-  // whose admission is running, its seller Vet write asked of the operator.
-  const world = await startChildWorld(t), dying = runStartChild(world, { failures: ['killAfterOperatorAbort'] });
+  // whose admission is running, its seller Vet write approved by the operator and held just before the key signs: the recorded
+  // approval keeps its row open, since no journal proves that the key was never asked.
+  const world = await startChildWorld(t), dying = runStartChild(world, { failures: ['killAfterOperatorAbort'], haltAt: 'signature' });
   const buyer = await dying.buyer(), issued = await buyer.challenge(HELD_JOB);
   assert.equal(issued.status, 200, issued.text);
   buyer.context(HELD_JOB, issued.body.sessionNonce).catch(() => {});
-  await dying.recorded('manualAsk');
+  await approveAsk(world, await dying.recorded('manualAsk'));
+  await dying.recorded('halted');
   await publishAbort(world.dataDirectory, UNKNOWN_JOB);
   await publishAbort(world.dataDirectory, HELD_JOB);
   assert.deepEqual(await dying.recorded('operatorAbort'), { event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' });
@@ -514,7 +516,7 @@ test('an abort request is delivered again in the awaited pre-listen pass after a
   assert.deepEqual(abortFiles(world.dataDirectory), [`${HELD_JOB}.json`, `${UNKNOWN_JOB}.json`].sort(), 'the delivered request was not removed');
 
   // The next start delivers both again before it listens: the final one is removed, the compensating one kept, and the start goes on.
-  // The kept row holds the host's readiness, so the buyer does not wait for /ready.
+  // The buyer races the start, so it does not wait for /ready.
   const restarted = runStartChild(world), racing = await restarted.buyer({ ready: false });
   const challenge = await racing.challenge(HELD_JOB);
   const continuation = challenge.status === 200 ? (await racing.context(HELD_JOB, challenge.body.sessionNonce)).status : challenge.status;
