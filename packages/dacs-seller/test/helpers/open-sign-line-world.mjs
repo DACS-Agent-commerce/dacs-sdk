@@ -16,7 +16,7 @@ const { JOBS, PAYMENT_TX_REF, sourceBinding: buyerBindingBase } = await import('
 const { buyer } = await import('./protocol-fixture.mjs');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
 
-export { JOBS, approvalLedgerLines };
+export { JOBS, T0, approvalLedgerLines };
 const CHILD = new URL('./open-sign-line-child.mjs', import.meta.url);
 const CLAIM_PREFIX = 'did:demos:agent:';
 const OPERATOR_MAX_TOTAL_OS = '50000000000';
@@ -24,6 +24,10 @@ const SHARED_BINDING_MEMBERS = ['network', 'chainIdentity', 'pinVersion', 'bindi
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
 const ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const demToOs = (amount) => `${amount}000000000`;
+
+/** Options of a seller whose operator is asked about the first job's delivery, a report large enough to cost more than the fee cap of one small
+ * record (3 DEM on the scripted node), while the hour has room for one write. */
+export const LATE_YES = Object.freeze({ limits: { maxWriteTotalOs: demToOs(3), maxWritesPerHour: 1 }, reports: { [JOBS[0]]: 'x'.repeat(12_000) } });
 
 /** The files of one seller: its data directory and the scripted node's state file, both removed after the test. */
 export const sellerFiles = (t) => ({ directory: privateDataDirectory(t), stateFile: join(privateDataDirectory(t), 'TEST-node-state.json') });
@@ -40,21 +44,25 @@ export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(di
   .filter((row) => row.signAuthorized && row.outcome === null);
 
 /**
- * Starts the seller over `files` (sellerFiles); `open` opens the journals an earlier start created. `limits` are the policy's,
+ * Starts the seller over `files` (sellerFiles); `open` opens the journals an earlier start created. `limits` are the policy's and
+ * `now` its clock, `reports` the text of a job's purchased report where it is not the short one,
  * `operator(request)` answers its holds (a hold fails the start's test when none is given), `decided(accepted)` runs after each
- * decision, payment evidence's included, before the wallet hears it, and `stopped` is the host's stop check. Resolves
+ * decision, payment evidence's included, before the wallet hears it, `gateAnswered(request)` once the sign gate has answered an operator's
+ * answer, and `stopped` is the host's stop check. Resolves
  * `{ world, session, node, policy, records(job), agree(job), pay(job), publish(record, options), payEvidence(job), sent() }`: `agree`
  * and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, and `sent()` lists
  * the artifact kind of each CREATE the node was sent.
  */
-export async function openSignLineWorld(t, files, { open = false, limits = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, stopped } = {}) {
+export async function openSignLineWorld(t, files, { open = false, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, stopped } = {}) {
   const signer = await mnemonicSigner(), purchases = new Map(), state = { pin: null };
   const inputs = { address: `0x${signer.claim.slice(CLAIM_PREFIX.length)}`, seller: signer.claim, sourceBinding: { ...buyerBindingBase },
     artifactAuthority: sellerPublications().demoArtifactPublication.authority, listingPin: () => state.pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
     deliveredPayloadHash: () => null, resolvePurchase: async (jobId) => purchases.get(jobId) ?? null };
-  const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath: join(files.directory, APPROVAL_LEDGER), now: () => T0,
+  const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath: join(files.directory, APPROVAL_LEDGER), now,
     sellerApproval: { mode: 'policy', ...limits }, policy: inputs });
   t.after(() => policy.stop());
+  const { authorizeHeld } = policy;
+  if (gateAnswered) policy.authorizeHeld = (request, accepted) => authorizeHeld(request, accepted).finally(() => gateAnswered(request));
   const composed = composeSellerApproval({ mode: 'policy', policy, manual: async (request) => operator(request) });
   const thenDecided = (work) => async (...args) => { const accepted = await work(...args); await decided?.(accepted); return accepted; };
   const approve = Object.assign(thenDecided(composed), composed, { retained: { ...composed.retained, prepare: thenDecided(composed.retained.prepare) } });
@@ -64,7 +72,7 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, o
   const { session } = await world.finalize();
   inputs.sourceBinding = JSON.parse(canonicalize(session.transport.transportBinding));
   const buyerBinding = { ...buyerBindingBase, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map((key) => [key, inputs.sourceBinding[key]])) };
-  const records = (job) => jobRecords(signer, job, { report: 'Fixture report' });
+  const records = (job) => jobRecords(signer, job, { report: reports[job] ?? 'Fixture report' });
   const agree = async (job, amount) => {
     const { delivery } = await records(job), { deliveryBinding } = delivery;
     state.pin = deliveryBinding.listing;

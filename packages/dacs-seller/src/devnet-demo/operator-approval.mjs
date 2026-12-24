@@ -52,6 +52,9 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
+// The refusals of a write the buyer paid for that hold only for now: another write's open sign line has the wallet nonce, or a
+// limit has no room. Nothing was signed, so the write is left undecided and is decided again later.
+const notNow=(kind,reason)=>paymentPhase(kind)==='after'&&(reason==='sign-authorization-open'||manualReason(kind,reason));
 // Validates the optional operator config field. Absent, it is seller policy
 // with the limits above. Manual stays exactly {mode:'manual'}; policy may set
 // its limits, each defaulting as above. purchaseSource is validated on its own
@@ -355,7 +358,10 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * manual only when its (phase, reason) is in the closed manual table, and the answer goes to the policy's sign gate
  * (policy.authorizeHeld); a refusal because another write's sign line is open on the same wallet nonce rejects
  * approval_refused with reason sign-authorization-open (contention the caller may ask again, after the policy's
- * refusal line); every other refusal is final (false). Manual is shown the held request's own bytes
+ * refusal line). A write after payment whose yes comes after its wallet nonce was taken or a limit was reached, or that
+ * waits for a limit manual could not waive, ends undecided: it rejects operator_closing with that reason as its detail, the
+ * caller asks again with a new request, and the earlier yes is never used for it. Every other refusal is final (false),
+ * manual's own no included. Manual is shown the held request's own bytes
  * (decision.requestBytes); a request that no longer matches them is not asked about and its attempt is released
  * (policy.releaseHeld), as is a hold outside the table. Policy errors reject; a manual answer or sign gate that
  * throws first releases the held attempt (policy.releaseHeld). confirm checks the one policy-approved write in flight
@@ -403,6 +409,7 @@ export function composeSellerApproval({mode,policy,manual}){
     const decision=await policy.decide(request);
     // Another write holds an open sign line on this wallet nonce: contention, not a refusal of this write's bytes.
     if(decision.outcome==='refused'&&decision.reason==='sign-authorization-open')throw approvalRefusal('sign-authorization-open');
+    if(decision.outcome==='refused'&&notNow(kind,decision.reason))throw operatorClosingError(decision.reason);
     let answer=decision.outcome==='approved'?'signed':'refused',held=null;
     if(decision.outcome==='held'){
       // Manual is asked about exactly the bytes the policy held, which the sign line will carry. A request that is
@@ -410,7 +417,7 @@ export function composeSellerApproval({mode,policy,manual}){
       held=typeof decision.requestBytes==='string'&&JSON.stringify(request)===decision.requestBytes?JSON.parse(decision.requestBytes):null;
       if(!held||!manualReason(held.content?.artifactKind,decision.reason)){await policy.releaseHeld(request,'confirmation-refused');return false;}
       // A shutdown or error that ends the manual answer or its sign gate decides nothing: the attempt is released
-      // and the error kept.
+      // and the error kept. A sign gate that leaves the write undecided has already ended the attempt.
       let accepted;
       try{accepted=(await manual(held,undefined,{attemptId:decision.attemptId}))===true;answer=await policy.authorizeHeld(request,accepted);}
       catch(error){
@@ -565,8 +572,11 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
  * line it could not retain is not yet released; prepare(request) resolves its approval as a boolean and opens no
- * attempt (a hold is logged as a refusal); authorizeHeld(request, accepted) ends a held attempt at the sign gate
- * ('signed', 'refused', or 'unsigned' when its sign line could not be retained and the ledger shows it released);
+ * attempt (a hold is logged as a refusal). A write after payment that two limits refuse is 'refused' with the second
+ * one's reason, not held, since a yes waives only one: it is asked about once the second has room, and stderr says once
+ * what it waits for. authorizeHeld(request, accepted) ends a held attempt at the sign gate
+ * ('signed', 'refused', or 'unsigned' when its sign line could not be retained and the ledger shows it released); for a
+ * write after payment it rejects operator_closing when a yes comes after the wallet nonce was taken or a limit was reached;
  * releaseHeld ends it unanswered, also after stop(); approve(request, validity) is the confirmation gate;
  * settle(request, outcome) completes a reservation, also after stop(); reconcile(included, proof) spends unresolved ones when the
  * retained CREATE reader proves inclusion, releases an open session line that proof(line, ledgerPath) (createNeverSignedProof) shows was
@@ -657,7 +667,18 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     live();
     if(reason&&!HOLD_REASONS.has(reason))return reason;
     if(await numberTaken(snapshot,c))return 'sign-authorization-open';
-    return (waiver!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived:waiver}))??reason;
+    return limitRefusal(copy,snapshot,waiver)??reason;
+  };
+  // The fee cap, then the limits, for one write on a ledger snapshot; `waived` is the one of them that is not checked.
+  const limitRefusal=(copy,snapshot,waived)=>{
+    const c=copy.content,total=declaredOs(copy);
+    return waived!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived});
+  };
+  // What each paid write that is not signed for now waits for, as last told to the operator (by job and kind).
+  const waitsTold=new Map(),waitOf=(c)=>`${c?.jobId} ${c?.artifactKind}`;
+  const tellNotNow=(c,reason)=>{
+    waitsTold.set(waitOf(c),reason);
+    process.stderr.write(`seller-policy-held-write not signed for now: ${JSON.stringify({reason,jobId:c.jobId,artifactKind:c.artifactKind})}\n`);
   };
   // The pinned testnet's exception to the two pre-payment holds: with policy.testnetListingAdmission set, a Vet record or
   // finality commitment the policy holds only for 'seller-record-missing' or 'cancellation-unknown' is not held when the
@@ -761,13 +782,22 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
     if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
-    const attemptId=attempt&&manualReason(copy?.content?.artifactKind,reason)?randomUUID():null;
+    const kind=copy?.content?.artifactKind,attemptId=attempt&&manualReason(kind,reason)?randomUUID():null;
+    // A yes waives one limit. While another one has no room it could not be used, so nobody is asked yet: the operator is
+    // told, and the refusal logged, once for each thing the write waits for.
+    const full=attemptId&&paymentPhase(kind)==='after'?limitRefusal(copy,snapshot,reason):null;
+    if(full){
+      if(waitsTold.get(waitOf(copy.content))!==full){appendRefusal(bytes,copy,full);tellNotNow(copy.content,full);}
+      return{outcome:'refused',reason:full,attemptId:null};
+    }
+    waitsTold.delete(waitOf(copy?.content));
     appendRefusal(bytes,copy,reason,attemptId);
     if(attemptId){records.set(request,{...record,attemptId,reason});open.add(attemptId);}
     return attemptId?{outcome:'held',reason,attemptId,requestBytes:bytes}:{outcome:'refused',reason,attemptId};
   });
   // The sign gate for a held attempt's manual answer: only its recorded reason is waived; every other check runs
-  // again (the attempt's own hold no longer counts against its limits).
+  // again (the attempt's own hold no longer counts against its limits). A yes that comes too late, because the wallet nonce was
+  // taken or a limit was reached meanwhile, is used up with its attempt: the write is decided again, never signed on it.
   const authorizeHeld=(request,accepted)=>locked(async()=>{
     const record=records.get(request);
     if(!record?.attemptId||record.reservation)return 'refused';
@@ -776,7 +806,12 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(attempt?.outcome!==null||attempt.reservation){await endRecord(request,record,'confirmation-refused',snapshot);return 'refused';}
     snapshot.rows=snapshot.rows.filter(row=>row.attemptId!==record.attemptId);
     const copy=JSON.parse(record.bytes),reason=await signRefusal(copy,snapshot,record.reason)??await reread(request,record);
-    if(reason){await endRecord(request,record,'confirmation-refused',snapshot);return 'refused';}
+    if(reason){
+      await endRecord(request,record,'confirmation-refused',snapshot);
+      if(!notNow(copy.content.artifactKind,reason))return 'refused';
+      tellNotNow(copy.content,reason);
+      throw operatorClosingError(reason);
+    }
     // 'unsigned' only when the ledger shows the failed sign line or attempt ended (its record forgotten).
     try{await appendSign(request,record);}catch(error){if(stopped||records.has(request))throw error;return 'unsigned';}
     return 'signed';

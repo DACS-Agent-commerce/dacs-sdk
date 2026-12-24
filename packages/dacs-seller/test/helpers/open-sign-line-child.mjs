@@ -3,12 +3,14 @@
 // - 'approved': as soon as its sign line is saved, before the wallet hears the answer;
 // - 'before-key': in the create pass, at the wallet's last check of the request before the key;
 // - 'after-key': the key has signed and nothing of the signature is saved yet;
-// - 'recorded': the signature is saved, at the first request that would send it.
+// - 'recorded': the signature is saved, at the first request that would send it;
+// - 'late-yes': the operator's yes to the large report of the first job came after the hour's one write was used by the second job's
+//   delivery, and the ledger has just ended that hold, before the wallet hears it.
 // 'alive' stops the write at the same place as 'approved' but says `held` and keeps running. 'start' says `ready`, waits for a message,
 // opens the journals an earlier process left, writes the record and says `done` with its result, or the code that refused its start.
 import { mock } from 'node:test';
 import { replyTo, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
-import { openSignLineWorld, writeKind } from './open-sign-line-world.mjs';
+import { JOBS, LATE_YES, openSignLineWorld, writeKind } from './open-sign-line-world.mjs';
 
 const [directory, stateFile, cut, kind] = process.argv.slice(2);
 // The child is killed or exits by itself, so its worlds' cleanups never run: a test context whose after() keeps nothing.
@@ -31,7 +33,10 @@ if (cut === 'start') {
 
 const decided = { approved: killNow, alive: async () => { await say({ name: 'held' }); await new Promise((resolve) => setInterval(resolve, 2 ** 30)); } }[cut] ?? null;
 if (cut === 'after-key') await spyTransactionSignatures(mock, killNow);
-const seller = await openSignLineWorld(noCleanup, { directory, stateFile }, { decided });
+const isFirstJob = (request) => request.content.jobId === JOBS[0];
+const lateYes = cut !== 'late-yes' ? {} : { ...LATE_YES, operator: async (request) => { if (isFirstJob(request)) await writeKind(seller, kind, JOBS[1]); return true; },
+  gateAnswered: (request) => { if (isFirstJob(request)) killNow(); } };
+const seller = await openSignLineWorld(noCleanup, { directory, stateFile }, { decided, ...lateYes });
 if (cut === 'recorded') replyTo(seller.node, 'confirmTx', killNow);
 const authorizeSigning = () => { if (cut === 'before-key' && new Error().stack.includes('signingCheck')) killNow(); return true; };
 await writeKind(seller, kind, undefined, { authorizeSigning });

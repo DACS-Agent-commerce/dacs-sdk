@@ -2123,6 +2123,19 @@ Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a wai
 undecided, with nothing signed, and the next start asks again. A paid order's write that is not
 answered in time is also left undecided, and the buyer's next claim asks again.
 
+A yes to a paid order's write can come too late: another write took its wallet number, or a limit was
+reached while you decided. That yes is not used, now or later. Nothing is signed, the order stays
+open, and a later claim asks you again with the new wallet number and price. A yes waives one limit,
+so while a second limit has no room you are not asked. Each time, the seller prints one line to
+stderr, `seller-policy-held-write not signed for now: {"reason":...}`:
+
+- `sign-authorization-open`: another write has the wallet number.
+- `hourly-write-limit` or `hourly-dem-limit`: the write waits until the hour has room.
+- `job-write-limit`: the order has used its six writes. When the write is also above
+  `sellerApproval.maxWriteTotalOs`, it waits until you raise that limit.
+
+Your no is final.
+
 An approved write keeps its wallet number until the ledger shows how it ended. When the seller stops
 between an approval and the signature, the next start frees that number, as `never-signed`, once it
 has proven that nothing was signed: the ledger has no line saying the key was asked, and the wallet's
