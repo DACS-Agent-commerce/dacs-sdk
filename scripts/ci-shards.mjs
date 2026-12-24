@@ -78,6 +78,7 @@ export const WEIGHTS = {
     "approval-regressions.test.mjs": 1.7,
     "approval-retained.test.mjs": 2.6,
     "approval-stop.test.mjs": 0.9,
+    "artifact-anchor-signature-domain.test.mjs": 3,
     "artifact-lane-recovery.test.mjs": 0.8,
     "artifact-observations.test.mjs": 0.9,
     "artifact-publication.test.mjs": 0.8,

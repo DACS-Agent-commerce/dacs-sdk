@@ -121,6 +121,7 @@ import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
 import { createWalletJournalRoom } from '../../src/devnet-demo/wallet-journal-room.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
+import { createAnchorProjectionChecker } from '../../src/devnet-demo/artifact-projection-check.mjs';
 import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
 import { loadKeyFile } from '../../src/seller-key.mjs';
 import { createImmutableReadbacks } from '../../src/util/immutable-readbacks.mjs';
@@ -352,6 +353,7 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/approval-hold.mjs#createApprovalHold', () => createApprovalHold(UNUSED_HOLD)],
     ['src/devnet-demo/approval-hold.mjs#takeApprovalHold', () => takeApprovalHold(createApprovalHold(UNUSED_HOLD))],
     ['src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor', (w) => w.anchor.open()],
+    ['src/devnet-demo/artifact-projection-check.mjs#createAnchorProjectionChecker', () => createAnchorProjectionChecker({ owner: seller.address, sourceCapability: {} })],
     ['src/devnet-demo/native-delivery.mjs#createDevnetDemoDeliveryCapability', (w) => w.delivery],
     ['src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim })],
     ['src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer', () => createDevnetPurchasedReportProducer({ producer: seller.claim, produce: async () => ({}) })],
