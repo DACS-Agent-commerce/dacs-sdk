@@ -361,6 +361,37 @@ test('a CREATE is planned only when every listed program was read and none is th
   }
 });
 
+test('an own program found only by the list beside one that was not read is present, ends no denied hold and allows no CREATE, whether or not the other one is the wallet\'s own', async () => {
+  const unread = addressOf(7);
+  const world = (other) => {
+    const w = createNodeWorld();
+    w.state.rows.unshift(listRow(unread, w.op.programName));
+    w.state.programs.set(unread, other === 'unread' ? () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } }) : () => ({ ...clone(w.ownNative), storageAddress: unread }));
+    return w;
+  };
+  const plan = async (w, artifact) => {
+    const journal = createInMemoryDemosSr2Journal(), adapter = w.adapter({ journal });
+    const stage = await adapter.planWrite({ logicalAddress: fixture.logical, artifact, writer: WRITER, artifactKind: 'Agreement' }).then((planned) => planned.stage, (error) => error.code);
+    return [stage, (await journal.records()).map((record) => record.stage), w.state.nonceReads, w.state.sends];
+  };
+  const hold = async (w) => {
+    const journal = createInMemoryDemosSr2Journal([w.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined, nativeAddress: addressOf(99) })]);
+    await assert.rejects(w.adapter({ journal }).retireDeniedHandoff({ logicalAddress: fixture.logical, writer: WRITER, walletAddress: fixture.owner, provesUnsigned: async () => true }),
+      { code: 'indeterminate', message: 'the name index does not prove the program absent' });
+    return (await journal.records())[0].stage;
+  };
+
+  assert.equal((await world('unread').adapter().read(fixture.logical, { expectedWriter: WRITER })).status, 'present');
+  assert.equal(await hold(world('unread')), 'handoff-issued');
+  // The record found is the plan for its own content; other content is refused. Neither chooses a nonce or sends anything.
+  assert.deepEqual(await plan(world('unread'), clone(fixture.artifact)), ['verified', ['verified'], 0, 0]);
+  assert.deepEqual(await plan(world('unread'), { ...clone(fixture.artifact), TEST: 'other content' }), ['conflict', [], 0, 0]);
+  // Once the other one is read and is the wallet's own too, the answer is undecided and all of this stays refused.
+  await assert.rejects(world('own').adapter().read(fixture.logical, { expectedWriter: WRITER }), { code: 'indeterminate' });
+  assert.equal(await hold(world('own')), 'handoff-issued');
+  assert.deepEqual(await plan(world('own'), clone(fixture.artifact)), ['indeterminate', [], 0, 0]);
+});
+
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
   const cases = [
     ['malformed row', () => [{ storageAddress: 'bad-address', programName: 42 }]],

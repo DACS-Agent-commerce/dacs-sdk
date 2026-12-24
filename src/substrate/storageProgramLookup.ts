@@ -159,7 +159,9 @@ export async function resolveOwnedStorageProgram(
     afterKnownFound,
   } = options;
 
-  // An own program found only by the list is the answer when the whole list was read: a second one may follow it.
+  // An own program found only by the list is the answer once the list ended and every candidate was tried: a second one may follow it.
+  // When one of the others could not be read, the answer is still `present`, with `complete: false`: that one can be a second own
+  // program. Such an answer says which record was found; it ends no wallet hold and allows no first CREATE.
   const ownIsKnown = (): boolean => owned.length === 1 && knownSet.has(owned[0]!.address);
   // While other programs are read beside a known own one, a passed deadline ends that search and not the lookup.
   let readingOthers = false;
