@@ -119,7 +119,7 @@ function makeClaim(jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0') {
   };
 }
 
-test('unselected journal and receipt store bytes match start-2 exact layout without networkProfile', async t => {
+test('unselected journal and receipt store keep their exact saved layout, without networkProfile', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-store-base-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
