@@ -27,7 +27,7 @@ async function sellerWorld(t) {
   const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: Object.assign(async () => 'valid', { chainIdentity: validReceipt.chainIdentity }) });
   const bytes = (value) => Buffer.from(canonicalize(value));
   const evidence = async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) });
-  return { ...made, w, auth: w.createSellerWireAuthentication({ ...w.options, evidence }) };
+  return { ...made, w, auth: w.signedPeerAuthentication({ ...w.options, evidence }) };
 }
 async function signedResponse(w, init, status, text, httpStatus = status) {
   const { payload } = JSON.parse(Buffer.from(init.headers[wire.DACS_SELLER_HTTP_HEADER], 'base64url'));

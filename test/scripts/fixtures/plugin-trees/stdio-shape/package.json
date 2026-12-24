@@ -1,0 +1,8 @@
+{
+  "name": "stdio-mcp",
+  "type": "module",
+  "dependencies": {
+    "@kynesyslabs/dacs-seller": "^1.0.0",
+    "@kynesyslabs/demosdk": "1.0.0"
+  }
+}

@@ -4,14 +4,19 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { createPublicPurchaseService as createPurchaseService } from '../src/purchases.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { diagnosticProtocolView as protocolView } from '../src/dacs/protocol-purchases.mjs';
-import { deliveryDeadlineView } from '../src/dacs/delivery-deadline-watch.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
-import { inTransaction, hasSqliteModule } from './helpers/sqlite-engine-floor.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { createPublicPurchaseService: createPurchaseService } = await import('../src/purchases.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { diagnosticProtocolView: protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+const { deliveryDeadlineView } = await import('../src/dacs/delivery-deadline-watch.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { inTransaction, hasSqliteModule } = await import('./helpers/sqlite-engine-floor.mjs');
 
 function database(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dacs-diagnostic-store-')), path = join(dir, 'state.sqlite');

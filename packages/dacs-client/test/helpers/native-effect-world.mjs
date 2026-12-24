@@ -8,6 +8,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementTransport, createDevnetNativeTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
@@ -38,6 +39,7 @@ function testNode() {
       if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: node.genesisHash, content: {} }
         : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [...node.applied.keys()] } });
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
+      else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') {
         node.networkInfoReads++;
         const info = typeof node.networkInfo === 'function' ? node.networkInfo() : node.networkInfo;
@@ -45,7 +47,7 @@ function testNode() {
         answer = info?.result === undefined ? ok(info) : info;
       } else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 1, additionalFee: 0 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 });
+      else if (message === 'getTxByHash') answer = ok(nodeTransactionAnswer(node.applied.get(data.hash), { blockNumber: 1 }));
       else throw new Error(`unexpected TEST node read ${message}`);
     } else if (call.extra === 'confirmTx') {
       node.confirms++;

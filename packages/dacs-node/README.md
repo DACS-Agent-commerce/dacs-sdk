@@ -416,7 +416,8 @@ starts. A process loss during a perform lease never makes the effect directly
 performable again: the next worker receives a reconciliation claim. An
 indeterminate reconciliation remains reconciliation-only; only an authoritative
 absence proof permits another perform attempt with the original effect and
-idempotency identities.
+idempotency identities. The native DEM buyer payment accepts no absence proof:
+once sending began, it stays held until the payment is found.
 
 `createSqliteRatingPublicationEffectStore(database)` narrows that generic
 generation-fenced effect API to the SDK's DACS-5 RatingRecord publisher. It

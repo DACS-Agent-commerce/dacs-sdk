@@ -1,7 +1,7 @@
 // The operator's approval of a job's commitment CREATE is taken before its create pass, through the shipped job caller (the seller
 // agent's commitOnSignature) over the production wallet-session port, the client's scripted node and the kit's real manual or
 // policy approval ledger. A stop, a guard re-hold, a lost job hold or a taken nonce after the approval signs nothing; the policy
-// logs each decision once, outside any pass; one wallet's publications go one at a time.
+// logs each decision once, outside any pass; an open ask holds no lock, so another publication of the wallet is asked beside it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -27,6 +27,17 @@ const chainOf = (error) => { const links = []; for (let link = error; link insta
 const settled = (promise) => promise.then((value) => ({ value }),
   (error) => ({ error, codes: chainOf(error).map(({ code }) => code), text: chainOf(error).map(({ code, message }) => `${code}: ${message}`).join(' <- ') }));
 const NOTHING = Object.freeze({ signatures: 0, confirmTx: 0, broadcastTx: 0 });
+// The bound on a test that waits for a product step to reach a hook; a genuine hang fails with the test's name.
+const JOB_CALLER_TEST_TIMEOUT_MS = 300_000;
+
+// Re-reads `check` after each turn of the event loop until it holds. There is no turn limit, so a loaded machine cannot
+// decide the test; the test's own timeout aborts the wait.
+async function waitUntil(check, signal) {
+  while (!check()) {
+    if (signal?.aborted) throw new Error('TEST-the-wait-was-aborted');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
 
 // The job caller with the transaction signatures counted; `effects()` counts signatures and execute stages, `intent()` reads the
 // commitment's stored intent from the anchor journal.
@@ -134,7 +145,7 @@ test('a job hold lost or a seller wallet nonce taken while the operator decides 
   assert.deepEqual(lane.ledgerLines().filter((line) => line.reservationId === sign.reservationId && line.outcome).map(({ outcome }) => outcome), ['released']);
 });
 
-test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', async (t) => {
+test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', { timeout: JOB_CALLER_TEST_TIMEOUT_MS }, async (t) => {
   const job = await jobWorld(t);
   const evidence = job.paidEvidence(JOBS[1]), journal = job.session.paymentEvidence;
   const openSignLines = () => job.ledgerLines().filter((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
@@ -148,7 +159,7 @@ test('payment evidence taking the released nonce lane during an anchor policy de
     const call = row.body?.params[0], name = call?.message || call?.extra;
     if (name === 'getNetworkParameters' && writing === null) {
       writing = settled(journal.ensureEvidence({ ...evidence, expectedJournalId: journal.journalId, authorize: () => true }));
-      for (let spins = 0; spins < 1000 && openSignLines().length === 0; spins += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      await waitUntil(() => openSignLines().length > 0, t.signal);
     } else if (name === 'confirmTx') await parked;
     return undefined;
   };
@@ -172,30 +183,27 @@ test('payment evidence taking the released nonce lane during an anchor policy de
   assert.equal(lines.filter((line) => line.reservationId === reservations[0].reservationId && line.confirmation !== undefined).length, 1, 'one confirmation line links its reservation');
 });
 
-test('a second publication of the same seller wallet waits for the approval queue and refuses journal-busy with no intent, no prompt and no ledger line while the first one\'s operator decides', async (t) => {
-  let armed = false, offset = 0, release, asked = 0;
-  const realNow = performance.now.bind(performance);
-  // The journal's lock wait reads this clock; while armed, each of its reads moves it past the wait's 2 s deadline.
-  t.mock.method(performance, 'now', () => { if (armed && new Error().stack.includes('durable-journal.mjs')) offset += 2001; return realNow() + offset; });
-  const operatorAsked = new Promise((resolve) => { release = resolve; });
-  let answer;
-  const job = await jobWorld(t, { manualOperator: () => { asked += 1; release(); return new Promise((resolve) => { answer = resolve; }); } });
+test('a second publication of the same seller wallet is not held back by the first one\'s open operator ask: it stores its own intent and asks its own operator, and nothing is signed until an operator says yes', async (t) => {
+  const answers = [];
+  let secondAsked;
+  const bothAsked = new Promise((resolve) => { secondAsked = resolve; });
+  const job = await jobWorld(t, { manualOperator: () => {
+    const open = new Promise((resolve) => answers.push(resolve));
+    if (answers.length === 2) secondAsked();
+    return open;
+  } });
   const publish = createDevnetDemoListingPublisher({ anchor: job.world.port.artifactAnchor, sign: (bytes) => job.world.signer.signBytes(bytes),
     scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority, runCreate: job.world.port.runCreate });
   const draft = fixtureListing(job.world.signer, { now: T0 });
   delete draft.signature;
   const first = settled(publish(draft));
-  await operatorAsked;
-  const lines = job.ledgerLines().length;
-  armed = true;
-  const second = await settled(job.commit());
-  armed = false;
-  assert.equal(second.error?.code, 'commitment_failed', second.text);
-  assert.ok(second.codes.includes('journal-busy'), second.text);
-  assert.deepEqual([await job.intent(), asked, job.ledgerLines().length], [null, 1, lines], 'no intent, no prompt and no ledger line for the second');
-  answer(true);
-  assert.equal((await first).error, undefined, 'the first publication completes');
-  assert.equal(job.effects().signatures, 1, 'the first signs once');
+  const second = settled(job.commit());
+  await bothAsked;
+  assert.deepEqual([answers.length, job.effects(), job.ledgerLines().length], [2, NOTHING, 0], 'both asked, with nothing signed, sent or logged');
+  assert.notEqual(await job.intent(), null, 'the second stored its intent while the first was asked');
+  for (const answer of answers) answer(false);
+  assert.ok((await first).error !== undefined && (await second).error !== undefined, 'the operator refused both');
+  assert.deepEqual(job.effects(), NOTHING, 'nothing was signed');
 });
 
 test('learning the exact request before the pass signs no transaction and sends nothing, leaves only the stored intent and no ledger line, and a wallet refusal before its approval is publish\'s answer with no prompt', async (t) => {

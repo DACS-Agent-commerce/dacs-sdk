@@ -10,7 +10,8 @@ Standard wins — open an issue rather than diverging.
 ## Prerequisites
 
 - **Node 22.22.2+ or 24.15.0+** (`^22.22.2 || ^24.15.0`; CI runs Node 22 and
-  Node 24). Avoid Node ≥ 25: a transitive dependency (`avsc`, via
+  Node 24). This is the development floor, narrower than the package `engines`
+  (`^20.19.0 || >=22.12.0`). Avoid Node ≥ 25: a transitive dependency (`avsc`, via
   `@kynesyslabs/demosdk`) breaks on it with `buffer.SlowBuffer is not a
   constructor`.
 - npm (the repo ships a `package-lock.json`; use `npm ci`).
@@ -20,6 +21,7 @@ Standard wins — open an issue rather than diverging.
 ```bash
 npm ci
 npm run conformance:sync   # pull the pinned DACS-Standard §14 vectors
+npm cache add npm@11.19.0  # the release tests install this npm from npm's cache
 npm run typecheck
 npm run build
 npm test

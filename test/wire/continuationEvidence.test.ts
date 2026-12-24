@@ -48,7 +48,7 @@ describe("route classification", () => {
   it("CAP every route is classified once and every continuing route refuses signing, proof and seller admission without full evidence: classes", () => {
     const classified = Object.values(CLASSES).flat();
     expect(new Set(classified).size).toBe(classified.length);
-    expect([...classified].sort()).toEqual([...wire.DACS_SELLER_HTTP_ROUTES.map((route) => route.path)].sort());
+    expect([...classified].sort()).toEqual([...wire.DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth !== "session").map((route) => route.path)].sort());
     expect([...CONTINUING_PATHS].sort()).toEqual([...CONTINUING_EFFECT].sort());
     // The routes that need the commitment evidence are exactly the continuing class, the buyer copy included.
     expect(classified.filter(isCommittedRoute).sort()).toEqual([...CLASSES.continuing].sort());

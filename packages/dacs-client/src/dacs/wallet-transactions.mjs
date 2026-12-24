@@ -108,7 +108,6 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
   const insert = db.prepare(`INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const get = db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?');
-  const bumpHandoff = db.prepare('UPDATE write_coordinates SET handoffs = handoffs + 1 WHERE operation_id = ?');
   const report = db.prepare('UPDATE write_coordinates SET reported_tx_hash = ?, reported_at = ? WHERE operation_id = ? AND (reported_tx_hash IS NULL OR reported_tx_hash = ?)');
   // Never clears an existing verification: a later failed re-read cannot erase settlement evidence.
   const observe = db.prepare('UPDATE write_coordinates SET observation = ?, verified_at = COALESCE(verified_at, ?) WHERE operation_id = ? AND verified_at IS NULL AND reported_tx_hash IS ?');
@@ -122,6 +121,10 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
     WHERE operation_id = ? AND verified_at IS NULL AND reported_tx_hash IS NOT NULL
       AND (observation IS NULL OR COALESCE(json_extract(observation, '$.slotConsumed'), 0) = 0
         OR COALESCE(json_extract(observation, '$.signedByAlternateKey'), 0) = 1)`);
+  // A consumption stored without the block it was read in (slotBlockNumber) is a weaker record than a clean read of another hash.
+  const replaceUnplaced = db.prepare(`UPDATE write_coordinates SET reported_tx_hash = ?, reported_at = ?, observation = NULL
+    WHERE operation_id = ? AND verified_at IS NULL AND reported_tx_hash IS NOT NULL
+      AND json_extract(observation, '$.slotConsumed') = 1 AND json_extract(observation, '$.slotBlockNumber') IS NULL`);
   const verifiedOwner = db.prepare('SELECT operation_id FROM write_coordinates WHERE reported_tx_hash = ? AND verified_at IS NOT NULL');
   // Explicit proof that the wallet's own nonce was used by a transfer it signed:
   // only the durable wallet_nonce_consumptions record (whatever the purchase's
@@ -178,7 +181,6 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
       return hydrate(get.get(operationId));
     },
     get: (operationId) => hydrate(get.get(operationId)),
-    countHandoff: (operationId) => bumpHandoff.run(operationId),
     // A reported hash is a pointer to check, never proof. Once set it cannot be
     // replaced by a different hash (the UNIQUE column also stops reuse across operations).
     reportHash(operationId, hash) {
@@ -187,6 +189,10 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
     },
     replaceUnobservedHash(operationId, hash) {
       return replace.run(hash, iso(), operationId).changes === 1;
+    },
+    // Only for a hash just read back as this wallet's confirmed transfer at the reserved nonce.
+    replaceUnplacedHash(operationId, hash) {
+      return replaceUnplaced.run(hash, iso(), operationId).changes === 1;
     },
     verifiedOwnerOf(hash) {
       return verifiedOwner.get(hash)?.operation_id ?? null;

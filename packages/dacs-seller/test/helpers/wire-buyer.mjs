@@ -15,7 +15,7 @@ const eligibilityFor = (listing, now) => () => ({
 });
 
 /**
- * One binding over the fixture authority, the seller's signed discovery document, and the buyer's endpoint proof of it.
+ * One binding over the fixture authority, the seller's signed discovery document (`document`), and the buyer's endpoint proof of it.
  * `buyer` and `seller` are `{ claim, sign }` signers; `clock()` is the buyer's and seller's shared test time.
  */
 export async function wireBuyer({ buyer, seller, listingPin, clock, connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), evidenceFor = async () => ({}), readCommitmentReceipt, publicEndpoint = FIXTURE_ENDPOINT, discoveryLifetimeMs = DISCOVERY_LIFETIME_MS }) {
@@ -44,7 +44,7 @@ export async function wireBuyer({ buyer, seller, listingPin, clock, connection =
   });
   /** The buyer's endpoint proof of discovery bytes a seller served. Rejects with the wire's refusal. */
   const verifyDiscovery = (bytes) => verifyEndpointProof(bytes, { listing, binding, local: connection(), now: clock(), readListingEligibility: eligibilityFor(listing, clock()), readCommitmentReceipt });
-  return { binding, connection, endpointProof, signRequest, authentication, verifyDiscovery };
+  return { binding, connection, document, endpointProof, signRequest, authentication, verifyDiscovery };
 }
 
 /**

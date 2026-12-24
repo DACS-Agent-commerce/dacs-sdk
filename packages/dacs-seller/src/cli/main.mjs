@@ -1,8 +1,10 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config-error.mjs';
 import { filesystemCause } from './report-limits.mjs';
+import { usageError } from './usage-error.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
 const MAX_REPORTED_FIELD_LENGTH = 128;
@@ -27,6 +29,12 @@ async function runStatusCommand(input) {
   return runStatus(input);
 }
 
+// `approvals`, whose modules, which open the ledger, load only when it runs.
+async function runApprovalsCommand(input) {
+  const { runApprovals } = await import('./approvals.mjs');
+  return runApprovals(input);
+}
+
 // `listing publish` with the package's own rail and deployment evidence loader. Its modules, which build the seller wallet, load
 // only when it runs.
 async function runPackagedListingPublish(input) {
@@ -40,27 +48,47 @@ async function runStartCommand(input) {
   return runStart(input);
 }
 
-// The closed command table, { name: { run({ dataDirectory, stdout, identity, running? }), effect } }; a name is one or two words,
-// and only doctor is given `running`. A `run` that resolves EXIT_REFUSED has reported its failure itself; any other answer is
-// success.
+// `session-key`, whose module, which reads and publishes the delegated sessions key, loads only when it runs.
+async function runSessionKeyCommand(input) {
+  const { runSessionKey } = await import('./session-key.mjs');
+  return runSessionKey(input);
+}
+
+// `backup`, whose modules, which read the start's store inventory, load only when it runs.
+async function runBackupCommand(input) {
+  const { runBackup } = await import('./backup.mjs');
+  return runBackup(input);
+}
+
+// The closed command table, { name: { run({ dataDirectory, stdout, identity, operands, output, running? }), effect, operands?, options? } };
+// a name is one or two words, and only a command with `operands: true` takes the words after its name, as `operands`. A command
+// whose `options` lists `--output` requires it; any other command refuses it. Only doctor is given `running`. A `run` that
+// resolves EXIT_REFUSED has reported its failure itself; any other answer is success.
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effect: false }),
   doctor: Object.freeze({ run: runDoctorCommand, effect: false }),
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
   start: Object.freeze({ run: runStartCommand, effect: true }),
-  status: Object.freeze({ run: runStatusCommand, effect: false }) });
+  'session-key': Object.freeze({ run: runSessionKeyCommand, effect: false }),
+  status: Object.freeze({ run: runStatusCommand, effect: false }),
+  approvals: Object.freeze({ run: runApprovalsCommand, effect: false, operands: true }),
+  backup: Object.freeze({ run: runBackupCommand, effect: false, options: Object.freeze(['--output']) }) });
 const MAX_COMMAND_WORDS = 2;
 // The option only doctor takes.
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
+// The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
+const FORWARDED_FIELDS = ['step', 'cause', 'reason', 'hint'];
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
-  + '  doctor           check the setup without signing or writing, print each check, and exit 1 if one fails;\n'
+  + '  doctor           check the setup (the kit signs and writes nothing), print each check, and exit 1 if one fails;\n'
   + '                   --running also checks the certificate and signed discovery the public origin serves\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
-  + '  status           print the seller\'s state, read-only\n';
-const usageError = message => Object.assign(new TypeError(message), { code: 'cli_usage' });
+  + '  session-key      create the key that seals delegated session keys, or keep the one already there\n'
+  + '  status           print the seller\'s state, read-only\n'
+  + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
+  + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
 async function canonicalDirectory(value) {
   if (typeof value !== 'string' || !isAbsolute(value) || normalize(value) !== value || value.includes('\0')) {
@@ -87,53 +115,85 @@ async function canonicalDirectory(value) {
 
 function parseSyntax(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
-  const words = [];
-  let dataDirectory, running = false;
+  const words = [], values = {};
+  let running = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
-    if (argument === '--data-dir') {
-      if (dataDirectory !== undefined || !argv[index + 1] || argv[index + 1].startsWith('--')) throw usageError('--data-dir requires one path');
-      dataDirectory = argv[++index];
+    if (argument === '--data-dir' || argument === '--output') {
+      if (Object.hasOwn(values, argument) || !argv[index + 1] || argv[index + 1].startsWith('--')) throw usageError(`${argument} requires one path`);
+      values[argument] = argv[++index];
     } else if (argument === RUNNING_OPTION) {
       if (running) throw usageError('--running may be given once');
       running = true;
     } else if (argument.startsWith('-')) {
       throw usageError('unknown option');
-    } else if (words.length < MAX_COMMAND_WORDS) {
-      words.push(argument);
     } else {
-      throw usageError('unexpected argument');
+      words.push(argument);
     }
   }
-  if (words.length === 0 || dataDirectory === undefined) throw usageError('a command and --data-dir are required');
-  const command = words.join(' ');
+  if (words.length === 0 || values['--data-dir'] === undefined) throw usageError('a command and --data-dir are required');
+  return { words, dataDirectory: values['--data-dir'], ...(Object.hasOwn(values, '--output') ? { output: values['--output'] } : {}),
+    ...(running ? { running } : {}) };
+}
+
+// Refuses `--output` for a command whose options do not list it, and its absence for one that does.
+function assertCommandOptions(entry, parsed) {
+  const takesOutput = entry.options?.includes('--output') === true;
+  if (!takesOutput && Object.hasOwn(parsed, 'output')) throw usageError('unknown option');
+  if (takesOutput && !Object.hasOwn(parsed, 'output')) throw usageError('--output requires one path');
+}
+
+// The command `words` name in `commands`: its registered two-word name first, else its first word. The words after the name are
+// its operands, refused for a command that takes none. `--running` belongs to doctor only.
+function resolveCommand(commands, { words, running }) {
+  const pair = words.slice(0, MAX_COMMAND_WORDS).join(' ');
+  const length = words.length >= MAX_COMMAND_WORDS && Object.hasOwn(commands, pair) ? MAX_COMMAND_WORDS : 1;
+  const command = words.slice(0, length).join(' '), operands = words.slice(length);
   if (running && command !== RUNNING_COMMAND) throw usageError('--running is an option of doctor only');
-  return { command, dataDirectory, ...(running ? { running } : {}) };
+  if (!Object.hasOwn(commands, command)) throw usageError('unknown command');
+  if (operands.length > 0 && commands[command].operands !== true) throw usageError('unexpected argument');
+  return { command, operands };
 }
 
 /**
- * Returns `{ command, dataDirectory }` (and `running: true` for `doctor --running`), or `{ help: true }` for a lone --help,
- * from explicit arguments; the directory must be absolute and equal its real path.
- * Throws a `cli_usage` error for bad arguments and `seller_data_directory_unavailable`
- * (with the filesystem cause) when the directory cannot be inspected.
+ * Returns `{ command, dataDirectory }`, with `operands` beside them when the command is given any, `output` when `--output` is
+ * given and `running: true` for `doctor --running` (or `{ help: true }` for a lone --help), from explicit arguments; the command
+ * is one of the closed table's, and the directory must be absolute and equal its real path. Throws a `cli_usage` error for bad
+ * arguments, including `--output` given twice, without a value, or to a command that takes none, and
+ * `seller_data_directory_unavailable` (with the filesystem cause) when the directory cannot be inspected.
  */
 export async function parseCliArguments(argv) {
   const parsed = parseSyntax(argv);
-  return parsed.help ? parsed : { ...parsed, dataDirectory: await canonicalDirectory(parsed.dataDirectory) };
+  if (parsed.help) return parsed;
+  const { command, operands } = resolveCommand(COMMANDS, parsed);
+  assertCommandOptions(COMMANDS[command], parsed);
+  return { command, ...(operands.length > 0 ? { operands } : {}), dataDirectory: await canonicalDirectory(parsed.dataDirectory),
+    ...(Object.hasOwn(parsed, 'output') ? { output: parsed.output } : {}), ...(parsed.running ? { running: true } : {}) };
 }
+
+// The error's own string data property `name`, else undefined; an Error's `cause` object is never forwarded.
+const ownString = (error, name) => {
+  const value = Object.getOwnPropertyDescriptor(error, name)?.value;
+  return typeof value === 'string' ? value : undefined;
+};
 
 function refusalReport(error) {
   if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
-  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability });
+  if (error.code === 'listing_too_large') return sellerDiagnostic(error.code, error.details); // Its details are the sizes.
+  if (error.code === 'service_report_size_mismatch') return sellerDiagnostic(error.code, { ...error.details, hint: ownString(error, 'hint') });
+  const forwarded = Object.fromEntries(FORWARDED_FIELDS.map((name) => [name, ownString(error, name)]));
+  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
 }
 
 /**
  * Runs the closed command table (`commands` is for tests) and returns the exit
  * code: 0 success, 1 refusal or failed check (reported on stderr as bounded
- * JSON), 2 usage error. Unknown commands and options are refused before any file is opened.
+ * JSON), 2 usage error. Unknown commands and options, an option the command does not take, and words after a command that takes
+ * no operands, are refused before any file is opened, as is `listing publish` (kit_operation_guard_off) while the operation guard is off.
+ * `session-key` creates the delegated sessions key file, or keeps the one already there, and prints only its path.
  * `identity` is the wallet identity seam (`generateWalletMnemonic`, `validateMnemonic`,
  * `deriveWalletIdentity`) that `init`, `doctor`, `listing publish` and `start` need; without it they refuse `seller_identity_unavailable`
  * (`doctor` reports it as a failed check).
@@ -142,9 +202,13 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
   try {
     const parsed = parseSyntax(argv);
     if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
-    if (!Object.hasOwn(commands, parsed.command)) throw usageError('unknown command');
+    const { command, operands } = resolveCommand(commands, parsed);
+    assertCommandOptions(commands[command], parsed);
+    // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
+    if (command === 'listing publish') assertKitOperationAdmitted('runListingPublish');
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
-    const status = await commands[parsed.command].run({ dataDirectory, stdout, identity, ...(parsed.running ? { running: true } : {}) });
+    const status = await commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
+      ...(parsed.running ? { running: true } : {}) });
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

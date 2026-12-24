@@ -136,7 +136,7 @@ function nestedTransaction(transaction, edit, result) {
 }
 const changeAmount = (content, amount) => { content.amount = amount; content.data[1].args[1] = amount; };
 for (const result of [undefined, 200]) {
-  for (const [field, edit] of [
+  for (const [field, edit, status] of [
     ['payee and amount', c => { c.to = OTHER; c.data[1].args[0] = OTHER; changeAmount(c, '2000000000'); }],
     ['one OS amount difference', c => changeAmount(c, '1000000001')],
     ['minimum positive amount', c => changeAmount(c, '1')],
@@ -144,12 +144,12 @@ for (const result of [undefined, 200]) {
     ['nonce', c => { c.nonce++; }],
     ['signed timestamp', c => { c.timestamp++; }],
     ['added payload memo', c => { c.data[1].memo = 'TEST-extra'; }],
-    ['deleted owner', c => { delete c.from_ed25519_address; }],
+    ['deleted owner', c => { delete c.from_ed25519_address; }, 'unavailable'], // the reader's own answer: who paid is unknown, so there is nothing to compare
   ]) {
     test(`passive readback refuses nested ${field} with inner result ${result ?? 'absent'}`, async t => {
       const w = await memoryWorld(t), before = await w.journal.entries();
       w.transaction = nestedTransaction(w.transaction, edit, result);
-      await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
+      await assertReadOnlyAttempt(w, before, async () => (status ? assert.equal((await passive(w)).status, status) : assert.rejects(() => passive(w), { code: 'readback_unverified' })));
     });
   }
 }
@@ -199,7 +199,7 @@ for (const initial of ['pending', 'body error']) {
     } });
     const before = await w.journal.entries();
     await assertReadOnlyAttempt(w, before, async () => assert.equal((await passive(w)).status, initial === 'pending' ? 'pending' : 'unavailable'), initial === 'pending' ? 0 : 1);
-    w.statusAnswer.state = 'included'; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
+    w.statusAnswer = { state: 'included', blockNumber: 7 }; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
     await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
   });
 }
@@ -248,7 +248,7 @@ test('the shared reader has no whole-observation deadline over slow healthy requ
     const { message } = JSON.parse(options.body).params[0];
     await new Promise(resolve => setTimeout(resolve, 600));
     if (message === 'getTransactionStatus') return json({ state: 'included', blockNumber: 7 });
-    if (message === 'getTxByHash') return json({ hash: HASH, status: 'confirmed', blockNumber: 7, content: { type: 'native', from: OTHER, nonce: 7, to: PAYEE, amount: '1000000000', data: ['native', { nativeOperation: 'send', args: [PAYEE, '1000000000'] }] } });
+    if (message === 'getTxByHash') return json({ hash: HASH, status: 'confirmed', blockNumber: 7, content: { type: 'native', from: OTHER, from_ed25519_address: OTHER, nonce: 7, to: PAYEE, amount: '1000000000', data: ['native', { nativeOperation: 'send', args: [PAYEE, '1000000000'] }] } });
     return json({ number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } });
   } });
   const outcome = await drive(t, reader.observeTransfer(HASH), 600);

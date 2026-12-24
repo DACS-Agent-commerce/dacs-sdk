@@ -11,6 +11,7 @@
 // listed. The list grants no backup authority; a backup takes it as the set of stores to look for.
 import { SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } from './config.mjs';
 import { PARTY_VET_STORE_FILE } from './testnet-capabilities.mjs';
+import { TESTNET_ADMISSION_LOG_FILE } from '../devnet-demo/testnet-listing-admission.mjs';
 
 const row = (path, kind, requirement, creator) => Object.freeze({ path, kind, requirement, creator });
 
@@ -28,6 +29,9 @@ export const START_SOURCE_STORE_INVENTORY = Object.freeze([
   row('resume-proofs/<key>', 'plain', 'optional', 'host resume proof ledger'),
   row('seller/seller-state.sqlite', 'sqlite', 'after-marker', 'seller durable state'),
   row(SELLER_APPROVAL_LEDGER_FILE, 'plain', 'optional', 'approval ledger'),
+  row(TESTNET_ADMISSION_LOG_FILE, 'plain', 'optional', 'testnet Listing admission logger'),
+  // The approval channel's directories; the asks and decisions in them belong to one host run, and the next start clears them.
+  ...['pending', 'decisions', 'aborts'].map((name) => row(`approvals/${name}/`, 'directory', 'after-marker', 'approval channel')),
   row('effects/<lane>/<8-digit>.json', 'plain', 'optional', 'effect history'),
   row('effects/suspensions/<key>/<8-digit>.json', 'plain', 'optional', 'operation suspension writer'),
   row('listing/<listingId>/<known-stage>.json', 'plain', 'optional', 'Listing publication writer'),
@@ -35,4 +39,5 @@ export const START_SOURCE_STORE_INVENTORY = Object.freeze([
   row('seller/sdk-agreements/{sessions,hashes,settlements}/<safe-id>.json', 'plain', 'optional', 'SDK fenced store'),
   row('seller/sdk-fulfilment/{sessions,hashes,settlements}/<safe-id>.json', 'plain', 'optional', 'SDK fenced store'),
   row('seller/sdk-receipts/{seller-receipts.json,seller-receipts.initialized}', 'plain', 'optional', 'SDK receipt store'),
+  row('seller/payments-to-check/<key>.json', 'plain', 'optional', 'seller payment intake'),
 ]);

@@ -51,7 +51,8 @@ const NODE_BUILD_UNKNOWN_SUMMARY = "node build unknown (no build RPC)";
 const NODE_BUILD_TIMEOUT_MS = 5_000;
 const NODE_BUILD_MAX_BYTES = 4 * 1024;
 const COMMIT_SHA_SUFFIX_RE = /([0-9a-f]{40})$/i;
-const SUPPORTED_NODE_RANGE_FALLBACK = "^22.22.2 || ^24.15.0";
+/** The Node range `supportsNode` enforces; the package engines admit a wider range for installation. */
+const SUPPORTED_NODE_RANGE = "^22.22.2 || ^24.15.0";
 
 function check(
   id: string,
@@ -86,9 +87,6 @@ function supportsNode(version: string): boolean {
 }
 
 interface PackageMetadata {
-  engines?: {
-    node?: unknown;
-  };
   type?: unknown;
 }
 
@@ -103,10 +101,6 @@ function packageMetadata(): PackageMetadata | null {
 
 function packageType(pkg: PackageMetadata | null): string | null {
   return typeof pkg?.type === "string" ? pkg.type : null;
-}
-
-function supportedNodeRange(pkg: PackageMetadata | null): string {
-  return typeof pkg?.engines?.node === "string" ? pkg.engines.node : SUPPORTED_NODE_RANGE_FALLBACK;
 }
 
 export function redactSecret(secret: string): string {
@@ -305,7 +299,6 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const nodeSupported = supportsNode(nodeVersion);
   const pkg = packageMetadata();
   const packageModuleType = packageType(pkg);
-  const nodeRange = supportedNodeRange(pkg);
 
   checks.push(
     check(
@@ -313,9 +306,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       nodeSupported ? "pass" : "fail",
       nodeSupported ? "Node runtime is supported" : "Node runtime is unsupported",
       {
-        data: { version: nodeVersion, required: nodeRange },
+        data: { version: nodeVersion, required: SUPPORTED_NODE_RANGE },
         remediation:
-          nodeSupported ? undefined : `Use Node ${nodeRange}.`,
+          nodeSupported ? undefined : `Use Node ${SUPPORTED_NODE_RANGE}.`,
       },
     ),
   );

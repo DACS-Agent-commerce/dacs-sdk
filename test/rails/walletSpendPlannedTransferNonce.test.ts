@@ -122,15 +122,14 @@ describe("planned transfer nonce of a wallet hold", () => {
     });
     expect((await world.state()).reservations[0]?.stage).toBe("effect-pending");
 
-    // (g) A released row keeps its value; reserving it again asks once more and binds the new value.
+    // (g) A released row keeps its value; reserving it again asks for no nonce and leaves the row as it is.
     world.clock.now = 1_101;
     await world.authority.reconcile(HOLD, { disposition: "terminal-absent", evidenceHash: ABSENCE_HASH });
     expect((await world.state()).reservations[0]).toMatchObject({ stage: "released", plannedTransferNonce: 7 });
     answer = 9;
-    const again = await world.authority.reserve(HOLD);
-    expect(calls).toHaveLength(2);
-    expect(again.status === "reserved" && again.permit.plannedTransferNonce).toBe(9);
-    expect((await world.state()).reservations[0]).toMatchObject({ stage: "reserved", plannedTransferNonce: 9 });
+    expect(await world.authority.reserve(HOLD)).toMatchObject({ status: "released", evidenceHash: ABSENCE_HASH });
+    expect(calls).toHaveLength(1);
+    expect((await world.state()).reservations[0]).toMatchObject({ stage: "released", plannedTransferNonce: 7 });
 
     // (e) A stored value that is not a non-negative safe integer refuses the state.
     const current = await world.state();

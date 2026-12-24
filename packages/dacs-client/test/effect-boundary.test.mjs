@@ -296,6 +296,19 @@ test('a send whose cause chain holds a refusal marked not sent records the stage
   assert.deepEqual(await states(other, otherArtifact), ['signed', 'dispatch-started', 'dispatch-unknown']);
 });
 
+test('a final check that throws undefined records the stage withheld, not unknown, and transmits nothing', async t => {
+  const w = await boundaryWorld(t), artifact = await w.sign();
+  const nothing = undefined;
+  let effects = 0;
+  const outcome = await outcomeOf(w.boundary.dispatchPass(artifact, (bytes, final) => final(() => { throw nothing; }, () => { effects += 1; w.sent.push(Buffer.from(bytes)); return 'TEST-sent'; })));
+  assert.equal(outcome.resolved, false, 'the refused send does not resolve');
+  assert.ok(Object.is(outcome.error, undefined), 'the check\'s undefined rejection is kept');
+  assert.equal(effects, 0);
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.held, false);
+  assert.deepEqual(await states(w, artifact), ['signed', 'dispatch-started', 'dispatch-withheld']);
+});
+
 test("a failed persistence write transmits nothing and refuses eb_persist_failed with EIO as its cause", async t => {
   const w = await boundaryWorld(t), failure = Object.assign(new Error('TEST-disk-failed'), { code: 'EIO' });
   cutAppend(w, 'signed', { error: failure });
@@ -510,6 +523,25 @@ test('CREATE and wire replay require their composition policy while a possible n
     if (kind === 'native') await assert.rejects(w.send(artifact), code('eb_readback_required'));
     else await w.send(artifact);
     assert.equal(w.sent.length, kind === 'native' ? 1 : 2);
+    for (const bytes of w.sent) assert.deepEqual(bytes, signedBytes);
+  }
+});
+
+test('a repeat opens only a recovery stage of a CREATE', async t => {
+  for (const kind of ['create', 'native', 'wire']) {
+    const w = await boundaryWorld(t), artifact = await w.sign({ ...w.op, kind });
+    await w.send(artifact);
+    await w.send(artifact, { explicit: true, stage: 'recovery-dispatch' });
+    let sent = w.sent.length;
+    assert.equal(sent, 2, 'the first recovery send needs no repeat');
+    for (const stage of ['dispatch', 'confirm', 'recovery-confirm', 'recovery-dispatch']) {
+      for (const repeat of [undefined, false, 'yes', true]) {
+        const pass = () => w.send(artifact, { explicit: true, stage, repeat });
+        if (repeat === true && kind === 'create' && stage.startsWith('recovery-')) { await pass(); sent += 1; }
+        else await assert.rejects(pass(), code('eb_readback_required'), `${kind} ${stage} ${repeat}`);
+        assert.equal(w.sent.length, sent, `${kind} ${stage} ${repeat}`);
+      }
+    }
     for (const bytes of w.sent) assert.deepEqual(bytes, signedBytes);
   }
 });

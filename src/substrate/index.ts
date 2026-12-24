@@ -24,6 +24,10 @@ export {
   type DemosRawClient,
 } from "./DemosAdapter.js";
 export {
+  DemosSdkUnavailableError,
+  isMissingDemosdkError,
+} from "./demosSdkLoaders.js";
+export {
   DEMOS_WRITE_JOURNAL_VERSION,
   createInMemoryDemosWriteJournal,
   type DemosIndexObservation,
@@ -54,6 +58,16 @@ export {
   type DemosAnchorReceiptProof,
   type DemosPortableAnchorReceiptInput,
 } from "./demosWriteEvidence.js";
+export {
+  rebuildDemosSignedTransaction,
+  withSignedReferenceBlock,
+  type DemosReferenceBlockInput,
+  type DemosSignedTransactionInput,
+} from "./demosSignedContent.js";
+export {
+  decodeDemosUnknownTransactionStatus,
+  type DemosUnknownTransactionStatus,
+} from "./demosTransactionStatus.js";
 export {
   createDemosHistoryPageFetcher,
   DEMOS_HISTORY_MAX_PAGE_SIZE,

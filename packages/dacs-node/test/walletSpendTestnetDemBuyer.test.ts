@@ -26,7 +26,6 @@ import { putDacsLiveOrderInputV1 } from "../src/orderInput.js";
 import { createDacsPayDemBuyerPaymentTrackV1, type DacsPayDemBuyerPaymentAuthorityV1 } from "../src/payDemPayment.js";
 import { markDacsSdkPreparedPayDemRailV1 } from "../src/payDemRailCapabilities.js";
 import { openDacsNodeSqliteDatabase, type DacsNodeSqliteDatabase } from "../src/sqlite.js";
-import { createDacsWalletSpendDemosReaderV1 } from "../src/walletSpendDemosReader.js";
 import { startDacsWalletSpendTestnetAuthorityV1 } from "../src/walletSpendTestnetService.js";
 import {
   CONFIRMED_AMOUNT,
@@ -233,17 +232,19 @@ const PREPARED_HASH = "9".repeat(64);
 const PAST_HOLD_LEASE_MS = 6 * 60_000;
 
 /** A rail that journals the next prepared transfer, passes the pre-broadcast hook, then stops: nothing is broadcast. */
-function stoppingRail(transfers: readonly Readonly<{ txHash: string; nonce: number }>[]): PayDemRail {
-  let attempt = 0;
+function stoppingRail(
+  transfers: readonly Readonly<{ txHash: string; nonce: number }>[],
+  signed: string[],
+): PayDemRail {
   return markDacsSdkPreparedPayDemRailV1<PayDemRail>({
     address: DEMOS_PAYER,
     async settle(input) {
-      const transfer = transfers[attempt];
-      attempt += 1;
+      const transfer = transfers[signed.length];
       if (transfer === undefined || input.journalPreparedTransfer === undefined ||
           input.assertCurrentBeforeBroadcast === undefined || input.recovery === undefined) {
         throw new Error("expected a planned transfer and the SDK's prepared-transfer hooks");
       }
+      signed.push(transfer.txHash);
       await input.journalPreparedTransfer({
         txHash: transfer.txHash, nonce: transfer.nonce, payer: DEMOS_PAYER, payee: DEMOS_PAYEE,
         amountOs: CONFIRMED_AMOUNT, denomination: "os", network: "demos",
@@ -257,7 +258,7 @@ function stoppingRail(transfers: readonly Readonly<{ txHash: string; nonce: numb
 
 /**
  * Starts one pay-dem purchase against a DEM-only service whose rail stops before broadcast. The track
- * reconciles as the live buyer graph builds it: the SDK observer and the service's bounded reader.
+ * reconciles as the live buyer graph builds it, with the SDK observer.
  */
 async function interruptedPurchase(transfers: Parameters<typeof stoppingRail>[0]) {
   const node = await demosNodeStub(recordedDemosState(TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
@@ -271,18 +272,16 @@ async function interruptedPurchase(transfers: Parameters<typeof stoppingRail>[0]
   });
   cleanups.push(() => authority.stop());
   const walletSpendAuthority = await demosAuthorityClient({ authority, tokenFile: settings.tokenFile });
-  const reader = createDacsWalletSpendDemosReaderV1({
-    rpcUrl: DEMOS_NODE_URL, policy: walletSpendAuthority.policy, fetch: routed,
-  });
   const observer = createPayDemSellerObserver({ rpc: DEMOS_NODE_URL, fetchImpl: routed });
   const database = await buyerDatabase([]);
+  const signed: string[] = [];
   const payment = createDacsPayDemBuyerPaymentTrackV1({
     walletSpendAuthority,
     database,
     workerId: "buyer-dem-interrupted",
-    rail: stoppingRail(transfers),
+    rail: stoppingRail(transfers, signed),
     resolveAuthority: () => AUTHORITY,
-    reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observer.observeDemosTransfer, reader.readAccountNonce),
+    reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observer.observeDemosTransfer),
     publishNotice: () => undefined,
     retryDelayMs: 1,
   });
@@ -298,24 +297,20 @@ async function interruptedPurchase(transfers: Parameters<typeof stoppingRail>[0]
     if (row === undefined) throw new Error("expected the purchase's hold");
     return row;
   };
-  return { node, coordinator, walletSpendAuthority, hold };
+  return { node, coordinator, walletSpendAuthority, signed, hold };
 }
 
 describe("pay-dem buyer against the testnet wallet-spend authority", { timeout: 30_000 }, () => {
-  it("an interrupted DEM purchase is released through the service once the chain proves its nonce used", async () => {
+  it("an interrupted DEM purchase keeps its hold after the chain shows its nonce used", async () => {
     const planned = CONFIRMED_NONCE;
     const purchase = await interruptedPurchase([
       { txHash: PREPARED_HASH, nonce: planned },
       { txHash: "8".repeat(64), nonce: planned + 2 },
     ]);
-    // (a) The hold planned the nonce the transfer was signed with; nothing reached the chain.
-    expect(purchase.hold()).toMatchObject({ stage: "effect-pending", plannedTransferNonce: planned });
-    await expect(purchase.walletSpendAuthority.reserve(demosHold("job-two")))
-      .resolves.toEqual({ status: "denied", reason: "concurrency-limit" });
-    await purchase.coordinator.runPending({ limit: 1 });
+    // The hold planned the nonce the transfer was signed with; nothing reached the chain.
     expect(purchase.hold()).toMatchObject({ stage: "effect-pending", plannedTransferNonce: planned });
 
-    // (b) The operator's two self-transfers take the planned nonce and move the wallet past it.
+    // Two other transactions of the wallet take the planned nonce and the one after it.
     const selfAtPlanned = selfTransferRecord("5".repeat(64), planned);
     const selfAfterPlanned = selfTransferRecord("6".repeat(64), planned + 1);
     purchase.node.state.records.set(String(selfAtPlanned.hash), selfAtPlanned);
@@ -323,19 +318,17 @@ describe("pay-dem buyer against the testnet wallet-spend authority", { timeout: 
     purchase.node.state.history = [selfAfterPlanned, selfAtPlanned];
     purchase.node.state.accountNonce = planned + 1;
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
-    vi.setSystemTime(Date.now() + PAST_HOLD_LEASE_MS);
-    await purchase.coordinator.runPending({ limit: 1 });
-    const released = purchase.hold();
-    expect(released).toMatchObject({ stage: "released", evidenceHash: PREPARED_HASH, plannedTransferNonce: planned });
-
-    // A buyer that restarts before recording the release asks again and changes nothing.
-    await expect(purchase.walletSpendAuthority.reconcile(released.reservation, {
+    for (let pass = 0; pass < 3; pass += 1) {
+      vi.setSystemTime(Date.now() + PAST_HOLD_LEASE_MS);
+      await purchase.coordinator.runPending({ limit: 1 });
+    }
+    await expect(purchase.walletSpendAuthority.reconcile(purchase.hold().reservation, {
       disposition: "terminal-absent", evidenceHash: PREPARED_HASH,
-    })).resolves.toBe("existing");
-
-    // The retried payment takes a fresh hold planned at the wallet's next nonce.
-    await purchase.coordinator.runPending({ limit: 1 });
-    expect(purchase.hold()).toMatchObject({ stage: "effect-pending", plannedTransferNonce: planned + 2 });
+    })).rejects.toMatchObject({ reasonCode: "wallet-spend-authority-request-rejected" });
+    expect(purchase.hold()).toMatchObject({ stage: "effect-pending", plannedTransferNonce: planned });
+    expect(purchase.signed).toEqual([PREPARED_HASH]);
+    await expect(purchase.walletSpendAuthority.reserve(demosHold("job-two")))
+      .resolves.toEqual({ status: "denied", reason: "concurrency-limit" });
   });
 
   it("an interrupted DEM purchase whose transfer landed at its planned nonce is settled once through the service", async () => {
@@ -357,7 +350,7 @@ describe("pay-dem buyer against the testnet wallet-spend authority", { timeout: 
   it("the generated pay-dem buyer reserves, begins and settles on the service", async () => {
     const paid = await purchase(CONFIRMED_FEE);
     expect(paid.events).toEqual([
-      "prepared-checkpoint", "service-reserve", "service-begin", "broadcast", "service-settle",
+      "service-reserve", "prepared-checkpoint", "service-begin", "broadcast", "service-settle",
     ]);
     expect(paid.reserveRequests).toHaveLength(1);
     expect(paid.reserveRequests[0]?.options).toEqual({});

@@ -3,27 +3,28 @@
 // seller key is loaded only to derive its claim and then cleared, the node is only read, the TLS files are only parsed, the
 // Listing's stage records, transport store and suspension records are only read, and `--running` only reads the public origin.
 import { X509Certificate, createPrivateKey } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
+import { DEVNET_DEMO_ARTIFACT_TYPES, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord, readQualificationObservation } from '../devnet-demo/deployment-qualification.mjs';
 import { openDoctorNode, readSellerBalance } from '../devnet-demo/doctor-node.mjs';
-import { SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { SELLER_ISSUANCE_JOURNALS, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { freeDiskBytes, journalRowFacts, walletJournalReport } from '../devnet-demo/wallet-journal-room.mjs';
 import { killState } from '../kill-switch.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
-import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerEnrollmentTrustPin,
+import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig, sellerEnrollmentTrustPin,
   sellerReceiptFeeCeilings } from './config.mjs';
 import { checkPublishedListing } from './doctor-listing-check.mjs';
-import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
-import { CERT_RENEWAL_MARGIN_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
+import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readOpenOrders, readSellerCapacityReport } from './doctor-reports.mjs';
+import { CERT_RENEWAL_MARGIN_DAYS, RECORD_NOTICE_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
 import { checkRunningSeller } from './doctor-running.mjs';
 
 export { CERT_RENEWAL_MARGIN_DAYS };
@@ -42,7 +43,11 @@ const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const RUNNING_CHECKS = ['served-certificate', 'signed-discovery'];
 const LISTING = 'listing';
 const READINESS = 'readiness';
-const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, ...RUNNING_CHECKS];
+const WALLET_JOURNALS = 'wallet-journals';
+// The wallet's transport journal and artifact journal, and how many whole orders must still fit for a pass without a code.
+const [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
+const ENOUGH_ORDERS = 10;
+const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS, ...RUNNING_CHECKS];
 // The closed details a seller key refusal may show, by code; any other refusal is seller_key_unavailable with no detail.
 const KEY_DETAILS = Object.freeze({
   seller_key_unavailable: ['secret-file-path-invalid', 'secret-file-unavailable', 'secret-file-symlink', 'secret-file-not-regular', 'secret-empty', 'secret-too-large',
@@ -70,13 +75,15 @@ const notYet = (name, reason) => result(name, 'NOT-APPLICABLE-YET', reason);
 
 // Check 1: seller.json, read with its byte bound, parsed, bound to this directory and complete. Returns { result, config, mismatch }.
 async function checkConfig(dataDirectory) {
-  let config;
+  let bound;
   try {
-    config = await readBoundSellerConfig(dataDirectory);
-    assertStartFieldsSet(config);
+    bound = await readBoundSellerConfig(dataDirectory);
+    assertStartFieldsSet(bound);
   } catch (error) {
     return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
   }
+  // A null approval setting is the seller policy defaults, as in `start` and `listing publish`.
+  const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   return { result: passed('config'), config, mismatch: false };
 }
 
@@ -178,7 +185,8 @@ function pinFailureCode(error) {
   return found.find((code) => code !== UNREACHABLE) ?? found[0] ?? MALFORMED;
 }
 
-// Check 8: the packaged signed deployment record, verified, against the build the node serves on the pinned connection.
+// Check 8: the packaged signed deployment record, verified, against the build the node serves on the pinned connection. A pass with
+// at most RECORD_NOTICE_DAYS left of the record says how many.
 async function checkQualification(node, binding) {
   let recordBytes;
   try {
@@ -186,7 +194,9 @@ async function checkQualification(node, binding) {
     const readDeploymentEvidence = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: SYSTEM_CLOCK });
     const { observer, source, currentLocal } = await createQualificationObserverSource({ owner: node.owner, binding, clock: SYSTEM_CLOCK });
     const observation = await readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock: SYSTEM_CLOCK });
-    return observation.authorityClass === 'live' ? passed('node-qualification') : failed('node-qualification', 'node_build_fixture');
+    if (observation.authorityClass !== 'live') return failed('node-qualification', 'node_build_fixture');
+    const { observedAt, maxAgeMs } = observation.evidence, daysLeft = certificateDaysLeft(observedAt + maxAgeMs, observation.observedAt);
+    return daysLeft <= RECORD_NOTICE_DAYS ? passed('node-qualification', 'deployment_record_near_expiry', { daysLeft }) : passed('node-qualification');
   } catch (error) {
     const reason = error instanceof OperationError && error.code === 'deployment_unqualified' && QUALIFICATION_CODES.includes(error.details) ? error.details : 'node_build_unavailable';
     return failed('node-qualification', reason);
@@ -286,7 +296,7 @@ async function nodeChecks(config, sellerClaim, later) {
   }
 }
 
-// Check 11, check 12, then the running checks (not yet applicable unless `running`), for `reached`, the pinned `{ binding, local }`
+// Checks 11 to 13, then the running checks (not yet applicable unless `running`), for `reached`, the pinned `{ binding, local }`
 // (both null without a pin, when check 11 is NOT-RUN for `listingNotRun`). Only a passing check 11's Listing reaches the running
 // checks. Records `reached` and the readiness rows in `context`; returns the results in order.
 async function laterChecks(context, { dataDirectory, privateDirectory, running, dependencies }, reached, listingNotRun) {
@@ -296,11 +306,12 @@ async function laterChecks(context, { dataDirectory, privateDirectory, running, 
     : await checkPublishedListing({ dataDirectory, config, sellerClaim, fetchImpl: dependencies.listingFetchImpl ?? globalThis.fetch });
   const readiness = privateDirectory ? await checkReadiness(dataDirectory, config) : { result: notRun(READINESS, 'data_directory_unsafe'), causes: context.localReadinessCauses };
   context.localReadinessCauses = readiness.causes;
+  const walletJournals = privateDirectory ? await checkWalletJournals(dataDirectory) : notRun(WALLET_JOURNALS, 'data_directory_unsafe');
   const runningResults = running
     ? await checkRunningSeller({ config, listing: listing.authenticatedListing, ...reached, now: Date.now(), localReadinessCauses: readiness.causes },
       { discoveryDependencies: dependencies.discoveryDependencies, tlsDependencies: dependencies.tlsDependencies })
     : RUNNING_CHECKS.map((name) => notYet(name, 'running_check'));
-  return [listing.result, readiness.result, ...runningResults];
+  return [listing.result, readiness.result, walletJournals, ...runningResults];
 }
 
 // One suspension item as check 12 shows it: no stored cause, and each string only as visible text.
@@ -357,6 +368,28 @@ async function checkReadiness(dataDirectory, config) {
   return { result: result(READINESS, status, code, detail, Object.keys(evidence).length > 0 ? evidence : undefined), causes };
 }
 
+// Check 13: what the two wallet journals hold and keep for the open orders, read only. It fails when no whole new order fits, or when a
+// journal or the open orders cannot be read; a low count passes with its own code. Each store is one `item` line under the result.
+async function checkWalletJournals(dataDirectory) {
+  // The journal reader needs the Node version `start` needs.
+  if (!runtimeSupported(process.version)) return notRun(WALLET_JOURNALS, 'runtime_unsupported');
+  const paths = [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL].map((name) => join(dataDirectory, name));
+  if (!paths.some((path) => existsSync(path))) return notYet(WALLET_JOURNALS, 'journals_not_initialized');
+  const open = readOpenOrders(dataDirectory);
+  if (open.status !== 'ok') return failed(WALLET_JOURNALS, 'open_orders_unavailable', open.reason ?? undefined);
+  let report;
+  try {
+    const { readDurableWalletJournalUsage } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+    const [transport, artifacts] = paths.map((path) => readDurableWalletJournalUsage({ path, describe: journalRowFacts }));
+    report = walletJournalReport({ transport, artifacts, openOrders: open.orders, artifactKinds: DEVNET_DEMO_ARTIFACT_TYPES, freeDisk: freeDiskBytes(dataDirectory) });
+  } catch (error) {
+    return failed(WALLET_JOURNALS, 'wallet_journals_unreadable', visibleText(String(error?.code ?? 'unknown')));
+  }
+  const { ordersFit, short, freeDisk, stores } = report, evidence = { ordersFit, short, freeDisk, item: stores };
+  if (ordersFit === 0) return failed(WALLET_JOURNALS, 'not_accepting_new_orders', undefined, evidence);
+  return passed(WALLET_JOURNALS, ordersFit < ENOUGH_ORDERS ? 'few_new_orders_fit' : undefined, evidence);
+}
+
 /**
  * Writes one line per check to `stdout`, `<name>: <STATUS>[ <code>][{<detail>}][ <key>=<value>…]`, each entry of an array in its
  * evidence on a line of its own below it, `  <key>:[ <field>=<value>…]`, then `doctor: passed` or `doctor: failed`, in one write.
@@ -382,9 +415,9 @@ export function doctorExitCode(passed) {
 
 /**
  * Runs the preflight checks for `dataDirectory` in order (config, data directory, seller key, operation guard, KILL, runtime,
- * node pin, node qualification, balance, local TLS, the published Listing, readiness, then the served certificate and signed
- * discovery, which only a running seller answers and which run only when `running` is true), renders them once to `stdout` and
- * resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks, localReadinessCauses }`: the parsed
+ * node pin, node qualification, balance, local TLS, the published Listing, readiness, the wallet journals, then the served
+ * certificate and signed discovery, which only a running seller answers and which run only when `running` is true), renders them
+ * once to `stdout` and resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks, localReadinessCauses }`: the parsed
  * config, the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the
  * connection is closed by then), the frozen results and the frozen rows the readiness check shows. `identity` is the wallet
  * identity seam. A failed check never throws. `testDependencies`, `{ listingFetchImpl, discoveryDependencies, tlsDependencies }`,
@@ -403,7 +436,7 @@ export async function runDoctor({ dataDirectory, stdout, identity, running = fal
       kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
     const options = { dataDirectory, privateDirectory, running, dependencies: testDependencies };
     if (context.config === null) {
-      context.checks.push(...[...NODE_CHECKS, 'tls', LISTING, READINESS].map((name) => notRun(name, 'config_unavailable')),
+      context.checks.push(...[...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS].map((name) => notRun(name, 'config_unavailable')),
         ...RUNNING_CHECKS.map((name) => (running ? notRun(name, 'config_unavailable') : notYet(name, 'running_check'))));
     } else if (key.sellerClaim === null) {
       context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()),

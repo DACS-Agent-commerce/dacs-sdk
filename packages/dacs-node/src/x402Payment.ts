@@ -954,6 +954,10 @@ export function createDacsX402BuyerPaymentTrackV1<TObservation = unknown>(
           }
           if (released === "released" || released === "existing") claim = await reserve();
         }
+        if (claim.status === "denied" && claim.reason === "balance-unavailable") {
+          // The authority could not read the balance, so it took no hold and judged nothing.
+          throw new DacsLiveEffectInputControlError("pending-retry", "wallet-spend-balance-unavailable");
+        }
         if (claim.status !== "reserved") {
           throw new DacsLiveEffectInputControlError(
             claim.status === "held" || claim.status === "settled" ? "indeterminate" : "operator-action",

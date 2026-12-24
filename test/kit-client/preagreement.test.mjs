@@ -24,8 +24,10 @@ const DELEGATION_LIFETIME_MS = 3_600_000;
 const header = (value) => Buffer.from(canonicalize(value)).toString('base64url');
 const signedBy = (wallet, domain, payload) => ({ payload, signature: wallet.signBytes(Buffer.from(domain + canonicalize(payload))).toString('base64url') });
 
-/** A delegated (session-signed, buyer-delegated) request to `path` with `body`, opened by the wire's own entry, with the check that admits it. */
-/** `allocated` is the host's own record of a live allocation; the stage routes (proposals) require it in the retained record, the context route does not. */
+/**
+ * A delegated (session-signed, buyer-delegated) request to `path` with `body`, opened by the wire's own entry, with the check that admits it.
+ * `allocated` is the host's own record of a live allocation; the stage routes (proposals) require it in the retained record, the context route does not.
+ */
 async function delegatedRequest(path, body, allocated) {
   const binding = await bindWireProfile();
   const rawBody = Buffer.from(JSON.stringify(body));

@@ -13,7 +13,8 @@ import { gunzipSync } from "node:zlib";
 // Future acceptance workflows must install exactly this npm client before publishing.
 export const PINNED_ACCEPTANCE_NPM_VERSION = "11.19.0";
 
-const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
+/** The largest packed archive, and the largest single file the release checks read, in bytes. */
+export const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
 const MAX_TAR_BYTES = 64 * 1024 * 1024;
 const MAX_JSON_BYTES = 1024 * 1024;
 const REGISTRY_TIMEOUT_MS = 15_000;
@@ -103,7 +104,8 @@ export function readPackedArchive(tarball) {
 // Reads the sole object manifest, throwing for unsupported or ambiguous archives.
 export function readPackedManifest(tarball) { return readPackedArchive(tarball).manifest; }
 
-function readArchive(archivePath) {
+/** Reads the archive file at `archivePath`, at most MAX_ARCHIVE_BYTES. Returns its bytes; throws `packed archive exceeded byte limit` past that. */
+export function readArchive(archivePath) {
   const descriptor = openSync(archivePath, "r");
   try {
     if (fstatSync(descriptor).size > MAX_ARCHIVE_BYTES) throw new Error("packed archive exceeded byte limit");

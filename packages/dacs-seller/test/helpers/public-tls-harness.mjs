@@ -7,7 +7,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setKitOperationGuardForTest } from '../../src/kit-operation-guard.mjs';
+// A namespace import: the shipped guard module has no test setter, and only reHoldingPair calls it, so a run with no guard fixture can still load this module.
+import * as kitGuard from '../../src/kit-operation-guard.mjs';
 import { LOOPBACK, harnessTlsPair } from './doctor-running-world.mjs';
 
 const OPENSSL = '/usr/bin/openssl';
@@ -142,10 +143,10 @@ export function countPostWrites(pair) {
  * is handed out: a re-hold during the TLS await. The guard admits again when the test ends.
  */
 export function reHoldingPair(t, harness) {
-  t.after(() => setKitOperationGuardForTest('testnet-tp1'));
+  t.after(() => kitGuard.setKitOperationGuardForTest('testnet-tp1'));
   const pair = harnessTlsPair(harness);
   const { connectTls } = pair.dependencies;
-  pair.dependencies = { ...pair.dependencies, connectTls: async (input) => { const socket = await connectTls(input); setKitOperationGuardForTest('off'); return socket; } };
+  pair.dependencies = { ...pair.dependencies, connectTls: async (input) => { const socket = await connectTls(input); kitGuard.setKitOperationGuardForTest('off'); return socket; } };
   return pair;
 }
 

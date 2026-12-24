@@ -16,6 +16,7 @@ const root = fileURLToPath(new URL('../../../', import.meta.url));
 const script = join(root, 'scripts', 'prepare-seller-consumer.mjs');
 const RUN_TIMEOUT_MS = 120000;
 const WAIT_STEP_MS = 10;
+const PACKAGE_VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 
 // pack answers with the tarball names the consumer lock records; ci installs
 // the tree npm would have built, without the registry or the native build.
@@ -29,7 +30,7 @@ writeFileSync(env.PREPARE_PROBE_LOG,args.join(' ')+'\\n',{flag:'a'});
 if(env.PREPARE_PROBE_FAIL===args[0])process.exit(1);
 if(args[0]==='pack'){
  const destination=args[args.indexOf('--pack-destination')+1],workspace=args.includes('--workspace')?args[args.indexOf('--workspace')+1]:'@kynesyslabs/dacs';
- const name=workspace.replace('@kynesyslabs/',''),file=name+'-0.1.0-alpha.0.tgz';
+ const name=workspace.replace('@kynesyslabs/',''),file=name+'-${PACKAGE_VERSION}.tgz';
  writeFileSync(join(destination,file),'stub tarball');
  process.stdout.write(JSON.stringify([{filename:file,integrity:'sha512-stub',files:[]}])+'\\n');
 }

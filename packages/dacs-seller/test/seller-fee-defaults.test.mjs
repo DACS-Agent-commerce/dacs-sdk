@@ -31,7 +31,8 @@ test('the per-write default is 50 DEM and the hourly default 1,200 DEM; a 50 DEM
   const { mode, ...limits } = sellerApprovalSettings({ mode: 'policy' });
   assert.equal(mode, 'policy');
   assert.deepEqual(limits, { ...SELLER_POLICY_DEFAULTS }, 'a policy that names no limit takes the defaults');
-  const refusal = (rpcFeeDem) => policyRefusal(requestFor({ rpcFeeDem }), policyInputs(paidJob), SELLER_POLICY_DEFAULTS);
+  assert.deepEqual(sellerApprovalSettings(undefined), sellerApprovalSettings({ mode: 'policy' }), 'and so does a seller with no approval setting');
+  const refusal = (rpcFeeDem) => policyRefusal(requestFor({ rpcFeeDem }), policyInputs(paidJob), sellerApprovalSettings(undefined));
   assert.equal(await refusal('47'), null, 'a write whose whole debit is 50 DEM passes');
   assert.equal(await refusal('47.000000001'), 'write-fee-cap', 'one OS more is refused');
 });

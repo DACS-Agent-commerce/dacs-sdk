@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { chmodSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, countingSignatures, doctorN
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
 import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 import { privateModule } from './helpers/private-module.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
 
 const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
@@ -41,6 +42,7 @@ const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
 const BIN = join(PACKAGE_DIRECTORY, 'bin', 'dacs-seller.mjs');
 const NODE_PRELOAD = new URL('./helpers/doctor-node-preload.mjs', import.meta.url).href;
 const GUARD_FIXTURE = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const GUARD_HELD_FIXTURE = new URL('./helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
 const REFUSED_LOADER = new URL('./helpers/doctor-refused-approval-loader.mjs', import.meta.url).href;
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const DAY_MS = 86_400_000;
@@ -48,7 +50,7 @@ const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
 const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
-  'listing', 'readiness', 'served-certificate', 'signed-discovery'];
+  'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
 const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
@@ -88,8 +90,8 @@ function treeState(root) {
 
 // Runs the packed-layout bin in a child: `doctor --data-dir <dataDirectory>`, with the scripted node preloaded and, when
 // `guard` is true, the guard fixture too.
-function runCli(dataDirectory, { guard = false } = {}) {
-  const imports = [...(guard ? [GUARD_FIXTURE] : []), NODE_PRELOAD].map((url) => `--import=${url}`).join(' ');
+function runCli(dataDirectory, { guard = false, held = false } = {}) {
+  const imports = [...(guard ? [GUARD_FIXTURE] : []), ...(held ? [GUARD_HELD_FIXTURE] : []), NODE_PRELOAD].map((url) => `--import=${url}`).join(' ');
   return spawnSync(process.execPath, [BIN, 'doctor', '--data-dir', dataDirectory], { encoding: 'utf8', env: { PATH: process.env.PATH, NODE_OPTIONS: imports } });
 }
 
@@ -111,6 +113,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
     'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
+    runtimeSupported(process.version) ? 'NOT-APPLICABLE-YET journals_not_initialized' : 'NOT-RUN runtime_unsupported',
     'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
@@ -129,12 +132,12 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
   assert.equal(run.check('balance').status, 'PASS');
   assert.equal(run.passed, runtimeSupported(process.version));
   if (run.passed) assert.equal(doctorExitCode(run.passed), 0);
-  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
+  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'].includes(check.name)));
 });
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
   const world = await doctorWorld(t);
-  const child = runCli(world.dataDirectory);
+  const child = runCli(world.dataDirectory, { held: true });
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /\noperation-guard: FAIL kit_operation_guard_off\n/);
   assert.match(child.stdout, /\nkill: PASS\n/, 'the other checks still run');
@@ -247,6 +250,8 @@ test('doctor reads the balance once on the pinned connection and compares it exa
     'one below the default ceiling': [{}, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
     'exactly the default ceiling': [{}, {}, 'PASS'],
     'manual mode uses the default ceiling': [{ sellerApproval: { mode: 'manual' } }, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
+    'a null approval setting uses the default ceiling, one below it': [{ sellerApproval: null }, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
+    'a null approval setting passes at exactly the default ceiling': [{ sellerApproval: null }, {}, 'PASS'],
     'one below a lower policy ceiling': [lowerCeiling, { balance: () => ({ balance: '999' }) }, 'FAIL seller_balance_insufficient'],
     'exactly a lower policy ceiling': [lowerCeiling, { balance: () => ({ balance: '1000' }) }, 'PASS'],
   };
@@ -276,6 +281,14 @@ test('doctor projects unverified, drift and timeout qualification failures disti
       assert.equal(shown(run.check('node-qualification')), expected);
     });
   }
+  for (const [name, daysLeft, expected, evidence] of [['eight days before the record ends', 8, 'PASS', undefined],
+    ['seven days before the record ends', 7, 'PASS deployment_record_near_expiry', { daysLeft: 7 }], ['on the record\'s last day', 0, 'PASS deployment_record_near_expiry', { daysLeft: 0 }]]) {
+    await t.test(name, async (t) => {
+      const run = await doctor(await doctorWorld(t, { rpcUrl: RECORD_ENDPOINT }), { nowMs: DEPLOYMENT_OBSERVED_AT + (30 - daysLeft) * 86_400_000 });
+      const check = run.check('node-qualification');
+      assert.deepEqual([shown(check), check.evidence], [expected, evidence]);
+    });
+  }
   // A copy of the package's source and records whose node_modules links every dependency the checkout resolves (the package's
   // own first, then the workspace's), so only the packaged record files the case changes differ.
   const copied = (t) => {
@@ -283,7 +296,9 @@ test('doctor projects unverified, drift and timeout qualification failures disti
     t.after(() => rmSync(copy, { recursive: true, force: true }));
     for (const name of ['src', 'vectors', 'package.json']) cpSync(join(PACKAGE_DIRECTORY, name), join(copy, name), { recursive: true });
     const linked = new Set();
-    for (const modules of [join(PACKAGE_DIRECTORY, 'node_modules'), join(PACKAGE_DIRECTORY, '..', '..', 'node_modules')]) {
+    const local = join(PACKAGE_DIRECTORY, 'node_modules');
+    const workspace = join(PACKAGE_DIRECTORY, '..', '..', 'node_modules');
+    for (const modules of existsSync(local) ? [local, workspace] : [workspace]) {
       for (const scope of readdirSync(modules)) {
         const names = scope.startsWith('@') ? readdirSync(join(modules, scope)).map((name) => join(scope, name)) : [scope];
         for (const name of names.filter((entry) => !linked.has(entry) && !entry.startsWith('.'))) {
@@ -529,7 +544,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
       assert.equal(shown(run.check('seller-key')), 'PASS', 'the key check reads its fixed path');
-      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
+      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map(() => 'NOT-RUN config_unavailable'));
       assert.deepEqual(node.calls, []);
     });
   }
@@ -641,7 +656,7 @@ test('doctor shows bounded cleanup, capacity and suspension results after TLS an
   assert.deepEqual(run.context.localReadinessCauses.map((item) => item.kind), ['cleanup', 'allocation', 'suspension']);
   assert.ok(Object.isFrozen(run.context.localReadinessCauses) && run.context.localReadinessCauses.every(Object.isFrozen));
   assert.doesNotMatch(run.output, STORED_TEXT);
-  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}served-certificate: /, 'the rows sit under the readiness line, before the running checks');
+  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}wallet-journals: [^\n]*\nserved-certificate: /, 'the rows sit under the readiness line, before the wallet journals and the running checks');
 });
 
 test('doctor reads transport reports before and after init with zero signatures, writes and locks', async (t) => {
@@ -765,12 +780,13 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
     await limited(over, 'cleanup');
   });
   const allocations = (count) => (live) => { for (let index = 1; index <= count; index += 1) admittedAllocation(live, index); };
+  const readCapacity = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
   await t.test('capacity rows', async (t) => {
     const full = await storeWorld(t, allocations(32));
-    assert.equal(readSellerCapacityReport(full.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }).allocations.length, 32);
+    assert.equal(readCapacity(full).allocations.length, 32);
     assert.equal(shown((await readinessAt(full)).check('readiness')), 'PASS');
     const over = await storeWorld(t, allocations(33));
-    assert.deepEqual(readSellerCapacityReport(over.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }), { status: 'report-limit', reason: null });
+    assert.deepEqual(readCapacity(over), { status: 'report-limit', reason: null });
     await limited(over, 'allocation');
   });
   await t.test('capacity bytes', async (t) => {
@@ -781,10 +797,9 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
       live.admit(jobId);
       live.db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, 'TEST-allocation', 'live', 1, ?)").run(jobId, JSON.stringify({ slots: {} }));
     });
-    const read = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
-    assert.equal(read(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
+    assert.equal(readCapacity(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
     const over = await report(MAX_REPORT_BYTES - fixed + 1);
-    assert.equal(read(over).status, 'report-limit');
+    assert.equal(readCapacity(over).status, 'report-limit');
     await limited(over, 'allocation');
   });
   await t.test('suspension items', async (t) => {
@@ -1009,6 +1024,54 @@ test('doctor treats an unpublished Listing as not yet applicable, a recorded but
   assert.deepEqual(disagreeing.listingNode.calls, []);
 });
 
+test('doctor fails a confirmed Listing with a missing or mismatched report size and checks text-module services the same way as publish', async (t) => {
+  // A Listing without a size takes no orders, so the advice is a new listingId; a size that differs says to restore the service first.
+  const missingSize = await runnerWorld(t, { listing: { alter(draft) { delete draft.offering.deliverable.expectedSizeBytes; } } });
+  const missingRun = await listingRun(missingSize);
+  assert.equal(shown(missingRun.check('listing')), 'FAIL listing_expected_size_mismatch{missing-size}');
+  assert.match(missingRun.output, /hint=publish-with-new-listing-id/);
+  assert.equal(doctorExitCode(missingRun.passed), 1);
+
+  const wrongSize = await runnerWorld(t, { listing: { alter(draft) { draft.offering.deliverable.expectedSizeBytes = 1024; } } });
+  const wrongRun = await listingRun(wrongSize);
+  assert.equal(shown(wrongRun.check('listing')), 'FAIL listing_expected_size_mismatch');
+  assert.match(wrongRun.output, /hint=restore-published-service/);
+  assert.equal(doctorExitCode(wrongRun.passed), 1);
+
+  const changedText = await runnerWorld(t, { origin: 'local-stages' });
+  changedText.config.service.text += '!';
+  writeConfig(changedText.dataDirectory, changedText.config);
+  assert.equal(await listingShown(changedText), 'FAIL listing_expected_size_mismatch');
+
+  // Text module: equal samples match without service.expectedSizeBytes; varying samples require and compare it; mismatch names both numbers.
+  const modWorld = await runnerWorld(t);
+  const equalMod = join(modWorld.parent, 'doctor-equal.mjs');
+  writeFileSync(equalMod, `export default () => ${JSON.stringify(modWorld.config.service.text)};\n`);
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: equalMod } });
+  assert.equal(await listingShown(modWorld), 'PASS');
+
+  const declaredWrong = modWorld.built.listing.offering.deliverable.expectedSizeBytes + 5;
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: equalMod, expectedSizeBytes: declaredWrong } });
+  const mismatchRun = await listingRun(modWorld);
+  assert.equal(shown(mismatchRun.check('listing')), 'FAIL service_report_size_mismatch{service.expectedSizeBytes}');
+  assert.match(mismatchRun.output, new RegExp(`declaredBytes=${declaredWrong}`));
+  assert.match(mismatchRun.output, /hint=restore-published-service/);
+  assert.match(mismatchRun.output, new RegExp(`measuredBytes=${modWorld.built.listing.offering.deliverable.expectedSizeBytes}`));
+
+  const varyingMod = join(modWorld.parent, 'doctor-varying.mjs');
+  writeFileSync(varyingMod, `let n = 0; export default () => 'v'.repeat(++n * 5);\n`);
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: varyingMod } });
+  assert.equal(await listingShown(modWorld), 'FAIL service_report_size_required{service.expectedSizeBytes}');
+
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: varyingMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
+  assert.equal(await listingShown(modWorld), 'PASS');
+
+  const largeMod = join(modWorld.parent, 'doctor-large.mjs');
+  writeFileSync(largeMod, "export default () => 'x'.repeat(17_000);\n");
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: largeMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
+  assert.equal(await listingShown(modWorld), 'FAIL service_report_invalid{service.modulePath}');
+});
+
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing fails doctor with listing_terms_differ naming it', async (t) => {
   const changes = [
     [{ publicOrigin: 'https://other.example.test' }, 'publicEndpoint'],
@@ -1078,16 +1141,16 @@ test('check 11 fails, never reporting a confirmed Listing, when stage 5 and the 
   assert.equal(await listingShown(await runnerWorld(t)), 'PASS', 'the valid control passes');
 });
 
-test("doctor's Listing check reads seller.json's node at its https root, and an http root that seller.json pins to the approved chain fails listing_publication_unconfirmed before any Listing read", async (t) => {
-  const secure = await runnerWorld(t);
-  const urls = [], answer = secure.listingNode.fetch;
-  secure.listingNode.fetch = (url, init) => { urls.push(String(url)); return answer(url, init); };
-  assert.equal(await listingShown(secure), 'PASS');
-  assert.ok(urls.length > 0 && urls.every((url) => url.startsWith(RPC_URL)), 'every Listing read goes to the https root');
+test('doctor reads the published Listing from the configured HTTPS root or an HTTP root pinned to the approved chain', async (t) => {
+  for (const config of [{ rpcUrl: RPC_URL }, { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN }]) {
+    const world = await runnerWorld(t, { config });
+    const urls = [];
+    world.listingNode.answer = (_message, { url }) => { urls.push(String(url)); };
 
-  const plain = await runnerWorld(t, { config: { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN } });
-  const run = await listingRun(plain);
-  assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok');
-  assert.equal(shown(run.check('listing')), 'FAIL listing_publication_unconfirmed{node-endpoint-refused}');
-  assert.deepEqual(plain.listingNode.calls, [], 'no Listing read');
+    const run = await listingRun(world);
+    assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok', config.rpcUrl);
+    assert.equal(shown(run.check('listing')), 'PASS', config.rpcUrl);
+    assert.ok(world.listingNode.calls.includes('getTxByHash'), `the CREATE is read from ${config.rpcUrl}`);
+    assert.ok(urls.length > 0 && urls.every((url) => url.startsWith(config.rpcUrl)), `every Listing read goes to ${config.rpcUrl}`);
+  }
 });

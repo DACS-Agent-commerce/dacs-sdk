@@ -13,6 +13,33 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readFile as readPackageEntryFile } from "node:fs/promises";
+import {
+  describe as describePackageEntry,
+  expect as expectPackageEntry,
+  it as itPackageEntry,
+} from "vitest";
+
+describePackageEntry("wallet-spend file witness package entry", () => {
+  itPackageEntry("exports the opener from the built package root", async () => {
+    const packageJsonUrl = new URL("../package.json", import.meta.url);
+    const manifest = JSON.parse(await readPackageEntryFile(packageJsonUrl, "utf8")) as {
+      exports: Record<string, { import?: string } | string>;
+    };
+    const root = manifest.exports["."];
+    const rootImport = typeof root === "string" ? root : root?.import;
+    expectPackageEntry(rootImport).toBe("./dist/index.js");
+    const entry = (await import(
+      new URL(rootImport as string, packageJsonUrl).href
+    )) as Record<string, unknown>;
+    expectPackageEntry(typeof entry.openDacsWalletSpendFileWitnessV1).toBe("function");
+  });
+
+  itPackageEntry("re-exports the opener from the source package root", async () => {
+    const entry = (await import("../src/index.js")) as Record<string, unknown>;
+    expectPackageEntry(typeof entry.openDacsWalletSpendFileWitnessV1).toBe("function");
+  });
+});
 
 import {
   type WalletSpendPolicyV1,

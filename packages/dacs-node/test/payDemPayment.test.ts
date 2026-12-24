@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import BetterSqlite3 from "better-sqlite3";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   createInMemoryWalletSpendStateStore,
@@ -194,6 +195,7 @@ function recoveryEvidenceDatabase(
   payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
   withPreparedCheckpoint: boolean,
   nonce = 7,
+  withConfirmedDebit = true,
 ): DacsNodeSqliteDatabase {
   const effectId = recoveryEffectId(payment);
   const checkpoint = {
@@ -206,7 +208,7 @@ function recoveryEvidenceDatabase(
       denomination: "os",
       network: payment.network,
       maxTotalDebitOs: payment.maxTotalDebitOs,
-      confirmedTotalDebitOs: payment.maxTotalDebitOs,
+      ...(withConfirmedDebit ? { confirmedTotalDebitOs: payment.maxTotalDebitOs } : {}),
       recovery: {
         railId: payment.railId,
         jobId: payment.jobId,
@@ -294,6 +296,17 @@ function observeWalletEffectBegin(
       authority.reconcile(...args),
     inspect: () => authority.inspect(),
   });
+}
+
+/** Moves the clock that the database reads for its leases and retries forward until the test ends. */
+function moveDatabaseClock(byMs: number): void {
+  const prepare = BetterSqlite3.prototype.prepare;
+  const moved = vi.spyOn(BetterSqlite3.prototype, "prepare").mockImplementation(function (
+    this: BetterSqlite3.Database, sql: string,
+  ) {
+    return prepare.call(this, sql.replace("* 86400000 AS INTEGER)", `* 86400000 AS INTEGER) + ${byMs}`));
+  });
+  onTestFinished(() => { moved.mockRestore(); });
 }
 
 function payDemRuntimeConfig(directory: string) {
@@ -483,7 +496,7 @@ describe("native DEM buyer payment track", () => {
           return false;
         }
         const result = isCurrentEffect(...args);
-        if (events.at(-1) === "wallet-effect-begun") {
+        if (events.at(-1) === "confirm") {
           events.push("outer-authority-guard");
         }
         return result;
@@ -582,9 +595,9 @@ describe("native DEM buyer payment track", () => {
     await coordinator.runPending({ limit: 2 });
 
     expect(events).toEqual([
-      "journal-committed",
       "wallet-reserved",
       "wallet-effect-begun",
+      "journal-committed",
       "broadcast",
       "notice-queued",
     ]);
@@ -698,15 +711,14 @@ describe("native DEM buyer payment track", () => {
     });
 
     it("keeps a recorded payment unconfirmed, not failed, when the node finds no such transfer", async () => {
-      const reconcile = vi.fn(() => ({
-        status: "absent" as const,
-        absenceProofHash: "7".repeat(64),
+      const { replay, settle, walletReconcile } = await completedPayment(() => ({
+        status: "indeterminate",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       }));
-      const { replay, settle, walletReconcile } = await completedPayment(reconcile);
 
       await expect(replay()).resolves.toMatchObject({
         status: "indeterminate",
-        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       });
       expect(settle).toHaveBeenCalledTimes(1);
       expect(walletReconcile).not.toHaveBeenCalled();
@@ -730,7 +742,6 @@ describe("native DEM buyer payment track", () => {
         await input.assertCurrentBeforeBroadcast!();
         return RAIL_RESULT as PayDemRailResult;
       });
-      // The transfer landed, so the wallet's nonce is past the prepared nonce.
       let nodeReply: "unavailable" | "included" = "unavailable";
       const observe = vi.fn(async (): Promise<DemosTransferObservation> =>
         nodeReply === "included"
@@ -746,7 +757,6 @@ describe("native DEM buyer payment track", () => {
               includedAt: 1_000,
             }
           : { status: "unavailable" });
-      const readAccountNonce = vi.fn(async () => 8);
       const wallet = createAccountingTestWalletSpendAuthorityV1({
         wallet: PAYER_WALLET,
         chainId: "demos",
@@ -759,7 +769,7 @@ describe("native DEM buyer payment track", () => {
         workerId,
         rail: markDacsSdkPreparedPayDemRailV1<PayDemRail>({ address: PAYER, settle }),
         resolveAuthority: () => AUTHORITY,
-        reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observe, readAccountNonce),
+        reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(observe),
         publishNotice: vi.fn(),
         retryDelayMs: 1,
       });
@@ -777,7 +787,6 @@ describe("native DEM buyer payment track", () => {
         },
         workerId: "buyer-coordinator-first",
         operations: { agreement: success, payment: paymentFor("buyer-payment-first") },
-        leaseDurationMs: 500,
       });
       await firstCoordinator.startOrder(ORDER);
       await expect(firstCoordinator.runPending({ limit: 2 })).rejects.toThrow("process stopped");
@@ -785,7 +794,7 @@ describe("native DEM buyer payment track", () => {
 
       // After a restart and once the first coordinator's lease has run out, the
       // recorded payment is replayed while the node does not answer.
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      moveDatabaseClock(60_000);
       const secondCoordinator = createFixedPricePayDemBuyerCoordinator({
         store: database.createPayDemCoordinatorStore("buyer"),
         workerId: "buyer-coordinator-second",
@@ -793,11 +802,10 @@ describe("native DEM buyer payment track", () => {
       });
       await secondCoordinator.runPending({ limit: 1 });
       expect(observe).toHaveBeenCalledTimes(1);
-      expect(readAccountNonce).toHaveBeenCalledTimes(1);
       const held = (await secondCoordinator.getOrderStatus(JOB_ID))?.tracks.payment;
       expect(held).toMatchObject({
         state: "indeterminate",
-        reasonCode: "pay-dem-recorded-transfer-unconfirmed",
+        reasonCode: "pay-dem-prepared-transfer-pending",
       });
 
       // The next read succeeds: the order completes without a second payment.
@@ -912,7 +920,7 @@ describe("native DEM buyer payment track", () => {
     expect(publishNotice).not.toHaveBeenCalled();
   });
 
-  it("composes the generated Demos wrapper through the wallet pre-broadcast boundary", async () => {
+  it("composes the generated Demos wrapper: hold and journal before confirm, guards before broadcast", async () => {
     const directory = root();
     const database = await open(join(directory, "buyer.sqlite"));
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
@@ -932,9 +940,10 @@ describe("native DEM buyer payment track", () => {
           denomination: "os",
           network: "demos",
           maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
-          confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
           recovery: input.recovery!,
         });
+        await effectFence!.assertCurrent();
+        events.push("confirm");
         await input.assertCurrentBeforeBroadcast!();
         events.push("rail-effect-guard");
         await effectFence!.assertCurrent();
@@ -982,10 +991,11 @@ describe("native DEM buyer payment track", () => {
     await coordinator.runPending({ limit: 2 });
 
     expect(events).toEqual([
-      "checkpoint",
-      "demos-prepared",
       "wallet-reserved",
+      "checkpoint",
       "wallet-effect-begun",
+      "demos-prepared",
+      "confirm",
       "outer-authority-guard",
       "demos-authority-guard",
       "broadcast-intent",
@@ -1121,16 +1131,17 @@ describe("native DEM buyer payment track", () => {
     },
   );
 
-  it("names a refused wallet reservation instead of reporting an ambiguous settlement", async () => {
+  it("waits with nothing saved or signed when the wallet reservation fails", async () => {
     const directory = root();
     const database = await open(join(directory, "buyer.sqlite"));
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
     const events: string[] = [];
     instrumentPaymentDatabase(database, events);
-    let broadcasts = 0;
+    let settles = 0;
     const innerRail: PayDemRail = {
       address: PAYER,
       async settle(input) {
+        settles += 1;
         await input.journalPreparedTransfer!({
           txHash: TX_HASH,
           nonce: 8,
@@ -1140,12 +1151,9 @@ describe("native DEM buyer payment track", () => {
           denomination: "os",
           network: "demos",
           maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
-          confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
           recovery: input.recovery!,
         });
-        await input.assertCurrentBeforeBroadcast!();
-        broadcasts += 1;
-        throw new Error("unreachable broadcast fixture");
+        throw new Error("unreachable settle fixture");
       },
     };
     const generated = await composedGeneratedRail(directory, innerRail, events);
@@ -1180,27 +1188,25 @@ describe("native DEM buyer payment track", () => {
     await coordinator.startOrder(ORDER);
     await coordinator.runPending({ limit: 2 });
 
-    expect(broadcasts).toBe(0);
+    expect(settles).toBe(0);
+    expect(events).toEqual([]);
     expect((await coordinator.getOrderStatus(JOB_ID))?.tracks.payment).toMatchObject({
-      state: "indeterminate",
-      reasonCode: "pay-dem-wallet-reservation-failed",
+      state: "pending-retry",
+      reasonCode: "wallet-spend-authority-unavailable",
     });
     expect(await authority.inspect()).toMatchObject({ activeEffects: 0 });
     const retained = await generated.journal.acquire({
       chainIdentity: "pay-dem-composition-chain",
       wallet: PAYER_WALLET,
     });
-    expect(retained.snapshot.records).toMatchObject([{
-      stage: "prepared",
-      txRef: TX_HASH,
-    }]);
+    expect(retained.snapshot.records).toEqual([]);
     await retained.release();
   });
 
-  it("refuses to broadcast a DEM transfer signed with any nonce but the hold's planned nonce", async () => {
+  it("refuses to confirm a DEM transfer signed with any nonce but the hold's planned nonce", async () => {
     const signedNonce = 7;
     /** One purchase whose rail signs `signedNonce`, against an authority that plans `plannedNonce`. */
-    const purchase = async (plannedNonce: number | undefined) => {
+    const purchase = async (plannedNonce: number | undefined, railIgnoresRefusal = false) => {
       const database = await open(join(root(), "buyer.sqlite"));
       putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
       const ceiling = "999999999999999999999999";
@@ -1230,15 +1236,18 @@ describe("native DEM buyer payment track", () => {
           } }) };
         },
       });
+      let confirms = 0;
       let broadcasts = 0;
       const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>({
         address: PAYER,
-        async settle(input) {
-          await input.journalPreparedTransfer!({
+        async settle(input, fence) {
+          await Promise.resolve(input.journalPreparedTransfer!({
             txHash: TX_HASH, nonce: signedNonce, payer: PAYER, payee: PAYEE, amountOs: AUTHORITY.amountOs,
             denomination: "os", network: "demos", maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
-            confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs, recovery: input.recovery!,
-          });
+            recovery: input.recovery!,
+          })).catch((error: unknown) => { if (!railIgnoresRefusal) throw error; });
+          await fence!.assertCurrent();
+          confirms += 1;
           await input.assertCurrentBeforeBroadcast!();
           broadcasts += 1;
           throw new Error("broadcast answer lost");
@@ -1257,12 +1266,13 @@ describe("native DEM buyer payment track", () => {
       });
       await coordinator.startOrder(ORDER);
       await coordinator.runPending({ limit: 2 });
-      return { begun, broadcasts, track: (await coordinator.getOrderStatus(JOB_ID))?.tracks.payment };
+      return { begun, confirms, broadcasts, track: (await coordinator.getOrderStatus(JOB_ID))?.tracks.payment };
     };
 
     const otherNonce = await purchase(signedNonce + 1);
-    expect(otherNonce).toMatchObject({ begun: 0, broadcasts: 0 });
+    expect(otherNonce).toMatchObject({ begun: 0, confirms: 0, broadcasts: 0 });
     expect(otherNonce.track).toMatchObject({ state: "indeterminate", reasonCode: "pay-dem-stopped-before-broadcast" });
+    expect(await purchase(signedNonce + 1, true)).toMatchObject({ begun: 0, confirms: 0, broadcasts: 0 });
     expect(await purchase(signedNonce)).toMatchObject({ begun: 1, broadcasts: 1 });
     expect(await purchase(undefined)).toMatchObject({ begun: 1, broadcasts: 1 });
   });
@@ -1323,34 +1333,12 @@ describe("native DEM buyer payment track", () => {
     });
   });
 
-  it("keeps the generated Demos record prepared when wallet reserve is denied", async () => {
+  it("signs nothing and leaves no Demos record when wallet reserve is denied", async () => {
     const directory = root();
     const database = await open(join(directory, "buyer.sqlite"));
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
     const events: string[] = [];
     instrumentPaymentDatabase(database, events);
-    let broadcasts = 0;
-    const innerRail: PayDemRail = {
-      address: PAYER,
-      async settle(input) {
-        await input.journalPreparedTransfer!({
-          txHash: TX_HASH,
-          nonce: 8,
-          payer: PAYER,
-          payee: PAYEE,
-          amountOs: AUTHORITY.amountOs,
-          denomination: "os",
-          network: "demos",
-          maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
-          confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
-          recovery: input.recovery!,
-        });
-        await input.assertCurrentBeforeBroadcast!();
-        broadcasts += 1;
-        throw new Error("unreachable broadcast fixture");
-      },
-    };
-    const generated = await composedGeneratedRail(directory, innerRail, events);
     const authority = createAccountingTestWalletSpendAuthorityV1({
       wallet: PAYER_WALLET,
       chainId: "demos",
@@ -1363,6 +1351,9 @@ describe("native DEM buyer payment track", () => {
       jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7F",
     });
     expect(blocker.status).toBe("reserved");
+    const settle = vi.fn(async () => { throw new Error("unreachable settle fixture"); });
+    const innerRail: PayDemRail = { address: PAYER, settle };
+    const generated = await composedGeneratedRail(directory, innerRail, events);
     const walletSpendAuthority = observeWalletEffectBegin(authority, events);
     const payment = createDacsPayDemBuyerPaymentTrackV1({
       walletSpendAuthority,
@@ -1382,10 +1373,10 @@ describe("native DEM buyer payment track", () => {
     await coordinator.startOrder(ORDER);
     await coordinator.runPending({ limit: 2 });
 
-    expect(events).toEqual(["checkpoint", "demos-prepared"]);
-    expect(broadcasts).toBe(0);
+    expect(events).toEqual([]);
+    expect(settle).not.toHaveBeenCalled();
     expect((await coordinator.getOrderStatus(JOB_ID))?.tracks.payment).toMatchObject({
-      state: "operator-action",
+      state: "pending-retry",
       reasonCode: "wallet-spend-concurrency-limit",
     });
     expect(await authority.inspect()).toMatchObject({ activeEffects: 1, revision: 1 });
@@ -1393,11 +1384,168 @@ describe("native DEM buyer payment track", () => {
       chainIdentity: "pay-dem-composition-chain",
       wallet: PAYER_WALLET,
     });
-    expect(retained.snapshot.records).toMatchObject([{
-      stage: "prepared",
-      txRef: TX_HASH,
-    }]);
+    expect(retained.snapshot.records).toEqual([]);
     await retained.release();
+  });
+
+  describe("when the wallet's balance cannot be read", () => {
+    /** What the balance read answers each time the wallet hold is asked for. */
+    type BalanceRead = "ok" | "unreadable" | "too-low";
+    const FIRST_TRANSFER = "1".repeat(64);
+
+    /**
+     * One purchase whose balance reads answer from `reads`, then stay readable.
+     * The rail signs a new transfer each time. `restart` reopens the database
+     * under a new worker.
+     */
+    async function purchase(reads: BalanceRead[]) {
+      const directory = root();
+      const signed: string[] = [];
+      const sent: string[] = [];
+      const wallet = { ...createAccountingTestWalletSpendAuthorityV1({
+        wallet: PAYER_WALLET,
+        chainId: "demos",
+        asset: "DEM",
+        readBalance: async () => {
+          const read = reads.shift() ?? "ok";
+          if (read === "unreadable") throw new Error("balance read failed");
+          return read === "too-low" ? "1" : "999999999999";
+        },
+      }) };
+      const innerRail: PayDemRail = {
+        address: PAYER,
+        async settle(input) {
+          const txHash = String(signed.length + 1).repeat(64);
+          signed.push(txHash);
+          await input.journalPreparedTransfer!({
+            txHash,
+            nonce: 8,
+            payer: PAYER,
+            payee: PAYEE,
+            amountOs: AUTHORITY.amountOs,
+            denomination: "os",
+            network: "demos",
+            maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+            confirmedTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+            recovery: input.recovery!,
+          });
+          await input.assertCurrentBeforeBroadcast!();
+          sent.push(txHash);
+          return {
+            ok: true,
+            execution: "executed",
+            txHash,
+            chainId: "demos",
+            payer: PAYER,
+            payee: PAYEE,
+            finality: { model: "bft-final" },
+            blockNumber: 42,
+            txRefKind: "demos",
+            networkFeeOs: "1000000000",
+          };
+        },
+      };
+      const rail = markDacsSdkPreparedPayDemRailV1(innerRail);
+      let starts = 0;
+      const start = async () => {
+        starts += 1;
+        const database = await open(join(directory, "buyer.sqlite"));
+        if (starts === 1) putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
+        const coordinator = createFixedPricePayDemBuyerCoordinator({
+          store: database.createPayDemCoordinatorStore("buyer"),
+          workerId: `buyer-coordinator-${starts}`,
+          operations: {
+            agreement: success,
+            payment: createDacsPayDemBuyerPaymentTrackV1({
+              walletSpendAuthority: wallet,
+              database,
+              workerId: `buyer-dem-${starts}`,
+              rail,
+              resolveAuthority: () => AUTHORITY,
+              reconcile: () => ({ status: "indeterminate", reasonCode: "chain-not-yet" }),
+              publishNotice: vi.fn(),
+              retryDelayMs: 1,
+            }),
+          },
+        });
+        if (starts === 1) {
+          await coordinator.startOrder(ORDER);
+          await coordinator.runPending({ limit: 1 });
+        }
+        return { database, coordinator };
+      };
+      let current: Awaited<ReturnType<typeof start>> | undefined;
+      return {
+        signed, sent, wallet,
+        start: async () => { current = await start(); },
+        restart: async () => {
+          current!.database.close();
+          databases.splice(databases.indexOf(current!.database), 1);
+          current = await start();
+        },
+        /** Runs the payment once more and returns how its track stands. */
+        next: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          await current!.coordinator.runPending({ limit: 1 });
+          return (await current!.coordinator.getOrderStatus(JOB_ID))?.tracks.payment;
+        },
+      };
+    }
+
+    const paid = { state: "final", outcome: "success" };
+
+    it.each([
+      ["", false],
+      [", also after a restart", true],
+    ])("waits with nothing signed or held, then pays once%s", async (_label, restarts) => {
+      const order = await purchase(["unreadable", "unreadable"]);
+      await order.start();
+
+      for (let pass = 0; pass < 2; pass += 1) {
+        expect(await order.next()).toMatchObject({
+          state: "pending-retry", reasonCode: "wallet-spend-balance-unavailable",
+        });
+        if (restarts) await order.restart();
+      }
+      expect(order.signed).toEqual([]);
+      expect(await order.wallet.inspect()).toMatchObject({ retainedReservations: 0 });
+
+      expect(await order.next()).toMatchObject(paid);
+      expect(order.sent).toEqual([FIRST_TRANSFER]);
+    });
+
+    it("waits when the wallet authority does not answer before signing", async () => {
+      const order = await purchase([]);
+      vi.spyOn(order.wallet, "reserve").mockRejectedValueOnce(new Error("authority unreachable"));
+      await order.start();
+
+      expect(await order.next()).toMatchObject({
+        state: "pending-retry", reasonCode: "wallet-spend-authority-unavailable",
+      });
+      expect(order.signed).toEqual([]);
+      expect(await order.next()).toMatchObject(paid);
+      expect(order.sent).toEqual([FIRST_TRANSFER]);
+    });
+
+    it("ends the purchase when the balance was read and is too low", async () => {
+      const order = await purchase(["too-low"]);
+      await order.start();
+
+      expect(await order.next()).toMatchObject({
+        state: "operator-action", reasonCode: "wallet-spend-insufficient-reserve",
+      });
+      expect(order.signed).toEqual([]);
+    });
+
+    it("is not asked for the balance again once it is held, so a later unreadable one does not stop it", async () => {
+      const reads: BalanceRead[] = ["ok", "unreadable"];
+      const order = await purchase(reads);
+      await order.start();
+
+      expect(await order.next()).toMatchObject(paid);
+      expect(order.signed).toEqual([FIRST_TRANSFER]);
+      expect(reads).toEqual(["unreadable"]);
+    });
   });
 
   it("keeps a reserved row fail-closed when beginEffect acknowledgement fails", async () => {
@@ -1476,6 +1624,7 @@ describe("native DEM buyer payment track", () => {
       reconcile: () => ({ status: "operator-action",
         reasonCode: "pay-dem-prepared-transfer-checkpoint-missing" }),
       publishNotice: vi.fn(),
+      retryDelayMs: 60_000, // the first order is not due again while the second one runs
     });
     const coordinator = createFixedPricePayDemBuyerCoordinator({
       store: database.createPayDemCoordinatorStore("buyer"),
@@ -1501,36 +1650,16 @@ describe("native DEM buyer payment track", () => {
     await coordinator.runPending({ limit: 2 });
     expect(broadcasts).toBe(0);
     expect((await coordinator.getOrderStatus(secondJobId))?.tracks.payment).toMatchObject({
-      state: "operator-action",
+      state: "pending-retry",
       reasonCode: "wallet-spend-concurrency-limit",
     });
     expect(authenticateRecovery).not.toHaveBeenCalled();
   });
 
   it.each([
-    {
-      name: "generated SDK rail leaves no wallet reservation when preparation fails",
-      sdkDefaultRail: true,
-      expectedRevision: 0,
-      expectedActiveEffects: 0,
-      expectedPreparationCalls: 2,
-      expectedSecondState: "indeterminate",
-    },
-    {
-      name: "custom rail retains wallet ambiguity when preparation fails",
-      sdkDefaultRail: false,
-      expectedRevision: 1,
-      expectedActiveEffects: 1,
-      expectedPreparationCalls: 1,
-      expectedSecondState: "operator-action",
-    },
-  ])("$name", async ({
-    sdkDefaultRail,
-    expectedRevision,
-    expectedActiveEffects,
-    expectedPreparationCalls,
-    expectedSecondState,
-  }) => {
+    { name: "generated SDK rail retains its wallet hold when preparation fails", sdkDefaultRail: true },
+    { name: "custom rail retains wallet ambiguity when preparation fails", sdkDefaultRail: false },
+  ])("$name", async ({ sdkDefaultRail }) => {
     const database = await open(join(root(), "buyer.sqlite"));
     const secondJobId = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
     const secondOrder: FixedPricePayDemOrderInput = {
@@ -1598,6 +1727,7 @@ describe("native DEM buyer payment track", () => {
       }),
       reconcile: () => ({ status: "indeterminate", reasonCode: "not-required" }),
       publishNotice,
+      retryDelayMs: 60_000, // the first order is not due again while the second one runs
     });
     const coordinator = createFixedPricePayDemBuyerCoordinator({
       store: database.createPayDemCoordinatorStore("buyer"),
@@ -1608,26 +1738,24 @@ describe("native DEM buyer payment track", () => {
     await coordinator.startOrder(ORDER);
     await coordinator.runPending({ limit: 2 });
 
-    expect(events).toEqual(sdkDefaultRail
-      ? ["rail-preparation-started"]
-      : ["wallet-reserved", "rail-preparation-started"]);
+    expect(events).toEqual(["wallet-reserved", "rail-preparation-started"]);
     expect(prepareTransfer).toHaveBeenCalledOnce();
     expect(broadcasts).toBe(0);
     expect(publishNotice).not.toHaveBeenCalled();
     expect((await coordinator.getOrderStatus(JOB_ID))?.tracks.payment)
       .toMatchObject({ state: "indeterminate" });
     expect(await walletSpendAuthority.inspect()).toMatchObject({
-      revision: expectedRevision,
-      activeEffects: expectedActiveEffects,
+      revision: 1,
+      activeEffects: 1,
       assets: [{ cumulativeSettledDebit: "0" }],
     });
     await coordinator.startOrder(secondOrder);
     await coordinator.runPending({ limit: 2 });
 
-    expect(prepareTransfer).toHaveBeenCalledTimes(expectedPreparationCalls);
+    expect(prepareTransfer).toHaveBeenCalledOnce();
     expect(broadcasts).toBe(0);
     expect((await coordinator.getOrderStatus(secondJobId))?.tracks.payment)
-      .toMatchObject({ state: expectedSecondState });
+      .toMatchObject({ state: "pending-retry" });
   });
 
   it("rejects custom rail success that never invokes the pre-broadcast fence", async () => {
@@ -2340,7 +2468,7 @@ describe("native DEM buyer payment track", () => {
       getTxByHash: async () => ({
         hash: TX_HASH, status: "confirmed", blockNumber: 42,
         content: {
-          type: "native", nonce: String(recordNonce), from: PAYER, to: PAYEE,
+          type: "native", nonce: String(recordNonce), from: PAYER, from_ed25519_address: PAYER, to: PAYEE,
           amount: payment.amountOs,
           data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
         },
@@ -2377,6 +2505,32 @@ describe("native DEM buyer payment track", () => {
       await expect(claim.permit.settle(exact)).rejects.toThrow(/authentication failed/);
       expect(await wallet.inspect()).toEqual(before);
     }
+  });
+
+  it.each([
+    { shown: "1500000000", accepted: true },
+    { shown: "1500000001", accepted: false },
+    { shown: "2000000001", claimedFeeOs: "1000000001", accepted: false },
+    { shown: undefined, accepted: false },
+  ])("a transfer saved without its fee settles at the executed debit only: record shows $shown, accepted $accepted", async ({
+    shown, claimedFeeOs = "500000000", accepted,
+  }) => {
+    const payment = recoveryPayment();
+    const authenticateRecovery = createDacsPayDemWalletSpendRecoveryAuthenticatorV1({
+      database: recoveryEvidenceDatabase(payment, true, 7, false),
+      observeDemosTransfer: async () => ({
+        status: "included", execution: "executed", nonce: 7, txHash: TX_HASH, payer: PAYER, payee: PAYEE,
+        amountOs: payment.amountOs, blockNumber: 42, includedAt: 1_780_000_000_000,
+        ...(shown === undefined ? {} : { totalDebitOs: shown }),
+      }),
+    });
+    await expect(authenticateRecovery(recoveryReservation(payment), {
+      disposition: "settled", evidenceHash: TX_HASH,
+      debits: [
+        { asset: "DEM", purpose: "service", amount: payment.amountOs },
+        { asset: "DEM", purpose: "network-fee", amount: claimedFeeOs },
+      ],
+    })).resolves.toBe(accepted);
   });
 
   it("captures DEM recovery capabilities once with their original receivers", async () => {
