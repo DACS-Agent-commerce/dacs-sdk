@@ -23,7 +23,7 @@ const { record, ownLocal, shared } = await import('./helpers/chain-identity-fixt
 const { queuedOwner } = await import('./helpers/queued-owner.mjs');
 const { deferred, jsonResponse, MIB, ok, sizedReply } = await import('./helpers/source-read-world.mjs');
 const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
-const { nodeStorageAnswer, nodeTransactionAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
+const { nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
 
 // Reuse the retained, signed public CREATE unchanged. The counterparty's
 // endpoint is in its signed metadata; each reader owns a different endpoint.
@@ -39,7 +39,7 @@ function adapterAt(t, endpoint, pinChange = {}) {
     fetchImpl: async (_url, options) => {
       const body = options.body ? JSON.parse(options.body) : null, call = body?.params[0];
       const responses = { getBlockByNumber: call?.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: pins.chainIdentity } : block,
-        searchStoragePrograms: [{ storageAddress: op.storageAddress, programName: op.programName }], getTxByHash: tx,
+        searchStoragePrograms: [{ storageAddress: op.storageAddress, programName: op.programName }], getTxByHash: tx, getTransactionStatus: nodeInclusionAnswer(tx),
         getNetworkInfo: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } } };
       if (body) assert.ok(Object.hasOwn(responses, call.message), 'only bounded source reads are allowed');
       return new Response(JSON.stringify(body ? { result: 200, response: responses[call.message] } : native), { headers: { 'content-type': 'application/json' } });

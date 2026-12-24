@@ -26,8 +26,13 @@ import {
   rawPublicKey,
 } from "../../src/crypto/index.js";
 import { DEMOS_CCI_RESPONSE_LIMITS } from "../../src/identity/index.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
 const RPC = "https://node2.demos.sh";
+// The wallet whose stand-ins sign their transactions for real, over the bare hash the approved network asks for.
+const SIGNER = createTestEd25519Signer();
 const searchReply = (response: unknown) =>
   new Response(JSON.stringify({ result: 200, response }));
 const makeAdapter = (
@@ -881,7 +886,7 @@ describe("DemosAdapter", () => {
     const adapter = makeAdapter();
     await adapter.initialize();
     Object.assign(adapter, { connected: true });
-    const owner = "0xWriter";
+    const owner = SIGNER.address;
     const name = "listing-v1";
     const value = { serviceId: "svc", signature: "sig" };
     const address = StorageProgram.deriveStorageAddress(owner, name, 1, "");
@@ -899,6 +904,7 @@ describe("DemosAdapter", () => {
       state: "included",
       blockNumber: 42,
     } as never);
+    fundDemosWallet(adapter.raw);
     vi.spyOn(adapter.raw, "getTxByHash").mockResolvedValue({
       status: "confirmed",
       hash: "tx-create",
@@ -931,6 +937,7 @@ describe("DemosAdapter", () => {
             nonce: 1,
             data: ["storageProgram", write],
           },
+          signature: SIGNER.signHash("tx-create"),
         } as never;
       },
     );
@@ -938,7 +945,7 @@ describe("DemosAdapter", () => {
       async (payload: unknown) => payload as never,
     );
     vi.spyOn(adapter.raw, "broadcastAndWait").mockResolvedValue({
-      broadcast: { response: { hash: "tx-create" } },
+      broadcast: nodeBroadcastAnswer("tx-create"),
       status: { state: "included", blockNumber: 42 },
     } as never);
     const progress: Array<{ state: string; timings: { elapsedMs: number } }> = [];
@@ -981,7 +988,7 @@ describe("DemosAdapter", () => {
       makeAdapter(sharedJournal),
       makeAdapter(sharedJournal),
     ];
-    const owner = "ab".repeat(32);
+    const owner = SIGNER.address;
     const name = "listing-v1";
     const address = StorageProgram.deriveStorageAddress(owner, name, 1, "");
     let winner: Record<string, unknown> | null = null;
@@ -998,10 +1005,7 @@ describe("DemosAdapter", () => {
       ).content.data[1].data;
       if (!winner) {
         winner = candidate;
-        return {
-          broadcast: { response: { hash: "tx-winner" } },
-          status: { state: "included" as const },
-        };
+        return nodeBroadcastAnswer("tx-winner");
       }
       throw new Error("nonce already consumed by concurrent publisher");
     };
@@ -1032,6 +1036,7 @@ describe("DemosAdapter", () => {
         state: "included",
         blockNumber: 42,
       } as never);
+      fundDemosWallet(adapter.raw);
       vi.spyOn(adapter.raw, "getTxByHash").mockResolvedValue({
         status: "confirmed",
         hash: "tx-winner",
@@ -1056,6 +1061,7 @@ describe("DemosAdapter", () => {
               nonce: 1,
               data: ["storageProgram", write],
             },
+            signature: SIGNER.signHash("tx-winner"),
           } as never;
         },
       );

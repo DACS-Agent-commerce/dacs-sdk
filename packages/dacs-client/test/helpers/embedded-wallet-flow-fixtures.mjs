@@ -348,7 +348,7 @@ export async function startSdkChainFixture({ postFork = true } = {}) {
       if (call?.extra === 'broadcastTx') {
         const tx = call.data?.response?.data?.transaction;
         record.broadcastAttempts.push(tx?.hash ?? null);
-        if (tx?.hash && txs.has(tx.hash)) return send(res, 200, envelope({ message: 'SIMULATED: already included', txHash: tx.hash }));
+        if (tx?.hash && txs.has(tx.hash)) return send(res, 200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: blocks.length + 1, lastBlockNumber: blocks.length, published: true, hash: tx.hash, disposition: 'mempool' } });
         const problem = checkSigned(tx);
         if (problem) {
           record.rejections.push(problem);
@@ -356,7 +356,7 @@ export async function startSdkChainFixture({ postFork = true } = {}) {
         }
         apply(tx);
         if (faults.broadcastMode === 'apply-then-503') return send(res, 503, { error: 'simulated: response lost after the write was applied' });
-        return send(res, 200, envelope({ message: 'SIMULATED fixture: broadcast accepted', txHash: tx.hash }));
+        return send(res, 200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: blocks.length + 1, lastBlockNumber: blocks.length, published: true, hash: tx.hash, disposition: 'mempool' } });
       }
       return send(res, 200, { result: 400, response: 'unknown execute extra' });
     }

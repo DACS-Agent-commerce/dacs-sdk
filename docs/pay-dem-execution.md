@@ -3,6 +3,11 @@
 A Demos node can report a transaction `included` in its status index while its
 transaction record says the transaction `failed`, for example with
 `TX_NONCE_INVALID_LOW` (#338). Inclusion alone therefore is not settlement.
+A node that reports `resultCommittedInBlock` gives `null` there until the next
+block has recorded the network's result, and then that block's number. While it
+is `null`, or when the block numbers do not fit together, the rail asks again and
+the seller's observer leaves the payment `pending` or `unavailable`; neither
+counts the payment as failed. A node without the field is read at the inclusion.
 After the status index reports `included`, `createPayDemRail().settle()` reads
 the node's transaction record for the retained signed hash using one bounded
 read-only `getTxByHash` RPC request per poll (64 KiB limit and a request
@@ -67,11 +72,18 @@ there stops the broadcast but does not prove that the transfer will not execute.
 With a maximum set, a signed transfer whose debit cannot be read is refused before
 the save.
 
-Until the node's record shows that transfer as executed or failed, no rail of the
-process signs another transfer for the same payer and node URL. The rail reads the
-record once the node gives the transfer's status as included or failed, with its
-block. A failed status frees the payer only when the record binds this transfer
-and says failed too. The next `settle`
+One case is different. When the connection for the confirmation was never made,
+because the node refused it or its host name did not resolve, the node got no byte
+of the transfer. The error then says that the transfer was not sent. That payment
+still stays held in the settlement store and is not signed again, but the payer's
+other payments can go on. A reset, a timeout, an answer of a proxy or an error
+without that cause does not count as this case.
+
+Until the node's record shows a transfer that may have been sent as executed or
+failed, no rail of the process signs another one for the same payer and node URL.
+The rail reads the record once the node gives the transfer's status as included or
+failed, with its block. A failed status frees the payer only when the record binds
+this transfer and says failed too. The next `settle`
 looks the transfer up first and, without a clear result, throws a transient error
 that names the hash; nothing is signed. The rail keeps this in memory only. After
 a restart it is not known, so a direct caller must check its own journal before it

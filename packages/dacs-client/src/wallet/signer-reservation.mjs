@@ -34,7 +34,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { verifyDemosSignature } from '../signatures.mjs';
+import { assertNoCallerSignatureDomain, savedSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 
 const FORMAT = 'dacs-signer-reservation/v3';
@@ -83,16 +83,18 @@ export async function releaseAbandonedJournalLocks({ journal, stateOwnership } =
 }
 
 // The signed projection must be the transaction this signer signed for this nonce: its hash is the digest of its content
-// and its Ed25519 signature over that hash verifies against the signer's key.
+// and its Ed25519 signature verifies against the signer's key under the kept signature domain (bare hash when absent).
 function validateSigned(signed, signer, nonce) {
   check(isHex64(signed?.txHash) && isHex64(signed.inputDigest) && isText(signed.projectionText, MAX_TEXT_BYTES), 'invalid signed projection');
+  let domain;
+  try { domain = signatureDomainFromSavedRecord(signed.signatureDomain); } catch (cause) { fail('signer_reservation_invalid', cause); }
   let projection;
   try { projection = JSON.parse(signed.projectionText); } catch (cause) { fail('signer_reservation_invalid', cause); }
   check(projection?.hash === signed.txHash && projection.content?.from === signer && projection.content.nonce === nonce, 'signed fields mismatch');
   check(sha256Hex(JSON.stringify(projection.content)) === signed.txHash, 'transaction hash mismatch');
   const { signature } = projection;
   check(signature?.type === 'ed25519' && typeof signature.data === 'string' && SIGNATURE_DATA.test(signature.data)
-    && verifyDemosSignature({ address: signer, message: signed.txHash, signature: signature.data }), 'transaction signature invalid');
+    && verifyTransactionSignature({ address: signer, hash: signed.txHash, signature: signature.data, domain }), 'transaction signature invalid');
 }
 
 /**
@@ -220,17 +222,23 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     return record;
   }
   /**
-   * Stores the exact signed projection `{txHash, projectionText, inputDigest}` in one write and returns the reservation
-   * holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, and a projection whose
-   * hash, signer, nonce or Ed25519 signature do not match. Refuses `signer_retirement_unfinished` for a reservation whose
-   * retirement settled the approval released but did not commit.
+   * Stores the exact signed projection `{txHash, projectionText, inputDigest, signatureDomain?}` in one write and returns
+   * the reservation holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, an unverified
+   * signatureDomain, and a projection whose hash, signer, nonce or Ed25519 signature do not match. Refuses
+   * `signer_retirement_unfinished` for a reservation whose retirement settled the approval released but did not commit.
    */
-  async function bindSigned(reservation, { txHash, projectionText, inputDigest } = {}) {
+  async function bindSigned(reservation, input = {}) {
+    assertNoCallerSignatureDomain(input);
+    const { txHash, projectionText, inputDigest, signatureDomain } = input;
     return update(reservation, ({ signer, revision, active }) => {
       check(active.signed === null, 'signed bytes already bound');
       if (unfinishedRetirements.get(signer) === active.attemptId) fail('signer_retirement_unfinished', 'the approval was released and the retirement is not committed');
       check(active.approvalId !== null || (active.approvalIntent !== null && manualApprovals.get(signer) === revision), 'approval required before signed binding');
-      const signed = { txHash, inputDigest, projectionText };
+      let keptDomain;
+      if (signatureDomain !== undefined) {
+        try { keptDomain = savedSignatureDomain(signatureDomain); } catch (cause) { fail('signer_reservation_invalid', cause); }
+      }
+      const signed = keptDomain === undefined ? { txHash, inputDigest, projectionText } : { txHash, inputDigest, projectionText, signatureDomain: keptDomain };
       validateSigned(signed, signer, active.nonce);
       return { ...active, signed };
     });

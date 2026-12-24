@@ -15,6 +15,8 @@ import {
   type PayDemSettlementRecoveryContext,
 } from "../../../src/rails/payDem.js";
 import type { SettleRequest } from "../../../src/rails/settlementTypes.js";
+import { createTestEd25519Signer } from "../../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits, type NativeSendEdit } from "../../support/payDemEdits.js";
 
 // A pay-dem payment over the real rail, bridge and settlement store, with only
@@ -23,7 +25,8 @@ import { nativeSendEdits, type NativeSendEdit } from "../../support/payDemEdits.
 // module mocks the Demos SDK with `MockDemos` and calls `resetRetainedHarness`
 // before each test and `restoreRetainedHarness` after it.
 
-export const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+export const PAYER = SIGNER.address;
 export const PAYEE = `0x${"cd".repeat(32)}`;
 export const NONCE = 7;
 export const BLOCK = 42;
@@ -59,7 +62,8 @@ export class MockDemos {
   readonly connectWallet = demosSdk.connectWallet;
   readonly getNetworkInfo = demosSdk.getNetworkInfo;
   readonly getTxByHash = demosSdk.getTxByHash;
-  readonly nodeCall = demosSdk.nodeCall;
+  readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+    message === "getNetworkInfo" ? demosSdk.getNetworkInfo() : demosSdk.nodeCall(message, args);
   readonly transfer = demosSdk.transfer;
   readonly waitForNonce = demosSdk.waitForNonce;
 
@@ -112,15 +116,26 @@ export function resetRetainedHarness() {
   }));
   demosSdk.connect.mockResolvedValue(undefined);
   demosSdk.connectWallet.mockResolvedValue(undefined);
-  demosSdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: true } } });
+  demosSdk.getNetworkInfo.mockResolvedValue({
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
+  });
   demosSdk.waitForNonce.mockResolvedValue(undefined);
   demosSdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => {
     signed += 1;
+    const hash = hashOf(signed);
     const content = {
       nonce: NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
       data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
     };
-    return { hash: hashOf(signed), content: { ...content, gcr_edits: sendEdits(content) } };
+    return {
+      hash,
+      content: { ...content, gcr_edits: sendEdits(content) },
+      signature: SIGNER.signHash(hash),
+    };
   });
   demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => {
     const { gcr_edits: signedEdits, ...content } = input.content;
@@ -135,7 +150,7 @@ export function resetRetainedHarness() {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "confirmed", transaction, blockNumber: BLOCK });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   demosSdk.nodeCall.mockImplementation(async (_message: string, args: { hash: string }) => {
     const record = node.get(args.hash);
@@ -304,7 +319,7 @@ export const recordFailedSends = () => {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "failed", transaction, blockNumber: BLOCK });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   statusIncluded();
 };

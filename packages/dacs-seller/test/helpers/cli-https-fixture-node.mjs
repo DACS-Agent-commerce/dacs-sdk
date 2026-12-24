@@ -263,9 +263,10 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       .filter((tx) => tx.content.from === address && tx.content.type === 'storageProgram').reverse().map(executed), page)),
     getTransactionStatus: ({ hash }, scripted) => {
       if (!node.applied.has(hash)) return scripted();
-      const blockNumber = blockNumberOf(hash), checkedThroughBlock = node.applied.size;
+      const blockNumber = blockNumberOf(hash);
       if (!purchaseNode) return rpc({ state: 'included', blockNumber });
-      return rpc({ state: 'included', blockNumber, resultCommittedInBlock: blockNumber < checkedThroughBlock ? blockNumber + 1 : null, checkedThroughBlock });
+      // The chain goes on without a transaction: an empty block follows the last one and has recorded its result.
+      return rpc({ state: 'included', blockNumber, resultCommittedInBlock: blockNumber + 1, checkedThroughBlock: node.applied.size + 1 });
     },
     searchStoragePrograms: (data, scripted) => data?.options?.exactMatch === false ? historyPage(data) : scripted(),
     getAddressInfo: ({ address }) => rpc({ balance: String(balances.get(address) ?? 0n) }),

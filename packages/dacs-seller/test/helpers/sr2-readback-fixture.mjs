@@ -1,6 +1,7 @@
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_CHAIN_IDENTITY as identity } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
+import { nodeInclusionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { seller, NOW, JOB } from './protocol-fixture.mjs';
 
 export function readbackFixture(options = {}) {
@@ -22,7 +23,7 @@ export function readbackFixture(options = {}) {
   const native = { success: true, storageAddress: nativeAddress, owner: seller.address, programName, data: structuredClone(artifact), metadata: structuredClone(signed.content.data[1].metadata), createdByTx: signed.hash, interactionTxs: [signed.hash] };
   const block = { number: 1, status: 'confirmed', hash: sha256Hex('TEST SR2 block'), content: { timestamp: observedAt / 1000, ordered_transactions: [signed.hash] }, validation_data: { simulated: true, chainIdentity: identity } };
   // The node's getNetworkInfo answer: the signature-domain fork is inactive unless a test sets `networkInfo`.
-  const networkInfo = Object.hasOwn(options, 'networkInfo') ? options.networkInfo : { forks: { osDenomination: { activated: true } } };
+  const networkInfo = Object.hasOwn(options, 'networkInfo') ? options.networkInfo : { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } };
   const state = { signed, tx, native, block, networkInfo, rows: [{ programName, storageAddress: nativeAddress }], calls: [] };
   const fetchImpl = async (url, init) => {
     const path = new URL(url).pathname;
@@ -32,7 +33,8 @@ export function readbackFixture(options = {}) {
     if (path.startsWith('/storage-program/')) response = state.native;
     else {
       const { message, data } = JSON.parse(init.body).params[0];
-      const values = { getTxByHash: state.tx, searchStoragePrograms: state.rows, getAddressNonce: 0, getNetworkInfo: state.networkInfo };
+      // `state.status`, when a test sets it, is the node's transaction status.
+      const values = { getTxByHash: state.tx, getTransactionStatus: state.status ?? nodeInclusionAnswer(state.tx), searchStoragePrograms: state.rows, getAddressNonce: 0, getNetworkInfo: state.networkInfo };
       response = { result: 200, response: message === 'getBlockByNumber' ? data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: identity } : state.block : values[message] };
     }
     return new Response(JSON.stringify(response), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });

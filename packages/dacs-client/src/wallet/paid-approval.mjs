@@ -6,6 +6,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
+import { OS_DENOMINATION_REQUIRED, assertCanonicalOsSignedContent, requireOsDenominationActive } from '../dacs/os-denomination.mjs';
+import { sameSignatureDomain, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../dacs/transaction-signature-domain.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -70,6 +72,19 @@ async function nodeValue(transport, message, data, accept) {
   return answer.response;
 }
 
+async function readActiveSignatureDomain(transport) {
+  const info = await requireOsDenominationActive(async () => {
+    const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+    if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
+    return answer.response;
+  }, { errorFactory: (message, cause) => new OperationError(OS_DENOMINATION_REQUIRED, message, undefined, cause === undefined ? undefined : { cause }) });
+  try {
+    return signatureDomainFromNetworkInfo(info);
+  } catch (cause) {
+    throw new OperationError('signature_domain_malformed', cause.message, undefined, { cause });
+  }
+}
+
 // The retained rows of the wallet's lanes, read under their locks with no claim or write: a native row must be finished, and for a CREATE
 // the selected anchor journal's row must hold an accepted broadcast. The native lock is released before the anchor lock is taken.
 async function refuseUncertainLanes({ transport, anchorJournal, address, create }) {
@@ -116,13 +131,14 @@ function refuseUnreadableSend(transaction) {
  * transfer_unreadable, paid_approval_required (no permit or an unknown one), paid_approval_used, paid_approval_mismatch (another view, another request), invalid_params
  * (another option member, a request that is not bounded plain JSON). An entered request spends the permit, whatever its outcome. Other methods pass to `send`.
  *
- * The provider calls `approvalCheck(callback)` where it would ask the host to approve a write: inside an entered request it returns true after it
- * compares the callback with the approved content and consumes the permit; with no entered request it returns undefined for any other method. It
- * throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used | paid_approval_required for a `sendTransaction` with no entered request).
- * `signedContentCheck(content, debit)` runs synchronously before the inner transaction signature: it returns `debit` plus the approved pass ceiling as
- * `requiredCeilingOs` when `content` is exactly the prepared Demos content and the callback consumed this request's permit, and throws
- * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, (paid_approval_used) for a CREATE `closeKeyCall` closed, or
- * (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
+ * The provider calls `approvalCheck(callback, networkInfo)` where it would ask the host to approve a write: inside an entered request it returns true after it
+ * compares the callback with the approved content (and, when `networkInfo` is given, its signature domain with the approved one) and consumes the permit;
+ * with no entered request it returns undefined for any other method. It throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used |
+ * paid_approval_required for a `sendTransaction` with no entered request). `signedContentCheck(content, debit, signed)` runs synchronously before the inner
+ * transaction signature: it returns `debit` plus the approved pass ceiling as `requiredCeilingOs` when `content` is exactly the prepared Demos content,
+ * the callback consumed this request's permit, and (when `signed` is given) `signed.message` matches the approved signature domain for `signed.hash`;
+ * otherwise it throws EmbeddedWalletError(paid_approval_mismatch, the cause kept), including when the message is in another form than the approved one,
+ * (paid_approval_used) for a CREATE `closeKeyCall` closed, or (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, projectPaidWrite, EmbeddedWalletError }) {
   // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
@@ -144,14 +160,15 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const binding = await transport.observeBinding();
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
-    const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
+    const signatureDomain = await readActiveSignatureDomain(transport);
+    const postFork = true;
     // The SDK reads the head again at signing. A changed height invalidates this exact approval.
     const referenceBlock = await readHead(transport);
     const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(approvalContent(projection.callback, feeCeilingOs, referenceBlock));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, referenceBlock, state: 'prepared' });
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, referenceBlock, signatureDomain, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -188,7 +205,13 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     try { refuseUnreadableSend(request.params?.[0]); record = admitEntry(viewToken, request, options); } catch (error) { return refusalEnvelope(error); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
-    try { return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical))); } finally { record.state = 'consumed'; }
+    try {
+      let currentDomain;
+      // A domain that cannot be read cannot be the approved one. Nothing was signed yet.
+      try { currentDomain = await readActiveSignatureDomain(transport); } catch (error) { return refusalEnvelope(error.code === OS_DENOMINATION_REQUIRED ? error : refusePaid('paid_approval_mismatch', error)); }
+      if (!sameSignatureDomain(currentDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'));
+      return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical)));
+    } finally { record.state = 'consumed'; }
   }
   return Object.freeze({
     viewFor(anchorJournal, send) {
@@ -201,7 +224,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
         request: (request, ...options) => enter(viewToken, send, request, options),
       };
     },
-    approvalCheck(callback) {
+    approvalCheck(callback, networkInfo) {
       const record = requestScope.getStore();
       if (!record) {
         if (callback?.method === 'sendTransaction') throw refusePaid('paid_approval_required');
@@ -209,10 +232,16 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       if (record.state !== 'inFlight') throw refusePaid('paid_approval_used');
       if (canonicalOrNull(approvalContent(callback, record.feeCeilingOs, record.referenceBlock)) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
+      if (networkInfo !== undefined) {
+        let providerDomain;
+        try { providerDomain = signatureDomainFromNetworkInfo(networkInfo); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
+        if (!sameSignatureDomain(providerDomain, record.signatureDomain)) throw refusePaid('paid_approval_mismatch');
+      }
       record.state = 'consumed';
       return true;
     },
-    signedContentCheck(content, debit) {
+    signedContentCheck(content, debit, signed) {
+      assertCanonicalOsSignedContent(content, { errorFactory: (message, cause) => new EmbeddedWalletError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? {} : { cause }) });
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
       if (calls.closed.has(content.to)) throw refusePaid('paid_approval_used');
@@ -220,6 +249,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       let signedCanonical;
       try { signedCanonical = strictPaidJson(content); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
       if (signedCanonical !== record.signedCanonical) throw refusePaid('paid_approval_mismatch', new Error('the finalized Demos content differs from the prepared content'));
+      if (signed !== undefined) {
+        const expectedMessage = transactionSignatureMessage(record.signatureDomain, signed.hash);
+        if (expectedMessage === null || !(signed.message instanceof Uint8Array) || !Buffer.from(signed.message).equals(Buffer.from(expectedMessage, 'utf8'))) {
+          throw refusePaid('paid_approval_mismatch', new Error('the signed transaction message differs from the approved signature domain'));
+        }
+      }
       if (record.createLimit !== undefined) {
         // The purchase already reserved maximum storage. The finalized CREATE matches the approved edits above.
         const fees = signedGasAndFeesOs(content.transaction_fee);
@@ -228,6 +263,8 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
+    // The refusal of a transaction whose content is unchanged and whose signature form is not the one in force.
+    refuseForm: cause => refusePaid('paid_approval_mismatch', cause),
     keyCallStarts(content) { calls.called.add(content.to); },
   });
 }

@@ -8,7 +8,7 @@ import test from 'node:test';
 
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
-const { jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
+const { jsonResponse } = await import('./helpers/seller-node-wallet-world.mjs');
 const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
@@ -40,7 +40,7 @@ async function stoppedResend(t, name, stop) {
   };
   const reply = (row) => {
     const call = row.body?.params?.[0], sent = call?.extra === 'broadcastTx' ? call.data?.response?.data?.transaction : undefined;
-    if (hash === null && sent?.content?.data?.[1]?.metadata?.logicalAddress === address) { hash = sent.hash; lost = true; return jsonResponse(ok({ hash })); }
+    if (hash === null && sent?.content?.data?.[1]?.metadata?.logicalAddress === address) { hash = sent.hash; lost = true; return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } }); }
     if (sent?.hash === hash) lost = false;
     if (!lost) return undefined;
     if (call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(FIRST_BLOCK);

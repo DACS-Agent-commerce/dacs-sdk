@@ -5,8 +5,14 @@
 // the signed bytes, so its value counts only when the content rebuilt with it has the transaction hash and the sender's
 // signature over that hash verifies.
 import { sha256Hex } from "../canonical/index.js";
-import { ed25519Verify, publicKeyFromRaw } from "../crypto/ed25519Verify.js";
+import {
+  demosCurrentSignedMessage,
+  demosSignedBy,
+  demosSignedMessage,
+} from "../crypto/demosTransactionSignature.js";
 import { isRecord } from "../internal/isRecord.js";
+
+export { demosCurrentSignedMessage, demosSignedMessage };
 
 /**
  * The member orders transactions are signed in. The hash covers `JSON.stringify(content)`, so the order is part of it.
@@ -27,8 +33,6 @@ const SIGNED_MEMBER_ORDERS: readonly (readonly string[])[] = [
   ["amount", "chainIdentity", "data", "from", "from_ed25519_address", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "gcr_edits"],
 ];
 const DECIMAL_TEXT = /^(?:0|[1-9][0-9]*)$/;
-const ADDRESS = /^0x([0-9a-f]{64})$/i;
-const ED25519_SIGNATURE = /^(?:0x)?([0-9a-f]{128})$/i;
 
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const signedCount = (value: unknown): unknown =>
@@ -97,27 +101,6 @@ export function rebuildDemosSignedTransaction({
   return null;
 }
 
-function signedBy(sender: string, message: string, signature: unknown): boolean {
-  if (!isRecord(signature) || signature.type !== "ed25519" || typeof signature.data !== "string") return false;
-  const key = ADDRESS.exec(sender)?.[1];
-  const bytes = ED25519_SIGNATURE.exec(signature.data)?.[1];
-  return key !== undefined && bytes !== undefined &&
-    ed25519Verify(Buffer.from(message, "utf8"), Buffer.from(bytes, "hex"), publicKeyFromRaw(Buffer.from(key, "hex")));
-}
-
-/**
- * What the signature over the transaction `hash` in block `blockNumber` covers, by the node's `getNetworkInfo` answer: the
- * hash itself, or `demos-tx:v1:<chain id>:<hash>` from the activation height of the signature domain on. Null when the
- * answer does not say.
- */
-export function demosSignedMessage(networkInfo: unknown, hash: string, blockNumber: unknown): string | null {
-  const domain = isRecord(networkInfo) && isRecord(networkInfo.forks) ? networkInfo.forks.signatureDomain : undefined;
-  if (!isRecord(networkInfo) || !isRecord(domain) || typeof domain.activated !== "boolean") return null;
-  if (!domain.activated) return hash;
-  if (!isCount(networkInfo.chainId) || !isCount(domain.activationHeight) || !isCount(blockNumber)) return null;
-  return blockNumber < domain.activationHeight ? hash : `demos-tx:v1:${networkInfo.chainId}:${hash}`;
-}
-
 /** What `withSignedReferenceBlock` reads. */
 export interface DemosReferenceBlockInput {
   /** The transaction hash the caller expects, never one taken from the answer. */
@@ -161,5 +144,5 @@ export async function withSignedReferenceBlock({
   const completed = { ...content, reference_block: beside };
   if (rebuildSignedContent(hash, completed, signedContent) === null) return content;
   const message = await signedMessage();
-  return message !== null && signedBy(sender, message, transaction.signature) ? completed : content;
+  return message !== null && demosSignedBy(sender, message, transaction.signature) ? completed : content;
 }

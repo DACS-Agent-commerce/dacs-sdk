@@ -92,7 +92,7 @@
 //    includes it. It never supersedes a CREATE by itself; it only lets a
 //    bare-hash CREATE be replaced once the signature-domain fork is active (below).
 //  - readNetworkInfo({ signal }) -> the configured node's getNetworkInfo answer
-//    ({ forks: { osDenomination, signatureDomain?: { activated, activationHeight } }, chainId }).
+//    ({ forks: { osDenomination, signatureDomain: { activated, activationHeight } }, chainId }).
 //    It is read on every call, before anything is signed, sent or decided, and
 //    every new CREATE, and every kept CREATE that may still be sent, is checked
 //    against the domain it selects. A read that fails, times

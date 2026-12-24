@@ -12,7 +12,7 @@ import { listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { createNodeTransportOwner } from '@kynesyslabs/dacs-client/node-wallet';
 import { installNoNetworkTrap } from './helpers/no-network-trap.mjs';
-import { nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const networkTrap = installNoNetworkTrap();
 const lookups = [];
@@ -81,7 +81,7 @@ function scriptedNode(published) {
         : new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
     }
     if (message === 'getBlockByNumber') return reply(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: CHAIN, content: {} } : published.block, node.headers);
-    const answers = { getTxByHash: published.tx, searchStoragePrograms: published.rows, getNetworkInfo: published.networkInfo };
+    const answers = { getTxByHash: published.tx, getTransactionStatus: nodeInclusionAnswer(published.tx), searchStoragePrograms: published.rows, getNetworkInfo: published.networkInfo };
     if (!Object.hasOwn(answers, message)) throw new Error(`TEST-unscripted-node-read:${message}`);
     return reply(answers[message], node.headers);
   };
@@ -175,7 +175,7 @@ test('a Listing published on the bound chain reads back with its receipt, and th
   assert.deepEqual({ chainIdentity: result.demosEvidence.chainIdentity, writer: result.demosEvidence.writer }, { chainIdentity: CHAIN, writer: seller.address });
   // The observer reads block zero first; every other request is one of the adapter's reads. Nothing confirms, broadcasts or executes.
   assert.equal(node.calls[0], 'getBlockByNumber');
-  assert.deepEqual([...new Set(node.calls)].sort(), [`GET /storage-program/${published.native.storageAddress}`, 'getBlockByNumber', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms'].sort());
+  assert.deepEqual([...new Set(node.calls)].sort(), [`GET /storage-program/${published.native.storageAddress}`, 'getBlockByNumber', 'getNetworkInfo', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms'].sort());
 
   const hook = new URL('./helpers/import-closure-hook.mjs', import.meta.url).href, target = new URL('../src/devnet-demo/passive-listing-reader.mjs', import.meta.url).href;
   const probe = `import { register } from 'node:module'; import { MessageChannel } from 'node:worker_threads';

@@ -2,7 +2,7 @@
 // with no resend check, the node accepts its broadcast without applying it, and every later readback of its hash reads it as
 // not yet known, so the anchor's one resend of it stays unspent.
 import assert from 'node:assert/strict';
-import { jsonResponse, ok } from './seller-node-wallet-world.mjs';
+import { jsonResponse } from './seller-node-wallet-world.mjs';
 
 // A seeded publish answers well within this many milliseconds: the first status read after the broadcast fails at once, so
 // the transport's inclusion poll ends without waiting.
@@ -38,7 +38,7 @@ export async function seedPendingCreate(world, input) {
     if (seeded && call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(identityBlock(chainIdentity));
     if (call?.extra === 'broadcastTx' && hash === null) {
       hash = call.data.response.data.transaction.hash;
-      return jsonResponse(ok({ hash }));
+      return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } });
     }
     if (hash !== null && call?.data?.hash === hash && call.message === 'getTransactionStatus') {
       const answer = statusReads++ === 0 ? UNAVAILABLE : NOT_YET_KNOWN;
