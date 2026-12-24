@@ -1176,14 +1176,17 @@ export class DemosAdapter implements SubstrateAdapter {
     );
   }
 
-  private readActiveOsDenomination(ctx: AnchorContext): Promise<Record<string, unknown>> {
+  private readActiveOsDenomination(
+    ctx: AnchorContext,
+    stage: "before-sign" | "signed-unsaved" = "before-sign",
+  ): Promise<Record<string, unknown>> {
     return readOsActiveNetworkInfo((message, args) =>
       this.waitFor(
         ctx,
         () => this.#requireDemos().nodeCall(message, args),
         "OS denomination check",
       ),
-    );
+    { stage });
   }
 
   /**
@@ -1245,7 +1248,7 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       checked = await verifyDemosSignedWriteOs(
         signed,
-        () => this.readActiveOsDenomination(ctx),
+        () => this.readActiveOsDenomination(ctx, "signed-unsaved"),
         ceilings,
       );
     } catch (error) {
@@ -1309,11 +1312,7 @@ export class DemosAdapter implements SubstrateAdapter {
     } catch (error) {
       throw this.fail(
         ctx,
-        error instanceof AnchorWaitError
-          ? error.code
-          : error instanceof OsDenominationRequiredError
-            ? OS_DENOMINATION_REQUIRED
-            : "prepare-failed",
+        error instanceof AnchorWaitError ? error.code : "prepare-failed",
         `Demos write ${txRef} may have been sent, but was not broadcast: ` +
           `${error instanceof Error ? error.message : String(error)}. ` +
           "Its journal entry is kept, so the wallet stays blocked until that " +

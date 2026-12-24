@@ -131,7 +131,7 @@ export async function assertDemosConfirmedWriteFee(
   requireConfirmedFee: boolean,
 ): Promise<bigint | undefined> {
   if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
-  await readOsActiveNetworkInfo(nodeCall);
+  await readOsActiveNetworkInfo(nodeCall, { stage: "after-confirm" });
   const confirmedFeeOs = demosOsValidityFee(validity);
   if (confirmedFeeOs === undefined) {
     throw new SubstrateError(

@@ -49,6 +49,7 @@ async function makeWorld(options: {
   networkInfo?: () => Promise<unknown>;
   mutateSigned?: (signed: SignedWrite) => void;
   onSign?: () => void;
+  onConfirm?: () => void;
 } = {}) {
   const journal = createInMemoryDemosWriteJournal();
   const signed: SignedWrite[] = [];
@@ -136,6 +137,7 @@ async function makeWorld(options: {
   };
   raw.tx.confirm = async (tx: SignedWrite) => {
     confirms += 1;
+    options.onConfirm?.();
     return {
       response: {
         data: {
@@ -225,6 +227,7 @@ describe("DemosAdapter requires active OS text denomination before signing stora
         .then(() => undefined, (caught: unknown) => caught);
       expect(error).toBeInstanceOf(AnchorWaitError);
       expect((error as AnchorWaitError).code).toBe("os_denomination_required");
+      expect((error as AnchorWaitError).message).toMatch(/nothing was signed/i);
       expect(w.counts()).toEqual({ signed: 0, confirms: 0, broadcasts: 0 });
       expect(await w.rows()).toEqual([]);
 
@@ -286,8 +289,9 @@ describe("DemosAdapter requires active OS text denomination before signing stora
       .then(() => undefined, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(AnchorWaitError);
     expect((error as AnchorWaitError).code).toBe("os_denomination_required");
-    expect(w.counts().confirms).toBe(0);
-    expect(w.counts().broadcasts).toBe(0);
+    expect((error as AnchorWaitError).message).toMatch(/a transaction was signed and nothing was saved or sent/i);
+    expect((error as AnchorWaitError).message).not.toMatch(/nothing was signed/i);
+    expect(w.counts()).toEqual({ signed: 1, confirms: 0, broadcasts: 0 });
     expect(await w.rows()).toEqual([]);
 
     // Wallet stays free once active again.
@@ -307,9 +311,30 @@ describe("DemosAdapter requires active OS text denomination before signing stora
       .then(() => undefined, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(AnchorWaitError);
     expect((error as AnchorWaitError).code).toBe("os_denomination_required");
-    expect(w.counts().confirms).toBe(0);
-    expect(w.counts().broadcasts).toBe(0);
+    expect((error as AnchorWaitError).message).toMatch(/a transaction was signed and nothing was saved or sent/i);
+    expect((error as AnchorWaitError).message).not.toMatch(/nothing was signed/i);
+    expect(w.counts()).toEqual({ signed: 1, confirms: 0, broadcasts: 0 });
     expect(await w.rows()).toEqual([]);
+  });
+
+  it.each(WRITE_PATHS)("$kind refuses after confirm with prepare-failed, truthful text and kept journal entry when osDenomination flips", async ({ run }) => {
+    let info: unknown = ACTIVE_INFO;
+    const w = await makeWorld({
+      maximumFeeOs: 5n * OS_PER_DEM,
+      networkInfo: async () => info,
+      onConfirm: () => { info = INACTIVE_INFO; },
+    });
+    const error = await run(w.adapter, "flipped-after-confirm")
+      .then(() => undefined, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(AnchorWaitError);
+    expect((error as AnchorWaitError).code).toBe("prepare-failed");
+    expect((error as AnchorWaitError).message).toMatch(/may have been sent/i);
+    expect((error as AnchorWaitError).message).toMatch(/journal entry is kept/i);
+    expect((error as AnchorWaitError).message).not.toMatch(/nothing was signed/i);
+    expect(w.counts()).toEqual({ signed: 1, confirms: 1, broadcasts: 0 });
+    const rows = await w.rows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.stage).toBe("signed");
   });
 
   it("continues already signed, already sent and already confirmed writes by readback with 0 new signatures when inactive", async () => {

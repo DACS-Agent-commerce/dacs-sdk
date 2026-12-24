@@ -250,6 +250,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
       .then(() => undefined, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(DacsError);
     expect((error as DacsError).code).toBe("os_denomination_required");
+    expect((error as DacsError).message).toMatch(/nothing was signed/i);
     expect(sdk.transfer).not.toHaveBeenCalled();
     expect(saved).toHaveLength(0);
     expect(sdk.confirm).not.toHaveBeenCalled();
@@ -329,6 +330,9 @@ describe("pay-dem requires active OS text denomination before signing", () => {
       .then(() => undefined, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(DacsError);
     expect((error as DacsError).code).toBe("os_denomination_required");
+    expect((error as DacsError).message).toMatch(/a transaction was signed and nothing was saved or sent/i);
+    expect((error as DacsError).message).not.toMatch(/nothing was signed/i);
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
     expect(saved).toHaveLength(0);
     expect(sdk.confirm).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
@@ -368,6 +372,9 @@ describe("pay-dem requires active OS text denomination before signing", () => {
         .then(() => undefined, (caught: unknown) => caught);
       expect(error).toBeInstanceOf(DacsError);
       expect((error as DacsError).code).toBe("os_denomination_required");
+      expect((error as DacsError).message).toMatch(/a transaction was signed and nothing was saved or sent/i);
+      expect((error as DacsError).message).not.toMatch(/nothing was signed/i);
+      expect(sdk.transfer).toHaveBeenCalledTimes(1);
       expect(saved).toHaveLength(0);
       expect(sdk.confirm).not.toHaveBeenCalled();
       expect(sdk.broadcast).not.toHaveBeenCalled();

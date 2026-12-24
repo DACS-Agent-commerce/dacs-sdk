@@ -1956,7 +1956,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           );
         }
       }
-      const readActiveOsDenomination = () =>
+      const readActiveOsDenomination = (stage: "before-sign" | "signed-unsaved" = "before-sign") =>
         readOsActiveNetworkInfo(async (message, args) => {
           const reply = await boundedPromise(
             Promise.resolve().then(() => nodeCall(message, args)),
@@ -1970,6 +1970,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         }, {
           snapshot: (value) =>
             snapshotCanonicalJsonRead(value, "pay-dem network information"),
+          stage,
         });
       await readActiveOsDenomination();
       // The transaction is already signed. Demos nodes compare GCR edits via
@@ -2009,7 +2010,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         );
       }
       const signedNonce = signedNonceValue as number;
-      await readActiveOsDenomination();
+      await readActiveOsDenomination("signed-unsaved");
       assertPresentOsTextFields(signedContent);
       const transferBinding = {
         payer: address,

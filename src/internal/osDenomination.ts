@@ -54,6 +54,15 @@ export const isOsDenominationActive = (info: unknown): boolean =>
   isRecord(info.forks.osDenomination) &&
   info.forks.osDenomination.activated === true;
 
+export type OsDenominationStage = "before-sign" | "signed-unsaved" | "after-confirm";
+
+const stageSuffix = (stage: OsDenominationStage): string =>
+  stage === "before-sign"
+    ? "; nothing was signed"
+    : stage === "signed-unsaved"
+      ? "; a transaction was signed and nothing was saved or sent"
+      : "";
+
 /**
  * Throws `os_denomination_required` unless `info` reports `forks.osDenomination.activated === true`.
  * Uses `errorFactory(message, cause)` when supplied so callers keep their own error class.
@@ -63,11 +72,12 @@ export function assertOsDenominationActive<T>(
   {
     errorFactory = defaultError,
     cause,
-  }: { errorFactory?: OsDenominationErrorFactory; cause?: unknown } = {},
+    stage = "before-sign",
+  }: { errorFactory?: OsDenominationErrorFactory; cause?: unknown; stage?: OsDenominationStage } = {},
 ): T {
   if (!isOsDenominationActive(info)) {
     throw errorFactory(
-      "the node does not report the OS denomination fork as active; nothing was signed",
+      `the node does not report the OS denomination fork as active${stageSuffix(stage)}`,
       cause,
     );
   }
@@ -81,18 +91,21 @@ export function assertOsDenominationActive<T>(
  */
 export async function requireOsDenominationActive<T>(
   readNetworkInfo: () => Promise<T> | T,
-  { errorFactory = defaultError }: { errorFactory?: OsDenominationErrorFactory } = {},
+  {
+    errorFactory = defaultError,
+    stage = "before-sign",
+  }: { errorFactory?: OsDenominationErrorFactory; stage?: OsDenominationStage } = {},
 ): Promise<T> {
   let info: T;
   try {
     info = await readNetworkInfo();
   } catch (cause) {
     throw errorFactory(
-      "the node could not confirm that the OS denomination fork is active; nothing was signed",
+      `the node could not confirm that the OS denomination fork is active${stageSuffix(stage)}`,
       cause,
     );
   }
-  return assertOsDenominationActive(info, { errorFactory });
+  return assertOsDenominationActive(info, { errorFactory, stage });
 }
 
 /**
@@ -106,9 +119,11 @@ export async function readOsActiveNetworkInfo(
   {
     errorFactory = defaultError,
     snapshot,
+    stage = "before-sign",
   }: {
     errorFactory?: OsDenominationErrorFactory;
     snapshot?: (value: unknown) => unknown;
+    stage?: OsDenominationStage;
   } = {},
 ): Promise<Record<string, unknown>> {
   let raw: unknown;
@@ -117,16 +132,16 @@ export async function readOsActiveNetworkInfo(
     if (snapshot) raw = snapshot(raw);
   } catch (cause) {
     throw errorFactory(
-      "the node could not confirm that the OS denomination fork is active; nothing was signed",
+      `the node could not confirm that the OS denomination fork is active${stageSuffix(stage)}`,
       cause,
     );
   }
   if (isNodeCallErrorAnswer(raw)) {
     throw errorFactory(
-      "the node could not confirm that the OS denomination fork is active; nothing was signed",
+      `the node could not confirm that the OS denomination fork is active${stageSuffix(stage)}`,
     );
   }
-  return assertOsDenominationActive(raw, { errorFactory }) as Record<string, unknown>;
+  return assertOsDenominationActive(raw, { errorFactory, stage }) as Record<string, unknown>;
 }
 
 /**
@@ -175,14 +190,15 @@ export function assertPresentOsTextFields(
   content: unknown,
   { errorFactory = defaultError }: { errorFactory?: OsDenominationErrorFactory } = {},
 ): void {
+  const afterSign = "a transaction was signed and nothing was saved or sent";
   if (!isRecord(content)) {
     throw errorFactory(
-      "signed transaction amounts, fees and balance edits must be canonical decimal OS text; nothing was sent",
+      `signed transaction amounts, fees and balance edits must be canonical decimal OS text; ${afterSign}`,
     );
   }
   if (content.amount !== undefined && !isCanonicalOsText(content.amount)) {
     throw errorFactory(
-      "signed transaction amount must be canonical decimal OS text; nothing was sent",
+      `signed transaction amount must be canonical decimal OS text; ${afterSign}`,
     );
   }
   if (
@@ -196,7 +212,7 @@ export function assertPresentOsTextFields(
     !isCanonicalOsText(content.data[1].args[1])
   ) {
     throw errorFactory(
-      "signed native transfer amount must be canonical decimal OS text; nothing was sent",
+      `signed native transfer amount must be canonical decimal OS text; ${afterSign}`,
     );
   }
   if (content.transaction_fee !== undefined) {
@@ -208,7 +224,7 @@ export function assertPresentOsTextFields(
       !isCanonicalOsText(fee.additional_fee)
     ) {
       throw errorFactory(
-        "signed transaction fees must be canonical decimal OS text; nothing was sent",
+        `signed transaction fees must be canonical decimal OS text; ${afterSign}`,
       );
     }
   }
@@ -220,7 +236,7 @@ export function assertPresentOsTextFields(
       )
     ) {
       throw errorFactory(
-        "signed balance edits must be canonical decimal OS text; nothing was sent",
+        `signed balance edits must be canonical decimal OS text; ${afterSign}`,
       );
     }
   }
