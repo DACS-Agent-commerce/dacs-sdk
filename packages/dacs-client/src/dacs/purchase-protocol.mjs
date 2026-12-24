@@ -292,7 +292,8 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
     if (party !== buyerClaim || !planned.equals(Buffer.from(bytes))) throw new Error('the wallet signed only the planned Agreement bytes');
     return signature;
   };
-  let completeAnswer = null, stateContribution = null;
+  let completeAnswer = null, stateContribution = null, renewalError = null;
+  const keepRenewal = (error) => { if (error?.code === 'approval_renewal_required') { renewalError = error; throw error; } };
   const anchorRefusal = async (anchorInput) => {
     const saved = await proposalResultGate.revalidate({ anchorInput });
     if (saved.result) return null;
@@ -304,7 +305,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
     return reason === null ? work(input, fence) : { disposition: 'indeterminate', reason: cutText(reason, 200) };
   };
   const signatureAnchor = signatureCommitmentAnchor(anchorAdapter, seller, commitOnSignature);
-  return advanceFixedPriceAgreementDurable(
+  const progress = await advanceFixedPriceAgreementDurable(
     { draft, buyer: { party: buyerClaim, algorithm: 'ed25519', sign: walletSignature } },
     {
       store: createInMemoryFencedSessionStore(),
@@ -321,6 +322,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
             if (answer.disposition === 'complete') completeAnswer = answer;
             return answer.disposition === 'complete' ? { disposition: 'submitted' } : { disposition: answer.disposition === 'rejected' ? 'rejected' : 'indeterminate', reason: answer.reason ?? 'seller did not accept the proposal' };
           } catch (error) {
+            keepRenewal(error);
             return indeterminate(error);
           }
         },
@@ -330,6 +332,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
             const state = await seller.agreementState(identity);
             return state.proposal ? { disposition: 'present', value: state.proposal } : { disposition: 'absent', reason: 'seller holds no proposal' };
           } catch (error) {
+            keepRenewal(error);
             // The wire host signs absence as 404, after checking the request.
             // Only proposal reconciliation uses it as permission to publish.
             if (error?.name === 'SellerRefusedError' && error.code === 'peer_unknown_job' && error.status === 404) {
@@ -345,6 +348,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
             if (state.contribution) stateContribution = state.contribution;
             return state.contribution ? { disposition: 'present', value: [state.contribution] } : { disposition: 'absent', reason: 'seller has not contributed' };
           } catch (error) {
+            keepRenewal(error);
             return indeterminate(error);
           }
         },
@@ -352,6 +356,8 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
       anchor: { ...signatureAnchor, anchorAgreement: gated(signatureAnchor.anchorAgreement), reconcileAgreementAnchor: gated(signatureAnchor.reconcileAgreementAnchor) },
     },
   );
+  if (renewalError) throw renewalError;
+  return progress;
 }
 
 const proposalAnswerHash = (contribution) => sha256Hex(canonicalize({ disposition: 'complete', contribution }));

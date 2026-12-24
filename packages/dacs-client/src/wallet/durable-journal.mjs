@@ -22,11 +22,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
-import { registerDurableJournal } from './journal-identity.mjs';
+import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
 
 export const DURABLE_WALLET_JOURNAL_FORMAT = 'dacs-durable-wallet-journal';
 export const DURABLE_WALLET_JOURNAL_VERSION = 1;
@@ -39,6 +39,8 @@ const fail = (code, message, options) => { throw new DurableWalletJournalError(c
 const sha256 = (v) => createHash('sha256').update(v).digest('hex');
 // The default limits of a journal, each for the eb/ history keys and again for the native keys.
 const DEFAULT_LIMITS = Object.freeze({ maxRecords: 4096, maxValueBytes: 256 * 1024, maxTotalBytes: 32 * 1024 * 1024 });
+// The handles this process opened and closed again. A closed one signs, sends and saves nothing more.
+const CLOSED_INSTANCES = new Set();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const bounded = (name, v, min, max) => { if (!Number.isSafeInteger(v) || v < min || v > max) fail('journal-invalid', `${name} must be an integer from ${min} to ${max}`); return v; };
 
@@ -396,10 +398,21 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     if (closed) return;
     if (active > 0) fail('journal-busy', 'the journal has active wallet lane work');
     closed = true;
+    CLOSED_INSTANCES.add(instance);
     db.close();
+  }
+
+  // A copied journal keeps its journal id, so a saved holder also names the file itself. 'ended' is proven: this process closed that
+  // handle, or its process exited. 'unproven': nothing here can tell, as after a reboot. 'refused': it may run, or is not this file's.
+  const { dev, ino } = statSync(path, { bigint: true }), file = `${dev}:${ino}`;
+  function holderState(saved) {
+    const found = saved?.file === file ? classifyHolder(directory, saved, identity) : null;
+    if (found === 'exited' || (found === 'this-process' && CLOSED_INSTANCES.has(saved.instance))) return 'ended';
+    return ['other-boot', 'no-identity', 'lease-unproven'].includes(found) ? 'unproven' : 'refused';
   }
 
   const journal = { journalId, instance, path, get, put, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
   registerDurableJournal(journal, { maxKeyBytes });
+  journalHolders.set(journal, { holder: { instance, pid: process.pid, acquiredAt: new Date().toISOString(), file }, holderState });
   return journal;
 }

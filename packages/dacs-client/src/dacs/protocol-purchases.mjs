@@ -26,7 +26,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
-import { boundJournalId } from '../wallet/journal-identity.mjs';
+import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listing.mjs';
@@ -422,8 +422,10 @@ export function registerPlanFlightReader(publicProtocol, internalProtocol) {
 
 /** planRunningOf(protocol, operation) returns true while this process runs the purchase's plan step. It is false for any object that is neither an internal protocol object nor a registered public one. It never returns a Promise and never throws for an unknown object. */
 export function planRunningOf(protocol, operation) {
-  return flightReaders.get(protocol)?.(operation) === true;
+  return flightReaders.get(protocol)?.planRunning(operation) === true;
 }
+/** approvalRenewalOf(protocol, operation, challengeId) returns null unless this program needs the buyer's fresh approval to go on. Without a challenge id it returns the line that approval signs; with the consumed one's id it saves this program as the purchase's holder and returns the saved row. */
+export const approvalRenewalOf = (protocol, operation, challengeId) => flightReaders.get(protocol)?.approvalRenewal(operation, challengeId) ?? null;
 
 // Stored seller requests (DC-CW5): the transport and records share one closed route policy.
 const REPLAY_STAGES = new Set(['agreement-anchored', 'seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivery-rejected', 'delivered']);
@@ -437,6 +439,9 @@ const nonempty = value => typeof value === 'string' && value.length > 0;
 const amountOs = value => typeof value === 'string' && OS_INTEGER.test(value);
 const validPair = pair => isRecord(pair?.payload) && nonempty(pair.signature);
 const approvalError = (code, cause) => new OperationError(code, 'the current purchase approval does not authorize this seller request', undefined, { cause });
+const scopeRefusal = (row, saved, changed) => (changed && row.status === 'agreement_pending' && (saved.valuesDigest === undefined || saved.holder === undefined)
+  ? new OperationError('approval_scope_changed', 'this purchase was saved without restart comparison values, so it cannot go on after a restart; nothing was sent by this request')
+  : approvalError('approval_scope_changed'));
 const unreadable = cause => approvalError('approval_unreadable', cause);
 
 function readApproval(read, id, fields) {
@@ -466,8 +471,8 @@ function approvalBaseline({ sessionBegin: begin }) {
   return saved;
 }
 
-// A reopened Node wallet has a new connection. Only a verified transfer can use
-// the same wallet's durable journal and admitted network to continue delivery.
+// A reopened Node wallet has a new connection. This digest covers the rest of
+// its admission (the network included), the wallet and its durable journal.
 function recoveryDigest(binding, journal, buyer) {
   const journalId = boundJournalId(binding, journal, buyer);
   if (!journalId) return null;
@@ -475,9 +480,36 @@ function recoveryDigest(binding, journal, buyer) {
   return approvalDigest({ journalId, buyer, profile, recordDigest, endpoint, transportAuthority });
 }
 
+// What neither admission digest covers: the terms (seller, recipient, amount, network, window) and the host's fee limits.
+const valuesDigest = ({ terms, termsHash }, feeLimits) => approvalDigest({ terms, termsHash, feeLimits });
+// The snapshot that makes this program the holder of a purchase whose payment is not open yet, or null. Everything but the connection
+// must be as saved, and the saved holder must be `wanted`: one that nothing proves gone needs the buyer's fresh approval.
+function takenOver(row, saved, binding, journal, feeLimits, wanted = 'ended') {
+  if (row.status !== 'agreement_pending' || !digestString(saved?.recoveryDigest) || recoveryDigest(binding, journal, saved.buyer) !== saved.recoveryDigest
+    || valuesDigest(row, feeLimits) !== saved.valuesDigest) return null;
+  const { holder, holderState } = journalHolders.get(journal), state = holderState(saved.holder);
+  if (state === 'unproven' && wanted === 'ended') throw new OperationError('approval_renewal_required', 'nothing proves that the program that held this purchase has ended, so nothing was sent; approve the same payment again to go on here');
+  return state === wanted ? { ...saved, bindingDigest: approvalDigest(binding), holder } : null;
+}
+
+function checkSessionWindow(row, saved, time, scope) {
+  const originalDeadline = approvalDate(row.terms.approvalExpiresAt), currentDeadline = approvalDate(row.expiresAt);
+  if (!Number.isSafeInteger(time)) throw unreadable(time);
+  if (time >= Math.min(originalDeadline, currentDeadline, scope.expiresAt)) throw approvalError('session_key_expired');
+  if (originalDeadline !== saved.originalDeadline || currentDeadline !== saved.currentDeadline || scope.expiresAt !== saved.expiresAt) throw approvalError('approval_deadline_changed');
+  if (row.id !== saved.purchaseId || claimForAddress(row.terms.buyer.wallet) !== saved.buyer || scope.buyer !== saved.buyer) throw approvalError('approval_scope_changed');
+}
+function checkBeginApproval(row, binding, time, journal, feeLimits) {
+  const protocol = row.state.protocol, saved = approvalBaseline(protocol);
+  checkSessionWindow(row, saved, time, protocol.sessionBegin.scope);
+  const changed = approvalDigest(binding) !== saved.bindingDigest, taken = changed ? takenOver(row, saved, binding, journal, feeLimits) : null;
+  if (changed && !taken) throw scopeRefusal(row, saved, changed);
+  return taken;
+}
+
 // Compare both the reader's signed bytes and the retained pair against the first verified revision.
 // `readback` is a lookup of a payment already reported in the session: it asks for no new work, so only the session's end does not stop it.
-function checkApproval(row, answer, binding, time, payment, journal, readback) {
+function checkApproval(row, answer, binding, time, payment, journal, readback, feeLimits) {
   const protocol = row.state.protocol, saved = approvalBaseline(protocol);
   const { sessionBegin: { scope }, sessionDelegation } = protocol;
   const { signedDelegation, rev, originalDeadline, currentDeadline, approvedAt, approvedAmountOs } = answer;
@@ -499,14 +531,16 @@ function checkApproval(row, answer, binding, time, payment, journal, readback) {
   }
   const recovering = row.status === 'settled_verified' && protocol.transfer && digestString(saved.recoveryDigest)
     && recoveryDigest(binding, journal, saved.buyer) === saved.recoveryDigest;
+  const changed = approvalDigest(binding) !== saved.bindingDigest && !recovering, taken = changed ? takenOver(row, saved, binding, journal, feeLimits) : null;
   if (answer.purchaseId !== saved.purchaseId || row.id !== saved.purchaseId || answer.buyer !== saved.buyer || scope.buyer !== saved.buyer
-    || answer.binding !== binding || (approvalDigest(binding) !== saved.bindingDigest && !recovering)
+    || answer.binding !== binding
     || (payment && (approvedAt === null || approvedAmountOs === null))
     || (approvedAmountOs !== null && approvedAmountOs !== row.terms.price.amountOs)
     || (saved.approved && (saved.approved.approvedAt !== approvedAt || saved.approved.approvedAmountOs !== approvedAmountOs))) {
     throw approvalError('approval_scope_changed');
   }
-  return approvedAt !== null && !saved.approved ? { ...saved, approved: { approvedAt, approvedAmountOs } } : null;
+  if (changed && !taken) throw scopeRefusal(row, saved, changed);
+  return approvedAt !== null && !saved.approved ? { ...saved, approved: { approvedAt, approvedAmountOs } } : taken;
 }
 
 const BEGIN_LIMIT = 1024 * 1024, STATE_LIMIT = 128 * BEGIN_LIMIT;
@@ -975,20 +1009,40 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw new OperationError('seller_agent_unavailable', 'the seller session requires a buyer approval reader');
     }
   }
+  const feeLimits = { feeCeilingOs: feeCeilingOs ?? null, receiptFeeCeilings: receiptFeeCeilings ?? null, buyerMandateCapOs: buyerMandateCapOs ?? null };
+  function approvalRenewal(operation, challengeId) {
+    const row = challengeId === undefined ? operation : ops.get(operation.accountId, operation.id);
+    const begin = row?.state.protocol?.sessionBegin, saved = begin?.approvalSnapshot, journal = walletConfig?.journal;
+    const unproven = row?.status === 'agreement_pending' && digestString(saved?.recoveryDigest)
+      && recoveryDigest(admission.binding, journal, saved.buyer) === saved.recoveryDigest && journalHolders.get(journal)?.holderState(saved.holder) === 'unproven';
+    if (!unproven) {
+      if (challengeId !== undefined) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
+      return null;
+    }
+    checkSessionWindow(row, approvalBaseline(row.state.protocol), now(), begin.scope);
+    const approvalSnapshot = takenOver(row, saved, admission.binding, journal, feeLimits, 'unproven');
+    if (!approvalSnapshot) {
+      if (challengeId !== undefined) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
+      return null;
+    }
+    if (challengeId === undefined) return { 'seller-session': `continue on connection ${approvalSnapshot.bindingDigest}` };
+    return save(row, { sessionBegin: { ...begin, approvalSnapshot } }, { event: 'protocol_seller_approval_renewed', data: { challengeId } });
+  }
   function delegatedClientOf(holder, { endpoint, approval }) {
     assertApprovalReader({ approval });
     const records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readBeginState: approval.readBeginState });
     function assertNotStopped(path, route, readback = false) {
       records.assertNotStopped(path);
-      if (path === DACS_SELLER_SESSION_PATHS.begin) return;
-      const row = holder.get(), answer = readApproval(approval.read, row.id, APPROVAL_FIELDS);
+      const begin = path === DACS_SELLER_SESSION_PATHS.begin;
+      const row = holder.get(), answer = begin ? null : readApproval(approval.read, row.id, APPROVAL_FIELDS);
       const time = now(), payment = route === DACS_SELLER_HTTP_PATHS.payments;
       // Even an empty pair must be checked against an approval another attempt just saved.
       try {
         const saved = transaction(db, () => {
           const latest = ops.get(row.accountId, row.id);
           if (!latest) throw new StaleProtocolCheck(row);
-          const approvalSnapshot = checkApproval(latest, answer, admission.binding, time, payment, walletConfig?.journal, readback);
+          const approvalSnapshot = begin ? checkBeginApproval(latest, admission.binding, time, walletConfig?.journal, feeLimits)
+            : checkApproval(latest, answer, admission.binding, time, payment, walletConfig?.journal, readback, feeLimits);
           // A rival may already have finished this request. Only a new save requires unchanged progress.
           if (!approvalSnapshot) return latest;
           if (!sameProgress(row, latest)) throw new StaleProtocolCheck(row);
@@ -1785,6 +1839,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // The challenge scope is saved once, here: later steps read its time, and the context step compares the seller's copy with it.
     const approvalSnapshot = { purchaseId: operation.id, buyer, bindingDigest: approvalDigest(admission.binding),
       recoveryDigest: recoveryDigest(admission.binding, walletConfig?.journal, buyer),
+      valuesDigest: valuesDigest(operation, feeLimits), holder: journalHolders.get(walletConfig?.journal)?.holder ?? null,
       originalDeadline: approvalDate(operation.terms.approvalExpiresAt), currentDeadline: approvalDate(operation.expiresAt),
       expiresAt, signedRev: null, approved: null };
     const next = save(operation, { sessionBegin: { requestId, scope, challengeScope, proofPayload, buyerProofMessage, approvalSnapshot }, contextScopeHash, challengeScope },
@@ -2117,7 +2172,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const prior = unknownContextId(operation.state.protocol);
     if (prior === null) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     try { await sessionContextAcceptOnce(operation, { reaskOf: prior }); }
-    catch (error) { if (unknownContextId(stored()) === null || unknownContextId(stored()) === prior) throw error; }
+    catch (error) { if (error?.code === 'approval_renewal_required' || unknownContextId(stored()) === null || unknownContextId(stored()) === prior) throw error; }
     const asked = stored().contextAcceptance?.resolved;
     if (!asked) throw new OperationError('invalid_state', 'the seller context is still not established; no Agreement was planned or signed');
     return asked;
@@ -2374,7 +2429,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const refusal = verified.refusal ?? (await proposalResultGate.save({ result: verified.result })).refusal;
       return refusal ? { pending: refusal } : {};
     } catch (error) {
-      if (error instanceof StaleProtocolCheck) throw error;
+      if (error instanceof StaleProtocolCheck || error?.code === 'approval_renewal_required') throw error;
       if (error instanceof SellerRefusedError) return {};
       return { pending: [error?.code, error?.answerCode ?? error?.cause?.code, String(error?.message ?? error)].filter(Boolean).join(': ') };
     }
@@ -2531,7 +2586,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       commitAnswer = await sellerFor({ get: () => current, set: (next) => { current = next; } }).commit(current.terms.protocol.jobId, signedProjection === undefined ? {} : { signedProjection });
     } catch (error) {
-      if (error instanceof StaleProtocolCheck) throw error;
+      if (error instanceof StaleProtocolCheck || error?.code === 'approval_renewal_required') throw error;
       current = note(current, 'commit-request', error instanceof SellerRefusedError ? 'refused' : 'unavailable', error.message, {}, sellerFailureAttempt(error));
       // A held commit request is settled only by a recheck's replay, whose committed answer carries the seller receipt Pay needs.
       // Reading the chain here could save the commitment without that receipt, and no later step would ask for it again.
@@ -2560,6 +2615,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
     try { return { answer: await sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {}) }; }
     catch (error) {
+      if (error?.code === 'approval_renewal_required') throw error;
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
     }
   }
@@ -3202,7 +3258,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     countersignRequest,
     countersign: endIfStale(countersign),
   };
-  flightReaders.set(purchases, planRunning);
+  flightReaders.set(purchases, { planRunning, approvalRenewal });
   return bindHostStop(purchases, stopped);
 }
 
