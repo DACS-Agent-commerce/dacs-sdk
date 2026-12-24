@@ -5,7 +5,7 @@
 // keeps the cases offline and deterministic.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -40,8 +40,19 @@ if(args[0]==='ci'){
 }
 `;
 
+// Fixtures need an absolute folder outside this checkout: TMPDIR may be relative
+// or lie inside it, and the script rightly refuses to prepare a consumer there.
+function fixtureParent() {
+  const temporary = realpathSync(tmpdir()), checkout = statSync(root, { bigint: true });
+  for (let directory = temporary; ; directory = dirname(directory)) {
+    const entry = statSync(directory, { bigint: true });
+    if (entry.dev === checkout.dev && entry.ino === checkout.ino) return dirname(directory);
+    if (dirname(directory) === directory) return temporary;
+  }
+}
+
 function fixture(t) {
-  const base = mkdtempSync(join(tmpdir(), 'dacs-seller-prepare-'));
+  const base = mkdtempSync(join(fixtureParent(), 'dacs-seller-prepare-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const bin = join(base, 'bin'), stub = join(base, 'stub.mjs'), log = join(base, 'npm.log'), temp = join(base, 'tmp');
   mkdirSync(bin);
@@ -198,6 +209,30 @@ for (const kind of ['child', 'root', 'missing descendants', 'temporary parent'])
       assert.deepEqual(after, before, 'the failed outside setup leaves no consumer');
     }
   }
+});
+
+// glibc's realpath keeps the caller's letter case, so on a case-insensitive folder
+// two spellings of the checkout stay different strings. A link whose spelling
+// realpath keeps reproduces that on any filesystem; its identity is still real.
+const KEEP_SPELLING = `import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+const native=fs.realpathSync.native,alias=process.env.PREPARE_PROBE_ALIAS;
+fs.realpathSync.native=path=>{const real=native(path);return path===alias||path.startsWith(alias+'/')?path:real;};
+syncBuiltinESMExports();
+`;
+
+for (const kind of ['child', 'root', 'nested directory', 'missing descendants', 'temporary parent']) test(`a ${kind} of a checkout alias that realpath leaves unresolved is refused by directory identity`, (t) => {
+  const probe = pathFixture(t), preload = join(probe.base, 'keep-spelling.mjs');
+  writeFileSync(preload, KEEP_SPELLING);
+  const directory = { child: join(probe.link, 'smoke'), root: probe.link, 'nested directory': join(probe.link, 'packages', 'smoke'),
+    'missing descendants': join(probe.link, 'missing', 'nested', 'smoke') }[kind];
+  const before = snapshot(probe.base);
+  const result = probe.run(directory, { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, PREPARE_PROBE_ALIAS: probe.link,
+    ...(kind === 'temporary parent' ? { TMPDIR: probe.link } : {}) });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /refusing to prepare .*outside the checkout/);
+  assert.deepEqual(probe.calls(), [], 'the alias is refused before npm');
+  assert.deepEqual(snapshot(probe.base), before, 'no consumer or other entry was created or changed');
 });
 
 test('a new directory is created and prepared, with prepared.json binding runtime, sources and lock', (t) => {

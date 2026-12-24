@@ -3,7 +3,7 @@
 // it did not create in this run.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -152,7 +152,7 @@ function install(app) {
 
 // Resolve existing ancestors too: the new directory, or several of its parents,
 // may not exist yet, and an outside path may enter the checkout through a symlink.
-// Native realpath also normalizes case aliases on case-insensitive filesystems.
+// The result may keep the caller's letter case (glibc does): compare identities too.
 function realLocation(directory) {
   let ancestor = directory;
   const suffix = [];
@@ -172,13 +172,25 @@ function isInside(parent, directory) {
   return path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path);
 }
 
+// Whether the location or an existing parent is the checkout directory itself, however
+// its path is spelled. BigInt keeps inode numbers above 2^53 (NTFS file ids) exact.
+function isInsideCheckoutDirectory(location) {
+  const checkout = statSync(root, { bigint: true });
+  for (let directory = location; ; directory = dirname(directory)) {
+    const entry = statSync(directory, { bigint: true, throwIfNoEntry: false });
+    if (entry?.dev === checkout.dev && entry.ino === checkout.ino) return true;
+    if (dirname(directory) === directory) return false;
+  }
+}
+
 // Creates the directory (or a fresh temporary one), so an existing path is refused untouched.
 function prepare(directory) {
   if (!existsSync(join(root, "dist", "index.js"))) throw new Error("the core is not built: run npm run build before npm run seller:prepare");
   if (!existsSync(join(root, "packages/dacs-node/dist", "secrets.js"))) throw new Error("dacs-node is not built: run npm run host:build before npm run seller:prepare");
   // For the default, check the temporary parent before mkdtemp creates anything.
   const target = resolve(directory === undefined ? tmpdir() : directory);
-  if (isInside(root, target) || isInside(realpathSync.native(root), realLocation(target))) {
+  const location = realLocation(target);
+  if (isInside(root, target) || isInside(realpathSync.native(root), location) || isInsideCheckoutDirectory(location)) {
     throw new Error("refusing to prepare " + target + ": pass a new directory outside the checkout with npm run seller:prepare -- <new directory>");
   }
   const app = directory === undefined ? mkdtempSync(join(target, "dacs-seller-consumer-")) : target;
