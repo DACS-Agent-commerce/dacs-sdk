@@ -1242,15 +1242,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const noted=lostArtifact ? await context() : null;
           const status=await readStatus(consumedByHash);
           const tx=await node('getTxByHash',{hash:consumedByHash});
+          if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber)fail('readback_unverified','the competing transaction is not established in a block');
+          // The block is read and checked first: its height decides which form the other transaction's signature must have.
+          const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
+          if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
           // Every check below reads the content the other transaction signed, never the node's answer.
-          const c=await provenUsedNumberContent({transaction:tx,hash:consumedByHash,held:r.signedTransaction,address,pins:pinned,
+          const c=await provenUsedNumberContent({transaction:tx,hash:consumedByHash,blockNumber:block.number,held:r.signedTransaction,address,pins:pinned,
             rows:[await journal.get(intent(consumedByHash)),latest?.hash===consumedByHash?latest:undefined],readNetworkInfo:()=>node('getNetworkInfo',{})});
-          if(c===null || status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
+          if(c===null
             || (lostArtifact ? c?.from!==address || !stepsNonceOf(c,address) || sameLogicalAddress(c,r.signedTransaction.content.data[1]) : c?.type!=='native')
             || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');
-          const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
-          if(!includedInBlock(block,consumedByHash,status.blockNumber))fail('readback_unverified','the competing transaction is absent from its confirmed block');
           // Nonce owner as settlement reads it; an alternate signing key's body, and any for a lost CREATE, also needs the bound account nonce consumed.
           if((lostArtifact || c.from!==address) && !(nonceFromNode(await node('getAddressNonce',{address}))>=r.nonce))fail('readback_unverified','the bound sender nonce is not yet consumed');
           // Nonce first, then r's status: r cannot land once the nonce is consumed, so the node's absent answer for r proves another transfer consumed it.

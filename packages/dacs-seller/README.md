@@ -2215,12 +2215,14 @@ If another transaction of the wallet used the write's account number, the write 
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
 the chain that it is in a block, that the wallet signed it and that it used this number, and the node must
 clearly not know the lost write. A transaction that the seller's own journal does not hold must be signed in the
-same form as the lost write: both over the transaction hash alone, or both with the same chain id. One that its
-journal holds under another network or chain identity proves nothing, whatever form it is signed in. The seller
-saves this first; then the wallet is free. The record is signed
-again once, at a new account number and with a new approval: an order's record on the order's next request,
-a Listing only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without
-the full proof the wallet stays held and `reason` says why; no command skips the proof.
+form of its own block, whatever form the lost write has: over the transaction hash alone below the activation
+height of the node's `signatureDomain` fork, and with the node's chain id from that height on. From that
+height through 50 blocks above it, a signature over the hash alone cannot be decided from here, so the wallet
+stays held. One that its journal holds under another network or chain identity proves nothing, whatever form
+it is signed in. The seller saves this first; then the wallet is free. The record is signed again once,
+at a new account number and with a new approval: an order's record on the order's next request, a Listing
+only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
+the wallet stays held and `reason` says why; no command skips the proof.
 
 A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
 free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were
