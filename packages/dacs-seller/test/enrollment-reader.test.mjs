@@ -123,8 +123,27 @@ test('a block one with another next proposer, sent during one call only, refuses
   assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
   assert.equal(enrollmentReads(node), 3);
   node.reply = (data) => { changed = true; return jsonResponse(JSON.stringify(signedAnswer(data))); };
-  await assertRefused(reader.entriesFor(BUYER), 'enrollment_unavailable', 'block one changes between the two chain reads of one call');
+  await assertRefused(reader.entriesFor(BUYER), 'enrollment_connection_changed', 'block one changes between the two chain reads of one call');
   assert.equal(heights.filter((height) => height === 1).length, 8, 'each call reads block one before and after the enrollment');
+});
+
+test('a chain that changes between the two chain reads of one call refuses `enrollment_connection_changed`; a second chain read that fails stays `enrollment_unavailable`', async (t) => {
+  const other = 'd'.repeat(64);
+  const rows = [
+    ['a genesis of another chain', '0', (body) => { body.response.hash = other; }, 'enrollment_connection_changed'],
+    ['block two of another chain', 2, (body) => { body.response.hash = other; }, 'enrollment_connection_changed'],
+    ['block zero with another error', 0, (body) => { body.extra = 'TEST another reason'; }, 'enrollment_unavailable'],
+    ['block one unconfirmed', 1, (body) => { body.response.status = 'pending'; }, 'enrollment_unavailable'],
+    ['a refused block-one read', 1, () => { throw new Error('TEST the connection was refused'); }, 'enrollment_unavailable'],
+  ];
+  for (const [label, changed, change, code] of rows) {
+    const { node, open } = world(t), reader = open();
+    let enrolled = false;
+    recordIdentityReads(node, (body, height) => { if (enrolled && height === changed) change(body); });
+    node.reply = (data) => { enrolled = true; return jsonResponse(JSON.stringify(signedAnswer(data))); };
+    await assertRefused(reader.entriesFor(BUYER), code, label, (error) => assert.ok(error.cause, `${label}: cause kept`));
+    assert.equal(enrollmentReads(node), 1, `${label}: the first chain read passed`);
+  }
 });
 
 test('a recorded identity reply changed in one reviewed field refuses `enrollment_unavailable` before any enrollment read', async (t) => {
