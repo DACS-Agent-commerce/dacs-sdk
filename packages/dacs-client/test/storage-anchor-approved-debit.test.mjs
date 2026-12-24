@@ -73,6 +73,14 @@ test('the approved debit total is the sum of its parts and matches what was sign
     for (const { networkFee, rpcFee, expected } of FEE_CASES) {
       await t.test(`postFork=${postFork} networkFee=${networkFee} rpcFee=${rpcFee}`, async (s) => {
         const w = await world(s, { postFork, networkFee, rpcFee });
+        if (!postFork) {
+          const answer = await w.send();
+          assert.equal(answer.success, false, JSON.stringify(answer));
+          assert.equal(answer.error.code, 'os_denomination_required');
+          assert.equal(w.chain.record.accepted.length, 0);
+          assert.equal(w.memory.snapshot().length, 0);
+          return;
+        }
         const { debit } = (await sendOnce(w)).approved;
         assert.deepEqual(debit, expected);
         const parts = DEBIT_KEYS.slice(0, -1).reduce((sum, key) => sum + BigInt(debit[key]), 0n);
