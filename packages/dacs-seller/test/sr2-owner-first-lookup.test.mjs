@@ -242,6 +242,28 @@ test('malformed row, 51-row page and unreadable list return present with a known
   }
 });
 
+// A reply that throws `error` when its status is read; the source passes that error on as it is.
+const brokenReply = (error) => Object.defineProperty(json({}), 'status', { get() { throw error; } });
+// An error that throws `fault` when its message is read, so `fault` itself is what the read ends with.
+const unreadableMessage = (fault) => Object.defineProperty(new Error(), 'message', { get() { throw fault; } });
+const causes = (error) => { const chain = []; for (let at = error?.cause; at instanceof Error && chain.length < 6; at = at.cause) chain.push(at); return chain; };
+
+test('a failed read at the known address and a failed list read each end undecided, keep the error object as cause and take no code from it', async (t) => {
+  for (const place of ['known address', 'list']) for (const shape of ['wrapped by the source read', 'thrown past the source read']) await t.test(`${place}, ${shape}`, async () => {
+    const fault = Object.assign(new Error('TEST source fault'), { code: 'invalid', observation: 'name-index-miss' });
+    const thrown = shape === 'wrapped by the source read' ? fault : unreadableMessage(fault);
+    const f = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    let listReads = 0;
+    f.world.searchOverride = () => { listReads += 1; return place === 'list' ? brokenReply(thrown) : []; };
+    if (place !== 'list') f.world.programs.set(f.native.storageAddress, () => brokenReply(thrown));
+    await assert.rejects(
+      f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, ...(place === 'list' ? {} : { nativeAddress: f.native.storageAddress }) }),
+      (error) => isUndecidedNotAbsent(error) && causes(error).includes(fault),
+    );
+    assert.equal(listReads, 1, 'one list read');
+  });
+});
+
 test('non-canonical or missing owner never proves absence', async () => {
   const badOwners = [
     ['missing owner', undefined],

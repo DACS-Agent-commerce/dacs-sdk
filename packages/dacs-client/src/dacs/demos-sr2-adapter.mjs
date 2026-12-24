@@ -100,7 +100,7 @@ export function creationProvenanceMatches(native, txHash, allowPairedAbsence) {
 export class DemosSr2Error extends Error {
   constructor(code, message, { cause } = {}) { super(message, cause === undefined ? undefined : { cause }); this.code = code; }
 }
-const reject = (code, message) => { throw new DemosSr2Error(code, message); };
+const reject = (code, message, options) => { throw new DemosSr2Error(code, message, options); };
 // A source read that failed (transport, HTTP, reply limit, deadline or binding observation) rather than answered.
 // The adapter marks the refusals it makes for one itself; a caller-supplied code never makes one.
 const lookupFailures = new WeakSet();
@@ -306,7 +306,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (outcome.reason === 'list-pagination-limit') reject(signal === undefined ? 'indeterminate' : 'source-read-over-limit', 'name index exceeds the bounded pagination limit');
     if (outcome.reason === 'list-page-malformed') reject('indeterminate', 'malformed name-index page');
     if (outcome.reason === 'list-row-malformed') reject('indeterminate', 'malformed name-index candidate');
-    reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
+    // Only a failed read carries a cause; it is kept for diagnosis and never chooses the code.
+    reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata', { cause: outcome.cause });
   }
 
   // pinned: the caller named txHash (a projection, a retained embedded plan, a
@@ -746,7 +747,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         },
         readProgram: rawNativeRead,
       });
-      if (lookup.status !== 'absent') reject('indeterminate', 'the name index does not prove the program absent');
+      if (lookup.status !== 'absent') {
+        const unproven = 'the name index does not prove the program absent', sourceError = demosSr2LookupCause(lookup.cause);
+        // A failed source read stays marked as one, with the error it threw.
+        if (sourceError !== undefined) lookupFailure('indeterminate', unproven, sourceError);
+        reject('indeterminate', unproven, { cause: lookup.cause });
+      }
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       current.stage = DENIED_UNSIGNED;

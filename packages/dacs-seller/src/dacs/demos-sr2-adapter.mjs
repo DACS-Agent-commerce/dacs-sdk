@@ -392,7 +392,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (outcome.reason === 'list-pagination-limit') reject('indeterminate', 'name index exceeds the bounded pagination limit');
     if (outcome.reason === 'list-page-malformed') reject('indeterminate', 'malformed name-index page');
     if (outcome.reason === 'list-row-malformed') reject('indeterminate', 'malformed name-index candidate');
-    reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
+    // Only a failed read carries a cause; it is kept for diagnosis and never chooses the code.
+    reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata', outcome.cause === undefined ? undefined : { cause: outcome.cause });
   }
 
   // The seller's own records carry the source's binding exactly. Another writer's carry its own endpoint, so they need the shared tuple only.

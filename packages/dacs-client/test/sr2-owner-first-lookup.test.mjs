@@ -352,6 +352,47 @@ test('malformed row, 51-row page and unreadable list return present with a known
   }
 });
 
+// A reply that throws `error` when its status is read; the source passes that error on as it is.
+const brokenReply = (error) => Object.defineProperty(new Response('{}', { headers: { 'content-type': 'application/json' } }), 'status', { get() { throw error; } });
+// An error that throws `fault` when its code is read, so `fault` itself is what the read ends with.
+const unreadableCode = (fault) => Object.defineProperty(new Error('TEST broken reply'), 'code', { get() { throw fault; } });
+const causes = (error) => { const chain = []; for (let at = error?.cause; at instanceof Error && chain.length < 6; at = at.cause) chain.push(at); return chain; };
+
+test('a failed read at the known address and a failed list read each end undecided, keep the error object as cause and take no code from it', async (t) => {
+  for (const place of ['known address', 'list']) for (const shape of ['wrapped by the source read', 'thrown past the source read']) await t.test(`${place}, ${shape}`, async () => {
+    const fault = Object.assign(new Error('TEST source fault'), { code: 'invalid', contradiction: true });
+    const thrown = shape === 'wrapped by the source read' ? fault : unreadableCode(fault);
+    const w = createNodeWorld({ includeOwnInList: false, ownPresent: false });
+    if (place === 'list') w.state.searchOverride = () => brokenReply(thrown);
+    else w.state.programs.set(w.op.storageAddress, () => brokenReply(thrown));
+    await assert.rejects(
+      w.adapter().read(fixture.logical, { expectedWriter: WRITER, ...(place === 'list' ? {} : { nativeAddress: w.op.storageAddress }) }),
+      (error) => error?.code === 'indeterminate' && error.contradiction === undefined && causes(error).includes(fault),
+    );
+    assert.equal(w.state.calls.filter((call) => call.message === 'searchStoragePrograms').length, 1, 'one list read');
+  });
+});
+
+test('retireDeniedHandoff refuses a failed list or program read as a marked source failure with its error, and keeps the plan', async () => {
+  for (const place of ['list', 'program']) {
+    const w = createNodeWorld({ includeOwnInList: false, ownPresent: false });
+    const fault = Object.assign(new Error('TEST source fault'), { code: 'invalid' });
+    if (place === 'list') w.state.searchOverride = () => brokenReply(fault);
+    else {
+      w.state.rows = [listRow(addressOf(9), w.op.programName)];
+      w.state.programs.set(addressOf(9), () => brokenReply(fault));
+    }
+    const journal = createInMemoryDemosSr2Journal([w.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined })]);
+    await assert.rejects(
+      w.adapter({ journal }).retireDeniedHandoff({ logicalAddress: fixture.logical, writer: WRITER, walletAddress: fixture.owner, provesUnsigned: async () => true }),
+      (error) => error?.code === 'indeterminate' && error.message === 'the name index does not prove the program absent' && demosSr2LookupCause(error) === fault,
+      place,
+    );
+    assert.equal((await journal.records())[0].stage, 'handoff-issued', place);
+    assert.equal(w.state.nonceReads, 0, place);
+  }
+});
+
 test('non-canonical or missing owner never proves absence', async () => {
   const badOwners = [
     ['missing owner', undefined],
