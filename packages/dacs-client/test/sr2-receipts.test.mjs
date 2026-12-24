@@ -313,6 +313,22 @@ test('the public source reader enforces one MiB before decoding and a thirty sec
   }
 });
 
+test('a chain identity read that the thirty second deadline ends is refused as a timeout', async t => {
+  const w = world(), stalled = [];
+  const observeBinding = ({ signal }) => new Promise((_resolve, reject) => {
+    stalled.push(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = w.reader({ sourceCapability: recordingSource(w.source, [], { observeBinding }) })
+    .read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection }).then(() => assert.fail('a stalled read resolved'), error => error);
+  for (let turn = 0; stalled.length === 0 && turn < 1000; turn += 1) await settle();
+  assert.equal(stalled.length, 1, 'the binding observation stalls');
+  t.mock.timers.tick(OPERATION_MS);
+  const error = await pending;
+  assert.ok(refusal('source-read-timeout')(error), String(error?.code));
+});
+
 test('the thirty second deadline keeps the authenticated program when only another program of the name is still being read', async t => {
   const w = world(), rows = [{ storageAddress: nativeAddress(5), programName: w.op.programName }, ...w.state.pages[0]];
   // The list answers, then the read of the other program stalls.

@@ -290,7 +290,7 @@ describe("resolveOwnedStorageProgram", () => {
   it("reads at most 32 others beside an own program and keeps it when the deadline ends that search", async () => {
     const ownAddr = addr(900);
     const deadline = new Error("deadline");
-    const lookup = async (options: { count: number; known?: boolean; second?: string; abortAt?: string; isDeadline?: boolean }) => {
+    const lookup = async (options: { count: number; known?: boolean; second?: string; abortAt?: string; isDeadline?: boolean; ownFirst?: boolean }) => {
       const controller = new AbortController();
       const reads: string[] = [];
       const reach = (at: string) => {
@@ -298,7 +298,9 @@ describe("resolveOwnedStorageProgram", () => {
         controller.abort(deadline);
         throw deadline;
       };
-      const rows = [...Array.from({ length: options.count }, (_, i) => row(addr(i + 1))), ...(options.known ? [] : [row(ownAddr)])];
+      const others = Array.from({ length: options.count }, (_, i) => row(addr(i + 1)));
+      const own = options.known ? [] : [row(ownAddr)];
+      const rows = options.ownFirst ? [...own, ...others] : [...others, ...own];
       const result = await resolveOwnedStorageProgram({
         logicalAddress: LOGICAL,
         programName: NAME,
@@ -325,6 +327,17 @@ describe("resolveOwnedStorageProgram", () => {
     expect(limited.reads).toHaveLength(33);
     const found = await lookup({ count: 40 });
     expect(found.result, "the own program after 40 others").toEqual(present("index", true, 40));
+    for (const between of [31, 32, 33, 120]) {
+      const listed = [row(ownAddr), ...Array.from({ length: between }, (_, i) => row(addr(i + 1))), row(addr(901))];
+      const two = await resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        readListPage: async (offset, limit) => listed.slice(offset, offset + limit),
+        readProgram: async (a) => ownProgram(a, a === ownAddr || a === addr(901) ? {} : { owner: OTHER }),
+      });
+      expect(two, `two listed own programs with ${between} others between them`).toEqual({ status: "multiple-owned", addresses: [ownAddr, addr(901)] });
+    }
     expect((await lookup({ count: 120, known: true, second: addr(32) })).result, "a second own program among the 32").toEqual({
       status: "multiple-owned",
       addresses: [ownAddr, addr(32)],
@@ -336,6 +349,7 @@ describe("resolveOwnedStorageProgram", () => {
     expect((await lookup({ count: 5, known: true, abortAt: addr(2), isDeadline: false })).result, "cancelled by the caller").toBe(deadline);
     expect((await lookup({ count: 5, known: true, abortAt: "list" })).result, "deadline during the list").toBe(deadline);
     expect((await lookup({ count: 5, abortAt: addr(2) })).result, "deadline without an own program").toBe(deadline);
+    expect((await lookup({ count: 5, abortAt: addr(2), ownFirst: true })).result, "deadline beside an own program only the list named").toBe(deadline);
   });
 
   it("reports a failed list first, then a failed known read, then a listed program's failure and a marked miss last", async () => {

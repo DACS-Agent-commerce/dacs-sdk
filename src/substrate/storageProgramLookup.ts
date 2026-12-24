@@ -4,7 +4,7 @@ const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_PAGES = 8;
-/** The most other programs read beside an own one. */
+/** The most other programs read beside an own one at a known address. */
 const MAX_OTHERS = 32;
 
 export type OwnedStorageProgramInvalidReason =
@@ -159,10 +159,12 @@ export async function resolveOwnedStorageProgram(
     afterKnownFound,
   } = options;
 
-  // While other programs are read beside an own one, a passed deadline ends that search and not the lookup.
+  // An own program found only by the list is the answer when the whole list was read: a second one may follow it.
+  const ownIsKnown = (): boolean => owned.length === 1 && knownSet.has(owned[0]!.address);
+  // While other programs are read beside a known own one, a passed deadline ends that search and not the lookup.
   let readingOthers = false;
   const signalEnds = (): boolean =>
-    Boolean(cancelSignal?.aborted) && !(readingOthers && owned.length === 1 && isDeadlineReached?.());
+    Boolean(cancelSignal?.aborted) && !(readingOthers && ownIsKnown() && isDeadlineReached?.());
   const cancelled = (error?: unknown): boolean =>
     signalEnds() || Boolean(error !== undefined && isCancelled?.(error));
   const checkCancelled = (): void => {
@@ -316,8 +318,8 @@ export async function resolveOwnedStorageProgram(
     readingOthers = true;
     let othersRead = 0;
     for (const address of indexed) {
-      // Beside an own program the others are read only to find a second one: at most MAX_OTHERS, and none past the deadline.
-      if (owned.length === 1 && (othersRead >= MAX_OTHERS || isDeadlineReached?.())) return;
+      // Beside a known own program the others are read only to find a second one: at most MAX_OTHERS, and none past the deadline.
+      if (ownIsKnown() && (othersRead >= MAX_OTHERS || isDeadlineReached?.())) return;
       const outcome = await readCandidate(address, (failure) => {
         state.indexFailure ??= failure;
       });
