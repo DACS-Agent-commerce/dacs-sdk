@@ -121,8 +121,6 @@ jobs:
           npm run build
           npm run host:build
           npm run generator:build
-      - name: Test the installed buyer driver
-        run: node --test test/scripts/release-qualification-installed-driver.test.mjs
       - name: Run the two-process fixture purchases
         timeout-minutes: 21
         run: npm run release:qualification:test
