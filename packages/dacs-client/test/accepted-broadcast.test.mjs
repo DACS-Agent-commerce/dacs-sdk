@@ -211,6 +211,15 @@ async function broadcastWorld(t, broadcastReply, { inclusionWaitMs = 0 } = {}) {
 for (const [label, reply] of [
   ['genuine mempool disposition with exact extra.hash', (hash) => genuineMempool(hash)],
   ['genuine mempool disposition with matching response.hash', (hash) => ({ ...genuineMempool(hash), response: { hash } })],
+  ['genuine mempool disposition with published false', (hash) => ({ ...genuineMempool(hash), extra: { ...genuineMempool(hash).extra, published: false } })],
+  ['genuine mempool disposition with confirmationBlock null', (hash) => ({ ...genuineMempool(hash), extra: { ...genuineMempool(hash).extra, confirmationBlock: null } })],
+  ['genuine mempool disposition with applied waiting confirmation response message', (hash) => ({ ...genuineMempool(hash), response: { message: 'Transaction applied, waiting for confirmation' } })],
+  ['genuine mempool disposition with published false, confirmationBlock null and waiting confirmation message', (hash) => ({
+    result: 200,
+    response: { message: 'Transaction applied, waiting for confirmation' },
+    require_reply: false,
+    extra: { confirmationBlock: null, lastBlockNumber: 1, published: false, hash, disposition: 'mempool' },
+  })],
 ]) {
   test(`sdk-provider accepts broadcast reply: ${label}`, async (t) => {
     const w = await broadcastWorld(t, reply);
