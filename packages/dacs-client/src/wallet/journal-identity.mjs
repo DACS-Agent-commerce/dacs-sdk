@@ -2,6 +2,8 @@
 // history only from such a handle, so a stand-in cannot answer an empty history or a lock that holds nothing.
 const registrations = new WeakMap();
 const walletBindings = new WeakMap();
+/** The `{ holder, holderState(saved) }` of each such handle: the handle as a purchase saves it, and what became of a saved one. */
+export const journalHolders = new WeakMap();
 
 // Only the wallet that established the connection can associate it with its durable history.
 export function registerWalletBinding(binding, journal, buyer) {
